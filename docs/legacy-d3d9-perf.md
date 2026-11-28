@@ -2672,8 +2672,10 @@ five-second span blocks inside measured slots. Native call and vertex
 counts come from complete labelled log windows. Pair D with A within
 each of the 12 balanced blocks for a median +0.130 FPS, −0.554 ms of
 renderer wall and −0.653 ms of solid wall. D improved FPS in 11 blocks
-and solid wall in all 12. The median p99 change was −0.97 ms with a
-wider spread. The large pooled p99 gap is sensitive to spike placement.
+and solid wall in all 12. Native solid draw calls and NumVertices
+also decreased in all 12, with paired median changes of −23 calls
+and −1,486 vertices per frame. The median p99 change was −0.97 ms.
+The large pooled p99 gap is sensitive to spike placement.
 
 For clusters, pair B with A and D with C. Across the 24 differences
 the median solid saving is 0.459 ms and the median planning cost is
@@ -2730,3 +2732,22 @@ suite. The new package uses the adjusted D. Keep the same warmup,
 start, turns, settings and world where possible. Save the client
 capture and matching `latest.log` for each package. Compare complete
 route segments, solid work, p95/p99 and cold section costs.
+
+#### Audited Win7 packages for the fixed route
+
+[Run 46182713447](https://github.com/Mamsikas/horizon-legacy/actions/runs/46182713447)
+built dev x64/x86 at `53e287bc560b8abc5dad1b81e554a67be4c9484c`. It passed the Win7
+executable and COM import audits, 15 import policy tests and 36 DX9
+CPU resource and shader tests on both jobs.
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46182713447/artifacts/15278369258) | `6eb0f16b2677ecdccead04d20abe87fa4e8becd08f89a25b7098f36b715c1b8f` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46182713447/artifacts/15278859401) | `f939c0c36d996c94f95dd85d600fd3a2afabd6bd4151c04bb9a06faa3378dd00` |
+
+Local dev and ordinary Win7 x64/x86 checks passed, with 40 dev and
+36 ordinary DX9 unit tests. The host planner check exercised 16,384
+combinations of clipped ranges and shuffle orders. It verified the
+draw-count limit, quad alignment, kept vertices and original draw
+bounds. The moving performance and visual result require native
+hardware.
