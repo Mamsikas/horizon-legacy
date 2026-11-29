@@ -3017,3 +3017,23 @@ Compare A/B and C/D for the solid split, A/C and B/D for direct
 uploads. Compare complete windows for both phases, lock flag
 mix, GPU completion and whole-frame wall and tail times. Use the
 same visual check for entity textures, depth and foil.
+
+#### Audited Win7 packages for EntityUpload
+
+Dev packages at `91990789df1bd956420e5b67c0f7ce8a2c387a27`
+passed the x64 and x86 executable and COM import audits, 15 import
+policy tests and 36 CPU resource and shader tests. [Run 46247562894](https://github.com/Mamsikas/horizon-legacy/actions/runs/46247562894)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46247562894/artifacts/15305068859) | `70bf02ed94a4085b6326aeab133b35849f7819ff8f6f11d2f5fe213066bad614` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46247562894/artifacts/15305690808) | `d98b1ce30c40fc886eec9895402b82a21599ab2530a781eb2c4690d6d23d2092` |
+
+Local ordinary and dev Win7 checks succeeded for both architectures.
+The 42 dev DX9 unit tests include phase attribution and first-draw
+sampling. A host check of the staging function with a recording
+device compared vertex order, texture and state calls, ring ranges
+and lock counts in 8,192 cases. It covered 7,223 staged cases and
+969 common fallbacks, including missing atlas pages, empty ranges,
+long slice lists, beams and capacity limits. Native pass timing
+and image checks still require the GMA run.
