@@ -2930,3 +2930,32 @@ processor at a time. All 426 measured EVENT
 samples are pending immediately after Present and ready by the
 next render. Median completion upper bounds are 17.3–17.5 ms
 across arms. There are no hardware GPU pass timestamps.
+
+In A and C, the dynamic pass makes two VB locks, two unlocks and
+three indexed draws per frame. The state call counts agree as
+well. The sparse combined dynamic intervals measure 10.60 →
+11.48 ms of wall and approximately 10.5 ms of thread CPU in
+both arms. Win7 thread accounting is coarse at this scale. A
+follow-up should sample VB lock by DISCARD or NOOVERWRITE,
+the copy, unlock and draw separately to locate the extra wall
+time. The staged base batches also copy through a CPU scratch
+buffer before upload. The existing `stage_quad_slices` accepts
+their ordered slices and gives an independent candidate for
+removing that copy.
+
+#### Audited Win7 packages with the Direct3D 9 tab
+
+Dev packages at `34f78f93b11612f178c2733a926a5ed6ad458f7c`
+put both device settings in Graphics > Direct3D 9. Both
+packages passed the executable and COM import audits and
+the import policy and CPU resource tests. [Run 46244159468](https://github.com/Mamsikas/horizon-legacy/actions/runs/46244159468)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46244159468/artifacts/15302909494) | `2fdc39361d1c1c3a97d55a6268d7ab13fabf7e1916a88566d7fe51b6192d1198` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46244159468/artifacts/15304006573) | `603ead38541bcc3f5600fa5b54cf65bd222efa4e731762f06077fe258a7896ea` |
+
+Local ordinary and dev Win7 x64/x86 checks succeeded. The
+compact settings navigation test passed `cargo check --tests`
+for Win7 x64. Its execution and menu appearance require a
+native Windows run.
