@@ -2751,3 +2751,110 @@ combinations of clipped ranges and shuffle orders. It verified the
 draw-count limit, quad alignment, kept vertices and original draw
 bounds. The moving performance and visual result require native
 hardware.
+
+#### Two fixed-route repeats on GMA3150
+
+The two A captures and two D captures start on November 29. Match
+their embedded UTC start times to the corresponding profiler lines
+in `A.log` and `D.log`. Both logs identify clean Win7 x64 packages,
+Atom N455, GMA3150 Chell 1.8b, HAL rasterization, software vertex
+processing and RGB565. A used `0e34e63b200242eaa339b7b06d8a4cf6528990b0`.
+D used `53e287bc560b8abc5dad1b81e554a67be4c9484c` with both optimizations
+enabled in normal gameplay. The four captures stopped normally and
+contain no benchmark arm switches.
+
+| File (start UTC) | Seconds / frames | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid including plan, ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `A1.hzperf` (06:07:43) | 298.314 / 4,559 | 15.283 | 62.26 / 101.69 / 153.86 | 191.67 | 48.45 / 29.30 |
+| `A2.hzperf` (06:15:36) | 302.020 / 4,607 | 15.254 | 64.06 / 100.44 / 139.90 | 167.01 | 48.39 / 29.40 |
+| `D1.hzperf` (06:31:16) | 297.182 / 4,762 | 16.024 | 60.68 / 94.60 / 118.20 | 165.22 | 45.45 / 27.28 |
+| `D2.hzperf` (06:36:49) | 298.472 / 4,905 | 16.434 | 60.23 / 92.89 / 105.48 | 122.20 | 44.63 / 26.96 |
+
+FPS uses the total number of frames and elapsed capture time.
+The frame percentiles use live frame records after checking
+that every histogram bin from 50 ms upward contains the expected
+number of events. All three reported ranks lie in those bins.
+The mean duration of the slowest 1% is from the frame summary.
+
+Across the two repeats, FPS is 15.27 for A and 16.23 for D
+(+6.3%). DX9 wall time falls from 48.42 to 45.03 ms/frame.
+Solid plus its planning and cold draws falls from 29.35 to
+27.12 ms/frame, including an extra 0.24 ms/frame in planning.
+The common first 295 seconds and the same comparison with the
+first 30 seconds omitted both favor D. Across the four possible
+A/D pairings, D reduces this combined solid time in 42–55 of 59
+five-second windows. The elapsed route clock aligns those windows
+approximately. The captures have no position markers.
+
+Native windows strictly inside the captures have zero reported
+failed calls or aborted frames. Solid submits 154.4 → 130.1
+indexed draws and 82,683 → 76,046 NumVertices per frame.
+Stream-0 bindings fall from 42.1 to 36.1. D's cluster bounds
+identify 10,631 outside vertices per frame before intersecting
+with resident ranges and preserving gaps. That number does not
+measure the vertices still inside the submitted intervals.
+
+GUI wall falls from 4.54 to 3.96 ms/frame. GUI draw calls per frame
+also differ between the runs (32.7 → 17.6), with 8,013 → 8,049
+primitive vertices and similar upload bytes. The route patch
+has no change to GUI command generation. The cause of the
+different HUD call pattern is unverified, so the full FPS delta
+cannot be assigned to the solid path. Entities take 7.18 → 6.96
+ms/frame and shared preparation 9.02 → 8.91 ms/frame. Leave the
+measured combination enabled in dev SWVP as the baseline.
+
+D has 150 EVENT samples inside the measured windows. All are
+pending immediately after Present and ready at the next frame
+start. By repeat the median pending age is 0.623 and 0.620 ms,
+and the median completion upper bound is 17.33 and 17.10 ms.
+A's first poll was two frames later, making its upper bounds
+incomparable. These intervals bound end-of-queue completion
+after the query issue. The GMA captures supply no GPU timestamps.
+The render thread executes for about 94% of D's logged frame
+windows. Sampled solid thread execution is about 90% of its
+elapsed wall in D across the repeats. Coarse Windows CPU sampling
+does not distinguish driver CPU from software vertex processing.
+Use the solid CPU work as the next target. Hardware image and
+device-lifecycle checks are still pending.
+
+### Standing suite for large clipped gaps
+
+Keep the measured dev SWVP route combination in all arms. That
+combination includes face bounds, solid cluster clipping and
+base-texture state reuse. The new `SolidGaps` suite varies how
+a contiguous arena draw handles a large fully clipped interval
+between surviving quad ranges.
+
+| Arm | Minimum skipped vertices per extra indexed draw |
+| --- | ---: |
+| A | Keep the full interval from first to last surviving quad |
+| B | 1,024 |
+| C | 512 |
+| D | 256 |
+
+Each gap spans only trimmed packet ends or completely clipped
+packets, after intersecting with their resident slices. The
+existing arena order, batch material, fog class and surviving
+quad order are preserved. Consecutive ranges from different
+original draws are still independent. The loop considers only
+interior gaps represented by the existing cluster windows.
+GPU buffers, shader inputs and upload work are shared with the
+baseline. The additional plan entries are bounded by the number
+of clipped parts, with at least the threshold's worth of removed
+vertices per split. The diagnostic totals add eight bytes per
+batch. Changing thresholds invalidates the saved solid plan.
+Device reset and section revisions still invalidate the ordinary
+geometry and visibility generations. Normal gameplay uses A.
+
+Run `/profiler start client` in the warmed heavy server standing
+position, holding the same camera and HUD throughout. The existing
+balanced 600-second schedule runs all four arms and saves the
+capture automatically. Repeat three times and attach the three
+captures and the matching log. The markers identify
+`trial=SolidGaps` and the threshold. Use complete measured windows.
+Compare `solid_gap_draws_added` and `solid_gap_vertices_removed`
+with the native totals and the sum of solid and planning wall.
+If a threshold never splits, it provides no performance comparison.
+Check surviving terrain near the screen edges and compare p95/p99.
+Reserve another route comparison for a threshold with a repeatable
+gain in the standing suite.

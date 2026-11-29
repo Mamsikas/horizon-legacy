@@ -425,7 +425,13 @@ impl Device {
     }
     #[cfg(feature = "dev-diagnostics")]
     pub fn trial_enabled(&self, trial: crate::benchmark::Trial) -> bool {
-        trial.enabled(self.caps.software_vertices, self.benchmark_slot)
+        trial.enabled(self.caps.software_vertices)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn solid_gap_min_vertices(&self) -> Option<u32> {
+        self.benchmark_slot
+            .filter(|_| self.caps.software_vertices)
+            .and_then(crate::benchmark::Slot::solid_gap_min_vertices)
     }
     #[cfg(feature = "dev-diagnostics")]
     pub fn set_benchmark_slot(&mut self, slot: Option<crate::benchmark::Slot>) -> bool {
@@ -445,6 +451,13 @@ impl Device {
         profile_count!(self.inner, |c| {
             c.solid_face_groups_culled += u64::from(faces);
             c.solid_cluster_vertices_outside += vertices;
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_gaps(&self, added_draws: u32, removed_vertices: u32) {
+        profile_count!(self.inner, |c| {
+            c.solid_gap_draws_added += u64::from(added_draws);
+            c.solid_gap_vertices_removed += u64::from(removed_vertices);
         });
     }
     #[cfg(feature = "dev-diagnostics")]

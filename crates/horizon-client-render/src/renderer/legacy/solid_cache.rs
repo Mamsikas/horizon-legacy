@@ -39,6 +39,11 @@ pub(super) struct SolidCache {
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn invalidate(&mut self) {
+        self.generation = None;
+    }
+
     pub fn bytes(&self) -> usize {
         (self.saved.capacity() + self.probe.capacity()) * size_of::<Stamp>()
             + (self.saved_trims.capacity() + self.probe_trims.capacity()) * size_of::<Trim>()

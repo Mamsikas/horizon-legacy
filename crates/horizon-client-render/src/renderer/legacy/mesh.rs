@@ -98,6 +98,10 @@ pub(super) struct DrawBatch {
     indices: Option<dx::Indices>,
     dense_attempted: bool,
     dense_savings: dx::IndexSavings,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    gap_draws_added: u32,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    gap_vertices_removed: u32,
 }
 struct ClippedRange {
     full: Range<u32>,
@@ -108,6 +112,11 @@ impl DrawBatch {
     pub fn start_plan(&mut self) {
         self.next.clear();
         self.clipped.clear();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        {
+            self.gap_draws_added = 0;
+            self.gap_vertices_removed = 0;
+        }
     }
 
     pub fn append(&mut self, first: u32, count: u32) {
@@ -123,7 +132,7 @@ impl DrawBatch {
         let kept = full.start.max(keep.start)..full.end.min(keep.end);
         self.clipped.push(ClippedRange { full, kept });
     }
-    pub fn finish_plan(&mut self) {
+    pub fn finish_plan(&mut self, min_gap: Option<u32>) {
         if !self.clipped.is_empty() {
             // Visible sections arrive in camera order. Find the contiguous
             // draws in arena order before trimming either end of each draw.
@@ -131,9 +140,22 @@ impl DrawBatch {
             let mut kept = 0..0;
             let mut end = 0;
             for part in self.clipped.drain(..) {
-                if part.full.start != end {
+                let adjacent = part.full.start == end;
+                // This interval is in an originally contiguous draw. Every
+                // vertex in it came from the omitted ends or fully clipped
+                // packets. Keep the surviving quads in their arena order.
+                let split = adjacent
+                    && !kept.is_empty()
+                    && !part.kept.is_empty()
+                    && min_gap.is_some_and(|min| part.kept.start.saturating_sub(kept.end) >= min);
+                if !adjacent || split {
                     if !kept.is_empty() {
                         self.next.push((kept.start, kept.end - kept.start));
+                    }
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    if split {
+                        self.gap_draws_added += 1;
+                        self.gap_vertices_removed += part.kept.start - kept.end;
                     }
                     kept = 0..0;
                 }
@@ -242,6 +264,10 @@ impl DrawBatch {
             // Keep the transformed range tight when the gaps would cost more VP.
             for &(first, count) in &self.next {
                 device.draw(mesh, first, count)?;
+            }
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if self.gap_draws_added != 0 {
+                device.profile_solid_gaps(self.gap_draws_added, self.gap_vertices_removed);
             }
             return Ok(());
         }
@@ -920,12 +946,42 @@ mod tests {
         batch.append_clipped(0..8, 4..8);
         batch.append_clipped(24..32, 0..0);
         batch.append_clipped(8..16, 0..0);
-        batch.finish_plan();
+        batch.finish_plan(None);
         assert_eq!(batch.next, [(4, 16), (44, 4)]);
         batch.start_plan();
         batch.append_clipped(48..56, 52..56);
-        batch.finish_plan();
+        batch.finish_plan(None);
         assert_eq!(batch.next, [(52, 4)]);
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    #[test]
+    fn split_only_large_gaps_within_contiguous_solid_draws() {
+        let mut batch = DrawBatch::default();
+        for (threshold, expected, splits, removed) in [
+            (None, &[(0, 1032), (1040, 4)][..], 0, 0),
+            (Some(1024), &[(0, 1032), (1040, 4)][..], 0, 0),
+            (Some(512), &[(0, 264), (776, 256), (1040, 4)][..], 1, 512),
+            (
+                Some(256),
+                &[(0, 4), (260, 4), (776, 256), (1040, 4)][..],
+                2,
+                768,
+            ),
+        ] {
+            batch.start_plan();
+            batch.append_clipped(512..1032, 776..1032);
+            batch.append_clipped(1040..1048, 1040..1044);
+            batch.append_clipped(4..260, 0..0);
+            batch.append_clipped(260..512, 260..264);
+            batch.append_clipped(0..4, 0..4);
+            batch.finish_plan(threshold);
+            assert_eq!(batch.next, expected);
+            assert_eq!(
+                (batch.gap_draws_added, batch.gap_vertices_removed),
+                (splits, removed)
+            );
+        }
     }
 
     #[test]

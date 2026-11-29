@@ -665,6 +665,10 @@ impl Renderer {
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
             if !self.solid_reused {
+                #[cfg(feature = "legacy-d3d9-dev")]
+                let min_gap = self.device.solid_gap_min_vertices();
+                #[cfg(not(feature = "legacy-d3d9-dev"))]
+                let min_gap = None;
                 let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
@@ -775,7 +779,7 @@ impl Renderer {
                     }
                 }
                 for batch in self.solid_batches.values_mut() {
-                    batch.finish_plan();
+                    batch.finish_plan(min_gap);
                 }
             }
             self.decode_scratch = decoded;

@@ -149,8 +149,12 @@ impl Renderer {
     pub fn set_benchmark_slot(&mut self, slot: Option<dx::benchmark::Slot>) -> bool {
         use dx::benchmark::Trial::DenseIndices;
         let was_dense = self.device.trial_enabled(DenseIndices);
+        let previous_gap = self.device.solid_gap_min_vertices();
         if !self.device.set_benchmark_slot(slot) {
             return false;
+        }
+        if previous_gap != self.device.solid_gap_min_vertices() {
+            self.solid_cache.invalidate();
         }
         if was_dense && !self.device.trial_enabled(DenseIndices) {
             for batch in self.solid_batches.values_mut() {

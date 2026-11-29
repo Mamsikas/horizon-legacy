@@ -41,9 +41,10 @@ Profile through game chat, with no --control or other launcher argument:
 For the dev SWVP standing comparison, warm the terrain in the demanding server
 scene before starting. Hold the same position, camera and settings until the
 capture-saved message in chat, about 600 seconds later. The client runs four
-arms and saves the capture automatically. A uses face bounds, B adds solid
-cluster clipping, C adds base-texture state reuse, and D uses both additions.
-Repeat three times and attach the .hzperf files and the matching latest.log.
+SolidGaps arms with face bounds, cluster clipping and base-texture reuse.
+A preserves the measured gameplay plan. B, C and D split an indexed draw
+at an already culled gap of at least 1024, 512 or 256 vertices respectively.
+Repeat three times and attach the captures and matching latest.log.
 See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 
 For the fixed server route on dev SWVP use /profiler start client gpu. That

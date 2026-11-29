@@ -10,12 +10,8 @@ pub enum Trial {
 }
 
 impl Trial {
-    pub(super) fn enabled(self, software_vertices: bool, slot: Option<Slot>) -> bool {
-        software_vertices
-            && slot.map_or_else(
-                || matches!(self, Self::SolidClusters | Self::BaseTextureReuse),
-                |slot| slot.active(self),
-            )
+    pub(super) fn enabled(self, software_vertices: bool) -> bool {
+        software_vertices && matches!(self, Self::SolidClusters | Self::BaseTextureReuse)
     }
 }
 
@@ -48,12 +44,8 @@ impl Slot {
         })
     }
 
-    pub fn active(self, trial: Trial) -> bool {
-        match trial {
-            Trial::SolidClusters => self.arm & 1 != 0,
-            Trial::BaseTextureReuse => self.arm & 2 != 0,
-            Trial::DenseIndices | Trial::SamplerReuse | Trial::GlintStaging => false,
-        }
+    pub(super) fn solid_gap_min_vertices(self) -> Option<u32> {
+        [None, Some(1024), Some(512), Some(256)][usize::from(self.arm)]
     }
 
     pub(super) fn arm(self) -> char {
@@ -62,10 +54,11 @@ impl Slot {
 
     pub fn marker(self) -> String {
         format!(
-            "DX9 benchmark slot={} trial=Terrain arm={} measuring={}",
+            "DX9 benchmark slot={} trial=SolidGaps arm={} measuring={} min_gap_vertices={}",
             self.number,
             self.arm(),
-            self.measuring
+            self.measuring,
+            self.solid_gap_min_vertices().unwrap_or(0)
         )
     }
 }
@@ -83,14 +76,6 @@ mod tests {
             if slot.measuring {
                 measured[usize::from(slot.arm)] += 1;
             }
-            assert_eq!(
-                Trial::SolidClusters.enabled(true, Some(slot)),
-                matches!(slot.arm, 1 | 3)
-            );
-            assert_eq!(
-                Trial::BaseTextureReuse.enabled(true, Some(slot)),
-                matches!(slot.arm, 2 | 3)
-            );
         }
         assert_eq!(measured, [142; 4]);
         let mut transitions = [[0; 4]; 4];
@@ -108,19 +93,31 @@ mod tests {
     }
 
     #[test]
-    fn unlabelled_software_vertex_draws_use_both_measured_optimizations() {
-        assert!(Trial::SolidClusters.enabled(true, None));
-        assert!(Trial::BaseTextureReuse.enabled(true, None));
+    fn only_swvp_uses_the_measured_baseline_optimizations() {
+        assert!(Trial::SolidClusters.enabled(true));
+        assert!(Trial::BaseTextureReuse.enabled(true));
         for trial in [
             Trial::DenseIndices,
             Trial::SamplerReuse,
             Trial::GlintStaging,
         ] {
-            assert!(!trial.enabled(true, None));
+            assert!(!trial.enabled(true));
         }
         for trial in [Trial::SolidClusters, Trial::BaseTextureReuse] {
-            assert!(!trial.enabled(false, None));
-            assert!(!trial.enabled(false, Slot::at(75)));
+            assert!(!trial.enabled(false));
         }
+    }
+
+    #[test]
+    fn gap_arms_vary_only_the_minimum_size() {
+        assert_eq!(
+            [0, 1, 2, 3].map(|arm| Slot {
+                number: 0,
+                arm,
+                measuring: true,
+            }
+            .solid_gap_min_vertices()),
+            [None, Some(1024), Some(512), Some(256)]
+        );
     }
 }
