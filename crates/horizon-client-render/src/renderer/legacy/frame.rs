@@ -805,6 +805,11 @@ impl Renderer {
             };
             #[cfg(feature = "legacy-d3d9-dev")]
             let packed = self.visible_pack.packed();
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if self.diagnostics && clip.is_some() {
+                self.device
+                    .profile_solid_plan(self.solid_reused, packed.is_some());
+            }
             for (&(page, cutout, id, fog_program), batch) in &mut self.solid_batches {
                 if dense {
                     cached_bytes -= batch.cached_bytes();

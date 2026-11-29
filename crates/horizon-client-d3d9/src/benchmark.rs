@@ -24,10 +24,40 @@ const WARMUP_SECONDS: u32 = 2;
 pub const SECONDS: u32 = BLOCK_SECONDS * ORDER.len() as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteArm {
+    A,
+    D,
+}
+
+impl RouteArm {
+    pub const ARMS: [Self; 2] = [Self::A, Self::D];
+
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::A => "route_a",
+            Self::D => "route_d",
+        }
+    }
+
+    pub fn slot(self) -> Slot {
+        Slot {
+            number: 0,
+            arm: match self {
+                Self::A => 0,
+                Self::D => 3,
+            },
+            measuring: true,
+            route: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub number: u32,
     arm: u8,
     pub measuring: bool,
+    route: bool,
 }
 
 impl Slot {
@@ -41,6 +71,7 @@ impl Slot {
             number: block * 4 + position as u32,
             arm: order[position],
             measuring: within - start >= WARMUP_SECONDS,
+            route: false,
         })
     }
 
@@ -58,8 +89,13 @@ impl Slot {
 
     pub fn marker(self) -> String {
         format!(
-            "DX9 benchmark slot={} trial=SolidPack arm={} measuring={} min_gap_vertices={} pack_visible={}",
+            "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
+            if self.route {
+                "SolidPackRoute"
+            } else {
+                "SolidPack"
+            },
             self.arm(),
             self.measuring,
             self.solid_gap_min_vertices().unwrap_or(0),
@@ -121,6 +157,7 @@ mod tests {
                     number: 0,
                     arm,
                     measuring: true,
+                    route: false,
                 };
                 (slot.solid_gap_min_vertices(), slot.pack_visible_solid())
             }),
@@ -130,6 +167,20 @@ mod tests {
                 (None, true),
                 (Some(512), true)
             ]
+        );
+    }
+
+    #[test]
+    fn route_arms_select_the_standing_control_and_combination() {
+        let [control, combined] = RouteArm::ARMS.map(RouteArm::slot);
+        assert_eq!(control.solid_gap_min_vertices(), None);
+        assert!(!control.pack_visible_solid());
+        assert_eq!(combined.solid_gap_min_vertices(), Some(512));
+        assert!(combined.pack_visible_solid());
+        assert!(
+            combined
+                .marker()
+                .contains("trial=SolidPackRoute arm=D measuring=true")
         );
     }
 }

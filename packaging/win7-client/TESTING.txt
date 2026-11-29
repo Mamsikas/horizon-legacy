@@ -52,9 +52,17 @@ See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 For the fixed server route on dev SWVP use /profiler start client gpu. That
 records the dev defaults with cluster clipping, base-texture reuse and direct
 dynamic entity uploads. The startup log reports direct_entity_slices=true
-when staging is available.
-Use /profiler stop client at the end of the route. The gpu suffix selects
-a regular capture and the DX9 EVENT measurements travel in latest.log.
+when staging is available. The gpu suffix selects a regular capture with
+DX9 EVENT measurements in latest.log.
+
+For the SolidPack comparison in one dev SWVP client, use these commands at
+the same warmed-up route start:
+  /profiler start client route_a
+  /profiler start client route_d
+The game displays the mode. A uses the current dev path. D adds the 512-vertex
+split and per-batch pack reuse. Run A-D-D-A and attach all four captures and
+the matching latest.log. Keep the same route and graphics settings.
+Use /profiler stop client at the end of each route.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds
 and finish with /profiler stop client. Send the local .hzperf and latest.log.
 The .hzperf phase times include driver waits. Process CPU/RSS use the existing

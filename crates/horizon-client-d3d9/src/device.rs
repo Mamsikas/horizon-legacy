@@ -505,6 +505,14 @@ impl Device {
         });
     }
     #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_plan(&self, reused: bool, packed: bool) {
+        profile_count!(self.inner, |c| {
+            c.solid_plan_reused_frames += u64::from(reused);
+            c.solid_pack_frames += u64::from(packed);
+            c.solid_pack_on_rebuild_frames += u64::from(packed && !reused);
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
     pub fn profile_glint_locks_saved(&self, count: usize) {
         profile_count!(self.inner, |c| c.glint_locks_saved += count as u64);
     }

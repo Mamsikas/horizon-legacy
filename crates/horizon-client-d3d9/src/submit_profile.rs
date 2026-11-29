@@ -143,6 +143,9 @@ mod enabled {
         pub solid_gap_draws_added: u64,
         pub solid_gap_vertices_removed: u64,
         pub solid_packed_vertices: u64,
+        pub solid_plan_reused_frames: u64,
+        pub solid_pack_frames: u64,
+        pub solid_pack_on_rebuild_frames: u64,
         /// Immutable VB, transient VB (including GUI), IB, texture patches.
         pub upload_bytes: [u64; 4],
         pub wall_ns: u64,
@@ -446,7 +449,7 @@ mod enabled {
             );
             for (pass, c) in PASSES.iter().zip(window.counters) {
                 log::info!(
-                    "D3D9 submit pass={pass:?} com={:?} failures={:?} cache_requests={:?} state_requests={} base_texture_only={} transform_requests={} stream_requests={} dip_num_vertices={} dip_ranges={} dip_min={:?} dip_max={} dip_p50_upper={:?} dip_p95_upper={:?} dp_vertices={} screen_vertices={} triangles={} lines={} upload_bytes={:?} wall_ms={:.6} sample_wall_ms={:.6} sample_cpu_ms={:.6} cpu_samples={} cpu_unavailable={} solid_draws_saved={} solid_extra_vertices={} solid_face_groups_culled={} solid_cluster_vertices_outside={} glint_locks_saved={} sampler_history_frames={} solid_gap_draws_added={} solid_gap_vertices_removed={} solid_packed_vertices={}",
+                    "D3D9 submit pass={pass:?} com={:?} failures={:?} cache_requests={:?} state_requests={} base_texture_only={} transform_requests={} stream_requests={} dip_num_vertices={} dip_ranges={} dip_min={:?} dip_max={} dip_p50_upper={:?} dip_p95_upper={:?} dp_vertices={} screen_vertices={} triangles={} lines={} upload_bytes={:?} wall_ms={:.6} sample_wall_ms={:.6} sample_cpu_ms={:.6} cpu_samples={} cpu_unavailable={} solid_draws_saved={} solid_extra_vertices={} solid_face_groups_culled={} solid_cluster_vertices_outside={} glint_locks_saved={} sampler_history_frames={} solid_gap_draws_added={} solid_gap_vertices_removed={} solid_packed_vertices={} solid_plan_reused_frames={} solid_pack_frames={} solid_pack_on_rebuild_frames={}",
                     c.calls,
                     c.failures,
                     c.cache_requests,
@@ -478,7 +481,10 @@ mod enabled {
                     c.sampler_history_frames,
                     c.solid_gap_draws_added,
                     c.solid_gap_vertices_removed,
-                    c.solid_packed_vertices
+                    c.solid_packed_vertices,
+                    c.solid_plan_reused_frames,
+                    c.solid_pack_frames,
+                    c.solid_pack_on_rebuild_frames
                 );
                 #[cfg(feature = "dev-diagnostics")]
                 if *pass == SubmitPass::DynamicEntities {

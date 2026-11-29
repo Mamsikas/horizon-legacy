@@ -156,10 +156,12 @@ impl Renderer {
         if !self.device.set_benchmark_slot(slot) {
             return false;
         }
-        if previous_gap != self.device.solid_gap_min_vertices() {
+        let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
+        let packing = self.device.pack_visible_solid();
+        if gap_changed {
             self.solid_cache.invalidate();
         }
-        if was_packing != self.device.pack_visible_solid() {
+        if was_packing != packing || (packing && gap_changed) {
             self.visible_pack.invalidate();
         }
         if was_dense && !self.device.trial_enabled(DenseIndices) {

@@ -3257,3 +3257,89 @@ DX9 dev tests passed on the host. A host run of the SolidPack
 byte-order test verified the packed vertex bytes through the real
 lossless CPU shadow code. GMA3150 timing and the visual and reset
 checks on D3D9 hardware are pending.
+
+#### SolidPack standing measurements on GMA3150
+
+The three captures beginning at 13:07:34, 13:19:34 and 13:30:34 UTC
+match `latest (5).log` and clean x64 `3a51a886821f23e1f150569282e060f5809d8ad5`.
+They use Chell 1.8b, HAL SWVP, RGB565 and 81 resident chunks in the sampled
+intervals. They stopped normally with 30,388 frame records and 28,788
+measured frames. Native presented counts match every measured slot.
+All measured windows report zero aborted frames and failed COM calls.
+
+| Arm | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan, ms/frame | Solid DIP / NumVertices per frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 16.692 | 58.28 / 65.40 / 92.07 | 99.74 | 43.38 / 21.99 | 116.81 / 68,686 |
+| B | 16.901 | 58.09 / 64.38 / 69.59 | 84.25 | 42.79 / 20.46 | 119.45 / 65,458 |
+| C | 16.911 | 58.28 / 64.27 / 68.43 | 75.84 | 42.84 / 21.32 | 74.93 / 68,682 |
+| D | 17.067 | 57.81 / 63.05 / 67.92 | 79.41 | 42.51 / 20.35 | 77.84 / 65,552 |
+
+The packing counters account for 43.97 and 43.50 avoided draws per
+frame in C and D. Small differences in the unmodified plan counts
+explain why pooled DIP and `NumVertices` differences vary slightly
+from the modeled changes. B and D split three ranges per frame and
+remove 3,224 vertices. Every packed draw retains the exact ordered
+bytes of its input ranges. Across the three captures the worker builds
+51 buffers with zero rejected or stale results. It decodes 102.31 MiB
+cumulatively, taking 29.3 ms per job on average and 42.7 ms at most.
+
+| Paired change | Median FPS delta | Median DX9 delta, ms/frame | Median solid plus plan delta, ms/frame | Median frame p99 delta, ms |
+| --- | ---: | ---: | ---: | ---: |
+| B − A | +0.016 | −0.254 | −1.327 | −0.316 |
+| C − A | +0.148 | −0.535 | −0.611 | +0.252 |
+| D − B | +0.152 | −0.333 | −0.244 | −0.978 |
+| D − A | +0.247 | −0.532 | −1.572 | −0.262 |
+
+The pairs are the four balanced 150-second blocks in each of the
+three captures. D reduces DX9 wall in 11 of 12 against A and 10 of 12
+against B. D improves FPS in the first two captures by 0.44 and 0.76,
+then loses 0.07 FPS in the third with p99 rising 65.69 → 71.54 ms.
+The pooled p99 difference is dominated by uneven spike placement.
+In the third capture C takes 43.60 ms in DX9 versus 42.86 for A.
+Dynamic submit increases by 1.21 ms while solid plus plan improves
+by 0.37 ms. Native dynamic counts across all arms stay at
+three indexed draws, two locks, about 12,767 vertices and 408.5 kB
+of payload per frame. The B/A and D/A split pairs show median
+dynamic submit increases of 1.18 and 1.10 ms. The sampled first
+dynamic indexed draw takes 2.49 / 3.37 / 2.77 / 3.33 ms in A/B/C/D.
+The sampled VB locks total about 0.015–0.020 ms per sampled frame.
+The D3D9 draw interval includes driver work and possible waits.
+All 450 measured EVENT queries are ready by the next render, with
+no hardware timestamp pass data. The captures leave the cause of
+the extra first-draw time unresolved.
+
+#### Route comparison with per-batch pack reuse
+
+D stays a benchmark candidate. The four earlier five-minute A/C
+routes show only 18 positive `solid_plan_reused` snapshots out of
+239. The old pack waited for 16 consecutive reused whole plans.
+The route candidate now tracks the exact ordered ranges of up to
+16 eligible solid batches independently. A batch can finish its
+16-frame warmup while another batch changes. A packed range stays
+drawable across a plan rebuild only when its arena, material, fog
+class and full ordered ranges still match. An in-flight result
+undergoes the same validation before upload. A replacement must
+save more draws on the current plan than the resident pack.
+
+The renderer keeps one resident pack of at most 1 MiB within
+the existing mesh budget, one bounded staging job, and at most
+one new VB during replacement when the combined size fits. Job
+attempts are spaced at least 120 frames apart. Unchanged candidates
+do not keep launching identical jobs. The source and output sizes,
+quad bytes and order, owner-thread upload, device loss handling and
+ordinary renderer fallback follow the standing experiment.
+
+Use the fixed, warmed-up GMA3150 route and repeat in order A–D–D–A
+in one client session. At its start use `/profiler start client route_a`
+or `/profiler start client route_d`. The corresponding mode appears
+in game and the `SolidPackRoute` marker goes into the capture and log.
+Use `/profiler stop client` at the endpoint, with the same route and
+settings across runs. Both modes disable call-stack sampling and use
+the same DX9 timing diagnostics. A uses the current dev path and D
+uses the 512-vertex split and per-batch pack. Attach the four `.hzperf`
+captures and the matching `latest.log`.
+
+`solid_plan_reused_frames`, `solid_pack_frames`, and
+`solid_pack_on_rebuild_frames` count actual coverage. Compare the
+combined solid and plan times and the entire DX9 renderer, including
+`d3d9_solid_pack_match`, worker cost, downstream draws and frame p95/p99.

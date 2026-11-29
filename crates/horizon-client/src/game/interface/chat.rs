@@ -193,7 +193,11 @@ impl Game<'_> {
             horizon_client::command::MOD_COMMAND,
             &arguments,
         );
-        with_studio_commands(&with_native_commands(&tree_with_mods, &["studio"])).with_profiler()
+        let tree = with_studio_commands(&with_native_commands(&tree_with_mods, &["studio"]))
+            .with_profiler();
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        let tree = super::profile_capture::with_dx9_route_commands(tree);
+        tree
     }
 }
 

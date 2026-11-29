@@ -1,7 +1,8 @@
-//! Copy the exact solid SWVP ranges of a stable plan into one immutable VB.
+//! Reuse immutable solid SWVP ranges independently of other visible batches.
 use super::*;
 
-const STABLE_FRAMES: u32 = 16;
+const STABLE_FRAMES: u64 = 16;
+const RETRY_FRAMES: u64 = 120;
 const VB_BYTES: usize = 1 << 20;
 const DECODE_BYTES: usize = 8 << 20;
 const MAX_BATCHES: usize = 16;
@@ -11,12 +12,57 @@ const MIN_RANGES: usize = 4;
 const STRIDE: usize = size_of::<dx::Vertex>();
 
 type BatchKey = (usize, bool, u64, dx::FogProgram);
+type Batches = BTreeMap<BatchKey, DrawBatch>;
 
 struct Draw {
     key: BatchKey,
+    ranges: Vec<(u32, u32)>,
     start: u32,
     count: u32,
     saved_draws: u32,
+    active: bool,
+}
+
+fn validate_draws(draws: &mut [Draw], batches: &Batches) -> u32 {
+    let mut saved = 0;
+    for draw in draws {
+        // Arena ids identify immutable vertex bytes. The rest of the key and
+        // the exact ordered ranges identify which bytes this batch may use.
+        draw.active = batches
+            .get(&draw.key)
+            .is_some_and(|b| b.next == draw.ranges);
+        if draw.active {
+            saved += draw.saved_draws;
+        }
+    }
+    saved
+}
+
+struct Tracked {
+    key: BatchKey,
+    ranges: Vec<(u32, u32)>,
+    vertices: usize,
+    since: u64,
+    considered: bool,
+}
+
+impl Tracked {
+    fn stable(&self, frame: u64) -> bool {
+        !self.ranges.is_empty() && frame.saturating_sub(self.since) >= STABLE_FRAMES
+    }
+
+    fn observe(&mut self, ranges: &[(u32, u32)], vertices: usize, frame: u64) {
+        if self.ranges == ranges {
+            return;
+        }
+        self.ranges.clear();
+        if self.ranges.try_reserve(ranges.len()).is_ok() {
+            self.ranges.extend_from_slice(ranges);
+        }
+        self.vertices = vertices;
+        self.since = frame;
+        self.considered = false;
+    }
 }
 
 struct Piece {
@@ -106,28 +152,6 @@ fn cover(
 
 impl Job {
     fn plan(renderer: &Renderer, generation: u64, vertex_limit: usize) -> Option<Self> {
-        let mut candidates =
-            smallvec::SmallVec::<[(&BatchKey, &DrawBatch, usize); MAX_BATCHES]>::new();
-        for (key, batch) in &renderer.solid_batches {
-            if !(MIN_RANGES..=MAX_PIECES).contains(&batch.next.len()) {
-                continue;
-            }
-            let vertices = batch.next.iter().map(|&(_, count)| count as usize).sum();
-            if vertices > vertex_limit {
-                continue;
-            }
-            let index =
-                candidates.partition_point(|(_, other, _)| other.next.len() >= batch.next.len());
-            if index < MAX_BATCHES {
-                if candidates.len() == MAX_BATCHES {
-                    candidates.pop();
-                }
-                candidates.insert(index, (key, batch, vertices));
-            }
-        }
-        if candidates.is_empty() {
-            return None;
-        }
         let mut job = Self {
             generation,
             sources: Vec::new(),
@@ -140,16 +164,22 @@ impl Job {
         seen.try_reserve(MAX_SOURCES).ok()?;
         job.sources.try_reserve_exact(MAX_SOURCES).ok()?;
         job.pieces.try_reserve_exact(MAX_PIECES).ok()?;
+        let candidates = &renderer.visible_pack.tracked;
         job.draws.try_reserve_exact(candidates.len()).ok()?;
-        for (&key, batch, vertices) in candidates {
+        for candidate in candidates.iter().filter(|c| c.stable(renderer.frames)) {
+            let key = candidate.key;
+            let vertices = candidate.vertices;
             if job.vertices + vertices > vertex_limit {
                 continue;
             }
             let Some(slices) = arena_slices(renderer, key.2) else {
                 continue;
             };
+            let mut ranges = Vec::new();
+            ranges.try_reserve_exact(candidate.ranges.len()).ok()?;
+            ranges.extend_from_slice(&candidate.ranges);
             let before = (job.sources.len(), job.pieces.len(), job.decoded_vertices);
-            let all_present = batch.next.iter().all(|&(first, count)| {
+            let all_present = ranges.iter().all(|&(first, count)| {
                 cover(&slices, first, count, |slice, range| {
                     if job.pieces.len() == MAX_PIECES {
                         return None;
@@ -179,7 +209,9 @@ impl Job {
                     key,
                     start: job.vertices as u32,
                     count: vertices as u32,
-                    saved_draws: (batch.next.len() - 1) as u32,
+                    saved_draws: (ranges.len() - 1) as u32,
+                    ranges,
+                    active: false,
                 });
                 job.vertices += vertices;
             } else {
@@ -191,6 +223,10 @@ impl Job {
         }
         job.draws.sort_unstable_by_key(|draw| draw.key);
         (!job.draws.is_empty()).then_some(job)
+    }
+
+    fn saved_draws(&self) -> u32 {
+        self.draws.iter().map(|draw| draw.saved_draws).sum()
     }
 
     pub(super) fn prepare(self) -> Finished {
@@ -250,6 +286,7 @@ struct Prepared {
 pub(in super::super) struct Packed {
     mesh: dx::Mesh,
     draws: Vec<Draw>,
+    saved_draws: u32,
 }
 
 impl Packed {
@@ -258,6 +295,9 @@ impl Packed {
             return Ok(false);
         };
         let draw = &self.draws[index];
+        if !draw.active {
+            return Ok(false);
+        }
         device.draw(&self.mesh, draw.start, draw.count)?;
         device.profile_solid_pack(draw.saved_draws, draw.count);
         Ok(true)
@@ -267,8 +307,9 @@ impl Packed {
 #[derive(Default)]
 pub(in super::super) struct Cache {
     generation: u64,
-    stable_frames: u32,
-    attempted: bool,
+    tracked: smallvec::SmallVec<[Tracked; MAX_BATCHES]>,
+    observed: bool,
+    next_attempt: u64,
     packed: Option<Packed>,
     attempts: u64,
     submitted: u64,
@@ -283,21 +324,71 @@ pub(in super::super) struct Cache {
 impl Cache {
     pub(in super::super) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.stable_frames = 0;
-        self.attempted = false;
+        self.tracked.clear();
+        self.observed = false;
+        self.next_attempt = 0;
         self.packed = None;
     }
 
     pub(in super::super) fn packed(&self) -> Option<&Packed> {
-        self.packed.as_ref()
+        self.packed.as_ref().filter(|p| p.saved_draws != 0)
+    }
+
+    fn observe(&mut self, batches: &Batches, vertex_limit: usize, frame: u64) {
+        self.observed = true;
+        let lost_coverage = self.packed.as_mut().is_some_and(|packed| {
+            let saved_draws = validate_draws(&mut packed.draws, batches);
+            std::mem::replace(&mut packed.saved_draws, saved_draws) > saved_draws
+        });
+
+        let mut candidates =
+            smallvec::SmallVec::<[(&BatchKey, &DrawBatch, usize); MAX_BATCHES]>::new();
+        for (key, batch) in batches {
+            if !(MIN_RANGES..=MAX_PIECES).contains(&batch.next.len()) {
+                continue;
+            }
+            let vertices = batch.next.iter().map(|&(_, count)| count as usize).sum();
+            if vertices > vertex_limit {
+                continue;
+            }
+            let index =
+                candidates.partition_point(|(_, other, _)| other.next.len() >= batch.next.len());
+            if index < MAX_BATCHES {
+                if candidates.len() == MAX_BATCHES {
+                    candidates.pop();
+                }
+                candidates.insert(index, (key, batch, vertices));
+            }
+        }
+        self.tracked
+            .retain(|tracked| candidates.iter().any(|(key, _, _)| **key == tracked.key));
+        for (&key, batch, vertices) in candidates {
+            if let Some(tracked) = self.tracked.iter_mut().find(|tracked| tracked.key == key) {
+                tracked.observe(&batch.next, vertices, frame);
+                if lost_coverage {
+                    tracked.considered = false;
+                }
+            } else {
+                let mut tracked = Tracked {
+                    key,
+                    ranges: Vec::new(),
+                    vertices,
+                    since: frame,
+                    considered: false,
+                };
+                tracked.observe(&batch.next, vertices, frame);
+                self.tracked.push(tracked);
+            }
+        }
+        self.tracked
+            .sort_unstable_by_key(|t| (std::cmp::Reverse(t.ranges.len()), t.key));
     }
 
     pub(in super::super) fn log(&self) {
         if self.attempts != 0 {
-            let (bytes, batches) = self
-                .packed
-                .as_ref()
-                .map_or((0, 0), |p| (p.mesh.bytes(), p.draws.len()));
+            let (bytes, batches) = self.packed.as_ref().map_or((0, 0), |p| {
+                (p.mesh.bytes(), p.draws.iter().filter(|d| d.active).count())
+            });
             log::info!(
                 "D3D9 solid_pack attempts={} submitted={} uploads={} stale={} rejected={} resident_bytes={} batches={} decoded_bytes={} decode_wall_ms={:.3} decode_max_ms={:.3}",
                 self.attempts,
@@ -318,19 +409,28 @@ impl Cache {
 impl Renderer {
     pub(in super::super) fn update_visible_pack(&mut self) -> Result<()> {
         let enabled = self.device.pack_visible_solid();
-        let limit = self
-            .mesh_budget
-            .saturating_sub(self.gpu_mesh_bytes)
-            .min(VB_BYTES as u64);
+        if !enabled
+            && self
+                .compactor
+                .as_ref()
+                .is_none_or(|worker| !worker.visible_pack_busy)
+        {
+            return Ok(());
+        }
+        let headroom = self.mesh_budget.saturating_sub(self.gpu_mesh_bytes);
+        let limit = headroom.min(VB_BYTES as u64);
+        let max_vertices = self.device.max_vertices().min(limit as usize / STRIDE);
         let cache = &mut self.visible_pack;
-        if enabled
-            && (!self.solid_reused
-                || cache
-                    .packed
-                    .as_ref()
-                    .is_some_and(|p| !p.mesh.resident() || p.mesh.bytes() > limit))
+        if cache
+            .packed
+            .as_ref()
+            .is_some_and(|p| !p.mesh.resident() || p.mesh.bytes() > limit)
         {
             cache.invalidate();
+        }
+        if enabled && (!self.solid_reused || !cache.observed) {
+            let _span = crate::spans::guard("d3d9_solid_pack_match");
+            cache.observe(&self.solid_batches, max_vertices, self.frames);
         }
         let Some(worker) = self.compactor.as_mut() else {
             return Ok(());
@@ -346,14 +446,27 @@ impl Renderer {
                     if !enabled || ready.generation != cache.generation {
                         cache.stale += 1;
                     } else {
-                        let _span = crate::spans::guard("d3d9_solid_pack_upload");
                         match ready.result {
-                            Ok(prepared) if prepared.encoded.bytes().len() as u64 <= limit => {
+                            Ok(mut prepared) => {
+                                let saved_draws =
+                                    validate_draws(&mut prepared.draws, &self.solid_batches);
+                                if saved_draws <= cache.packed().map_or(0, |p| p.saved_draws) {
+                                    cache.stale += 1;
+                                    return Ok(());
+                                }
+                                let bytes = prepared.encoded.bytes().len() as u64;
+                                let old = cache.packed.as_ref().map_or(0, |p| p.mesh.bytes());
+                                if bytes > limit || bytes + old > headroom {
+                                    cache.rejected += 1;
+                                    return Ok(());
+                                }
+                                let _span = crate::spans::guard("d3d9_solid_pack_upload");
                                 match self.device.mesh_encoded(&prepared.encoded) {
                                     Ok(mesh) => {
                                         cache.packed = Some(Packed {
                                             mesh,
                                             draws: prepared.draws,
+                                            saved_draws,
                                         });
                                         cache.uploads += 1;
                                     }
@@ -374,17 +487,25 @@ impl Renderer {
                 Err(TryRecvError::Disconnected) => worker.visible_pack_busy = false,
             }
         }
-        if !enabled || !self.solid_reused || cache.attempted {
+        if !enabled || self.frames < cache.next_attempt || !worker.can_pack_visible() {
             return Ok(());
         }
-        cache.stable_frames = (cache.stable_frames + 1).min(STABLE_FRAMES);
-        if cache.stable_frames == STABLE_FRAMES && worker.can_pack_visible() {
-            cache.attempted = true;
+        if cache
+            .tracked
+            .iter()
+            .any(|t| !t.considered && t.stable(self.frames))
+        {
+            cache.next_attempt = self.frames.saturating_add(RETRY_FRAMES);
+            for tracked in &mut cache.tracked {
+                tracked.considered |= tracked.stable(self.frames);
+            }
             cache.attempts += 1;
-            let limit = self.device.max_vertices().min(limit as usize / STRIDE);
             let generation = cache.generation;
+            let saved_draws = cache.packed().map_or(0, |p| p.saved_draws);
             let _span = crate::spans::guard("d3d9_solid_pack_plan");
-            if let Some(job) = Job::plan(self, generation, limit) {
+            if let Some(job) = Job::plan(self, generation, max_vertices)
+                .filter(|job| job.saved_draws() > saved_draws)
+            {
                 let worker = self.compactor.as_mut().unwrap();
                 if worker
                     .jobs
@@ -403,6 +524,37 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanged_batch_stays_eligible_when_a_neighbor_changes() {
+        let a = (0, false, 1, dx::FogProgram::Unfogged);
+        let b = (0, false, 2, dx::FogProgram::Unfogged);
+        let ranges = vec![(0, 4), (8, 4), (16, 4), (24, 4)];
+        let mut batches = Batches::new();
+        for key in [a, b] {
+            batches.entry(key).or_default().next = ranges.clone();
+        }
+        let mut cache = Cache::default();
+        cache.observe(&batches, 32, 1);
+        let mut draws = [a, b].map(|key| Draw {
+            key,
+            ranges: ranges.clone(),
+            start: 0,
+            count: 16,
+            saved_draws: 3,
+            active: false,
+        });
+        assert_eq!(validate_draws(&mut draws, &batches), 6);
+        batches.get_mut(&b).unwrap().next[3].0 = 28;
+        cache.observe(&batches, 32, 1 + STABLE_FRAMES);
+        assert_eq!(validate_draws(&mut draws, &batches), 3);
+        assert!(draws[0].active);
+        assert!(!draws[1].active);
+        assert!(cache.tracked[0].stable(1 + STABLE_FRAMES));
+        assert!(!cache.tracked[1].stable(1 + STABLE_FRAMES));
+        batches.remove(&a);
+        assert_eq!(validate_draws(&mut draws, &batches), 0);
+    }
 
     fn vertices(start: u32) -> Vec<dx::Vertex> {
         (start..start + 12)
