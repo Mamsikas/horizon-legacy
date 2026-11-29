@@ -3360,3 +3360,80 @@ checks passed for both architectures. The 43 DX9 dev tests, the
 host byte-order and unchanged-neighbor checks, and the route command
 parser check passed. Route performance, visuals and device Reset
 coverage need a native HAL run.
+
+#### Per-batch pack route results on GMA3150
+
+The A–D–D–A recordings at 14:48:55, 14:54:19, 15:00:53 and
+15:06:02 UTC match `latest (6).log` and clean Win7 dev x64
+`ab61aa3b217eb46d56c3cd04790b59fed01a7b22`. All runs use Chell
+1.8b HAL, SWVP, 1024×600 and RGB565. The single route-mode mark
+in each file agrees with the log. All four stops were normal,
+with exact agreement between the native presented and captured
+frame counts. The log reports zero aborted frames and failed COM
+calls inside the route windows. The captures contain no forced reset.
+
+| Run | Seconds / frames | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan, ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 | 302.257 / 4,938 | 16.337 | 60.61 / 91.64 / 103.42 | 108.53 | 44.87 / 26.83 |
+| D1 | 308.134 / 5,281 | 17.139 | 57.59 / 89.92 / 100.86 | 108.29 | 42.95 / 25.49 |
+| D2 | 299.101 / 4,882 | 16.322 | 60.86 / 91.41 / 104.97 | 115.16 | 44.76 / 26.63 |
+| A2 | 299.251 / 4,796 | 16.027 | 61.85 / 92.26 / 105.29 | 113.76 | 45.63 / 27.29 |
+
+Combined A versus D yields 16.183 → 16.736 FPS, 45.24 → 43.82
+ms/frame DX9 and 27.06 → 26.04 ms/frame solid plus plan. At the
+same elapsed five-second intervals within 0–295 s, D1 lowers DX9
+in 36 of 59 windows versus A1, with a median saving of 1.19 ms.
+D2 lowers DX9 in 35 of 59 versus A2, with a median saving of 0.38 ms.
+The 90–150 s interval has higher solid-plus-plan and DX9 wall in
+both D comparisons. The D2 slowest 1% mean is 1.41 ms higher than
+in A2 despite the lower p95 and p99. Its 191.10 ms frame includes
+56.22 ms solid and 16.44 ms terrain cache. A nearby 152.64 ms
+frame includes 45.55 ms terrain cache. Elapsed windows approximate
+route position. D1 sends 5.4% fewer dynamic entity vertices than A1,
+and D2 and A1 have nearly equal combined solid wall on 30–295 s.
+Scene variability contributes to the difference among the runs.
+
+| Run | All-plan reuse | Frames with packed draws | Packed draws during plan rebuild | Saved draws per frame | Split vertices removed per frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 | 323 / 4,938 | 0 | 0 | 0 | 0 |
+| D1 | 417 / 5,281 | 1,500 (28.4%) | 1,376 | 3.70 | 2,187 |
+| D2 | 311 / 4,882 | 1,087 (22.3%) | 972 | 3.08 | 2,113 |
+| A2 | 314 / 4,796 | 0 | 0 | 0 | 0 |
+
+In D, 2,348 of 2,587 packed frames rebuild the whole plan. Per-batch
+validation therefore works in motion. Across all D frames it saves
+3.40 indexed draws on average and the split adds 2.46 draws while
+skipping 2,152 vertices. The observed total is 130.81 → 129.24
+indexed draws and 76,844 → 72,966 submitted vertices per frame
+across A and D. Packing copies the submitted vertex bytes, so the
+gap split and scene differences account for the vertex decrease.
+
+D records 84 attempts, 83 worker jobs, 81 uploads, two stale
+results and zero rejected allocations. Jobs decode 97.89 MiB total
+and take 1.341 s of worker wall time, averaging 16.2 ms with a 43.69 ms
+maximum. The VBs total 30.57 MiB of uploads. The render-thread match,
+plan and upload spans total about 0.030 ms/frame within the recorded
+planning time. Worker and render wall overlap. Median render-thread
+CPU execution is about 94% of the sampled intervals. 307 of 311 EVENT
+samples complete by the next render and four by the second render.
+There are no GPU pass timestamps to divide SWVP, driver and raster time.
+
+#### Isolate packing on the GMA route
+
+The combined D result merits keeping the route candidate. Packing
+works across plan changes, while the gain from packing alone needs
+a comparison with the same gap policy. Keep A for ordinary dev
+gameplay and use the existing standing and route modes to assess D.
+`/profiler start client route_b` now selects the same 512-vertex
+split as `route_d` and keeps draws in their original arenas. The
+route markers, settings, capture options and timer behavior are
+shared. `benchmark.rs` owns the additional route selector and the
+test that B and D enable the same gap policy.
+
+Use B–D–D–B on the same five-minute route in a single x64 session.
+Start each recording after the same warmup and stop with
+`/profiler stop client` at the same endpoint. Attach four `.hzperf`
+files and the matching `latest.log`. Compare native vertices,
+solid plus plan, total DX9, p95/p99 and slowest 1% across both
+pairs. Verify B shows no pack activity and D reports `solid_pack_frames`.
+Retain per-batch packing on motion only if the B/D data supports it.

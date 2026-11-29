@@ -26,15 +26,17 @@ pub const SECONDS: u32 = BLOCK_SECONDS * ORDER.len() as u32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteArm {
     A,
+    B,
     D,
 }
 
 impl RouteArm {
-    pub const ARMS: [Self; 2] = [Self::A, Self::D];
+    pub const ARMS: [Self; 3] = [Self::A, Self::B, Self::D];
 
     pub fn command(self) -> &'static str {
         match self {
             Self::A => "route_a",
+            Self::B => "route_b",
             Self::D => "route_d",
         }
     }
@@ -44,6 +46,7 @@ impl RouteArm {
             number: 0,
             arm: match self {
                 Self::A => 0,
+                Self::B => 1,
                 Self::D => 3,
             },
             measuring: true,
@@ -171,12 +174,23 @@ mod tests {
     }
 
     #[test]
-    fn route_arms_select_the_standing_control_and_combination() {
-        let [control, combined] = RouteArm::ARMS.map(RouteArm::slot);
+    fn route_b_and_d_use_the_same_gaps_with_and_without_packing() {
+        let [control, split, combined] = RouteArm::ARMS.map(RouteArm::slot);
         assert_eq!(control.solid_gap_min_vertices(), None);
         assert!(!control.pack_visible_solid());
-        assert_eq!(combined.solid_gap_min_vertices(), Some(512));
+        assert_eq!(split.solid_gap_min_vertices(), Some(512));
+        assert!(!split.pack_visible_solid());
+        assert_eq!(
+            combined.solid_gap_min_vertices(),
+            split.solid_gap_min_vertices()
+        );
         assert!(combined.pack_visible_solid());
+        assert_eq!(RouteArm::B.command(), "route_b");
+        assert!(
+            split
+                .marker()
+                .contains("trial=SolidPackRoute arm=B measuring=true")
+        );
         assert!(
             combined
                 .marker()

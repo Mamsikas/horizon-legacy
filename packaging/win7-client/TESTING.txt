@@ -58,10 +58,13 @@ DX9 EVENT measurements in latest.log.
 For the SolidPack comparison in one dev SWVP client, use these commands at
 the same warmed-up route start:
   /profiler start client route_a
+  /profiler start client route_b
   /profiler start client route_d
-The game displays the mode. A uses the current dev path. D adds the 512-vertex
-split and per-batch pack reuse. Run A-D-D-A and attach all four captures and
-the matching latest.log. Keep the same route and graphics settings.
+The game displays the mode. A uses the current dev path. B adds the 512-vertex
+split. D adds the same split and per-batch pack reuse. After the A-D-D-A
+comparison, use B-D-D-B to measure the cost and benefit of packing alone.
+Attach all four captures and the matching latest.log. Keep the same route and
+graphics settings.
 Use /profiler stop client at the end of each route.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds
 and finish with /profiler stop client. Send the local .hzperf and latest.log.
