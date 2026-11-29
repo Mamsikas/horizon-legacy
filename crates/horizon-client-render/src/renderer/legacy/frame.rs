@@ -424,6 +424,8 @@ impl Renderer {
                 if let Some(worker) = &mut self.compactor {
                     worker.log_material_decode();
                 }
+                #[cfg(feature = "legacy-d3d9-dev")]
+                self.visible_pack.log();
                 log::info!(
                     "D3D9 solid_plan_reused={} solid_culled_buckets={} uncached_visible_bytes={} staging_pending={} staging_reserved_bytes={} staged_sections={}",
                     self.solid_reused,
@@ -783,6 +785,8 @@ impl Renderer {
                 }
             }
             self.decode_scratch = decoded;
+            #[cfg(feature = "legacy-d3d9-dev")]
+            self.update_visible_pack()?;
             self.stamp("terrain indices/cold draws", &mut clock);
             #[cfg(feature = "legacy-d3d9-dev")]
             let dense = self
@@ -799,6 +803,8 @@ impl Renderer {
             } else {
                 0
             };
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let packed = self.visible_pack.packed();
             for (&(page, cutout, id, fog_program), batch) in &mut self.solid_batches {
                 if dense {
                     cached_bytes -= batch.cached_bytes();
@@ -833,6 +839,13 @@ impl Renderer {
                     &self.sprites.pages[page],
                     Some(&self.lightmap),
                 )?;
+                #[cfg(feature = "legacy-d3d9-dev")]
+                if let Some(packed) = packed
+                    && packed.draw(&mut self.device, (page, cutout, id, fog_program))?
+                {
+                    batch.profile_gaps(&mut self.device);
+                    continue;
+                }
                 batch.draw(
                     &mut self.device,
                     &arena.mesh,

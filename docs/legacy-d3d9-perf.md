@@ -3143,3 +3143,92 @@ tests passed. The host selector check covers both VP modes,
 unlabelled gameplay and every slot of the 600-second schedule.
 The startup log reports `direct_entity_slices=true` for dev
 SWVP when the staging path is available.
+
+#### Repeated GMA3150 route with direct uploads
+
+`A1 (2).hzperf` and `A2 (2).hzperf` match the clean
+`91990789df1bd956420e5b67c0f7ce8a2c387a27` baseline.
+`C1.hzperf` and `C2.hzperf` match the clean
+`3cc071d65934d9e4da8ac8fca0f84eae53d12688` candidate. The logs
+confirm x64, Chell 1.8b HAL, software VP and RGB565. Both
+builds use the solid plan without the 512-vertex split on the route.
+
+| Capture start UTC | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan / dynamic submit / static submit, ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| A1 11:35:05 | 16.233 | 60.17 / 92.94 / 110.09 | 151.36 | 45.20 / 26.67 / 3.18 / 0.96 |
+| A2 11:43:00 | 16.056 | 61.26 / 94.15 / 111.91 | 131.65 | 45.70 / 27.34 / 2.88 / 0.98 |
+| C1 11:50:13 | 16.186 | 60.10 / 93.41 / 114.43 | 163.11 | 45.26 / 26.99 / 3.17 / 0.63 |
+| C2 11:59:45 | 16.370 | 59.73 / 92.65 / 117.09 | 138.94 | 44.77 / 27.00 / 2.79 / 0.63 |
+
+Each capture lasts 297–303 seconds. The slow-frame records
+reconstruct the exact frame quantiles above 50 ms. Five-second
+windows align by elapsed time and lack route-position markers.
+All complete native windows inside those captures report zero
+failed calls and aborted frames.
+
+Across repeated routes, C gains 0.13 FPS and 0.44 ms of DX9 wall
+time with p99 4.34 and 5.19 ms higher in the two paired comparisons.
+Dynamic submit declines 3.034 → 2.975 ms/frame and conversion
+is steady at about 3.19 ms. Dynamic draws, locks, submitted vertices
+and bytes are close across the recordings. Static submit accounts
+for 0.34 ms of the DX9 difference. `StaticEntities` falls from
+13–14 to 3–4 indexed draws per frame and from about 12 to 1–2
+actual texture binds, with about 1,500 submitted vertices across
+all four runs. There is no static batching change in the A/C diff.
+The atlas assigns physical tile pages on first use, so the bind
+counts are consistent with a different page layout after launch.
+Keep direct uploads in dev SWVP for the repeated stationary
+submit improvement. The route gives little evidence for a dynamic
+submit gain and shows a worse tail whose cause is unresolved.
+
+Solid plus plan takes about 27.0 ms/frame, with 130–134 indexed
+draws, 36–37 stream binds and 75–76k `NumVertices` per frame.
+Median main-thread CPU execution is about 94% of its periodic
+wall interval. The HAL supplied zero GPU timestamps. 301 of 302
+EVENT samples were complete by the next render, with one already
+complete on its first poll. The sampling interval bounds completion
+and supplies no GPU time for solid. Draw wall can include software
+vertex processing, driver work and waits.
+
+#### SolidPack standing experiment
+
+| Arm | Split inside existing culled gaps | Pack solid ranges |
+| --- | --- | --- |
+| A | Off | Off |
+| B | At 512 vertices | Off |
+| C | Off | On |
+| D | At 512 vertices | On |
+
+All arms use the current dev SWVP entity upload and clipping
+paths. This tests draw-call cost with exact vertex payloads.
+After 16 reused frames, one job can copy the submitted ranges of
+selected solid batches with at least four draws. It uses the
+existing staging worker and the lossless CPU shadows. One immutable
+FFP `SYSTEMMEM` VB holds their original quad bytes in range order.
+Each packed batch uses one draw with the same transform, atlas page,
+cutout, fog and lightmap. The original batch order is preserved.
+The total `NumVertices` and triangle count are identical within
+A/C and within B/D for the same plan. The split counters in D
+describe its input plan before packing.
+
+The VB uses up to 1 MiB within the existing mesh budget and caps.
+At most 16 batches, 256 source shadows and 1,024 pieces are
+considered per job, with up to 8 MiB of decoded source bytes and
+1 MiB of staging payload. There is one in-flight job. A missing
+slice, a busy worker, or an unavailable buffer uses the original
+draws. Plan changes, unload, Reset and suite transitions invalidate
+the result before use. `mesh/visible_pack.rs` tests exact bytes and
+order across material-reordered arena slices and rejects gaps in
+source coverage. The experiment runs during C/D only on dev SWVP.
+
+On the GMA3150, use `/profiler start client` in the same warmed-up
+heavy standing scene. Keep the position, camera and graphics
+settings fixed for 600 seconds. It stops in chat. Repeat three
+times and send the three captures and matching `latest.log`.
+The `trial=SolidPack` markers identify the four arms. Compare C/A
+and D/B in each recording. `D3D9 solid_pack` reports uploads,
+stale jobs and resident bytes. In the Solid submit counters,
+`solid_packed_vertices` and `solid_draws_saved` verify activation.
+Use solid plus plan, full-frame p95/p99 and renderer wall for the
+decision. The pack plan, decode and upload spans report rebuild
+cost. The next route check can follow a measurable standing result.

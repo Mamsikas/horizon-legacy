@@ -48,7 +48,7 @@ impl Slot {
         (self.arm & 1 != 0).then_some(512)
     }
 
-    pub(super) fn direct_entity_slices(self) -> bool {
+    pub(super) fn pack_visible_solid(self) -> bool {
         self.arm & 2 != 0
     }
 
@@ -58,12 +58,12 @@ impl Slot {
 
     pub fn marker(self) -> String {
         format!(
-            "DX9 benchmark slot={} trial=EntityUpload arm={} measuring={} min_gap_vertices={} direct_slices={}",
+            "DX9 benchmark slot={} trial=SolidPack arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
             self.arm(),
             self.measuring,
             self.solid_gap_min_vertices().unwrap_or(0),
-            self.direct_entity_slices()
+            self.pack_visible_solid()
         )
     }
 }
@@ -122,7 +122,7 @@ mod tests {
                     arm,
                     measuring: true,
                 };
-                (slot.solid_gap_min_vertices(), slot.direct_entity_slices())
+                (slot.solid_gap_min_vertices(), slot.pack_visible_solid())
             }),
             [
                 (None, false),

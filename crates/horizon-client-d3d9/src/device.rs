@@ -445,9 +445,13 @@ impl Device {
     #[cfg(feature = "dev-diagnostics")]
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn pack_visible_solid(&self) -> bool {
+        self.caps.software_vertices
             && self
                 .benchmark_slot
-                .is_none_or(crate::benchmark::Slot::direct_entity_slices)
+                .is_some_and(crate::benchmark::Slot::pack_visible_solid)
     }
     #[cfg(feature = "dev-diagnostics")]
     fn entity_timer(&self, step: EntityStep) -> Option<EntityTimer<'_>> {
@@ -491,6 +495,13 @@ impl Device {
         profile_count!(self.inner, |c| {
             c.solid_gap_draws_added += u64::from(added_draws);
             c.solid_gap_vertices_removed += u64::from(removed_vertices);
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_pack(&self, saved_draws: u32, vertices: u32) {
+        profile_count!(self.inner, |c| {
+            c.solid_draws_saved += u64::from(saved_draws);
+            c.solid_packed_vertices += u64::from(vertices);
         });
     }
     #[cfg(feature = "dev-diagnostics")]

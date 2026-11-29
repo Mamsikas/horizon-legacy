@@ -4,6 +4,8 @@ mod compact;
 pub(super) mod convert;
 mod shadows;
 mod upload;
+#[cfg(feature = "legacy-d3d9-dev")]
+pub(super) mod visible_pack;
 pub(super) use compact::Compactor;
 pub(super) struct Packet {
     pub page: usize,
@@ -199,6 +201,12 @@ impl DrawBatch {
             .as_ref()
             .map_or(0, |indices| indices.bytes() + indices.cpu_bytes() as u64)
     }
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn profile_gaps(&self, device: &mut dx::Device) {
+        if self.gap_draws_added != 0 {
+            device.profile_solid_gaps(self.gap_draws_added, self.gap_vertices_removed);
+        }
+    }
     pub fn release_indices(&mut self) {
         self.indices = None;
         self.ranges.clear();
@@ -266,9 +274,7 @@ impl DrawBatch {
                 device.draw(mesh, first, count)?;
             }
             #[cfg(feature = "legacy-d3d9-dev")]
-            if self.gap_draws_added != 0 {
-                device.profile_solid_gaps(self.gap_draws_added, self.gap_vertices_removed);
-            }
+            self.profile_gaps(device);
             return Ok(());
         }
         if self.next.len() == 1 {
@@ -612,6 +618,8 @@ impl Renderer {
         if self.seen_resets != self.device.resets
             || self.arenas.values().any(|a| !a.mesh.resident())
         {
+            #[cfg(feature = "legacy-d3d9-dev")]
+            self.visible_pack.invalidate();
             self.seen_resets = self.device.resets;
             self.arenas.clear();
             self.gpu_mesh_bytes = 0;
@@ -731,6 +739,8 @@ impl Renderer {
         Ok(())
     }
     pub fn clear_sections(&mut self, layout: ColumnLayout) {
+        #[cfg(feature = "legacy-d3d9-dev")]
+        self.visible_pack.invalidate();
         self.static_entities.clear();
         self.pending_sections.clear();
         if let Some(worker) = &mut self.compactor {

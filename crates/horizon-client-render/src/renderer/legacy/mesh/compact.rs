@@ -34,6 +34,8 @@ pub(super) enum Work {
     Upload(upload::Job),
     Shadow(shadows::Job),
     ReleaseShadow(Arc<dx::MeshData>),
+    #[cfg(feature = "legacy-d3d9-dev")]
+    PackVisible(visible_pack::Job),
 }
 pub(in super::super) struct Compactor {
     pub(super) jobs: SyncSender<Work>,
@@ -50,6 +52,10 @@ pub(in super::super) struct Compactor {
     pub(super) shadow_stats: [u64; 3],
     busy: bool,
     material_decode: DecodeStats,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) visible_packs: Receiver<visible_pack::Finished>,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) visible_pack_busy: bool,
 }
 impl Compactor {
     pub(in super::super) fn new(
@@ -63,6 +69,8 @@ impl Compactor {
         let (output, done) = mpsc::sync_channel(1);
         let (uploads, upload_done) = mpsc::sync_channel(2);
         let (shadows, shadow_done) = mpsc::sync_channel(1);
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let (visible_output, visible_packs) = mpsc::sync_channel(1);
         let upload_quota = Arc::new(AtomicUsize::new(0));
         let upload_count = Arc::new(AtomicUsize::new(0));
         let upload_epoch = Arc::new(AtomicUsize::new(0));
@@ -82,6 +90,15 @@ impl Compactor {
                         }
                         Work::ReleaseShadow(source) => {
                             drop(source);
+                            continue;
+                        }
+                        #[cfg(feature = "legacy-d3d9-dev")]
+                        Work::PackVisible(job) => {
+                            let ready = job.prepare();
+                            let _ = crate::spans::take_raw();
+                            if visible_output.send(ready).is_err() {
+                                break;
+                            }
                             continue;
                         }
                         Work::Upload(job) => {
@@ -161,7 +178,19 @@ impl Compactor {
             shadow_stats: [0; 3],
             busy: false,
             material_decode: DecodeStats::default(),
+            #[cfg(feature = "legacy-d3d9-dev")]
+            visible_packs,
+            #[cfg(feature = "legacy-d3d9-dev")]
+            visible_pack_busy: false,
         })
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) fn can_pack_visible(&self) -> bool {
+        !self.busy
+            && !self.shadow_busy
+            && !self.visible_pack_busy
+            && self.upload_count.load(Ordering::Relaxed) == 0
     }
 
     pub(in super::super) fn log_material_decode(&mut self) {

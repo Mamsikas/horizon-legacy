@@ -103,6 +103,8 @@ pub struct Renderer {
     convert_scratch: mesh::convert::Scratch,
     solid_batches: BTreeMap<(usize, bool, u64, dx::FogProgram), mesh::DrawBatch>,
     solid_cache: solid_cache::SolidCache,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    visible_pack: mesh::visible_pack::Cache,
     solid_reused: bool,
     translucent_stats: [u64; 3],
     index_scratch: dx::IndexBatch,
@@ -150,11 +152,15 @@ impl Renderer {
         use dx::benchmark::Trial::DenseIndices;
         let was_dense = self.device.trial_enabled(DenseIndices);
         let previous_gap = self.device.solid_gap_min_vertices();
+        let was_packing = self.device.pack_visible_solid();
         if !self.device.set_benchmark_slot(slot) {
             return false;
         }
         if previous_gap != self.device.solid_gap_min_vertices() {
             self.solid_cache.invalidate();
+        }
+        if was_packing != self.device.pack_visible_solid() {
+            self.visible_pack.invalidate();
         }
         if was_dense && !self.device.trial_enabled(DenseIndices) {
             for batch in self.solid_batches.values_mut() {
@@ -384,6 +390,8 @@ impl Renderer {
             convert_scratch: mesh::convert::Scratch::new(honey_layers, cull_solid),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),
+            #[cfg(feature = "legacy-d3d9-dev")]
+            visible_pack: mesh::visible_pack::Cache::default(),
             solid_reused: false,
             translucent_stats: [0; 3],
             index_scratch: dx::IndexBatch::default(),
