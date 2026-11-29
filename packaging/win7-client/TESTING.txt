@@ -9,7 +9,7 @@ large-address-aware. Subsystem/API target stays Win7. XP + OneCoreAPI is an
 owner experiment with known input/long-session issues, not native XP support.
 
 Default initial window: 854x480. Explicit --width/--height/fullscreen wins.
-Graphics > General > Direct3D 9 offers Auto/Hardware/Software VP and 16/32-bit
+Graphics > Direct3D 9 offers Auto/Hardware/Software VP and 16/32-bit
 color; these require restart. Software VP transforms on the CPU and rasterizes
 on the GPU. GMA3150 uses it automatically. RGB565 is preferred with 32-bit fallback;
 D24 depth takes priority. Exclusive fullscreen is not required. No fixed 128 MiB

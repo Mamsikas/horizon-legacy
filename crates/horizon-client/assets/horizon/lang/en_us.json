@@ -1337,6 +1337,7 @@
   "The shader pack lights the world itself.": "The shader pack lights the world itself.",
   "Lava, fire and sunlight shine brighter than white. Needs an HDR display.": "Lava, fire and sunlight shine brighter than white. Needs an HDR display.",
   "Direct3D 9": "Direct3D 9",
+  "Changes take effect after restarting the game.": "Changes take effect after restarting the game.",
   "Vertex Processing": "Vertex Processing",
   "Color Depth": "Color Depth",
   "Hardware": "Hardware",

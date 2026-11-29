@@ -1,9 +1,8 @@
 //! Horizon's graphics settings screen: every video setting, vanilla's and
 //! Horizon's, on one list of pages (General, Quality, Performance, Shaders,
-//! Advanced, HDR), on the settings shell (`settings_shell`), which draws it, with
-//! a page list, a search field and a description of the hovered setting with its
-//! cost. Which settings it shows, in what pages, with what description and cost,
-//! and what they do live here.
+//! Advanced, Direct3D 9 on legacy clients, HDR). The settings shell
+//! (`settings_shell`) draws the page list, search field and the hovered
+//! setting's description and cost. This module supplies the pages and controls.
 use crate::{
     gfx::EffectiveOutput,
     graphics::{
@@ -31,16 +30,20 @@ pub enum Page {
     /// Shader packs, either kind (`shader_pack_list`), and what they cost.
     Shaders,
     Advanced,
+    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+    D3d9,
     /// HDR output's own settings.
     Hdr,
 }
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 6 + cfg!(all(windows, feature = "legacy-d3d9")) as usize] = [
         Page::General,
         Page::Quality,
         Page::Performance,
         Page::Shaders,
         Page::Advanced,
+        #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+        Page::D3d9,
         Page::Hdr,
     ];
     pub fn name(self) -> &'static str {
@@ -50,6 +53,8 @@ impl Page {
             Page::Performance => "Performance",
             Page::Shaders => "Shaders",
             Page::Advanced => "Advanced",
+            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+            Page::D3d9 => "Direct3D 9",
             Page::Hdr => "HDR",
         }
     }
@@ -61,6 +66,8 @@ impl Page {
             Page::Performance => "Chunk loading, culling and power use.",
             Page::Shaders => "Shader packs, Horizon's and shaders/ folder ones, and their options.",
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
+            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+            Page::D3d9 => "Changes take effect after restarting the game.",
             Page::Hdr => "Brighter-than-white output on an HDR display.",
         }
     }
@@ -584,6 +591,25 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 ),
             ],
         ),
+        #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+        (
+            Page::D3d9,
+            vec![(
+                "Device",
+                vec![
+                    h(
+                        H::D3d9VertexProcessing,
+                        None,
+                        "Software transforms vertices on the CPU; the GPU draws. Restart required.",
+                    ),
+                    h(
+                        H::D3d9ColorDepth,
+                        None,
+                        "16-bit saves bandwidth but may band. Falls back to 32-bit. Restart required.",
+                    ),
+                ],
+            )],
+        ),
         (
             Page::Hdr,
             vec![
@@ -640,25 +666,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
             ],
         ),
     ];
-    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-    pages[0].1.insert(
-        3,
-        (
-            "Direct3D 9",
-            vec![
-                h(
-                    H::D3d9VertexProcessing,
-                    None,
-                    "Software transforms vertices on the CPU; the GPU draws. Restart required.",
-                ),
-                h(
-                    H::D3d9ColorDepth,
-                    None,
-                    "16-bit saves bandwidth but may band. Falls back to 32-bit. Restart required.",
-                ),
-            ],
-        ),
-    );
     // The fork forces ticking serial, so Parallel Tick would be a no-op setting.
     for (_, groups) in &mut pages {
         for (_, rows) in groups {
@@ -1801,6 +1808,35 @@ mod tests {
                 assert!(!r.text.is_empty() && r.text.len() < 80, "{:?}", r.item);
             }
         }
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn compact_graphics_screen_opens_the_direct3d9_tab() {
+        let size = (427.0, 240.0);
+        let mut s = Settings::default();
+        let mut ui = ui();
+        let index = Page::ALL.iter().position(|&p| p == Page::D3d9).unwrap();
+        let [x, y, w, h] = Columns::of(size.0, size.1).page(index);
+        assert_eq!(
+            ui.click(
+                &mut s,
+                (x + w / 2.0, y + h / 2.0),
+                size,
+                false,
+                false,
+                false
+            ),
+            [CLICK]
+        );
+        assert_eq!(ui.current_page(&s, size), Some(Page::D3d9));
+        assert_eq!(
+            ui.listed(&s, size),
+            [
+                (Page::D3d9, Item::Horizon(H::D3d9VertexProcessing)),
+                (Page::D3d9, Item::Horizon(H::D3d9ColorDepth)),
+            ]
+        );
     }
 
     #[cfg(all(windows, feature = "legacy-d3d9"))]

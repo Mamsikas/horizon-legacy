@@ -2882,3 +2882,51 @@ the previous draw plan in every set. The other arms preserved
 all kept quads, stayed within baseline ranges and reported the
 exact draw and vertex deltas. Native timing and image results
 remain to be measured.
+
+#### SolidGaps results on Atom N455 and GMA3150
+
+Three recordings starting at 08:03:22, 08:13:59 and 08:25:31 UTC
+on November 29 match `latest (6).log` and clean Win7 x64
+`1b2e03b6d96761a39508ee54e54fa3a79d7d8c58`. The log confirms Chell
+1.8b HAL, SWVP and RGB565. Each run has 32 slot marks and a normal
+stop after 600 seconds. All 28,571 live frame events are present.
+After warmup the 27,060 measured frames match the native totals
+exactly in every slot. Those totals report zero failed calls or
+aborted frames.
+
+| Arm | Added draws / vertices skipped per frame | Solid DIP / NumVertices per frame | Solid + planning / DX9 wall, ms | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 0 / 0 | 109.36 / 68,862 | 21.94 / 45.92 | 15.845 | 62.21 / 68.10 / 95.23 | 102.55 |
+| B | 2.00 / 2,580 | 111.61 / 66,295 | 20.75 / 45.89 | 15.906 | 62.18 / 67.77 / 75.25 | 95.11 |
+| C | 3.00 / 3,224 | 114.17 / 65,521 | 20.58 / 45.67 | 15.922 | 62.33 / 67.66 / 70.77 | 81.41 |
+| D | 5.24 / 3,798 | 117.50 / 65,041 | 20.62 / 45.81 | 15.853 | 62.43 / 68.58 / 72.17 | 82.45 |
+
+Frame distributions use the measured slot boundaries. Pass means
+use complete five-second blocks. All three thresholds reduce solid
+plus planning in each of the 12 paired blocks. C's median saving is
+1.32 ms. In the same pairs C adds a median 1.14 ms to dynamic entity
+submit, and DX9 wall falls only 0.18 ms. The dynamic entity submit
+increase also occurs in all 12 pairs for B and D. Each arm submits
+about three dynamic draws with 12,767 vertices and 408.5 kB of
+transient VB upload per frame. Static entities submit 49 draws
+and 8,784 vertices per frame. Those counts and upload sizes stay
+nearly identical as the wall time changes. Pass wall includes
+time inside the driver.
+The measurements leave the cause of the shift unresolved.
+
+C gains 0.088, 0.100 and 0.041 FPS in the three runs. Its pooled
+p99 improvement is sensitive to where spikes land. The median
+paired p99 improvement is 0.79 ms. D raises pooled p95 by
+0.48 ms despite skipping more vertices. Keep A for gameplay and
+carry C as the candidate if testing the split on the fixed route.
+
+System CPU is 64.2–65.0% across the three captures, from the two
+logical processors' busy time. Horizon alone uses 58.6–59.3% of
+that same capacity. The render thread accumulates approximately
+97% of a single logical processor's execution time in the native
+log windows. The second logical processor shares an N455 core
+with the first. The serial render submission uses one logical
+processor at a time. All 426 measured EVENT
+samples are pending immediately after Present and ready by the
+next render. Median completion upper bounds are 17.3–17.5 ms
+across arms. There are no hardware GPU pass timestamps.

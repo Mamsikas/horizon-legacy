@@ -47,8 +47,8 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
 - Default initial window: 854x480; explicit size/fullscreen wins. Prefer RGB565 with
   checked 32-bit fallback. D24 depth takes priority over 16-bit color. Exclusive
   fullscreen is not required. Textures/alpha stay 32-bit; RGB565 can introduce banding.
-- VP Auto/Hardware/Software and Color Depth 16/32 are in Graphics > General >
-  Direct3D 9; they persist and require restart. A developer environment VP override
+- VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
+  Graphics. They persist and require restart. A developer environment VP override
   takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
 - No forced low preset, distance reduction, FPS cap or fixed 128 MiB cap. Advisory
   budgets follow driver/system memory, with bounded paging/fallback under pressure.
