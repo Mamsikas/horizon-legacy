@@ -3437,3 +3437,19 @@ files and the matching `latest.log`. Compare native vertices,
 solid plus plan, total DX9, p95/p99 and slowest 1% across both
 pairs. Verify B shows no pack activity and D reports `solid_pack_frames`.
 Retain per-batch packing on motion only if the B/D data supports it.
+
+#### Audited Win7 packages for the split-only control
+
+Win7 dev x64 and x86 at `89e2fe6b09b15aa7d3678b439cf7ba9c8029a64c` passed the executable
+and COM import audits, 15 import policy tests, and 36 CPU resource
+and shader tests. [Run 46277708369](https://github.com/Mamsikas/horizon-legacy/actions/runs/46277708369)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46277708369/artifacts/15317741319) | `55c2c2b9afebf4de93166850092b13d5cd308dc865368a5377e019471f9b4911` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46277708369/artifacts/15318385086) | `ef0f840dceefb49c11532dd7cdf9f8d71156793d08197d569eb797daee0d920d` |
+
+Local ordinary and dev checks passed for both Win7 targets, along
+with 43 DX9 dev unit tests and the route command parser test. The
+new selector's B/D timings and visual and Reset coverage on HAL
+are pending the hardware comparison.
