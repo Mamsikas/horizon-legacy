@@ -447,7 +447,7 @@ impl Device {
         self.caps.software_vertices
             && self
                 .benchmark_slot
-                .is_some_and(crate::benchmark::Slot::direct_entity_slices)
+                .is_none_or(crate::benchmark::Slot::direct_entity_slices)
     }
     #[cfg(feature = "dev-diagnostics")]
     fn entity_timer(&self, step: EntityStep) -> Option<EntityTimer<'_>> {

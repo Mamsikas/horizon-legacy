@@ -293,9 +293,10 @@ impl Renderer {
         }
         #[cfg(feature = "legacy-d3d9-dev")]
         log::info!(
-            "D3D9 SWVP defaults solid_clusters={} base_texture_reuse={}",
+            "D3D9 SWVP defaults solid_clusters={} base_texture_reuse={} direct_entity_slices={}",
             device.trial_enabled(dx::benchmark::Trial::SolidClusters),
             device.trial_enabled(dx::benchmark::Trial::BaseTextureReuse),
+            entity_staging && device.direct_entity_slices(),
         );
         Ok(Self {
             device,

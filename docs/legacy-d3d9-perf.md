@@ -2981,7 +2981,8 @@ All arms start from the measured gameplay plan with face bounds,
 cluster clipping and base-texture reuse. The existing balanced
 600-second schedule and warmup apply. The fields
 `trial=EntityUpload`, `min_gap_vertices` and `direct_slices`
-identify the new test. Normal gameplay uses the A plan.
+identify the new test. Normal gameplay in the comparison
+package uses A.
 
 Only staged dynamic base batches use the direct path. It collects
 references to the same drawable page batches followed by sprite
@@ -3037,3 +3038,72 @@ and lock counts in 8,192 cases. It covered 7,223 staged cases and
 969 common fallbacks, including missing atlas pages, empty ranges,
 long slice lists, beams and capacity limits. Native pass timing
 and image checks still require the GMA run.
+
+#### EntityUpload results on GMA3150
+
+The recordings starting 09:59:16, 10:09:42 and 10:25:12 UTC
+match `latest (7).log` and clean Win7 x64
+`91990789df1bd956420e5b67c0f7ce8a2c387a27`. All three use
+GMA3150 Chell 1.8b HAL, software VP and RGB565. They stopped
+normally with 29,414 live frame events. The 27,842 measured
+frames match the native totals in every slot after warmup.
+The measured windows report zero failed calls and aborted
+frames. All windows report 81 chunks.
+
+| Arm | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan / dynamic submit, ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| A | 16.246 | 60.56 / 66.51 / 89.80 | 96.92 | 44.36 / 22.07 / 5.12 |
+| B | 16.346 | 60.31 / 66.53 / 77.88 | 90.14 | 43.90 / 21.03 / 5.89 |
+| C | 16.305 | 60.61 / 66.50 / 70.72 | 81.31 | 43.86 / 21.93 / 4.88 |
+| D | 16.458 | 60.05 / 66.00 / 69.61 | 81.56 | 43.54 / 20.97 / 5.66 |
+
+Frame timings use the measured slot boundaries and pass means
+use complete five-second blocks. In the first run C loses
+0.238 FPS versus A, and D loses 0.037 FPS with p99 rising
+69.5 → 90.1 ms. In the other two runs D gains 0.314 and
+0.360 FPS. Across the 12 paired blocks D cuts DX9 wall in
+all 12 and improves FPS in ten, with median changes of
+−0.436 ms and +0.133 FPS. Median paired p99 improves by only
+0.10 ms. The pooled tail difference is sensitive to spike
+placement. Stationary results support keeping the split as
+a candidate for the fixed route, where the number and size
+of removable gaps can change.
+
+Every measured frame stages one base group of about 391,900
+bytes. C and D stage it directly. The native dynamic pass
+continues to send about three indexed draws, 12,767 NumVertices,
+two VB locks and 408.5 kB of payload per frame, including the
+additional transient draw outside base staging. Dynamic submit
+falls in 12/12 A/C pairs and 11/12 B/D pairs, with paired median
+savings of 0.193 and 0.234 ms. The combined sampled preparation
+and copy time falls from 0.549 to 0.359 ms without the split
+and from 0.573 to 0.350 ms with it. Copying inside the lock takes
+longer with slices and the CPU consolidation copy disappears.
+Use C for normal dev SWVP gameplay. The labelled suite keeps
+all four arms for diagnosis.
+
+| Arm | AfterSolid sampled frames | Prepare and copy, ms/frame | VB Lock total, ms/frame | First indexed draw, ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| A | 104 | 0.549 | 0.016 | 2.798 |
+| B | 109 | 0.573 | 0.017 | 3.448 |
+| C | 108 | 0.359 | 0.015 | 2.707 |
+| D | 107 | 0.350 | 0.016 | 3.359 |
+
+The first indexed draw accounts for about 0.65 ms of added wall
+time when the solid split is active in either upload mode. The
+first run skips 644 vertices per frame and the first draw changes
+little. Runs two and three skip 3,224 per frame and first-draw
+wall rises by 0.72–1.07 ms. Both Lock modes take microseconds.
+Unlock totals range from 0.007 to 0.010 ms per sampled frame.
+No transient entity draw occurs after translucent terrain in
+this scene. These timings locate the added wall in the submission
+call. They include SWVP and any time inside the driver, including
+potential waits. All 435 EVENT samples are ready by the next
+render after a pending same-frame poll. The driver supplies no
+pass timestamps to distinguish those costs.
+
+Use comparisons within each capture. Static entity batches submit
+five draws per frame in the new suite and 49 in the previous suite,
+for the same 8,784 vertices. The new arms share the five-draw
+layout. Cross-suite FPS comparisons include that static entity
+difference.

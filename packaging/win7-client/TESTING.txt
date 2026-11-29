@@ -50,7 +50,9 @@ draw durations on both sides of the translucent terrain pass.
 See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 
 For the fixed server route on dev SWVP use /profiler start client gpu. That
-records the client with its default cluster clipping and base-texture reuse.
+records the dev defaults with cluster clipping, base-texture reuse and direct
+dynamic entity uploads. The startup log reports direct_entity_slices=true
+when staging is available.
 Use /profiler stop client at the end of the route. The gpu suffix selects
 a regular capture and the DX9 EVENT measurements travel in latest.log.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds
