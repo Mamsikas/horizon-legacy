@@ -26,6 +26,10 @@ const D3DERR_DEVICENOTRESET: HRESULT = HRESULT(0x88760869u32 as i32);
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
 const MAX_QUADS: u32 = 16_383;
+#[cfg(feature = "dev-diagnostics")]
+use crate::submit_profile::EntityStep;
+#[cfg(feature = "dev-diagnostics")]
+pub use crate::submit_profile::EntityTimer;
 use crate::{EncodedVertices, Fog, IndexBatch, Ring, Vertex, VertexEncoding};
 // Evaluate the original COM expression exactly once, with unchanged error flow.
 // The normal build expands to just that expression, without a counter branch.
@@ -393,8 +397,13 @@ pub struct Device {
 impl Device {
     #[inline(always)]
     pub fn profile_begin_frame(&self) {
+        #[cfg(feature = "dev-diagnostics")]
+        let entity_benchmark =
+            self.caps.software_vertices && self.benchmark_slot.is_some_and(|slot| slot.measuring);
+        #[cfg(all(feature = "submit-profile", not(feature = "dev-diagnostics")))]
+        let entity_benchmark = false;
         #[cfg(feature = "submit-profile")]
-        self.inner.profile.begin();
+        self.inner.profile.begin(entity_benchmark);
     }
     #[inline(always)]
     pub fn profile_pass(&mut self, _pass: crate::SubmitPass) {
@@ -432,6 +441,30 @@ impl Device {
         self.benchmark_slot
             .filter(|_| self.caps.software_vertices)
             .and_then(crate::benchmark::Slot::solid_gap_min_vertices)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn direct_entity_slices(&self) -> bool {
+        self.caps.software_vertices
+            && self
+                .benchmark_slot
+                .is_some_and(crate::benchmark::Slot::direct_entity_slices)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    fn entity_timer(&self, step: EntityStep) -> Option<EntityTimer<'_>> {
+        self.benchmark_slot?;
+        self.inner.profile.entity_timer(step)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn time_entity_staging(&self) -> Option<EntityTimer<'_>> {
+        self.entity_timer(EntityStep::Prepare)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_entity_staging(&self, direct: bool, vertices: usize) {
+        if self.benchmark_slot.is_some() {
+            self.inner
+                .profile
+                .staged_entities(direct, vertices * size_of::<Vertex>());
+        }
     }
     #[cfg(feature = "dev-diagnostics")]
     pub fn set_benchmark_slot(&mut self, slot: Option<crate::benchmark::Slot>) -> bool {
@@ -2488,18 +2521,7 @@ impl Device {
                         )
                     )?;
                 } else {
-                    profile_call!(
-                        self.inner,
-                        DrawIndexedPrimitive,
-                        self.inner.device.DrawIndexedPrimitive(
-                            D3DPT_TRIANGLELIST,
-                            base as i32,
-                            0,
-                            chunk.len() as u32,
-                            0,
-                            chunk.len() as u32 / 2,
-                        )
-                    )?;
+                    self.submit_transient_quads(base as i32, chunk.len() as u32)?;
                 }
             }
             profile_count!(self.inner, |c| c.draw(
@@ -2518,6 +2540,27 @@ impl Device {
             self.record_draw();
         }
         Ok(())
+    }
+    #[inline]
+    fn submit_transient_quads(&self, base: i32, count: u32) -> windows::core::Result<()> {
+        #[cfg(feature = "dev-diagnostics")]
+        let _timer = self.entity_timer(EntityStep::FirstDraw);
+        // SAFETY: both transient callers bind a checked complete quad range
+        // of the active ring reservation and the shared INDEX16 buffer.
+        unsafe {
+            profile_call!(
+                self.inner,
+                DrawIndexedPrimitive,
+                self.inner.device.DrawIndexedPrimitive(
+                    D3DPT_TRIANGLELIST,
+                    base,
+                    0,
+                    count,
+                    0,
+                    count / 2
+                )
+            )
+        }
     }
     /// Upload ordered entity quad batches once without expanding them to triangles.
     pub fn stage_quads(&mut self, vertices: &[Vertex]) -> Result<StagedQuads> {
@@ -2564,18 +2607,7 @@ impl Device {
                 size_of::<Vertex>() as u32,
                 crate::development_build() && self.caps.software_vertices,
             )?;
-            profile_call!(
-                self.inner,
-                DrawIndexedPrimitive,
-                self.inner.device.DrawIndexedPrimitive(
-                    D3DPT_TRIANGLELIST,
-                    base,
-                    0,
-                    count,
-                    0,
-                    count / 2
-                )
-            )?;
+            self.submit_transient_quads(base, count)?;
         }
         profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
         self.record_draw();
@@ -2705,30 +2737,44 @@ impl Device {
         // NOOVERWRITE appends to untouched storage. DISCARD permits renaming.
         unsafe {
             let mut memory = ptr::null_mut();
-            profile_call!(
-                self.inner,
-                LockVertex,
-                buffer.Lock(
-                    offset as u32,
-                    bytes as u32,
-                    &mut memory,
-                    if discard {
-                        D3DLOCK_DISCARD
-                    } else {
-                        D3DLOCK_NOOVERWRITE
-                    } as u32,
-                )
-            )?;
+            {
+                #[cfg(feature = "dev-diagnostics")]
+                let _timer = self.entity_timer(if discard {
+                    EntityStep::LockDiscard
+                } else {
+                    EntityStep::LockNoOverwrite
+                });
+                profile_call!(
+                    self.inner,
+                    LockVertex,
+                    buffer.Lock(
+                        offset as u32,
+                        bytes as u32,
+                        &mut memory,
+                        if discard {
+                            D3DLOCK_DISCARD
+                        } else {
+                            D3DLOCK_NOOVERWRITE
+                        } as u32,
+                    )
+                )?;
+            }
             if memory.is_null() {
                 profile_call!(self.inner, UnlockVertex, buffer.Unlock())?;
                 return Err("D3D9 empty transient lock".into());
             }
-            let mut dest = memory.cast::<u8>();
-            for vertices in slices {
-                let source = bytemuck::cast_slice::<_, u8>(vertices);
-                ptr::copy_nonoverlapping(source.as_ptr(), dest, source.len());
-                dest = dest.add(source.len());
+            {
+                #[cfg(feature = "dev-diagnostics")]
+                let _timer = self.entity_timer(EntityStep::Copy);
+                let mut dest = memory.cast::<u8>();
+                for vertices in slices {
+                    let source = bytemuck::cast_slice::<_, u8>(vertices);
+                    ptr::copy_nonoverlapping(source.as_ptr(), dest, source.len());
+                    dest = dest.add(source.len());
+                }
             }
+            #[cfg(feature = "dev-diagnostics")]
+            let _timer = self.entity_timer(EntityStep::Unlock);
             profile_call!(self.inner, UnlockVertex, buffer.Unlock())?;
         }
         self.uploads += bytes as u64;

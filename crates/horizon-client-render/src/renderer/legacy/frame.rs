@@ -1284,8 +1284,7 @@ impl Renderer {
         }
         Ok(())
     }
-    /// Preserve the existing HUD-page batches, then sprite batches, then foil.
-    /// The experiment changes upload granularity, not material/alpha draw order.
+    /// Keep HUD-page batches in front of sprite batches. Both precede foil.
     fn try_stage_entity_batches(
         &mut self,
         batches: &[Batch],
@@ -1313,13 +1312,40 @@ impl Renderer {
         if count == 0 {
             return Ok(false);
         }
-        self.entity_stage_vertices.clear();
-        for b in drawable.chain(sprites.iter()) {
-            self.entity_stage_vertices.extend_from_slice(&b.vertices);
-        }
-        // One bounded extra CPU consolidation copy; native uploaded bytes and
-        // draw NumVertices remain unchanged. Measure this cost in the A/B.
-        let stream = match self.device.stage_quads(&self.entity_stage_vertices) {
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let direct = self.device.direct_entity_slices();
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let direct = false;
+        let upload = if direct {
+            let slices = {
+                #[cfg(feature = "legacy-d3d9-dev")]
+                let _timer = self.device.time_entity_staging();
+                let mut slices = smallvec::SmallVec::<[&[dx::Vertex]; 8]>::new();
+                for b in drawable
+                    .chain(sprites.iter())
+                    .filter(|b| !b.vertices.is_empty())
+                {
+                    if !b.vertices.len().is_multiple_of(4) || slices.try_reserve(1).is_err() {
+                        self.entity_stage_stats[1] += 1;
+                        return Ok(false);
+                    }
+                    slices.push(b.vertices.as_slice());
+                }
+                slices
+            };
+            self.device.stage_quad_slices(&slices)
+        } else {
+            {
+                #[cfg(feature = "legacy-d3d9-dev")]
+                let _timer = self.device.time_entity_staging();
+                self.entity_stage_vertices.clear();
+                for b in drawable.chain(sprites.iter()) {
+                    self.entity_stage_vertices.extend_from_slice(&b.vertices);
+                }
+            }
+            self.device.stage_quads(&self.entity_stage_vertices)
+        };
+        let stream = match upload {
             Ok(stream) => stream,
             Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
             Err(error) => {
@@ -1349,6 +1375,8 @@ impl Renderer {
             first = end;
         }
         debug_assert_eq!(first as usize, count);
+        #[cfg(feature = "legacy-d3d9-dev")]
+        self.device.profile_entity_staging(direct, count);
         self.entity_stage_stats[0] += 1;
         Ok(true)
     }

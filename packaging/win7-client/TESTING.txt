@@ -40,11 +40,13 @@ Profile through game chat, with no --control or other launcher argument:
   /profiler start client
 For the dev SWVP standing comparison, warm the terrain in the demanding server
 scene before starting. Hold the same position, camera and settings until the
-capture-saved message in chat, about 600 seconds later. The client runs four
-SolidGaps arms with face bounds, cluster clipping and base-texture reuse.
-A preserves the measured gameplay plan. B, C and D split an indexed draw
-at an already culled gap of at least 1024, 512 or 256 vertices respectively.
+capture-saved message in chat, about 600 seconds later. The EntityUpload
+suite uses the measured gameplay plan for A. B splits solid draws at
+already culled gaps of at least 512 vertices. C uploads dynamic entity
+batches directly from their slices. D combines the two changes.
 Repeat three times and attach the captures and matching latest.log.
+The log includes sampled entity VB lock, copy, unlock and first indexed
+draw durations on both sides of the translucent terrain pass.
 See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 
 For the fixed server route on dev SWVP use /profiler start client gpu. That

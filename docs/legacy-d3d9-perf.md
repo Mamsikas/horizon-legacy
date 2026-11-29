@@ -2959,3 +2959,61 @@ Local ordinary and dev Win7 x64/x86 checks succeeded. The
 compact settings navigation test passed `cargo check --tests`
 for Win7 x64. Its execution and menu appearance require a
 native Windows run.
+
+The owner confirmed the new tab on GMA3150.
+
+### Compare solid gaps and direct dynamic entity uploads
+
+The previous standing comparison found that splitting solid draws
+at gaps of at least 512 culled vertices saves 1.36 ms/frame in solid
+including planning. Around 1.11 ms/frame shows up in dynamic entity
+submit while the geometry and API counts match. The next dev SWVP
+standing suite tests that split and the existing slice upload path.
+
+| Arm | Split solid at gaps of at least 512 vertices | Upload dynamic base batches from slices |
+| --- | --- | --- |
+| A | Off | Off |
+| B | On | Off |
+| C | Off | On |
+| D | On | On |
+
+All arms start from the measured gameplay plan with face bounds,
+cluster clipping and base-texture reuse. The existing balanced
+600-second schedule and warmup apply. The fields
+`trial=EntityUpload`, `min_gap_vertices` and `direct_slices`
+identify the new test. Normal gameplay uses the A plan.
+
+Only staged dynamic base batches use the direct path. It collects
+references to the same drawable page batches followed by sprite
+batches and passes them to `stage_quad_slices`. This reserves the
+same ring range and locks the existing transient VB once. Each
+batch contributes the same bytes in sequence. Draw boundaries,
+alpha order, state, foil and fallback drawing use the existing
+submission code. The list uses inline storage for eight references.
+Complete quads and the 16-bit ring limit bound it to 16,383
+entries. A failure to allocate the list returns to per-batch
+uploads. Reset and device loss use the existing VB and token
+lifecycle.
+
+The measured slots time one frame per 64-frame block, shifting the
+sample offset to cover different positions in the ring's wrap
+cycle. The same frames supply the existing sampled thread CPU
+duration. The `D3D9 entity_submit` lines distinguish
+`AfterSolid` from `AfterTranslucent` within the native dynamic
+pass. They give sample counts, total ns and maximum ns for CPU
+staging preparation, `Lock` with each flag, the copy inside the
+lock, `Unlock` and the phase's first transient indexed draw.
+These are wall durations that can include driver waits. The
+existing D3D9 EVENT logging and native COM counts give context.
+Successful shared staging groups and bytes count every measured
+frame, with columns for packed CPU scratch and direct slices in
+that order. Ordinary builds omit these timers.
+
+Run three captures in the same warmed server standing scene
+using `/profiler start client`. Keep camera, HUD and settings
+fixed until the automatic stop and send the captures plus the
+matching log. Check activation with the gap and staging counters.
+Compare A/B and C/D for the solid split, A/C and B/D for direct
+uploads. Compare complete windows for both phases, lock flag
+mix, GPU completion and whole-frame wall and tail times. Use the
+same visual check for entity textures, depth and foil.

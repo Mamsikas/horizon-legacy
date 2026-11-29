@@ -45,7 +45,11 @@ impl Slot {
     }
 
     pub(super) fn solid_gap_min_vertices(self) -> Option<u32> {
-        [None, Some(1024), Some(512), Some(256)][usize::from(self.arm)]
+        (self.arm & 1 != 0).then_some(512)
+    }
+
+    pub(super) fn direct_entity_slices(self) -> bool {
+        self.arm & 2 != 0
     }
 
     pub(super) fn arm(self) -> char {
@@ -54,11 +58,12 @@ impl Slot {
 
     pub fn marker(self) -> String {
         format!(
-            "DX9 benchmark slot={} trial=SolidGaps arm={} measuring={} min_gap_vertices={}",
+            "DX9 benchmark slot={} trial=EntityUpload arm={} measuring={} min_gap_vertices={} direct_slices={}",
             self.number,
             self.arm(),
             self.measuring,
-            self.solid_gap_min_vertices().unwrap_or(0)
+            self.solid_gap_min_vertices().unwrap_or(0),
+            self.direct_entity_slices()
         )
     }
 }
@@ -109,15 +114,22 @@ mod tests {
     }
 
     #[test]
-    fn gap_arms_vary_only_the_minimum_size() {
+    fn arms_compare_the_two_changes_independently_and_together() {
         assert_eq!(
-            [0, 1, 2, 3].map(|arm| Slot {
-                number: 0,
-                arm,
-                measuring: true,
-            }
-            .solid_gap_min_vertices()),
-            [None, Some(1024), Some(512), Some(256)]
+            [0, 1, 2, 3].map(|arm| {
+                let slot = Slot {
+                    number: 0,
+                    arm,
+                    measuring: true,
+                };
+                (slot.solid_gap_min_vertices(), slot.direct_entity_slices())
+            }),
+            [
+                (None, false),
+                (Some(512), false),
+                (None, true),
+                (Some(512), true)
+            ]
         );
     }
 }

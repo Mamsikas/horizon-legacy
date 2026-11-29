@@ -1,5 +1,5 @@
-//! Bounded submission accounting. No draw clocks, queries, allocation or strings
-//! in the hot path. The entire collector is absent without `submit-profile`.
+//! Bounded submission accounting. The dev comparison samples selected entity
+//! calls. The entire collector is absent without `submit-profile`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(usize)]
 pub enum SubmitPass {
@@ -16,8 +16,12 @@ pub enum SubmitPass {
     Present,
 }
 
+#[cfg(all(windows, feature = "dev-diagnostics"))]
+pub(crate) use enabled::EntityStep;
+#[cfg(all(windows, feature = "dev-diagnostics"))]
+pub use enabled::EntityTimer;
 #[cfg(all(windows, feature = "submit-profile"))]
-pub(crate) use enabled::*;
+pub(crate) use enabled::{API_NAMES, Api, Profile};
 
 #[cfg(feature = "submit-profile")]
 mod enabled {
@@ -168,8 +172,58 @@ mod enabled {
         }
     }
 
+    #[cfg(feature = "dev-diagnostics")]
+    #[derive(Clone, Copy, Debug)]
+    enum EntityPhase {
+        AfterSolid,
+        AfterTranslucent,
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum EntityStep {
+        Prepare,
+        LockDiscard,
+        LockNoOverwrite,
+        Copy,
+        Unlock,
+        FirstDraw,
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    #[derive(Clone, Copy, Default)]
+    struct EntityDuration {
+        samples: u64,
+        total_ns: u64,
+        max_ns: u64,
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    #[derive(Default)]
+    struct EntitySubmission {
+        timings: [EntityDuration; EntityStep::FirstDraw as usize + 1],
+        // Contiguous CPU scratch, then direct slices.
+        staged_groups: [u64; 2],
+        staged_bytes: [u64; 2],
+    }
+    #[cfg(all(windows, feature = "dev-diagnostics"))]
+    impl EntitySubmission {
+        fn log(&self, phase: EntityPhase) {
+            if self.staged_groups == [0; 2] && self.timings.iter().all(|step| step.samples == 0) {
+                return;
+            }
+            log::info!(
+                "D3D9 entity_submit phase={phase:?} steps=prepare,lock_discard,lock_nooverwrite,copy,unlock,first_dip samples={:?} total_ns={:?} max_ns={:?} staged_groups={:?} staged_bytes={:?}",
+                self.timings.map(|step| step.samples),
+                self.timings.map(|step| step.total_ns),
+                self.timings.map(|step| step.max_ns),
+                self.staged_groups,
+                self.staged_bytes,
+            );
+        }
+    }
+
     struct Window {
         counters: [Counters; PASSES.len()],
+        #[cfg(feature = "dev-diagnostics")]
+        entity: [EntitySubmission; 2],
         started: u64,
         presented: u64,
         aborted: u64,
@@ -179,6 +233,8 @@ mod enabled {
         fn default() -> Self {
             Self {
                 counters: std::array::from_fn(|_| Counters::default()),
+                #[cfg(feature = "dev-diagnostics")]
+                entity: Default::default(),
                 started: 0,
                 presented: 0,
                 aborted: 0,
@@ -193,10 +249,35 @@ mod enabled {
         sampled: bool,
         cpu: Option<std::time::Duration>,
         sequence: u64,
+        #[cfg(feature = "dev-diagnostics")]
+        entity_benchmark: bool,
+        #[cfg(feature = "dev-diagnostics")]
+        entity_phase: Option<EntityPhase>,
+        #[cfg(feature = "dev-diagnostics")]
+        first_entity_draw: bool,
     }
     pub(crate) struct Profile {
         enabled: bool,
         state: RefCell<State>,
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub struct EntityTimer<'a> {
+        profile: &'a Profile,
+        phase: EntityPhase,
+        step: EntityStep,
+        started: Instant,
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    impl Drop for EntityTimer<'_> {
+        fn drop(&mut self) {
+            let elapsed = self.started.elapsed().as_nanos() as u64;
+            let mut state = self.profile.state.borrow_mut();
+            let counters =
+                &mut state.window.entity[self.phase as usize].timings[self.step as usize];
+            counters.samples += 1;
+            counters.total_ns += elapsed;
+            counters.max_ns = counters.max_ns.max(elapsed);
+        }
     }
     const _: () = assert!(size_of::<Profile>() <= 16 * 1024);
     impl Default for Profile {
@@ -210,6 +291,12 @@ mod enabled {
                     sampled: false,
                     cpu: None,
                     sequence: 0,
+                    #[cfg(feature = "dev-diagnostics")]
+                    entity_benchmark: false,
+                    #[cfg(feature = "dev-diagnostics")]
+                    entity_phase: None,
+                    #[cfg(feature = "dev-diagnostics")]
+                    first_entity_draw: false,
                 }),
             }
         }
@@ -235,6 +322,19 @@ mod enabled {
                     }
                 }
             }
+            #[cfg(feature = "dev-diagnostics")]
+            if self.entity_benchmark {
+                self.entity_phase = match (self.pass, pass) {
+                    (SubmitPass::Solid, SubmitPass::DynamicEntities) => {
+                        Some(EntityPhase::AfterSolid)
+                    }
+                    (SubmitPass::Translucent, SubmitPass::DynamicEntities) => {
+                        Some(EntityPhase::AfterTranslucent)
+                    }
+                    _ => None,
+                };
+                self.first_entity_draw = self.entity_phase.is_some();
+            }
             self.pass = pass;
             self.clock = (pass != SubmitPass::Outside).then_some(now);
             self.cpu = cpu;
@@ -257,15 +357,55 @@ mod enabled {
                 update(&mut state.window.counters[pass]);
             }
         }
-        pub fn begin(&self) {
+        pub fn begin(&self, entity_benchmark: bool) {
             if !self.enabled {
                 return;
             }
             let mut state = self.state.borrow_mut();
-            state.sampled = state.sequence.is_multiple_of(64);
+            let frame = state.sequence;
+            // Walk the offset within each group of 64 to sample different
+            // points in the transient ring's discard cycle.
+            let offset = if entity_benchmark {
+                (frame / 64).wrapping_mul(17) % 64
+            } else {
+                0
+            };
+            state.sampled = frame % 64 == offset;
+            #[cfg(feature = "dev-diagnostics")]
+            {
+                state.entity_benchmark = entity_benchmark;
+            }
             state.sequence = state.sequence.wrapping_add(1);
             state.window.started += 1;
             state.switch(SubmitPass::Begin);
+        }
+        #[cfg(feature = "dev-diagnostics")]
+        pub(crate) fn entity_timer(&self, step: EntityStep) -> Option<EntityTimer<'_>> {
+            let mut state = self.state.borrow_mut();
+            if !state.sampled {
+                return None;
+            }
+            let phase = state.entity_phase?;
+            if step == EntityStep::FirstDraw && !std::mem::take(&mut state.first_entity_draw) {
+                return None;
+            }
+            drop(state);
+            Some(EntityTimer {
+                profile: self,
+                phase,
+                step,
+                started: Instant::now(),
+            })
+        }
+        #[cfg(feature = "dev-diagnostics")]
+        pub(crate) fn staged_entities(&self, direct: bool, bytes: usize) {
+            let mut state = self.state.borrow_mut();
+            if let Some(phase) = state.entity_phase {
+                let stats = &mut state.window.entity[phase as usize];
+                let method = usize::from(direct);
+                stats.staged_groups[method] += 1;
+                stats.staged_bytes[method] += bytes as u64;
+            }
         }
         pub fn pass(&self, pass: SubmitPass) {
             if self.enabled {
@@ -279,6 +419,10 @@ mod enabled {
             let mut state = self.state.borrow_mut();
             state.switch(SubmitPass::Outside);
             state.sampled = false;
+            #[cfg(feature = "dev-diagnostics")]
+            {
+                state.entity_benchmark = false;
+            }
             if presented {
                 state.window.presented += 1;
             } else {
@@ -334,6 +478,12 @@ mod enabled {
                     c.solid_gap_draws_added,
                     c.solid_gap_vertices_removed
                 );
+                #[cfg(feature = "dev-diagnostics")]
+                if *pass == SubmitPass::DynamicEntities {
+                    for phase in [EntityPhase::AfterSolid, EntityPhase::AfterTranslucent] {
+                        window.entity[phase as usize].log(phase);
+                    }
+                }
             }
         }
     }
@@ -378,12 +528,12 @@ mod enabled {
                 ..Profile::default()
             };
             profile.count(|c| c.upload_bytes[0] += 128);
-            profile.begin();
+            profile.begin(false);
             profile.pass(SubmitPass::Solid);
             profile.count(|c| c.draw(true, 8, 4, 0, false));
             profile.end(false);
             profile.count(|c| c.upload_bytes[0] += 256);
-            profile.begin();
+            profile.begin(false);
             profile.pass(SubmitPass::StaticEntities);
             profile.count(|c| c.draw(true, 4, 2, 0, false));
             profile.end(true);
@@ -411,6 +561,53 @@ mod enabled {
             );
             assert_eq!(state.pass, SubmitPass::Outside);
             assert!(state.clock.is_none());
+        }
+
+        #[cfg(feature = "dev-diagnostics")]
+        #[test]
+        fn entity_timing_keeps_both_phases_and_samples_only_the_first_draw() {
+            let profile = Profile {
+                enabled: true,
+                ..Profile::default()
+            };
+            profile.begin(true);
+            profile.pass(SubmitPass::Solid);
+            assert!(profile.entity_timer(EntityStep::FirstDraw).is_none());
+            profile.pass(SubmitPass::DynamicEntities);
+            profile.staged_entities(false, 128);
+            assert!(profile.entity_timer(EntityStep::LockDiscard).is_some());
+            assert!(profile.entity_timer(EntityStep::FirstDraw).is_some());
+            assert!(profile.entity_timer(EntityStep::FirstDraw).is_none());
+            profile.pass(SubmitPass::Translucent);
+            profile.pass(SubmitPass::DynamicEntities);
+            profile.staged_entities(true, 256);
+            assert!(profile.entity_timer(EntityStep::LockNoOverwrite).is_some());
+            assert!(profile.entity_timer(EntityStep::FirstDraw).is_some());
+            assert!(profile.entity_timer(EntityStep::FirstDraw).is_none());
+            profile.end(false);
+
+            // Reuse the first sampled frame number to check the non-benchmark gate.
+            profile.state.borrow_mut().sequence = 0;
+            profile.begin(false);
+            profile.pass(SubmitPass::Solid);
+            profile.pass(SubmitPass::DynamicEntities);
+            assert!(profile.entity_timer(EntityStep::FirstDraw).is_none());
+            profile.staged_entities(true, 512);
+            profile.end(true);
+
+            let state = profile.state.borrow();
+            let [early, late] = &state.window.entity;
+            assert_eq!(early.staged_groups, [1, 0]);
+            assert_eq!(early.staged_bytes, [128, 0]);
+            assert_eq!(late.staged_groups, [0, 1]);
+            assert_eq!(late.staged_bytes, [0, 256]);
+            assert_eq!(early.timings[EntityStep::LockDiscard as usize].samples, 1);
+            assert_eq!(
+                late.timings[EntityStep::LockNoOverwrite as usize].samples,
+                1
+            );
+            assert_eq!(early.timings[EntityStep::FirstDraw as usize].samples, 1);
+            assert_eq!(late.timings[EntityStep::FirstDraw as usize].samples, 1);
         }
     }
 }
