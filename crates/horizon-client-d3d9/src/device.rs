@@ -438,9 +438,7 @@ impl Device {
     }
     #[cfg(feature = "dev-diagnostics")]
     pub fn solid_gap_min_vertices(&self) -> Option<u32> {
-        self.benchmark_slot
-            .filter(|_| self.caps.software_vertices)
-            .and_then(crate::benchmark::Slot::solid_gap_min_vertices)
+        crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
     }
     #[cfg(feature = "dev-diagnostics")]
     pub fn direct_entity_slices(&self) -> bool {
@@ -509,7 +507,6 @@ impl Device {
         profile_count!(self.inner, |c| {
             c.solid_plan_reused_frames += u64::from(reused);
             c.solid_pack_frames += u64::from(packed);
-            c.solid_pack_on_rebuild_frames += u64::from(packed && !reused);
         });
     }
     #[cfg(feature = "dev-diagnostics")]

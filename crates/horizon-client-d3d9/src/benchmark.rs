@@ -21,23 +21,29 @@ const ORDER: [[u8; 4]; 4] = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2,
 const ENDS: [u32; 4] = [38, 75, 113, 150];
 const BLOCK_SECONDS: u32 = ENDS[3];
 const WARMUP_SECONDS: u32 = 2;
+const SOLID_GAP_VERTICES: u32 = 512;
 pub const SECONDS: u32 = BLOCK_SECONDS * ORDER.len() as u32;
+
+pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>) -> Option<u32> {
+    if !software_vertices {
+        return None;
+    }
+    slot.map_or(Some(SOLID_GAP_VERTICES), Slot::solid_gap_min_vertices)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteArm {
     A,
     B,
-    D,
 }
 
 impl RouteArm {
-    pub const ARMS: [Self; 3] = [Self::A, Self::B, Self::D];
+    pub const ARMS: [Self; 2] = [Self::A, Self::B];
 
     pub fn command(self) -> &'static str {
         match self {
             Self::A => "route_a",
             Self::B => "route_b",
-            Self::D => "route_d",
         }
     }
 
@@ -47,7 +53,6 @@ impl RouteArm {
             arm: match self {
                 Self::A => 0,
                 Self::B => 1,
-                Self::D => 3,
             },
             measuring: true,
             route: true,
@@ -79,11 +84,11 @@ impl Slot {
     }
 
     pub(super) fn solid_gap_min_vertices(self) -> Option<u32> {
-        (self.arm & 1 != 0).then_some(512)
+        (self.arm & 1 != 0).then_some(SOLID_GAP_VERTICES)
     }
 
     pub(super) fn pack_visible_solid(self) -> bool {
-        self.arm & 2 != 0
+        !self.route && self.arm & 2 != 0
     }
 
     pub(super) fn arm(self) -> char {
@@ -95,7 +100,7 @@ impl Slot {
             "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
             if self.route {
-                "SolidPackRoute"
+                "SolidGapsRoute"
             } else {
                 "SolidPack"
             },
@@ -174,27 +179,19 @@ mod tests {
     }
 
     #[test]
-    fn route_b_and_d_use_the_same_gaps_with_and_without_packing() {
-        let [control, split, combined] = RouteArm::ARMS.map(RouteArm::slot);
-        assert_eq!(control.solid_gap_min_vertices(), None);
+    fn dev_software_vertex_processing_defaults_to_b_and_route_a_overrides_it() {
+        let [control, split] = RouteArm::ARMS.map(RouteArm::slot);
+        assert_eq!(solid_gap_min_vertices(true, None), Some(512));
+        assert_eq!(solid_gap_min_vertices(true, Some(control)), None);
+        assert_eq!(solid_gap_min_vertices(true, Some(split)), Some(512));
+        assert_eq!(solid_gap_min_vertices(false, None), None);
+        assert_eq!(solid_gap_min_vertices(false, Some(split)), None);
         assert!(!control.pack_visible_solid());
-        assert_eq!(split.solid_gap_min_vertices(), Some(512));
         assert!(!split.pack_visible_solid());
-        assert_eq!(
-            combined.solid_gap_min_vertices(),
-            split.solid_gap_min_vertices()
-        );
-        assert!(combined.pack_visible_solid());
-        assert_eq!(RouteArm::B.command(), "route_b");
         assert!(
             split
                 .marker()
-                .contains("trial=SolidPackRoute arm=B measuring=true")
-        );
-        assert!(
-            combined
-                .marker()
-                .contains("trial=SolidPackRoute arm=D measuring=true")
+                .contains("trial=SolidGapsRoute arm=B measuring=true")
         );
     }
 }

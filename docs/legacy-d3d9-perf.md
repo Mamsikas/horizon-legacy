@@ -3453,3 +3453,74 @@ Local ordinary and dev checks passed for both Win7 targets, along
 with 43 DX9 dev unit tests and the route command parser test. The
 new selector's B/D timings and visual and Reset coverage on HAL
 are pending the hardware comparison.
+
+#### Isolated packing result on the GMA3150 route
+
+The B–D–D–B captures beginning 15:46:37, 15:51:50, 15:56:57 and
+16:03:49 UTC match `latest (7).log` and clean Win7 dev x64
+`89e2fe6b09b15aa7d3678b439cf7ba9c8029a64c`. All use the GMA3150
+Chell 1.8b HAL, SWVP, 1024×600 and RGB565. The four files contain
+the expected mode marks, normal stops and exact native/capture
+frame count agreement. There were zero aborted frames and failed
+COM calls in the labelled windows.
+
+| Run | Seconds / frames | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan, ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B1 | 298.971 / 5,026 | 16.811 | 58.91 / 91.07 / 105.07 | 114.19 | 43.76 / 26.15 |
+| D1 | 298.840 / 4,984 | 16.678 | 59.31 / 90.61 / 103.27 | 109.92 | 43.98 / 26.29 |
+| D2 | 302.063 / 4,967 | 16.444 | 59.32 / 92.82 / 120.11 | 153.47 | 44.31 / 26.43 |
+| B2 | 304.101 / 5,065 | 16.656 | 59.69 / 90.45 / 104.90 | 116.45 | 43.90 / 26.18 |
+
+Combined B → D changes 16.733 → 16.560 FPS, 43.83 → 44.14 ms/frame
+DX9 and 26.17 → 26.36 ms/frame solid plus plan. D is slower on
+these means in both pairs. Across the common first 295 seconds,
+the five-second paired median DX9 changes are +0.01 and +0.29 ms.
+The mode is slightly slower even before the late D2 spike. On
+0–280 s DX9 increases 43.27 → 43.52 and 43.25 → 43.36 ms/frame.
+The elapsed windows give approximate route alignment.
+
+D reuses packed geometry in 2,965 of 9,951 frames (29.8%). Of
+those, 2,694 rebuild the whole plan. The pack accounts for 3.81
+saved calls per frame while the observed indexed draw count falls
+133.57 → 128.53 and `NumVertices` is close at 74,009 → 74,168.
+The measured split skips 2,223 and 2,276 vertices in B and D.
+D makes 80 worker jobs, 77 uploads and three stale returns, with
+zero rejected allocations. It decodes 89.88 MiB cumulatively in
+1.212 s of worker wall time, with a 51.36 ms maximum. Packed VB
+uploads total 26.03 MiB. The render-thread match, plan and upload
+spans total about 0.027 ms/frame within the combined solid time.
+
+D1 improves p99 by 1.80 ms. D2 raises p99 by 15.21 ms, with 40
+of its 50 slowest frames around 280–290 s. Over 280–295 s DX9,
+solid, tick and world-update times all rise against B2. The log
+also shows chunk arrivals and arena compaction in that interval.
+The net queue and CPU effects of the isolated move cannot be
+attributed to pack rebuilds alone. The result is a lack of a
+repeatable motion gain even away from the major spike. There
+are no hardware GPU timestamps.
+
+#### Use the split in dev SWVP and retire moving packing
+
+Restore the whole-plan packing code from `3a51a88682` for the
+labelled standing suite. Remove the moving per-batch implementation
+and its route selector. Raw measurements and the Win7 packages
+above preserve the motion trial. The original standing result
+supports retaining C/D there as benchmark arms.
+
+Use the 512-vertex gap split provisionally as the ordinary dev
+SWVP plan. B consistently lowers solid time in the earlier
+standing comparison. The A/D and B/D motion tests support
+continuing with the split as the candidate, with the direct moving
+A/B comparison still pending. The code uses the original resident
+VBs, quad ordering and culling, with the same 512-vertex threshold.
+`benchmark.rs` owns the mode, `device.rs` applies it from software VP
+caps, and the renderer still invalidates the plan when the effective
+threshold changes. The dev feature owns the default.
+
+On the warmed-up GMA3150 route use `/profiler start client route_a`
+for the unsplit control and `/profiler start client route_b` for the
+new dev plan. Stop and save at the same endpoint. The
+`trial=SolidGapsRoute` marks identify the two modes. Use a direct A/B
+pair first, check the terrain at the screen edges while turning, and
+compare `solid_gap_vertices_removed`, total DX9 and frame p95/p99.
+Native visual and Reset checks remain open.
