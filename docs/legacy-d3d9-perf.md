@@ -3343,3 +3343,20 @@ captures and the matching `latest.log`.
 `solid_pack_on_rebuild_frames` count actual coverage. Compare the
 combined solid and plan times and the entire DX9 renderer, including
 `d3d9_solid_pack_match`, worker cost, downstream draws and frame p95/p99.
+
+#### Audited Win7 packages for the SolidPack route
+
+Win7 dev x64 and x86 at `ab61aa3b217eb46d56c3cd04790b59fed01a7b22` passed the executable
+and COM import audits, 15 import policy tests, and 36 CPU resource
+and shader tests. [Run 46270158509](https://github.com/Mamsikas/horizon-legacy/actions/runs/46270158509)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46270158509/artifacts/15314652085) | `589b7df19fb4cb4cb10f97dcffc4359353ea0c0026fdd31ec3f330e232fb1401` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46270158509/artifacts/15314403148) | `5ad4f0712284da02318654e1cb3a2602c7e82d5032eb53bd93bd49a6cc8d312b` |
+
+Local ordinary and dev checks and the cross-target renderer test
+checks passed for both architectures. The 43 DX9 dev tests, the
+host byte-order and unchanged-neighbor checks, and the route command
+parser check passed. Route performance, visuals and device Reset
+coverage need a native HAL run.
