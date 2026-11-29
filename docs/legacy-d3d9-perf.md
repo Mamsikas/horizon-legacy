@@ -3524,3 +3524,19 @@ new dev plan. Stop and save at the same endpoint. The
 pair first, check the terrain at the screen edges while turning, and
 compare `solid_gap_vertices_removed`, total DX9 and frame p95/p99.
 Native visual and Reset checks remain open.
+
+#### Audited Win7 packages with the dev SWVP split enabled
+
+Win7 dev x64 and x86 at `2debe2e5ffd8095d38ac96622c35f3014b434732` passed the PE executable
+and COM import audits, 15 import policy tests, and 36 CPU resource
+and shader tests. [Run 46283228904](https://github.com/Mamsikas/horizon-legacy/actions/runs/46283228904)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46283228904/artifacts/15320126067) | `60a1bca5ae381c68c643d466ca22b18982b583a213e219da7be3232cbac0dac9` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46283228904/artifacts/15319798537) | `887b8682853a1dbe9bf22793168d4b4991094bf349ca24cf8fac9a18f475c2fc` |
+
+Local ordinary and dev compile checks, including compilation of
+renderer tests, passed for both targets. All 43 DX9 dev unit tests and the
+route command parser check pass. The direct native A/B motion
+measurements and visual and Reset coverage remain to be collected.
