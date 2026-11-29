@@ -3059,10 +3059,11 @@ frames. All windows report 81 chunks.
 
 Frame timings use the measured slot boundaries and pass means
 use complete five-second blocks. In the first run C loses
-0.238 FPS versus A, and D loses 0.037 FPS with p99 rising
-69.5 → 90.1 ms. In the other two runs D gains 0.314 and
-0.360 FPS. Across the 12 paired blocks D cuts DX9 wall in
-all 12 and improves FPS in ten, with median changes of
+0.238 FPS versus A alongside a 0.162 ms DX9 reduction and a
+0.960 ms increase in shared HUD preparation. D loses 0.037
+FPS with p99 rising 69.5 → 90.1 ms. In the other two runs
+D gains 0.314 and 0.360 FPS. Across the 12 paired blocks D
+cuts DX9 wall in all 12 and improves FPS in ten, with median changes of
 −0.436 ms and +0.133 FPS. Median paired p99 improves by only
 0.10 ms. The pooled tail difference is sensitive to spike
 placement. Stationary results support keeping the split as
@@ -3072,8 +3073,8 @@ of removable gaps can change.
 Every measured frame stages one base group of about 391,900
 bytes. C and D stage it directly. The native dynamic pass
 continues to send about three indexed draws, 12,767 NumVertices,
-two VB locks and 408.5 kB of payload per frame, including the
-additional transient draw outside base staging. Dynamic submit
+two VB locks and 408.5 kB of payload per frame, including draws
+outside shared base staging. Dynamic submit
 falls in 12/12 A/C pairs and 11/12 B/D pairs, with paired median
 savings of 0.193 and 0.234 ms. The combined sampled preparation
 and copy time falls from 0.549 to 0.359 ms without the split
@@ -3095,15 +3096,50 @@ first run skips 644 vertices per frame and the first draw changes
 little. Runs two and three skip 3,224 per frame and first-draw
 wall rises by 0.72–1.07 ms. Both Lock modes take microseconds.
 Unlock totals range from 0.007 to 0.010 ms per sampled frame.
-No transient entity draw occurs after translucent terrain in
-this scene. These timings locate the added wall in the submission
+The log has no AfterTranslucent samples or staged groups in this
+scene. These timings locate the added wall in the submission
 call. They include SWVP and any time inside the driver, including
 potential waits. All 435 EVENT samples are ready by the next
 render after a pending same-frame poll. The driver supplies no
 pass timestamps to distinguish those costs.
+
+The frustum counters are exactly 5,980 outside cluster vertices
+and 16 culled face groups per frame in every arm and run. The
+gap counts describe the resident draw plan after its ranges
+have been sorted and merged in arena order. Between runs one
+and two the log records 12 arenas, then zero, then a reload
+and six more compactions (7 → 13). The split opens one internal
+gap in run one and three gaps in the other runs. A submits
+about 65,961, 68,606 and 68,490 NumVertices. B stays near
+65,200–65,600 in all three. A different residency layout
+changes the work inside the bounds even with the same frustum
+selection.
 
 Use comparisons within each capture. Static entity batches submit
 five draws per frame in the new suite and 49 in the previous suite,
 for the same 8,784 vertices. The new arms share the five-draw
 layout. Cross-suite FPS comparisons include that static entity
 difference.
+
+For a movement check, `/profiler start client gpu` uses A in
+`91990789df1bd956420e5b67c0f7ce8a2c387a27` and C in the
+new dev package. Stop at the end of the same route with
+`/profiler stop client`. Match the dynamic vertex counts and
+upload payload in the logs before comparing submit time.
+
+#### Audited Win7 packages with direct uploads enabled
+
+Win7 dev x64 and x86 at `3cc071d65934d9e4da8ac8fca0f84eae53d12688`
+passed the executable and COM import audits, 15 import policy tests
+and 36 CPU resource and shader tests. [Run 46254445891](https://github.com/Mamsikas/horizon-legacy/actions/runs/46254445891)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46254445891/artifacts/15307318776) | `57a6001e1d9279c7d8c7b18e043aa31b73b84d94276ca63e9170440a8bd5b5ed` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46254445891/artifacts/15308168005) | `d2c620ca2abacb979aefe6142cfc5267a877dc641bc0b323121b2a5e2df020df` |
+
+Local ordinary and dev Win7 checks and all 42 dev DX9 unit
+tests passed. The host selector check covers both VP modes,
+unlabelled gameplay and every slot of the 600-second schedule.
+The startup log reports `direct_entity_slices=true` for dev
+SWVP when the staging path is available.
