@@ -3239,3 +3239,21 @@ decision. The pack plan and upload spans report render-thread
 rebuild wall time. `D3D9 solid_pack` includes cumulative staging
 worker wall time and bytes, and maximum job time. The next route
 check can follow a measurable standing result.
+
+#### Audited Win7 SolidPack packages
+
+Win7 dev x64 and x86 at `3a51a886821f23e1f150569282e060f5809d8ad5`
+passed the executable and COM import audits, 15 import policy tests,
+and 36 CPU resource and shader tests. [Run 46262915314](https://github.com/Mamsikas/horizon-legacy/actions/runs/46262915314)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46262915314/artifacts/15311561496) | `afd51c9c809545e644eda1e4cc22f4617ae18230dc27e29c8ce1b683bed1cda6` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46262915314/artifacts/15312205536) | `84fc08c57e91334c8293a78966a13f50599dedf4455a743514eccbfab451c037` |
+
+Local Win7 ordinary and dev checks passed for both targets. The
+renderer tests were cross-checked for both targets, and all 42
+DX9 dev tests passed on the host. A host run of the SolidPack
+byte-order test verified the packed vertex bytes through the real
+lossless CPU shadow code. GMA3150 timing and the visual and reset
+checks on D3D9 hardware are pending.
