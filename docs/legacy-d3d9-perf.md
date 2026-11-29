@@ -2775,6 +2775,8 @@ The frame percentiles use live frame records after checking
 that every histogram bin from 50 ms upward contains the expected
 number of events. All three reported ranks lie in those bins.
 The mean duration of the slowest 1% is from the frame summary.
+Maximum observed frame times were 442, 317, 407 and 177 ms in
+capture order. D1 still contains an isolated long frame.
 
 Across the two repeats, FPS is 15.27 for A and 16.23 for D
 (+6.3%). DX9 wall time falls from 48.42 to 45.03 ms/frame.
@@ -2797,11 +2799,13 @@ measure the vertices still inside the submitted intervals.
 GUI wall falls from 4.54 to 3.96 ms/frame. GUI draw calls per frame
 also differ between the runs (32.7 → 17.6), with 8,013 → 8,049
 primitive vertices and similar upload bytes. The route patch
-has no change to GUI command generation. The cause of the
-different HUD call pattern is unverified, so the full FPS delta
-cannot be assigned to the solid path. Entities take 7.18 → 6.96
-ms/frame and shared preparation 9.02 → 8.91 ms/frame. Leave the
-measured combination enabled in dev SWVP as the baseline.
+preserves GUI command generation. The earlier same-process
+standing suite recorded 14.1–14.3 GUI calls per frame in all
+four arms. The cause of the different route HUD call pattern
+is unverified, so the full FPS delta cannot be assigned to the
+solid path. Entities take 7.18 → 6.96 ms/frame and shared
+preparation 9.02 → 8.91 ms/frame. Leave the measured combination
+enabled in dev SWVP as the baseline.
 
 D has 150 EVENT samples inside the measured windows. All are
 pending immediately after Present and ready at the next frame
@@ -2858,3 +2862,23 @@ If a threshold never splits, it provides no performance comparison.
 Check surviving terrain near the screen edges and compare p95/p99.
 Reserve another route comparison for a threshold with a repeatable
 gain in the standing suite.
+
+#### Audited Win7 packages for SolidGaps
+
+[Run 46235864562](https://github.com/Mamsikas/horizon-legacy/actions/runs/46235864562)
+built both dev packages at `1b2e03b6d96761a39508ee54e54fa3a79d7d8c58`.
+Both builds passed the executable and COM import audits,
+the 15 import policy tests and the 36 CPU resource and shader tests.
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46235864562/artifacts/15300089437) | `88fa04c397b1ed6293380c1f23e9911c6a5f1ffee626e292ad96c5d75ccce8ef` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46235864562/artifacts/15300189605) | `8f98a71e9102fd27ff17b5cb67a97e29080f82693507a2a026bc8e9a944d6d5f` |
+
+Local dev and ordinary Win7 x64/x86 checks and 41 dev DX9 unit
+tests passed. The host planner check exercised all four arms
+over 4,096 shuffled sets of clipped ranges. The A arm matched
+the previous draw plan in every set. The other arms preserved
+all kept quads, stayed within baseline ranges and reported the
+exact draw and vertex deltas. Native timing and image results
+remain to be measured.
