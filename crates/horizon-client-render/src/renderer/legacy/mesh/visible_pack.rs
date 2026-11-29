@@ -195,10 +195,15 @@ impl Job {
 
     pub(super) fn prepare(self) -> Finished {
         let generation = self.generation;
+        let decoded_bytes = self.decoded_vertices * STRIDE;
+        let started = Instant::now();
         let _span = crate::spans::guard("d3d9_solid_pack_decode");
+        let result = self.encode();
         Finished {
             generation,
-            result: self.encode(),
+            decoded_bytes,
+            wall: started.elapsed(),
+            result,
         }
     }
 
@@ -232,6 +237,8 @@ impl Job {
 
 pub(super) struct Finished {
     generation: u64,
+    decoded_bytes: usize,
+    wall: Duration,
     result: std::result::Result<Prepared, String>,
 }
 
@@ -268,6 +275,9 @@ pub(in super::super) struct Cache {
     uploads: u64,
     stale: u64,
     rejected: u64,
+    decoded_bytes: u64,
+    decode_wall: Duration,
+    decode_max: Duration,
 }
 
 impl Cache {
@@ -289,7 +299,7 @@ impl Cache {
                 .as_ref()
                 .map_or((0, 0), |p| (p.mesh.bytes(), p.draws.len()));
             log::info!(
-                "D3D9 solid_pack attempts={} submitted={} uploads={} stale={} rejected={} resident_bytes={} batches={}",
+                "D3D9 solid_pack attempts={} submitted={} uploads={} stale={} rejected={} resident_bytes={} batches={} decoded_bytes={} decode_wall_ms={:.3} decode_max_ms={:.3}",
                 self.attempts,
                 self.submitted,
                 self.uploads,
@@ -297,6 +307,9 @@ impl Cache {
                 self.rejected,
                 bytes,
                 batches,
+                self.decoded_bytes,
+                self.decode_wall.as_secs_f64() * 1e3,
+                self.decode_max.as_secs_f64() * 1e3,
             );
         }
     }
@@ -327,6 +340,9 @@ impl Renderer {
             match worker.visible_packs.try_recv() {
                 Ok(ready) => {
                     worker.visible_pack_busy = false;
+                    cache.decoded_bytes += ready.decoded_bytes as u64;
+                    cache.decode_wall += ready.wall;
+                    cache.decode_max = cache.decode_max.max(ready.wall);
                     if !enabled || ready.generation != cache.generation {
                         cache.stale += 1;
                     } else {

@@ -3180,6 +3180,11 @@ counts are consistent with a different page layout after launch.
 Keep direct uploads in dev SWVP for the repeated stationary
 submit improvement. The route gives little evidence for a dynamic
 submit gain and shows a worse tail whose cause is unresolved.
+Across the common 30–295 s interval, p99 is 107.62 and 104.75 ms
+for A versus 104.72 and 107.19 ms for C. Dynamic submit spikes
+over 30 ms appear in A1 and C1 at similar elapsed positions. A2
+and C2 show none in the recorded top spans. Whole-route p99 is
+sensitive to the early section and varies across repeats.
 
 Solid plus plan takes about 27.0 ms/frame, with 130–134 indexed
 draws, 36–37 stream binds and 75–76k `NumVertices` per frame.
@@ -3230,5 +3235,7 @@ and D/B in each recording. `D3D9 solid_pack` reports uploads,
 stale jobs and resident bytes. In the Solid submit counters,
 `solid_packed_vertices` and `solid_draws_saved` verify activation.
 Use solid plus plan, full-frame p95/p99 and renderer wall for the
-decision. The pack plan, decode and upload spans report rebuild
-cost. The next route check can follow a measurable standing result.
+decision. The pack plan and upload spans report render-thread
+rebuild wall time. `D3D9 solid_pack` includes cumulative staging
+worker wall time and bytes, and maximum job time. The next route
+check can follow a measurable standing result.
