@@ -3651,3 +3651,28 @@ across different arena slice boundaries.
 GMA3150 frame timing, turning and resize, and the TNT flash still need
 native checks. Start with one B run and one C run to measure the size
 of the saved vertex work before spending time on more repetitions.
+
+#### Interior-gap result on the GMA3150 route
+
+The two-chunk captures `profile-20261130-130024Z.hzperf` and
+`profile-20261130-130545Z.hzperf` are B and C on Win7 x64
+`a527da31ee85493b331d6a235552d9ec181e9ebf`. The matching log accounts
+for all 10,069 presented frames, with zero aborted frames and COM
+failures. Both captures report 72–81 chunks. The earlier four-chunk
+capture is a different workload.
+
+| Arm | Seconds / frames | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan, ms/frame | Solid DIP / NumVertices per frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B | 300.727 / 5035 | 16.74 | 59.12 / 91.68 / 103.56 | 110.66 | 43.78 / 26.11 | 134.18 / 74,031 |
+| C | 302.657 / 5034 | 16.63 | 59.16 / 90.76 / 103.72 | 110.62 | 43.87 / 26.23 | 132.73 / 73,792 |
+
+C found 167 eligible interior vertices per frame, about 0.23% of
+B's solid volume. Relative to B it saved about 141 more vertices
+in gap splits and raised plan time from 0.49 to 0.55 ms/frame.
+Actual DIP counts also reflect camera and scene differences.
+Solid plus plan was 0.035 ms slower at the median of 59 paired
+five-second windows. All 157 logged GPU EVENT results completed by
+the next render. This is enough to reject the strategy for its small
+coverage. The pair does not establish a hardware regression of
+0.11 FPS. Keep B, retire route C and its counter, and retain the
+audited experimental packages for reference.

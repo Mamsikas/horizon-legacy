@@ -441,12 +441,6 @@ impl Device {
         crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
     }
     #[cfg(feature = "dev-diagnostics")]
-    pub fn solid_inner_gap(&self) -> Option<u32> {
-        self.benchmark_slot
-            .filter(|_| self.caps.software_vertices)
-            .and_then(crate::benchmark::Slot::solid_inner_gap)
-    }
-    #[cfg(feature = "dev-diagnostics")]
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
     }
@@ -488,11 +482,10 @@ impl Device {
         true
     }
     #[cfg(feature = "dev-diagnostics")]
-    pub fn profile_solid_clipping(&self, faces: u32, vertices: u64, inner_vertices: u64) {
+    pub fn profile_solid_clipping(&self, faces: u32, vertices: u64) {
         profile_count!(self.inner, |c| {
             c.solid_face_groups_culled += u64::from(faces);
             c.solid_cluster_vertices_outside += vertices;
-            c.solid_inner_gap_vertices += inner_vertices;
         });
     }
     #[cfg(feature = "dev-diagnostics")]

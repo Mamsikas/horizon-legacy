@@ -10,65 +10,13 @@ pub(super) struct Clip<'a> {
     pub camera: DVec3,
     pub layout: ColumnLayout,
     pub clusters: bool,
-    pub inner_gap: Option<u32>,
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Trim {
     slot: u32,
     pub packet: usize,
-    vertices: Range<u32>,
-    holes: u8,
-}
-
-impl Trim {
-    pub fn append_to(
-        &self,
-        batch: &mut mesh::DrawBatch,
-        packet: &mesh::Packet,
-        source: Range<u32>,
-        gpu_first: u32,
-    ) {
-        let mut append = |full: Range<u32>, kept: Range<u32>| {
-            let first = full.start.max(source.start);
-            let end = full.end.min(source.end);
-            if first >= end {
-                return;
-            }
-            let gpu_start = gpu_first + (first - source.start);
-            let full = gpu_start..gpu_start + (end - first);
-            let start = kept.start.max(first);
-            let end = kept.end.min(end);
-            let keep = if start < end {
-                gpu_first + (start - source.start)..gpu_first + (end - source.start)
-            } else {
-                0..0
-            };
-            batch.append_clipped(full, keep);
-        };
-        if self.holes == 0 {
-            append(source.clone(), self.vertices.clone());
-            return;
-        }
-
-        // Partition the original interval, including the holes. The arena
-        // planner can trim empty ends and split only a sufficiently large gap
-        // between kept ranges. Each slice maps into its own immutable VB.
-        let width = mesh::cluster_vertices(packet.count);
-        let mut part_start = packet.first;
-        let mut keep_start = self.vertices.start;
-        for hole in mask_runs(self.holes) {
-            let start = packet.first + hole.start * width;
-            let end = packet.first + hole.end * width;
-            append(part_start..end, keep_start..start);
-            part_start = end;
-            keep_start = end;
-        }
-        append(
-            part_start..packet.first + packet.count,
-            keep_start..self.vertices.end,
-        );
-    }
+    pub vertices: Range<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -88,8 +36,6 @@ pub(super) struct SolidCache {
     saved_trims: Vec<Trim>,
     probe_trims: Vec<Trim>,
     trimmed_vertices: u64,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    inner_gap_vertices: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
@@ -118,13 +64,6 @@ impl SolidCache {
     pub fn trimmed_vertices(&self) -> u64 {
         self.trimmed_vertices
     }
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub fn inner_gap_vertices(&self) -> u64 {
-        self.inner_gap_vertices
-    }
-    pub fn has_trims(&self) -> bool {
-        self.generation.is_some() && !self.saved_trims.is_empty()
-    }
     pub fn packet_trims(&self, slot: u32) -> &[Trim] {
         if self.generation.is_none() {
             return &[];
@@ -146,12 +85,7 @@ impl SolidCache {
         self.probe.clear();
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
-        #[cfg(feature = "legacy-d3d9-dev")]
-        {
-            self.inner_gap_vertices = 0;
-        }
         self.visible_buckets.clear();
-        let inner_gap = clip.and_then(|c| c.inner_gap);
         for v in visible {
             let section = sections.at(v.slot);
             if section.solid.is_empty() {
@@ -165,10 +99,6 @@ impl SolidCache {
                 // must include all sections before any saved mask can be used.
                 self.visible_buckets.clear();
                 self.trimmed_vertices = 0;
-                #[cfg(feature = "legacy-d3d9-dev")]
-                {
-                    self.inner_gap_vertices = 0;
-                }
                 self.generation = None;
                 return false;
             }
@@ -223,22 +153,12 @@ impl SolidCache {
                     let clusters = &section.solid_clusters
                         [usize::from(packet.clusters.start)..usize::from(packet.clusters.end)];
                     let range = cluster_window(clusters, packet.count, &clipper);
-                    let holes = inner_gap.map_or(0, |min| {
-                        let width = mesh::cluster_vertices(packet.count);
-                        let holes = cluster_holes(clusters, &range, width, min, &clipper);
-                        #[cfg(feature = "legacy-d3d9-dev")]
-                        {
-                            self.inner_gap_vertices += u64::from(holes.count_ones() * width);
-                        }
-                        holes
-                    });
-                    if range.len() != packet.count as usize || holes != 0 {
+                    if range.len() != packet.count as usize {
                         self.trimmed_vertices += (packet.count as usize - range.len()) as u64;
                         self.probe_trims.push(Trim {
                             slot: v.slot,
                             packet: i,
                             vertices: packet.first + range.start..packet.first + range.end,
-                            holes,
                         });
                     }
                 }
@@ -306,8 +226,8 @@ fn cluster_window(clusters: &[mesh::Bounds], count: u32, clipper: &Clipper<'_>) 
     let Some(first) = clusters.iter().position(|&bounds| !clipper.outside(bounds)) else {
         return 0..0;
     };
-    // The baseline trims the ends. Only the route experiment also inspects
-    // the inside, where skipping an interval can cost another submission.
+    // Only trim the two ends. A hole inside the window would add a draw
+    // and trade the saved SWVP vertices for a new driver submission.
     let last = first
         + clusters[first..]
             .iter()
@@ -315,53 +235,6 @@ fn cluster_window(clusters: &[mesh::Bounds], count: u32, clipper: &Clipper<'_>) 
             .unwrap_or(0);
     let width = mesh::cluster_vertices(count);
     first as u32 * width..((last + 1) as u32 * width).min(count)
-}
-
-/// Consecutive excluded cluster indices, in the original packet order.
-fn mask_runs(mut mask: u8) -> impl Iterator<Item = Range<u32>> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let start = mask.trailing_zeros();
-        let end = start + (mask >> start).trailing_ones();
-        mask &= u8::MAX.checked_shl(end).unwrap_or(0);
-        Some(start..end)
-    })
-}
-
-fn cluster_holes(
-    clusters: &[mesh::Bounds],
-    window: &Range<u32>,
-    width: u32,
-    min_vertices: u32,
-    clipper: &Clipper<'_>,
-) -> u8 {
-    if window.is_empty() || clusters.len() > u8::BITS as usize {
-        return 0;
-    }
-    // The visible endpoints are known from cluster_window. Only interior
-    // clusters can contribute a hole and each of those has the full width.
-    let first = (window.start / width + 1) as usize;
-    let last = ((window.end - 1) / width) as usize;
-    let min_clusters = min_vertices.div_ceil(width) as usize;
-    let Some(interior) = clusters
-        .get(first..last)
-        .filter(|s| s.len() >= min_clusters)
-    else {
-        return 0;
-    };
-    let mut outside = 0;
-    for (i, &bounds) in interior.iter().enumerate() {
-        outside |= u8::from(clipper.outside(bounds)) << (first + i);
-    }
-    let mut holes = 0;
-    for gap in mask_runs(outside).filter(|gap| gap.len() >= min_clusters) {
-        for cluster in gap {
-            holes |= 1 << cluster;
-        }
-    }
-    holes
 }
 
 pub(super) fn section_fog(
@@ -415,63 +288,5 @@ mod tests {
         );
         assert_eq!(cluster_window(&[outside], 4, &clipper), 0..0);
         assert_eq!(cluster_window(&[unknown], 4, &clipper), 0..4);
-    }
-
-    #[test]
-    fn interior_gaps_keep_clip_edges_unknown_bounds_and_short_runs() {
-        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
-        let clipper = Clipper::new(&frustum, Vec3::ZERO);
-        let inside = [Vec3::ZERO, Vec3::ONE];
-        let outside = [Vec3::splat(2.0), Vec3::splat(3.0)];
-        let unknown = [Vec3::splat(f32::NAN); 2];
-        let edge = [Vec3::new(1.005, 0.0, 0.0), Vec3::splat(2.0)];
-        let clusters = [inside, outside, outside, unknown, outside, edge, inside];
-        let width = mesh::cluster_vertices(1792);
-        let window = cluster_window(&clusters, 1792, &clipper);
-        assert_eq!(window, 0..1792);
-        assert_eq!(
-            cluster_holes(&clusters, &window, width, 512, &clipper),
-            0b0000_0110
-        );
-        assert_eq!(cluster_holes(&clusters, &window, width, 768, &clipper), 0);
-        assert_eq!(cluster_holes(&clusters, &(0..0), width, 512, &clipper), 0);
-    }
-
-    #[test]
-    fn interior_gap_projects_to_each_immutable_arena_slice() {
-        let packet = mesh::Packet {
-            page: 0,
-            opaque: true,
-            first: 40,
-            count: 1280,
-            source: 0..1280,
-            bucket: 0,
-            clusters: 0..5,
-        };
-        let trim = Trim {
-            slot: 0,
-            packet: 0,
-            vertices: 40..1320,
-            holes: 0b0110,
-        };
-        let mut batch = mesh::DrawBatch::default();
-        trim.append_to(&mut batch, &packet, 40..1320, 16);
-        batch.finish_plan(Some(512));
-        assert_eq!(batch.next, [(16, 256), (784, 512)]);
-
-        batch.start_plan();
-        trim.append_to(&mut batch, &packet, 40..500, 16);
-        batch.finish_plan(Some(512));
-        assert_eq!(batch.next, [(16, 256)]);
-
-        batch.start_plan();
-        trim.append_to(&mut batch, &packet, 500..1320, 4);
-        batch.finish_plan(Some(512));
-        assert_eq!(batch.next, [(312, 512)]);
-
-        batch.start_plan();
-        trim.append_to(&mut batch, &packet, 500..800, 4);
-        batch.finish_plan(Some(512));
-        assert!(batch.next.is_empty());
     }
 }

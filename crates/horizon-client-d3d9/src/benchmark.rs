@@ -35,17 +35,15 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 pub enum RouteArm {
     A,
     B,
-    C,
 }
 
 impl RouteArm {
-    pub const ARMS: [Self; 3] = [Self::A, Self::B, Self::C];
+    pub const ARMS: [Self; 2] = [Self::A, Self::B];
 
     pub fn command(self) -> &'static str {
         match self {
             Self::A => "route_a",
             Self::B => "route_b",
-            Self::C => "route_c",
         }
     }
 
@@ -55,7 +53,6 @@ impl RouteArm {
             arm: match self {
                 Self::A => 0,
                 Self::B => 1,
-                Self::C => 2,
             },
             measuring: true,
             route: true,
@@ -87,11 +84,7 @@ impl Slot {
     }
 
     pub(super) fn solid_gap_min_vertices(self) -> Option<u32> {
-        (self.arm & 1 != 0 || self.solid_inner_gap().is_some()).then_some(SOLID_GAP_VERTICES)
-    }
-
-    pub(super) fn solid_inner_gap(self) -> Option<u32> {
-        (self.route && self.arm == 2).then_some(SOLID_GAP_VERTICES)
+        (self.arm & 1 != 0).then_some(SOLID_GAP_VERTICES)
     }
 
     pub(super) fn pack_visible_solid(self) -> bool {
@@ -104,7 +97,7 @@ impl Slot {
 
     pub fn marker(self) -> String {
         format!(
-            "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={} inner_gap_vertices={}",
+            "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
             if self.route {
                 "SolidGapsRoute"
@@ -114,8 +107,7 @@ impl Slot {
             self.arm(),
             self.measuring,
             self.solid_gap_min_vertices().unwrap_or(0),
-            self.pack_visible_solid(),
-            self.solid_inner_gap().unwrap_or(0)
+            self.pack_visible_solid()
         )
     }
 }
@@ -188,7 +180,7 @@ mod tests {
 
     #[test]
     fn dev_software_vertex_processing_defaults_to_b_and_route_a_overrides_it() {
-        let [control, split, _] = RouteArm::ARMS.map(RouteArm::slot);
+        let [control, split] = RouteArm::ARMS.map(RouteArm::slot);
         assert_eq!(solid_gap_min_vertices(true, None), Some(512));
         assert_eq!(solid_gap_min_vertices(true, Some(control)), None);
         assert_eq!(solid_gap_min_vertices(true, Some(split)), Some(512));
@@ -201,22 +193,5 @@ mod tests {
                 .marker()
                 .contains("trial=SolidGapsRoute arm=B measuring=true")
         );
-    }
-
-    #[test]
-    fn route_c_adds_interior_culling_to_b_without_enabling_the_standing_pack() {
-        let b = RouteArm::B.slot();
-        let c = RouteArm::C.slot();
-        assert_eq!(c.solid_gap_min_vertices(), b.solid_gap_min_vertices());
-        assert_eq!(c.solid_inner_gap(), Some(512));
-        assert_eq!(b.solid_inner_gap(), None);
-        assert!(!c.pack_visible_solid());
-        assert!(
-            c.marker()
-                .ends_with("pack_visible=false inner_gap_vertices=512")
-        );
-        for elapsed in 0..SECONDS {
-            assert_eq!(Slot::at(elapsed).unwrap().solid_inner_gap(), None);
-        }
     }
 }

@@ -645,7 +645,6 @@ impl Renderer {
                     clusters: self
                         .device
                         .trial_enabled(dx::benchmark::Trial::SolidClusters),
-                    inner_gap: self.device.solid_inner_gap(),
                 });
             #[cfg(not(feature = "legacy-d3d9-dev"))]
             let clip = None;
@@ -662,7 +661,6 @@ impl Renderer {
                 self.device.profile_solid_clipping(
                     self.solid_cache.culled_buckets(),
                     self.solid_cache.trimmed_vertices(),
-                    self.solid_cache.inner_gap_vertices(),
                 );
             }
             self.drawn_sections = visible.len();
@@ -673,7 +671,7 @@ impl Renderer {
                 let min_gap = self.device.solid_gap_min_vertices();
                 #[cfg(not(feature = "legacy-d3d9-dev"))]
                 let min_gap = None;
-                let has_cluster_trims = self.solid_cache.has_trims();
+                let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
                 for batch in self.solid_batches.values_mut() {
@@ -758,11 +756,22 @@ impl Renderer {
                                         ))
                                         .or_default();
                                     let gpu_first = slice.first + first - slice.source.start;
-                                    if let Some(trim) = trim {
-                                        trim.append_to(batch, packet, first..end, gpu_first);
-                                    } else if has_cluster_trims {
+                                    if has_cluster_trims {
                                         let full = gpu_first..gpu_first + end - first;
-                                        batch.append_clipped(full.clone(), full);
+                                        let keep = trim.map_or_else(
+                                            || full.clone(),
+                                            |t| {
+                                                let start = first.max(t.vertices.start);
+                                                let end = end.min(t.vertices.end);
+                                                if start < end {
+                                                    gpu_first + start - first
+                                                        ..gpu_first + end - first
+                                                } else {
+                                                    0..0
+                                                }
+                                            },
+                                        );
+                                        batch.append_clipped(full, keep);
                                     } else {
                                         batch.append(gpu_first, end - first);
                                     }
