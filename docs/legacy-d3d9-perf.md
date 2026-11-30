@@ -3538,5 +3538,52 @@ and shader tests. [Run 46283228904](https://github.com/Mamsikas/horizon-legacy/a
 
 Local ordinary and dev compile checks, including compilation of
 renderer tests, passed for both targets. All 43 DX9 dev unit tests and the
-route command parser check pass. The direct native A/B motion
-measurements and visual and Reset coverage remain to be collected.
+route command parser check pass.
+
+#### Direct 512-vertex split comparison on the GMA3150 route
+
+`A1.hzperf`, `B1.hzperf`, `B2.hzperf` and `A2.hzperf` match
+`latest.log` and clean Win7 x64 `2debe2e5ffd8095d38ac96622c35f3014b434732`.
+The original capture names end in `045138Z`, `045708Z`, `050234Z`
+and `050836Z`. The route marks confirm A–B–B–A on the same
+Chell 1.8b GMA3150 HAL, SWVP, 1024×600 and RGB565 session.
+All stops are normal. The 19,545 captured frames match the native
+presented counts exactly, with zero aborted frames or recorded COM
+failures in the route windows.
+
+| Run | Seconds / frames | FPS | Frame p50 / p95 / p99, ms | Slowest 1% mean, ms | DX9 / solid plus plan, ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 | 302.842 / 4,777 | 15.774 | 60.92 / 98.38 / 137.81 | 192.94 | 46.42 / 27.90 |
+| B1 | 299.873 / 4,926 | 16.427 | 60.18 / 92.67 / 111.97 | 127.19 | 44.70 / 26.95 |
+| B2 | 298.897 / 4,914 | 16.440 | 59.89 / 92.86 / 113.15 | 128.62 | 44.64 / 26.84 |
+| A2 | 301.139 / 4,928 | 16.365 | 59.74 / 93.55 / 112.90 | 124.11 | 44.95 / 27.12 |
+
+Combined A → B gives 16.068 → 16.434 FPS, 45.67 → 44.67 ms/frame
+DX9 and 27.50 → 26.90 ms/frame solid plus plan. B skips 2,275
+vertices and adds 2.56 indexed draws per frame in its own counters.
+Observed indexed draws are 131.65 → 134.14, and `NumVertices` is
+75,685 → 74,152 across A and B. The scene and visible geometry
+vary slightly by run. Both arms draw from the resident arenas and
+record zero pack jobs or packed draw activity.
+
+In complete five-second windows on 0–295 s, B cuts solid plus plan
+in 38 of 59 and 33 of 59 paired windows, with median savings of
+0.70 and 0.17 ms. Median DX9 savings are 1.32 and 0.20 ms. Matching
+elapsed time approximates route position. In the second pair, B's
+0–30 s interval is 2.18 ms slower in DX9. Over 30–295 s B is 0.39 ms
+faster in DX9 and 0.33 ms faster in solid plus plan.
+
+Several A1 slow frames contain 80–115 ms in dynamic entity submit.
+That transient workload contributes to the large A1/B1 FPS and p99
+difference. The second pair has a smaller FPS gain of 0.076 and a
+0.25 ms p99 increase, with slowest 1% mean 4.51 ms higher. p95
+improves in both pairs. All 305 measured EVENT results complete by
+the next render, with no GPU timestamp data. The capture has no
+record of a Reset or of an explicit visual check after the route.
+
+Keep the 512-vertex split as the dev SWVP default based on the
+direct moving A/B and the earlier standing result. Preserve
+`route_a` as the unsplit reference. Native visual and Reset coverage
+remain open. Solid plus plan still accounts for about 26.9 of the
+44.7 ms/frame of DX9 on the B route. The benchmark and policy are
+already in the audited package above.
