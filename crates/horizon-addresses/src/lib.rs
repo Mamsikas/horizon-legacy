@@ -69,11 +69,6 @@ pub const STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.l.google.c
 pub const FRIENDS_HELP: &str =
     "https://github.com/horizon-rust/horizon/blob/main/docs/play-with-friends.md#troubleshooting";
 
-/// Pinned Liberica 25 JRE used by the Win7 launcher's managed installation.
-pub const WIN7_JRE: &str = "https://github.com/bell-sw/Liberica/releases/download/25.0.5.0.3%2B5/bellsoft-jre25.0.5.0.3%2B5-windows-amd64.zip";
-
-/// Pinned Liberica 25 JDK used by the Win7 launcher's managed installation.
-pub const WIN7_JDK: &str = "https://github.com/bell-sw/Liberica/releases/download/25.0.5.0.3%2B5/bellsoft-jdk25.0.5.0.3%2B5-windows-amd64.zip";
 /// Horizon community invite used by launcher defaults.
 pub const COMMUNITY_DISCORD: &str = "https://discord.gg/playhorizon";
 

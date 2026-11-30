@@ -251,19 +251,19 @@ pub fn lnk(exe: &str, args: &str, comment: &str) -> Vec<u8> {
 /// anywhere, but it has no target ID list, and the shell reads the target from that list: Explorer
 /// shows an empty target and starts nothing. So on Windows this writes the shortcuts that are used.
 /// The icon is the program's own, which is also how an uninstall finds shortcuts made for it.
-#[cfg(all(windows, feature = "gui"))]
+#[cfg(windows)]
 pub fn write_windows_link(
     path: &Path,
     exe: &Path,
     args: &str,
     comment: &str,
 ) -> Result<(), String> {
+    use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize, IPersistFile,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    use windows::core::{HSTRING, Interface};
 
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -471,13 +471,3 @@ pub fn remove(id: &str) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 #[path = "shortcut/tests.rs"]
 mod tests;
-
-#[cfg(all(windows, not(feature = "gui")))]
-pub fn write_windows_link(
-    path: &Path,
-    exe: &Path,
-    args: &str,
-    comment: &str,
-) -> Result<(), String> {
-    crate::win7_shell::write(path, exe, args, comment)
-}

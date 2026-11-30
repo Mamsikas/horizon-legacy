@@ -215,13 +215,9 @@ const LAUNCHD_PREFIX: &str = "dev.horizon.server.";
 /// Horizon server services registered on this computer, for any server and in any scope, read
 /// from the system's own registrations (no server program is run). An unreadable one is an error.
 pub(crate) fn registered_services() -> Result<Vec<String>, String> {
-    #[cfg(all(windows, feature = "gui"))]
+    #[cfg(windows)]
     {
         scheduled_tasks().map(horizon_tasks)
-    }
-    #[cfg(all(windows, not(feature = "gui")))]
-    {
-        Err("Task Scheduler inspection requires the GUI launcher".into())
     }
     #[cfg(not(windows))]
     {
@@ -267,7 +263,7 @@ pub(crate) fn registered_services() -> Result<Vec<String>, String> {
 }
 
 /// The names among `tasks` that horizon-server registered.
-#[cfg(any(all(windows, feature = "gui"), test))]
+#[cfg(any(windows, test))]
 fn horizon_tasks(tasks: Vec<String>) -> Vec<String> {
     tasks
         .into_iter()
@@ -277,7 +273,7 @@ fn horizon_tasks(tasks: Vec<String>) -> Vec<String> {
 
 /// The tasks in Task Scheduler's root folder, where horizon-server registers its own, hidden ones
 /// too, read through the scheduler's own interface.
-#[cfg(all(windows, feature = "gui"))]
+#[cfg(windows)]
 fn scheduled_tasks() -> Result<Vec<String>, String> {
     use std::mem::ManuallyDrop;
     use windows::core::BSTR;

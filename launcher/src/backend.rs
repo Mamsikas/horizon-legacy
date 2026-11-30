@@ -1,10 +1,6 @@
 //! Everything that is not UI: GitHub, installs, resource preparation, the game's processes and
 //! updates. The GUI, the CLI and the MCP server all go through this module. Functions here
 //! block; the GUI runs them on threads and reads their messages.
-mod checked_download;
-pub(crate) use checked_download::check_cancelled;
-use checked_download::write_checked;
-
 use crate::{account, mojang, sources};
 use horizon_platform::{prepare, prepared_files};
 use std::fs;
@@ -1268,7 +1264,7 @@ fn write_checked(
     horizon_release_sign::check(name, sha256, &hash.hex())
 }
 
-pub(crate) fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
+fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
     if url.ends_with(".tar.gz") {
         tar::Archive::new(flate2::read::GzDecoder::new(file))
@@ -4078,7 +4074,7 @@ pub(crate) fn process_alive(pid: u32) -> bool {
 #[cfg(windows)]
 pub(crate) fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -4984,26 +4980,24 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let Some(root) = std::env::var_os("REMOVE_TEST_ROOT") else {
             let root = tempfile::tempdir().unwrap();
-            assert!(
-                Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "backend::tests::failed_removal_is_incomplete_and_can_be_retried"
-                    ])
-                    .env("REMOVE_TEST_ROOT", root.path())
-                    .env("HORIZON_LAUNCHER_HOME", root.path())
-                    .env("HORIZON_HOME", root.path().join("home"))
-                    .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                    .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                    .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                    .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                    .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                    .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                    .env("HORIZON_NO_AUDIO", "1")
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            assert!(Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backend::tests::failed_removal_is_incomplete_and_can_be_retried"
+                ])
+                .env("REMOVE_TEST_ROOT", root.path())
+                .env("HORIZON_LAUNCHER_HOME", root.path())
+                .env("HORIZON_HOME", root.path().join("home"))
+                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
+                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
+                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
+                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
+                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
+                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
+                .env("HORIZON_NO_AUDIO", "1")
+                .status()
+                .unwrap()
+                .success());
             return;
         };
         let versions = PathBuf::from(root).join("versions");
@@ -5660,11 +5654,9 @@ pub fn {f}("
 
         // An x64 launcher, on any Windows, never looks at the ARM64 build.
         let x64_only = game_releases_with(&list, Some(x64), None);
-        assert!(
-            x64_only[..2]
-                .iter()
-                .all(|r| r.asset.as_ref().unwrap().0.ends_with(x64))
-        );
+        assert!(x64_only[..2]
+            .iter()
+            .all(|r| r.asset.as_ref().unwrap().0.ends_with(x64)));
     }
 
     #[test]
@@ -5784,14 +5776,12 @@ pub fn {f}("
         assert_eq!(asset_installed(&arm_choice[2], Some(arm), Some(x64)), None);
 
         let x64_choice = game_releases_with(&list, Some(x64), None);
-        assert!(
-            x64_choice.iter().take(2).all(|release| release
-                .asset
-                .as_ref()
-                .unwrap()
-                .0
-                .ends_with(x64))
-        );
+        assert!(x64_choice.iter().take(2).all(|release| release
+            .asset
+            .as_ref()
+            .unwrap()
+            .0
+            .ends_with(x64)));
         assert_eq!(
             asset_installed(&arm_choice[0], Some(x64), None),
             None,
@@ -7704,21 +7694,15 @@ pub fn {f}("
             Some("v2026.10.13".into())
         );
         assert!(is_prepared("v2026.10.13.1"));
-        assert!(
-            resources_at(&versions.join("v2026.10.13.1"))
-                .join("worldgen/biomes.json")
-                .exists()
-        );
-        assert!(
-            !resources_at(&versions.join("v2026.10.13.1"))
-                .join(data_file)
-                .exists()
-        );
-        assert!(
-            resources_at(&versions.join("v2026.10.13"))
-                .join(data_file)
-                .exists()
-        );
+        assert!(resources_at(&versions.join("v2026.10.13.1"))
+            .join("worldgen/biomes.json")
+            .exists());
+        assert!(!resources_at(&versions.join("v2026.10.13.1"))
+            .join(data_file)
+            .exists());
+        assert!(resources_at(&versions.join("v2026.10.13"))
+            .join(data_file)
+            .exists());
         let left: Vec<_> = fs::read_dir(versions.join("v2026.10.13.1/.local/horizon-client"))
             .unwrap()
             .flatten()
@@ -8032,11 +8016,9 @@ pub fn {f}("
             &log,
         );
         // Written before them, it would answer "missing" for what was just added.
-        assert!(
-            !resources_at(&versions.join("v0.2.1"))
-                .join(data_file)
-                .exists()
-        );
+        assert!(!resources_at(&versions.join("v0.2.1"))
+            .join(data_file)
+            .exists());
         assert_eq!(
             *lines.borrow(),
             [
@@ -8064,11 +8046,9 @@ pub fn {f}("
         complete_assets_in(&versions, "v0.2.2", || vec![empty.clone()], &log);
         complete_assets_in(&versions, "v0.2.2", || vec![empty.clone()], &log);
         // Nothing was added: its data file is still good.
-        assert!(
-            resources_at(&versions.join("v0.2.2"))
-                .join(data_file)
-                .exists()
-        );
+        assert!(resources_at(&versions.join("v0.2.2"))
+            .join(data_file)
+            .exists());
         let what = lines
             .borrow()
             .iter()
@@ -8084,11 +8064,9 @@ pub fn {f}("
                 "v0.2.2: The sounds",
             ]
         );
-        assert!(
-            resources_at(&versions.join("v0.2.2"))
-                .join(RESOURCES_MANIFEST)
-                .exists()
-        );
+        assert!(resources_at(&versions.join("v0.2.2"))
+            .join(RESOURCES_MANIFEST)
+            .exists());
         assert_eq!(
             asset("v0.2.2", &format!("{background}/panorama_0.png")).as_deref(),
             Some(&placeholder[..])
