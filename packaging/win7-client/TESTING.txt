@@ -22,6 +22,8 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
   follow Glint Speed. Ordinary items should have no extra pass. Custom CIT glint
   remains unsupported. Two-stage adapters approximate glint filtering.
 - Immediate breaking/placement, ice/water, F5 skin, depth and GUI transitions.
+- Ignite TNT and activate a TNT minecart. Their TNT faces flash white before
+  detonation and remain subject to the same lightmap and fog.
 - Resolution Scale 100/75/50: only the world changes resolution; HUD stays sharp.
   Return to 100 for performance comparisons. Check resize/minimize/restore.
 - Mipmap Levels 0/2/4, including changes while Animated Textures is Off. Native
