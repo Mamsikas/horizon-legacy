@@ -27,11 +27,6 @@ from pathlib import Path
 SAFE_IMPORTS = {
     # Direct3DCreate9 is supplied by the Direct3D 9 runtime (Windows XP and later).
     "d3d9.dll": "Direct3DCreate9",
-    # The WGL exports of Win7's OpenGL 1.1 system loader. Newer GL entry
-    # points come from the installed driver, and Vulkan/DXGI/DX12 load dynamically.
-    "opengl32.dll": """
-        wglCreateContext wglDeleteContext wglGetCurrentContext wglGetProcAddress wglMakeCurrent
-    """,
     "kernel32.dll": """
         AcquireSRWLockExclusive AcquireSRWLockShared AddVectoredExceptionHandler
         AllocConsole AreFileApisANSI AttachConsole Beep CancelIo CancelIoEx
@@ -246,6 +241,14 @@ CLIENT_IMPORTS = {'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA I
 for _dll, _names in CLIENT_IMPORTS.items():
     SAFE_IMPORTS[_dll] = SAFE_IMPORTS.get(_dll, "") + " " + _names
 
+# Windows XP Kernel32 exports for the video export worker's process and thread handles.
+# https://learn.microsoft.com/windows/win32/api/jobapi2/nf-jobapi2-createjobobjectw
+# https://learn.microsoft.com/windows/win32/api/tlhelp32/nf-tlhelp32-thread32first
+SAFE_IMPORTS["kernel32.dll"] += """
+    OpenThread AssignProcessToJobObject CreateJobObjectW SetInformationJobObject
+    Thread32First Thread32Next
+"""
+
 # Upstream's new wasm host uses the five classic CRT descriptor/handle functions
 # above: their exact exports are in https://win7dll.nirsoft.net/msvcrt_dll.html.
 # SetNamedPipeHandleState is a Kernel32 export since Windows 2000:
@@ -257,6 +260,22 @@ for _dll, _names in CLIENT_IMPORTS.items():
 # Standard COM IErrorInfo, available since Windows 2000 (not WinRT error origination).
 SAFE_IMPORTS["ole32.dll"] += " GetErrorInfo SetErrorInfo"
 SAFE_IMPORTS = {dll: frozenset(names.split()) for dll, names in SAFE_IMPORTS.items()}
+
+# WGL uses Win7's system OpenGL loader. DXGI 1.1 enumerates displays for HDR
+# detection. SetupAPI enumerates display devices via Windows 2000 exports.
+# https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-createdxgifactory1
+# https://learn.microsoft.com/windows/win32/api/setupapi/nf-setupapi-setupdigetclassdevsw
+WGPU_IMPORTS = {
+    "dxgi.dll": {"CreateDXGIFactory1"},
+    "opengl32.dll": {
+        "wglCreateContext", "wglDeleteContext", "wglGetCurrentContext", "wglGetProcAddress", "wglMakeCurrent",
+    },
+    "setupapi.dll": {
+        "SetupDiDestroyDeviceInfoList", "SetupDiEnumDeviceInfo", "SetupDiGetClassDevsW",
+        "SetupDiGetDeviceRegistryPropertyW",
+    },
+}
+
 # i686 MinGW uses legacy MSVCRT mode accessors, the FILE array and setjmp.
 # These exact x86 exports are present in the Win7 MSVCRT export inventory:
 # https://win7dll.nirsoft.net/msvcrt_dll.html
@@ -441,10 +460,10 @@ def audit(data, architecture="x64", d3d9=False, with_wgpu=False):
     if d3d9:
         if not any(item["dll"] == "d3d9.dll" and "Direct3DCreate9" in item["symbols"] for item in imports):
             problems.append("DX9 artifact does not import Direct3DCreate9")
-        optional = {"vulkan-1.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll",
+        optional = {"vulkan-1.dll", "d3d11.dll", "d3d12.dll",
                     "d3dcompiler_43.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll"}
         if not with_wgpu:
-            optional.add("opengl32.dll")
+            optional.update(("dxgi.dll", "opengl32.dll"))
         for dll in sorted(names & optional):
             problems.append(f"DX9 artifact imports a modern graphics/shader dependency: {dll}")
     if with_wgpu and "opengl32.dll" not in names:
@@ -455,16 +474,17 @@ def audit(data, architecture="x64", d3d9=False, with_wgpu=False):
         problems.append(f"PE requires newer Windows: OS {pe.os_version}, subsystem {pe.subsystem_version}")
     if pe.subsystem not in (2, 3):
         problems.append(f"unsupported subsystem {pe.subsystem}; expected Windows GUI or console")
+    allowed = (SAFE_IMPORTS | WGPU_IMPORTS) if with_wgpu else SAFE_IMPORTS
     for imported in imports:
         dll = imported["dll"]
-        if dll not in SAFE_IMPORTS:
+        if dll not in allowed:
             problems.append(f"DLL is outside the Win7 import baseline: {dll}")
         for symbol in imported["symbols"]:
             if symbol in FORBIDDEN_APIS:
                 problems.append(f"post-Win7 API: {dll}!{symbol}")
             elif symbol.startswith("#"):
                 problems.append(f"ordinal import cannot be verified: {dll}!{symbol}")
-            elif (dll in SAFE_IMPORTS and symbol not in SAFE_IMPORTS[dll]
+            elif (dll in allowed and symbol not in allowed[dll]
                   and symbol not in (X86_IMPORTS if architecture == "x86" else X64_IMPORTS).get(dll, ())):
                 problems.append(f"API needs a Win7 export audit: {dll}!{symbol}")
     return {"architecture": architecture, "machine": pe.machine,

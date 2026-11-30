@@ -78,6 +78,24 @@ class Win7Imports(unittest.TestCase):
             self.assertFalse(CHECK.audit(fixture("vulkan-1.dll", "vkGetInstanceProcAddr", delayed=delayed),
                                          d3d9=True, with_wgpu=True)["passed"])
 
+    def test_wgpu_audit_allows_win7_dxgi_and_setupapi_exports(self):
+        exports = [("dxgi.dll", "CreateDXGIFactory1")]
+        exports += [("setupapi.dll", symbol) for symbol in (
+            "SetupDiDestroyDeviceInfoList", "SetupDiEnumDeviceInfo", "SetupDiGetClassDevsW",
+            "SetupDiGetDeviceRegistryPropertyW",
+        )]
+        for architecture in ("x64", "x86"):
+            for delayed in (False, True):
+                for dll, symbol in exports:
+                    with self.subTest(architecture=architecture, delayed=delayed, symbol=symbol):
+                        pe = fixture(dll, symbol, x86=architecture == "x86", delayed=delayed)
+                        self.assertEqual(CHECK.audit(pe, architecture, with_wgpu=True)["problems"],
+                                         ["combined client has no Win7 WGL import"])
+                        self.assertFalse(CHECK.audit(pe, architecture)["passed"])
+                newer = fixture("dxgi.dll", "CreateDXGIFactory2", x86=architecture == "x86", delayed=delayed)
+                self.assertIn("post-Win7 API: dxgi.dll!CreateDXGIFactory2",
+                              CHECK.audit(newer, architecture, with_wgpu=True)["problems"])
+
     def test_reads_named_load_and_delay_imports(self):
         for delayed in (False, True):
             with self.subTest(delayed=delayed):
@@ -121,7 +139,9 @@ class Win7Imports(unittest.TestCase):
         exports = [("kernel32.dll", "SetNamedPipeHandleState")]
         exports += [("kernel32.dll", symbol) for symbol in
                     ("AddVectoredContinueHandler", "RemoveVectoredContinueHandler",
-                     "GetActiveProcessorGroupCount", "GetThreadGroupAffinity", "GetVolumeInformationByHandleW")]
+                     "GetActiveProcessorGroupCount", "GetThreadGroupAffinity", "GetVolumeInformationByHandleW",
+                     "OpenThread", "AssignProcessToJobObject", "CreateJobObjectW", "SetInformationJobObject",
+                     "Thread32First", "Thread32Next")]
         exports += [("ntdll.dll", "NtQueryDirectoryFile")]
         exports += [("advapi32.dll", symbol) for symbol in
                     ("ConvertSidToStringSidW", "EqualSid", "GetAclInformation",
