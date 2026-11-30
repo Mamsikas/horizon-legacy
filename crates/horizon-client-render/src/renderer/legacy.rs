@@ -152,13 +152,14 @@ impl Renderer {
         use dx::benchmark::Trial::DenseIndices;
         let was_dense = self.device.trial_enabled(DenseIndices);
         let previous_gap = self.device.solid_gap_min_vertices();
+        let previous_inner_gap = self.device.solid_inner_gap();
         let was_packing = self.device.pack_visible_solid();
         if !self.device.set_benchmark_slot(slot) {
             return false;
         }
         let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
         let packing = self.device.pack_visible_solid();
-        if gap_changed {
+        if gap_changed || previous_inner_gap != self.device.solid_inner_gap() {
             self.solid_cache.invalidate();
         }
         if was_packing != packing || (packing && gap_changed) {

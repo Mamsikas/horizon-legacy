@@ -51,13 +51,14 @@ See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 
 For the solid gap comparison in one dev SWVP client, use these commands
 at the same warmed-up route start:
-  /profiler start client route_a
   /profiler start client route_b
-The game displays the mode. A uses the unsplit control and B uses the
-512-vertex gap split selected for ordinary dev SWVP gameplay. Both draw
-from the original resident arenas. Keep the same route and graphics
-settings and attach both captures and the matching latest.log.
-Use /profiler stop client at the end of each route.
+  /profiler start client route_c
+The game displays the mode. B uses the current 512-vertex gap split.
+C also tests gaps between visible clusters inside a solid packet.
+Both draw from the original resident arenas. Start with one full route
+per mode. Use /profiler stop client at the same endpoint. Keep the same
+route and graphics settings and attach both captures and latest.log.
+The unsplit control is still available as /profiler start client route_a.
 For an ordinary dev route capture, /profiler start client gpu selects the
 current gameplay plan and includes DX9 EVENT measurements in latest.log.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds

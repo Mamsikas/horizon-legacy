@@ -3587,3 +3587,36 @@ direct moving A/B and the earlier standing result. Preserve
 remain open. Solid plus plan still accounts for about 26.9 of the
 44.7 ms/frame of DX9 on the B route. The benchmark and policy are
 already in the audited package above.
+
+#### Route C experiment for interior solid gaps
+
+The starting revision is `6801c1f797a0ed733a1ebe57bfcbd1c88222ec5e`.
+Route B submits about 74,152 solid `NumVertices` and 134.14 indexed
+draws per frame on GMA3150. Its cluster window keeps every quad
+between the first and last potentially visible clusters of a packet.
+The measurements above do not show how much of that interior work is
+outside the frustum.
+
+`/profiler start client route_c` checks the interior of that same
+window for consecutive clusters that are fully outside the padded
+frustum. A cut needs at least 512 vertices. Unknown bounds and
+clusters touching the padded frustum remain eligible for drawing.
+The cut mask enters the exact plan stamp. Section revisions, arena
+changes, device Reset and benchmark changes still invalidate the plan.
+Each retained quad stays in the original VB and arena order with the
+same material, texture, depth and fog. The existing bound of 128
+cluster boxes per section still applies. The experiment adds at most
+three partitions to a packet slice and allocates no new GPU resources.
+
+Use `route_b` for the control and `route_c` for the candidate in one
+Win7 dev SWVP client. This C arm is independent of the stationary
+SolidPack suite. Outside the route capture the dev client uses B.
+Record the same warmed-up route for each, stop the capture at the
+same endpoint and attach the two captures and matching `latest.log`.
+Compare solid plus plan time, DX9 frame wall, frame p95/p99,
+`dip_num_vertices` and `dip_ranges`. `solid_inner_gap_vertices`
+counts eligible interior vertices before mapping arena slices.
+The submitted ranges show how many were actually saved. More splits
+increase driver calls, and additional frustum checks cost CPU time.
+Check terrain at the screen edges while turning and through a resize.
+The FPS and visual result require the native GMA3150 comparison.
