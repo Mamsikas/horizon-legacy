@@ -1060,7 +1060,7 @@ impl Game<'_> {
             .as_ref()
             .map(|r| {
                 horizon_client::hud::HudBatch::new(
-                    [r.config.width, r.config.height],
+                    [r.config().width, r.config().height],
                     self.settings.gui_scale_inputs(),
                 )
                 .scale
@@ -1660,7 +1660,7 @@ impl Game<'_> {
                     .as_ref()
                     .map(|r| {
                         horizon_client::hud::HudBatch::new(
-                            [r.config.width, r.config.height],
+                            [r.config().width, r.config().height],
                             self.settings.gui_scale_inputs(),
                         )
                         .scale

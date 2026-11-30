@@ -25,6 +25,8 @@ pub(super) const STAGE_LINES: [&str; 10] = [
 pub(super) struct Progress {
     pub(super) value: Arc<AtomicU32>,
     pub(super) lines: &'static [&'static str],
+    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+    pub(super) d3d9: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Progress {
     pub(super) fn new() -> Self {
@@ -34,6 +36,8 @@ impl Progress {
         Self {
             value: Arc::new(AtomicU32::new(0)),
             lines,
+            #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+            d3d9: Default::default(),
         }
     }
     pub(super) fn set(&self, stage: u32) {
@@ -272,7 +276,7 @@ pub(super) fn load_core(
                             Biomes::load(resources)
                         }
                     })
-                        .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than
@@ -844,9 +848,13 @@ pub(super) fn load_resources(
     let (game_cpu, renderer_cpu) = if menu {
         let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
             let textures = Step::spawn(scope, parallel, "textures", || {
-                startup::time("handoff.renderer_textures", || {
+                #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+                if progress.d3d9.load(Ordering::Relaxed) {
+                    return None;
+                }
+                Some(startup::time("handoff.renderer_textures", || {
                     prepare_renderer_textures(&pack)
-                })
+                }))
             });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
@@ -866,7 +874,7 @@ pub(super) fn load_resources(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), Some(renderer_cpu))
+        (Some(game_cpu), renderer_cpu)
     } else {
         (None, None)
     };

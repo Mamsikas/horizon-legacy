@@ -4648,9 +4648,51 @@ impl ParticleEngine {
             pixel_focal_length,
             frustum,
             &mut occluded,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            None,
             light_at,
             out,
         );
+    }
+
+    /// DX9 particles follow the loaded terrain columns, in every culling mode.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub fn render_in_columns(
+        &self,
+        camera: DVec3,
+        base: Quat,
+        partial: f32,
+        culling: Option<(f32, Option<&crate::gfx::JoinedFrusta>)>,
+        mut occluded: impl FnMut([f64; 3], [f64; 3]) -> bool,
+        in_columns: Option<&dyn Fn([i32; 3]) -> bool>,
+        light_at: &dyn Fn([i32; 3]) -> u8,
+        out: &mut Vec<Vertex>,
+    ) {
+        if let Some((pixels, frustum)) = culling {
+            self.render_inner::<true>(
+                camera,
+                base,
+                partial,
+                pixels,
+                frustum,
+                &mut occluded,
+                in_columns,
+                light_at,
+                out,
+            );
+        } else {
+            self.render_inner::<false>(
+                camera,
+                base,
+                partial,
+                0.0,
+                None,
+                &mut occluded,
+                in_columns,
+                light_at,
+                out,
+            );
+        }
     }
 
     /// Every live particle in draw order: the built-in group's, then each registered group's in
@@ -4678,6 +4720,7 @@ impl ParticleEngine {
         view: Option<&crate::gfx::JoinedFrusta>,
         section_cache: &mut Option<ParticleSectionFrustumCache>,
         occluded: &mut dyn FnMut([f64; 3], [f64; 3]) -> bool,
+        #[cfg(all(windows, feature = "legacy-d3d9"))] in_columns: Option<&dyn Fn([i32; 3]) -> bool>,
         light_cache: &mut FrameLightCache<'_>,
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
@@ -4710,6 +4753,10 @@ impl ParticleEngine {
                 let wx = p.previous[0] + (p.position[0] - p.previous[0]) * partial_f64;
                 let wy = p.previous[1] + (p.position[1] - p.previous[1]) * partial_f64;
                 let wz = p.previous[2] + (p.position[2] - p.previous[2]) * partial_f64;
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if in_columns.is_some_and(|keep| !keep(ParticleLevel::block_at([wx, wy, wz]))) {
+                    continue;
+                }
                 let center = FVec3::new(
                     (wx - camera.x) as f32,
                     (wy - camera.y) as f32,
@@ -4785,10 +4832,16 @@ impl ParticleEngine {
                     (rect, translucent)
                 }
             };
-            let (center, size) = culled_geometry.unwrap_or_else(|| {
+            let (center, size) = if let Some(geometry) = culled_geometry {
+                geometry
+            } else {
                 let wx = p.previous[0] + (p.position[0] - p.previous[0]) * partial_f64;
                 let wy = p.previous[1] + (p.position[1] - p.previous[1]) * partial_f64;
                 let wz = p.previous[2] + (p.position[2] - p.previous[2]) * partial_f64;
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if in_columns.is_some_and(|keep| !keep(ParticleLevel::block_at([wx, wy, wz]))) {
+                    continue;
+                }
                 (
                     FVec3::new(
                         (wx - camera.x) as f32,
@@ -4797,7 +4850,7 @@ impl ParticleEngine {
                     ),
                     p.quad_size(partial),
                 )
-            });
+            };
             let mut alpha = p.rgba[3];
             // OverlayParticle.extract: the flash fades as it pulses.
             if p.ty == ParticleType::Flash {
@@ -4996,6 +5049,7 @@ impl ParticleEngine {
         pixel_focal_length: f32,
         frustum: Option<&crate::gfx::JoinedFrusta>,
         occluded: &mut dyn FnMut([f64; 3], [f64; 3]) -> bool,
+        #[cfg(all(windows, feature = "legacy-d3d9"))] in_columns: Option<&dyn Fn([i32; 3]) -> bool>,
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
     ) {
@@ -5048,6 +5102,8 @@ impl ParticleEngine {
                     view.as_ref(),
                     &mut section_cache,
                     occluded,
+                    #[cfg(all(windows, feature = "legacy-d3d9"))]
+                    in_columns,
                     &mut light_cache,
                     light_at,
                     out,
@@ -5069,6 +5125,8 @@ impl ParticleEngine {
                         view.as_ref(),
                         &mut section_cache,
                         occluded,
+                        #[cfg(all(windows, feature = "legacy-d3d9"))]
+                        in_columns,
                         &mut light_cache,
                         light_at,
                         out,
@@ -5096,6 +5154,8 @@ impl ParticleEngine {
                         base,
                         self.polytone_ticks,
                         partial,
+                        #[cfg(all(windows, feature = "legacy-d3d9"))]
+                        in_columns,
                         &mut gpu_light_cache,
                         light_at,
                         out,

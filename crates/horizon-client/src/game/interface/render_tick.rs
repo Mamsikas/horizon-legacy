@@ -151,7 +151,7 @@ impl Game<'_> {
         let [width, height] = self
             .renderer
             .as_ref()
-            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+            .map_or([1, 1], |r| [r.config().width, r.config().height]);
         self.view.near_plane(
             self.settings.fov as i32 as f32,
             width as f32,

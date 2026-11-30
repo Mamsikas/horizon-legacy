@@ -114,7 +114,7 @@ impl Game<'_> {
         let size = self
             .renderer
             .as_ref()
-            .map_or([1280, 720], |r| [r.config.width, r.config.height]);
+            .map_or([1280, 720], |r| [r.config().width, r.config().height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         (b.width, b.height)
     }
@@ -275,7 +275,7 @@ impl Game<'_> {
         }
         let size = self.gui_size();
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
-            [r.config.width as i32, r.config.height as i32]
+            [r.config().width as i32, r.config().height as i32]
         });
         let mut ui = std::mem::take(&mut self.ui.options);
         ui.shift = self.modifiers.shift_key();
@@ -295,7 +295,7 @@ impl Game<'_> {
     pub(super) fn options_drag(&mut self) -> Result<()> {
         let size = self.gui_size();
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
-            [r.config.width as i32, r.config.height as i32]
+            [r.config().width as i32, r.config().height as i32]
         });
         let mut ui = std::mem::take(&mut self.ui.options);
         let events = ui.click(
@@ -315,7 +315,7 @@ impl Game<'_> {
         let size = self.gui_size();
         let shift = self.has_shift_down();
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
-            [r.config.width as i32, r.config.height as i32]
+            [r.config().width as i32, r.config().height as i32]
         });
         self.ui.options.size = size;
         self.ui.options.framebuffer = framebuffer;
@@ -343,7 +343,7 @@ impl Game<'_> {
             return Ok(());
         }
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
-            [r.config.width as i32, r.config.height as i32]
+            [r.config().width as i32, r.config().height as i32]
         });
         if self.ui.options.video_open() && self.has_control_down() {
             // VideoSettingsScreen.mouseScrolled: Ctrl with the wheel steps the GUI scale.
@@ -607,11 +607,11 @@ impl Game<'_> {
         let s = &self.settings;
         if let Some(r) = self.renderer.as_mut() {
             r.set_msaa4x(s.horizon.msaa4x);
-            r.gamma = s.gamma;
-            r.improved_transparency = s.improved_transparency;
+            r.set_gamma(s.gamma);
+            r.set_improved_transparency(s.improved_transparency);
             r.set_present_mode(s.vsync, s.horizon.present_mode);
-            r.animated_textures = s.horizon.animated_textures;
-            r.screenshot_quality = s.horizon.screenshot_quality;
+            r.set_animated_textures(s.horizon.animated_textures);
+            r.set_screenshot_quality(s.horizon.screenshot_quality);
             r.set_mipmap_levels(s.mipmap_levels.max(0) as u32);
             r.set_texture_filtering(
                 s.file.int("textureFiltering"),
@@ -684,7 +684,7 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .map_or([size.width, size.height], |r| {
-                [r.config.width, r.config.height]
+                [r.config().width, r.config().height]
             });
         ResizeState {
             size,
@@ -830,7 +830,7 @@ impl Game<'_> {
         );
         self.settings.fullbright_held = held;
         if let Some(r) = self.renderer.as_mut() {
-            r.fullbright = self.settings.extras.fullbright && !held;
+            r.set_fullbright(self.settings.extras.fullbright && !held);
         }
     }
 }

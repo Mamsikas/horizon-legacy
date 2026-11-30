@@ -92,7 +92,7 @@ impl Game<'_> {
         let name = self.native_client_menu_name(menu)?;
         let renderer = self.renderer.as_ref()?;
         let batch = super::HudBatch::new(
-            [renderer.config.width, renderer.config.height],
+            [renderer.config().width, renderer.config().height],
             self.settings.gui_scale_inputs(),
         );
         self.inventory_menu_slot_boxes(name, &batch)

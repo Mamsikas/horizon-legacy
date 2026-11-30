@@ -370,7 +370,7 @@ impl Game<'_> {
                 && let Some(r) = &self.renderer
             {
                 draws.extend(horizon_client::debug_chart::lightmap(
-                    &r.lightmap_pixels,
+                    r.lightmap_pixels(),
                     width,
                     height,
                 ));
@@ -412,7 +412,7 @@ impl Game<'_> {
         let present = self
             .renderer
             .as_ref()
-            .map_or("", |r| match r.config.present_mode {
+            .map_or("", |r| match r.config().present_mode {
                 wgpu::PresentMode::Immediate => " (immediate)",
                 wgpu::PresentMode::Mailbox => " (mailbox)",
                 wgpu::PresentMode::Fifo => " (fifo)",
@@ -463,7 +463,7 @@ impl Game<'_> {
         d.line("Filtering: None");
         d.line(format!(
             "Terrain Rendering: {}",
-            if self.renderer.as_ref().is_some_and(|r| r.multi_draw) {
+            if self.renderer.as_ref().is_some_and(|r| r.multi_draw()) {
                 "multidrawindirect"
             } else {
                 "naive"
@@ -484,7 +484,7 @@ impl Game<'_> {
                     DEBUG_CPU.get_or_init(horizon_client::crash::cpu)
                 )],
             );
-            let info = &r.info;
+            let info = &r.info();
             d.group(
                 "system",
                 [format!(
@@ -528,14 +528,12 @@ impl Game<'_> {
                 wgpu::DeviceType::Other => "",
             };
             let driver = format!("{} {}", info.driver, info.driver_info);
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            let api_driver = driver.trim().lines().next().unwrap_or("").to_owned();
-            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-            let api_driver = format!(
-                "{:?} {}",
-                info.backend,
-                driver.trim().lines().next().unwrap_or("")
-            );
+            let driver = driver.trim().lines().next().unwrap_or("");
+            let api_driver = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+                driver.to_owned()
+            } else {
+                format!("{:?} {driver}", info.backend)
+            };
             d.group(
                 "system",
                 [

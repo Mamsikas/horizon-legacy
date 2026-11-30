@@ -226,6 +226,7 @@ impl Store {
         facing: Quat,
         now: u64,
         partial: f32,
+        #[cfg(all(windows, feature = "legacy-d3d9"))] in_columns: Option<&dyn Fn([i32; 3]) -> bool>,
         light_cache: &mut ParticleLightCache,
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
@@ -301,6 +302,10 @@ impl Store {
                     at[2] + offset[2] + sway_z,
                 ];
                 let block = ParticleLevel::block_at(world);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if in_columns.is_some_and(|keep| !keep(block)) {
+                    continue;
+                }
                 let packed = light_cache.get(block, light_at);
                 // kill_below_heightmap: under the surface, where the sky doesn't reach.
                 if gpu.kill_below_heightmap && packed >> 4 < 15 {

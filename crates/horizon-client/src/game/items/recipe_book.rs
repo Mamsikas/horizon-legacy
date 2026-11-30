@@ -783,7 +783,7 @@ impl Game<'_> {
         }
         let r = self.renderer.as_ref()?;
         Some(HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         ))
     }

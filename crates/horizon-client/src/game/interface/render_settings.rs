@@ -76,7 +76,11 @@ impl Game<'_> {
             }
             return;
         }
-        let picked = shader_packs::picked_pack(&self.settings);
+        let picked = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            ""
+        } else {
+            shader_packs::picked_pack(&self.settings)
+        };
         if picked.is_empty() {
             self.native_shaders.forget_selection();
         }
@@ -141,9 +145,9 @@ impl Game<'_> {
         };
         let mut world_kept = false;
         if let Some(old) = &mut self.renderer {
-            renderer.resize(old.config.width, old.config.height);
-            renderer.screenshot = old.screenshot.take();
-            renderer.screenshot_result = old.screenshot_result.take();
+            renderer.resize(old.config().width, old.config().height);
+            *renderer.screenshot_mut() = old.screenshot_mut().take();
+            *renderer.screenshot_result_mut() = old.screenshot_result_mut().take();
             world_kept = renderer.take_world(old);
         }
         self.adopt(renderer, world_kept);
@@ -231,7 +235,7 @@ impl Game<'_> {
         let (distance, _) = self.far_terrain_choice();
         match &self.renderer {
             Some(renderer) => {
-                horizon_client::graphics::lod_distance_capped(distance, &renderer.info)
+                horizon_client::graphics::lod_distance_capped(distance, &renderer.info())
             }
             None => distance.min(horizon_client::lod::MAX_CHUNKS),
         }

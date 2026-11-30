@@ -131,6 +131,8 @@ impl ParticleEngine {
             0.0,
             view,
             &mut |_, _| false,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            None,
             light_at,
             out,
         );

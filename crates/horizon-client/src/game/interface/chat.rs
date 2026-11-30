@@ -196,7 +196,11 @@ impl Game<'_> {
         let tree = with_studio_commands(&with_native_commands(&tree_with_mods, &["studio"]))
             .with_profiler();
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-        let tree = super::profile_capture::with_dx9_route_commands(tree);
+        let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            super::profile_capture::with_dx9_route_commands(tree)
+        } else {
+            tree
+        };
         tree
     }
 }
@@ -1005,7 +1009,7 @@ impl Game<'_> {
         let size = self
             .renderer
             .as_ref()
-            .map_or([1280, 720], |r| [r.config.width, r.config.height]);
+            .map_or([1280, 720], |r| [r.config().width, r.config().height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let m = Measure(&self.gui.atlas.font);
         let c = Commands {
@@ -1430,7 +1434,7 @@ impl Game<'_> {
         let cursor = self.cursor;
         let height = self.renderer.as_ref().map_or(720.0, |r| {
             HudBatch::new(
-                [r.config.width, r.config.height],
+                [r.config().width, r.config().height],
                 self.settings.gui_scale_inputs(),
             )
             .height
@@ -1443,7 +1447,7 @@ impl Game<'_> {
         if self.ui.in_bed_chat && self.sleeping.is_some() {
             let width = self.renderer.as_ref().map_or(1280.0, |r| {
                 HudBatch::new(
-                    [r.config.width, r.config.height],
+                    [r.config().width, r.config().height],
                     self.settings.gui_scale_inputs(),
                 )
                 .width
@@ -2255,10 +2259,10 @@ impl Game<'_> {
         let path = dir.join(name);
         // A second shortcut before rendering replaces the queued frame. Release
         // that request's name: no readback will arrive to finish it.
-        if let Some(replaced) = renderer.screenshot.as_ref() {
+        if let Some(replaced) = renderer.screenshot().as_ref() {
             self.ui.screenshot_messages.retain(|p| *p != replaced.path);
         }
-        renderer.screenshot = Some(horizon_client::gfx::ScreenshotRequest {
+        *renderer.screenshot_mut() = Some(horizon_client::gfx::ScreenshotRequest {
             path: path.clone(),
             size: None,
             scaled: true,

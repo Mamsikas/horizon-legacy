@@ -408,7 +408,7 @@ impl Game<'_> {
             return true;
         };
         let batch = HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         );
         let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {

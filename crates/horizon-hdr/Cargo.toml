@@ -13,6 +13,12 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std"] }
 # The version wgpu-hal already uses.
 ash = { version = "0.38", default-features = false }
 
+[target.'cfg(target_vendor = "win7")'.dependencies]
+ash = { version = "0.38", default-features = false, optional = true }
+
+[features]
+win7-vulkan = ["dep:ash", "wgpu/vulkan"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The versions winit already uses, with the color-management protocol (staging).
 wayland-backend = { version = "0.3.10", default-features = false, features = ["client_system"] }

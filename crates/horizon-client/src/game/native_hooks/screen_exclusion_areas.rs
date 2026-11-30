@@ -36,7 +36,7 @@ impl Game<'_> {
             return Vec::new();
         };
         let batch = HudBatch::new(
-            [renderer.config.width, renderer.config.height],
+            [renderer.config().width, renderer.config().height],
             self.settings.gui_scale_inputs(),
         );
         let mut areas = self.screen_own_exclusion(&batch);

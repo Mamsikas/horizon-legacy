@@ -13,8 +13,8 @@ source ownership, invariants, measurements and the TZ 3 performance handoff.
   geometry and conservative culling. Unsupported API controls stay disabled with
   a reason. Keep normal logs quiet; use chat profiles for evidence.
 - Distribution builds are Win7 x64/x86 with Thin LTO and portable SSE baselines.
-  Build the executable from `horizon-game`, using legacy-d3d9. Do not build or ship
-  an ordinary wgpu client for this task. Audit every static/delay DLL import.
+  Build one client from `horizon-game`, with the standard wgpu search and DX9
+  HAL fallback. Audit every static and delay DLL import.
 - After upstream merges, remove superseded compatibility fixes and unrelated
   upstream publishing/automation workflows. Keep the legal-resources boundary.
 - A CPU microbenchmark/green CI is not proof of hardware FPS or visual correctness.

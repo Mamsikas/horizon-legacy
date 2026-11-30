@@ -285,7 +285,7 @@ fn a_mod_draws_prepends_replaces_and_cancels_overlays() {
 
 /// A frame's pixels, RGBA.
 fn drawn_frame(game: &mut Game<'_>) -> (Vec<u8>, usize) {
-    game.renderer.as_mut().unwrap().screenshot = Some(ScreenshotRequest {
+    *game.renderer.as_mut().unwrap().screenshot_mut() = Some(ScreenshotRequest {
         path: "unused.png".into(),
         size: None,
         scaled: false,
@@ -293,7 +293,7 @@ fn drawn_frame(game: &mut Game<'_>) -> (Vec<u8>, usize) {
     });
     game.render_with(|renderer, frame| renderer.render(frame))
         .unwrap();
-    let result = game.renderer.as_mut().unwrap().screenshot_result.take();
+    let result = game.renderer.as_mut().unwrap().screenshot_result_mut().take();
     let mut pending = result.unwrap().unwrap();
     let image = pending.image_mut();
     (std::mem::take(&mut image.rgba), image.width as usize)

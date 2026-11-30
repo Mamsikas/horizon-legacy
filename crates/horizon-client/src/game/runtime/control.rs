@@ -180,7 +180,7 @@ impl Game<'_> {
             add_pass_times(&mut summary, r.own_pass_times(), r.shader_pass_times());
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if let Some(renderer) = &self.renderer {
+        if let Some(renderer) = self.renderer.as_ref().filter(|r| r.is_d3d9()) {
             summary["renderer_cpu_passes_ms"] = json!(renderer.cpu_pass_times());
         }
         if let Some(r) = self.renderer.as_ref().filter(|r| r.pass_detail())
@@ -242,12 +242,12 @@ impl Game<'_> {
         let renderer = self.renderer.as_mut();
         if renderer
             .as_ref()
-            .is_none_or(|r| r.screenshot_result.is_none())
+            .is_none_or(|r| r.screenshot_result().is_none())
         {
             let not_drawn = renderer.as_ref().and_then(|r| r.not_drawn());
             super::pending_screenshot::expire(
                 &mut self.pending_screenshot,
-                renderer.map(|r| &mut r.screenshot),
+                renderer.map(|r| r.screenshot_mut()),
                 not_drawn,
                 Instant::now(),
             );
@@ -584,7 +584,7 @@ impl Game<'_> {
                             HORIZON_RENDER_CAPTURE=1) and let the terrain settle first"
                             .into());
                     }
-                    r.capture = Some(horizon_client::gfx::capture::Request {
+                    r.set_capture(horizon_client::gfx::capture::Request {
                         dir: dir.trim().into(),
                         settings,
                     });
@@ -1159,7 +1159,7 @@ impl Game<'_> {
                 let path = line.trim_start().strip_prefix("screenshot").unwrap_or("");
                 super::pending_screenshot::begin(
                     &mut self.pending_screenshot,
-                    &mut renderer.screenshot,
+                    renderer.screenshot_mut(),
                     path.trim().into(),
                     reply,
                     Instant::now(),
@@ -1581,29 +1581,26 @@ impl Game<'_> {
         let renderer = self.renderer.as_ref().map(|r| {
             let [arena_bytes, section_vertex_bytes] = r.section_vertex_bytes();
             // Device memory by the backend's allocator (Vulkan; absent elsewhere).
-            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-            let memory = r.device.generate_allocator_report();
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            let memory: Option<wgpu::AllocatorReport> = None;
+            let memory = r.as_wgpu().and_then(|r| r.device.generate_allocator_report());
             json!({
-                "gpu": r.info.name,
-                "vendor": vendor_name(r.info.vendor),
-                "driver": format!("{} {}", r.info.driver, r.info.driver_info).trim(),
-                "device_type": match r.info.device_type {
+                "gpu": r.info().name,
+                "vendor": vendor_name(r.info().vendor),
+                "driver": format!("{} {}", r.info().driver, r.info().driver_info).trim(),
+                "device_type": match r.info().device_type {
                     wgpu::DeviceType::IntegratedGpu => "integrated",
                     wgpu::DeviceType::DiscreteGpu => "discrete",
                     wgpu::DeviceType::VirtualGpu => "virtual",
                     wgpu::DeviceType::Cpu => "cpu",
                     wgpu::DeviceType::Other => "other",
                 },
-                "backend": if cfg!(all(windows, feature = "legacy-d3d9")) { "Direct3D9".to_owned() } else { format!("{:?}", r.info.backend) },
-                "size": [r.config.width, r.config.height],
-                "present_mode": format!("{:?}", r.config.present_mode),
+                "backend": if r.is_d3d9() { "Direct3D9".to_owned() } else { format!("{:?}", r.info().backend) },
+                "size": [r.config().width, r.config().height],
+                "present_mode": format!("{:?}", r.config().present_mode),
                 "msaa_requested": r.msaa_requested(),
                 "msaa_samples": r.msaa_samples(),
-                "drawn_sections": r.drawn_sections,
-                "section_draws": r.section_draws,
-                "section_draw_calls": r.section_draw_calls,
+                "drawn_sections": r.drawn_sections(),
+                "section_draws": r.section_draws(),
+                "section_draw_calls": r.section_draw_calls(),
                 "culled_sections": r.culled_sections(),
                 "gpu_culling": r.gpu_culling(),
                 "gpu_culling_mode": self.settings.horizon.gpu_culling.name(),
@@ -1619,7 +1616,7 @@ impl Game<'_> {
                 "gpu_culling_offer": format!("{:?}", r.gpu_culling_offer()),
                 "gpu_occluding": r.gpu_occluding(),
                 "stats_lag": r.stats_lag(),
-                "uploaded_bytes": r.uploaded_bytes,
+                "uploaded_bytes": r.uploaded_bytes(),
                 "resident_sections": r.resident_sections(),
                 "arena_bytes": arena_bytes,
                 "section_vertex_bytes": section_vertex_bytes,

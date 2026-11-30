@@ -802,11 +802,19 @@ impl Opt {
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
             ][s.file.int("textureFiltering").clamp(0, 2) as usize]),
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            #[cfg(all(
+                windows,
+                feature = "legacy-d3d9",
+                not(all(target_vendor = "win7", feature = "win7-wgpu"))
+            ))]
             Opt::GraphicsBackend => {
                 Text::literal(lang::get_or("options.graphicsApi.legacyD3d9", "Direct3D 9"))
             }
-            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+            #[cfg(not(all(
+                windows,
+                feature = "legacy-d3d9",
+                not(all(target_vendor = "win7", feature = "win7-wgpu"))
+            )))]
             Opt::GraphicsBackend => tr(match s.horizon.api {
                 crate::graphics::GraphicsApi::OpenGl => "options.graphicsApi.opengl",
                 crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkan",

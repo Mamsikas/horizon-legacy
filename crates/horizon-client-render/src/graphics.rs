@@ -264,10 +264,17 @@ impl PresentMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GraphicsApi {
     /// Vulkan, then DirectX 12 (Windows), then OpenGL when neither has a surface, adapter or device.
-    #[cfg_attr(not(all(windows, feature = "legacy-d3d9")), default)]
+    #[cfg_attr(
+        not(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(all(target_vendor = "win7", feature = "win7-wgpu"))
+        )),
+        default
+    )]
     Auto,
     #[cfg(all(windows, feature = "legacy-d3d9"))]
-    #[default]
+    #[cfg_attr(not(all(target_vendor = "win7", feature = "win7-wgpu")), default)]
     LegacyD3d9,
     Vulkan,
     Dx12,
@@ -286,9 +293,17 @@ impl GraphicsApi {
     /// The APIs this system offers, in the order the setting cycles through
     /// them: DirectX 12 is Windows' third backend, and macOS has no choice.
     pub fn choices() -> &'static [GraphicsApi] {
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        #[cfg(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(all(target_vendor = "win7", feature = "win7-wgpu"))
+        ))]
         const WINDOWS: [GraphicsApi; 1] = [GraphicsApi::LegacyD3d9];
-        #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+        #[cfg(not(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(all(target_vendor = "win7", feature = "win7-wgpu"))
+        )))]
         const WINDOWS: [GraphicsApi; 4] = [
             GraphicsApi::Auto,
             GraphicsApi::Vulkan,
@@ -335,11 +350,19 @@ impl GraphicsApi {
     /// The API offered by this executable, without rewriting a saved preference.
     /// A Win7 build cannot import the modern APIs just to offer inactive choices.
     pub fn selected(self) -> Self {
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        #[cfg(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(all(target_vendor = "win7", feature = "win7-wgpu"))
+        ))]
         {
             Self::LegacyD3d9
         }
-        #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+        #[cfg(not(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(all(target_vendor = "win7", feature = "win7-wgpu"))
+        )))]
         {
             self
         }
@@ -980,7 +1003,7 @@ pub struct Graphics {
     /// The graphics API (Windows only; see `GraphicsApi`).
     pub api: GraphicsApi,
     /// Direct3D9 device choices; apply on the next client start.
-    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+    #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
     pub d3d9: horizon_client_d3d9::Preferences,
     /// Backend hold after a GPU search watchdog timeout (`gfx::safe_start`): applied in memory
     /// without overwriting [`Graphics::api`] (`graphicsApi`) in `horizon-graphics.txt`, and
@@ -1056,7 +1079,7 @@ impl Default for Graphics {
             battery: false,
             shadow_cache: false,
             api: GraphicsApi::default(),
-            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+            #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
             d3d9: horizon_client_d3d9::Preferences::default(),
             watchdog_api: None,
             watchdog_driver: None,
@@ -1242,14 +1265,21 @@ impl Graphics {
                 "batteryMode" => g.battery = flag(g.battery),
                 "shadowCache" => g.shadow_cache = flag(g.shadow_cache),
                 "batchTranslucent" => g.translucent_batching = flag(g.translucent_batching),
-                "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
-                #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+                "graphicsApi" => {
+                    g.api = GraphicsApi::from_name(value).unwrap_or_default();
+                    // Older DX9-only builds wrote their default as a fixed API.
+                    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+                    if g.api == GraphicsApi::LegacyD3d9 {
+                        g.api = GraphicsApi::Auto;
+                    }
+                }
+                #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
                 "d3d9VertexProcessing" => {
                     if let Some(vp) = horizon_client_d3d9::VertexProcessing::parse(value) {
                         g.d3d9.vertex_processing = vp;
                     }
                 }
-                #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+                #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
                 "d3d9ColorBits" => {
                     if let Some(bits) = horizon_client_d3d9::ColorDepth::parse(value) {
                         g.d3d9.color_depth = bits;
@@ -1353,7 +1383,7 @@ impl Graphics {
         if let Some(driver) = &self.hdr_failed_start {
             text += &format!("hdrFailedStart:{driver}\n");
         }
-        #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+        #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
         {
             text += &format!(
                 "d3d9VertexProcessing:{}\nd3d9ColorBits:{}\n",
@@ -1453,7 +1483,7 @@ pub use preset::apply_preset;
 mod tests {
     use super::*;
 
-    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+    #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
     #[test]
     fn d3d9_device_preferences_survive_round_trip_and_invalid_values() {
         use horizon_client_d3d9::{ColorDepth, Preferences, VertexProcessing};
@@ -1630,10 +1660,22 @@ mod tests {
     #[test]
     fn the_api_choice_matches_the_system() {
         let choices = GraphicsApi::choices();
-        if cfg!(all(windows, feature = "legacy-d3d9")) {
+        if cfg!(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(all(target_vendor = "win7", feature = "win7-wgpu"))
+        )) {
             assert_eq!(choices, [GraphicsApi::default()]);
         } else if cfg!(windows) {
-            assert_eq!(choices, GraphicsApi::ALL);
+            assert_eq!(
+                choices,
+                [
+                    GraphicsApi::Auto,
+                    GraphicsApi::Vulkan,
+                    GraphicsApi::Dx12,
+                    GraphicsApi::OpenGl
+                ]
+            );
         } else if cfg!(target_os = "macos") {
             assert_eq!(choices, [GraphicsApi::Auto]);
         } else {
@@ -1784,7 +1826,7 @@ mod tests {
             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
             translucent_batching: false,
             shader_pack: "Golden Hour".into(),
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
             d3d9: horizon_client_d3d9::Preferences::default(),
         };
         assert_eq!(Graphics::parse(&g.serialize()), g);

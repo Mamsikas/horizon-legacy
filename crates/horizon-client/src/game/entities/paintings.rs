@@ -464,7 +464,7 @@ impl Game<'_> {
         let block_model_columns = self.dx9_block_model_columns(camera);
         for p in &self.paintings {
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if !block_model_columns(p.pos) {
+            if block_model_columns.is_some_and(|keep| !keep(p.pos)) {
                 continue;
             }
             // EntityRenderer.shouldRender: the default range and its box,

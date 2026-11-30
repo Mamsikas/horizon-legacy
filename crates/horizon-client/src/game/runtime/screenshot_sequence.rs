@@ -162,7 +162,7 @@ impl Game<'_> {
                 format!("{:?}", self.camera_type),
                 format!("{:?}", self.settings),
                 (&self.native_shaders.picked, renderer.shader_pack_kind()),
-                [renderer.config.width, renderer.config.height],
+                [renderer.config().width, renderer.config().height],
             )
         ))
     }
@@ -187,7 +187,7 @@ impl Game<'_> {
             return Err("a capture is already running".into());
         }
         let renderer = self.renderer.as_ref().ok_or("no renderer yet")?;
-        if self.pending_screenshot.is_some() || renderer.screenshot.is_some() {
+        if self.pending_screenshot.is_some() || renderer.screenshot().is_some() {
             return Err("a screenshot is already pending".into());
         }
         if let Some(refusal) = self.sequence_refusal() {
@@ -239,11 +239,11 @@ impl Game<'_> {
         };
         if let Some(renderer) = &mut self.renderer
             && renderer
-                .screenshot
+                .screenshot()
                 .as_ref()
                 .is_some_and(|r| r.path == sequence.path)
         {
-            renderer.screenshot = None;
+            *renderer.screenshot_mut() = None;
         }
         let value = outcome.unwrap_or_else(
             |e| json!({ "error": format!("screenshot-sequence: {e}"), "frame": sequence.next }),
@@ -282,20 +282,20 @@ impl Game<'_> {
             }
         }
         if last && let Some(renderer) = &mut self.renderer {
-            renderer.screenshot = Some(ScreenshotRequest {
+            *renderer.screenshot_mut() = Some(ScreenshotRequest {
                 path,
                 size: None,
                 scaled: false,
                 background: false,
             });
-            renderer.screenshot_result = None;
+            *renderer.screenshot_result_mut() = None;
         }
         let drawn = self.render_frame();
         self.sequence_frame_roll = None;
         let renderer = self.renderer.as_mut().ok_or("no renderer")?;
         // Still queued when the frame wasn't drawn, or when the PNG is to be taken
         // again smaller (out of memory): not this sequence's frame.
-        let queued = last && renderer.screenshot.take().is_some();
+        let queued = last && renderer.screenshot_mut().take().is_some();
         let failed = drawn.is_err();
         let done = match drawn {
             Ok(false) => return Ok(false),
@@ -314,7 +314,7 @@ impl Game<'_> {
             sequence.next += 1;
             return Ok(true);
         }
-        let outcome = match (queued, renderer.screenshot_result.take()) {
+        let outcome = match (queued, renderer.screenshot_result_mut().take()) {
             (false, Some(Ok(pending))) => {
                 let saved = pending.save_with_details().map_err(|e| e.to_string())?;
                 let [w, h] = saved.size;

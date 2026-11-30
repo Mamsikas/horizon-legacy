@@ -20,9 +20,8 @@ impl Game<'_> {
         }
     }
     pub(super) fn prepare_lod(&mut self) {
-        let enabled = !cfg!(all(windows, feature = "legacy-d3d9"))
-            && self.far_terrain_choice().0 > 0
-            && self.renderer.is_some()
+        let enabled = self.far_terrain_choice().0 > 0
+            && self.renderer.as_ref().is_some_and(|r| !r.is_d3d9())
             && self.player.is_some()
             && self.title.is_none();
         if !enabled {
@@ -302,7 +301,7 @@ impl Game<'_> {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
             // The meshes, once copied, are freed by a worker (`Streaming::free`).
-            if !cfg!(all(windows, feature = "legacy-d3d9"))
+            if !renderer.is_d3d9()
                 && !budgeted
                 && self.pending_uploads.is_empty()
                 && uploads.len() <= AUTO_UPLOADS_AT_ONCE
@@ -412,7 +411,7 @@ impl Game<'_> {
             );
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance =
-                    horizon_client::graphics::lod_distance_capped(far_distance, &renderer.info);
+                    horizon_client::graphics::lod_distance_capped(far_distance, &renderer.info());
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and

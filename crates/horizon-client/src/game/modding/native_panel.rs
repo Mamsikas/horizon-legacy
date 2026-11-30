@@ -329,7 +329,7 @@ impl Game<'_> {
     fn browser_batch(&self) -> Option<HudBatch> {
         let r = self.renderer.as_ref()?;
         Some(HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         ))
     }
@@ -407,8 +407,8 @@ impl Game<'_> {
             (batch.width, batch.height),
             |renderer| {
                 (
-                    (renderer.config.width as f32 / batch.scale).floor(),
-                    (renderer.config.height as f32 / batch.scale).floor(),
+                    (renderer.config().width as f32 / batch.scale).floor(),
+                    (renderer.config().height as f32 / batch.scale).floor(),
                 )
             },
         );

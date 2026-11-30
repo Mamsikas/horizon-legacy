@@ -6,12 +6,20 @@ use super::*;
 pub(super) fn prepare_renderer_textures(
     pack: &PackResources,
 ) -> horizon_client::gfx::PreparedTextures {
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[cfg(all(
+        windows,
+        feature = "legacy-d3d9",
+        not(all(target_vendor = "win7", feature = "win7-wgpu"))
+    ))]
     {
         let _ = pack;
         return horizon_client::gfx::PreparedTextures::new(&[255; 4], 1, 1, &[], (&[0; 4], 1));
     }
-    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+    #[cfg(not(all(
+        windows,
+        feature = "legacy-d3d9",
+        not(all(target_vendor = "win7", feature = "win7-wgpu"))
+    )))]
     {
         let assets = &pack.render;
         horizon_client::gfx::PreparedTextures::new(
@@ -59,7 +67,11 @@ pub(super) fn build_renderer(
     // over to the game.
     atlas.font.reset_cache();
     // Made here when the worker did not: the renderer's own fallback has no LabPBR maps.
-    let prepared = Some(prepared.unwrap_or_else(|| prepare_renderer_textures(pack)));
+    let prepared = if previous.is_some_and(|r| r.is_d3d9()) {
+        None
+    } else {
+        Some(prepared.unwrap_or_else(|| prepare_renderer_textures(pack)))
+    };
     let atlas_pixels = atlas.pixels();
     let mut renderer = pollster::block_on(Renderer::new(
         window,
@@ -90,49 +102,37 @@ pub(super) fn build_renderer(
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         Some(&assets.sprite_layers),
     ))?;
-    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-    {
+    if let Some(wgpu) = renderer.as_wgpu_mut() {
         let (prepared_vertices, prepared_ranges) =
             native_block_entity_draw::StandaloneGeometry::new(pack, gui).prepared_upload();
-        renderer.install_prepared_models(
-            pack.render.generation,
-            &prepared_vertices,
-            prepared_ranges,
-        )?;
+        wgpu.install_prepared_models(pack.render.generation, &prepared_vertices, prepared_ranges)?;
     }
     // The loading renderer may have been built before the saved graphics settings were
     // adopted. Configure the world swapchain before its first gameplay frame instead of
     // waiting for `Game::apply_settings` after the handoff.
     renderer.set_present_mode(vsync, settings.present_mode);
-    renderer.hud.sprite_animations = atlas
-        .sprite_animations
-        .iter()
-        .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
-        .collect();
-    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-    {
-        renderer
-            .hud
-            .set_text_shader(&renderer.device, atlas.text_shaders.gui.as_deref());
-        pack.item_renderer
-            .prepare_glint_atlas(renderer.device.limits().max_texture_dimension_2d, filtering)?;
+    renderer.set_hud_animations(
+        atlas
+            .sprite_animations
+            .iter()
+            .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
+            .collect(),
+    );
+    if let Some(wgpu) = renderer.as_wgpu_mut() {
+        wgpu.hud
+            .set_text_shader(&wgpu.device, atlas.text_shaders.gui.as_deref());
     }
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
-    {
-        pack.item_renderer
-            .prepare_glint_atlas(renderer.max_texture_dimension(), filtering)?;
-    }
+    pack.item_renderer
+        .prepare_glint_atlas(renderer.max_texture_dimension(), filtering)?;
     renderer.set_lines_shader(atlas.lines_shader.as_deref());
     renderer.set_world_text_shaders(&atlas.text_shaders);
     renderer.set_sky_shaders(atlas.sky_shader.as_deref(), atlas.stars_shader.as_deref());
     renderer.set_custom_sky(&*pack.custom_sky);
     renderer.set_shared_material_maps(&atlas.material_maps);
-    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-    {
+    if let Some(wgpu) = renderer.as_wgpu_mut() {
         let cit_glints = pack.item_renderer.cit.as_ref().map(|c| &c.glint_textures);
-        renderer
-            .hud
-            .set_cit_glints(&renderer.device, &renderer.queue, cit_glints);
+        wgpu.hud
+            .set_cit_glints(&wgpu.device, &wgpu.queue, cit_glints);
     }
     // Last, so a renderer that fails before this marks none of the pack's pipelines invalid.
     // Textured pipelines' sprites are looked up in the atlas the renderer was built with.
@@ -178,9 +178,12 @@ pub(super) fn loading_renderer(
     }
     // The device survives the boot/title/world handoff. Read saved DX9 choices
     // before this first creation; a later resource reload must keep that device.
-    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
     let defaults = horizon_client::graphics::Graphics::default();
-    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    let defaults = horizon_client::graphics::Graphics {
+        d3d9: settings.d3d9,
+        ..defaults
+    };
     let settings = &defaults;
     let mut renderer = pollster::block_on(Renderer::new(
         window,
@@ -213,11 +216,13 @@ pub(super) fn loading_renderer(
         None,
     ))?;
     if let Some(atlas) = atlas {
-        renderer.hud.sprite_animations = atlas
-            .sprite_animations
-            .iter()
-            .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
-            .collect();
+        renderer.set_hud_animations(
+            atlas
+                .sprite_animations
+                .iter()
+                .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
+                .collect(),
+        );
     }
     Ok(renderer)
 }

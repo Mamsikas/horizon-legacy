@@ -195,7 +195,7 @@ impl Game<'_> {
         let Some(window) = &self.window else { return };
         let size = self.renderer.as_ref().map_or_else(
             || window.inner_size().into(),
-            |r| [r.config.width, r.config.height],
+            |r| [r.config().width, r.config().height],
         );
         let [vx, vy] = self.view_at.map(f64::from);
         let centre = winit::dpi::PhysicalPosition::new(

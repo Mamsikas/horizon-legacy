@@ -27,6 +27,11 @@ from pathlib import Path
 SAFE_IMPORTS = {
     # Direct3DCreate9 is supplied by the Direct3D 9 runtime (Windows XP and later).
     "d3d9.dll": "Direct3DCreate9",
+    # The WGL exports of Win7's OpenGL 1.1 system loader. Newer GL entry
+    # points come from the installed driver, and Vulkan/DXGI/DX12 load dynamically.
+    "opengl32.dll": """
+        wglCreateContext wglDeleteContext wglGetCurrentContext wglGetProcAddress wglMakeCurrent
+    """,
     "kernel32.dll": """
         AcquireSRWLockExclusive AcquireSRWLockShared AddVectoredExceptionHandler
         AllocConsole AreFileApisANSI AttachConsole Beep CancelIo CancelIoEx
@@ -428,17 +433,22 @@ class PE:
         return imports
 
 
-def audit(data, architecture="x64", d3d9=False):
+def audit(data, architecture="x64", d3d9=False, with_wgpu=False):
     pe = PE(data)
     imports = pe.imports()
     problems = []
+    names = {item["dll"] for item in imports}
     if d3d9:
-        names = {item["dll"] for item in imports}
         if not any(item["dll"] == "d3d9.dll" and "Direct3DCreate9" in item["symbols"] for item in imports):
             problems.append("DX9 artifact does not import Direct3DCreate9")
-        for dll in sorted(names & {"vulkan-1.dll", "opengl32.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll",
-                                   "d3dcompiler_43.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll"}):
+        optional = {"vulkan-1.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll",
+                    "d3dcompiler_43.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll"}
+        if not with_wgpu:
+            optional.add("opengl32.dll")
+        for dll in sorted(names & optional):
             problems.append(f"DX9 artifact imports a modern graphics/shader dependency: {dll}")
+    if with_wgpu and "opengl32.dll" not in names:
+        problems.append("combined client has no Win7 WGL import")
     if (pe.machine, pe.magic) != MACHINES[architecture]:
         problems.append(f"wrong architecture: machine {pe.machine:#x}, magic {pe.magic:#x}; expected {architecture}")
     if pe.os_version > (6, 1) or pe.subsystem_version > (6, 1):
@@ -448,7 +458,7 @@ def audit(data, architecture="x64", d3d9=False):
     for imported in imports:
         dll = imported["dll"]
         if dll not in SAFE_IMPORTS:
-            problems.append(f"DLL is outside the Win7 native-launcher baseline: {dll}")
+            problems.append(f"DLL is outside the Win7 import baseline: {dll}")
         for symbol in imported["symbols"]:
             if symbol in FORBIDDEN_APIS:
                 problems.append(f"post-Win7 API: {dll}!{symbol}")
@@ -467,13 +477,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binaries", nargs="+")
     parser.add_argument("--architecture", choices=MACHINES, default="x64")
-    parser.add_argument("--d3d9", action="store_true", help="require Direct3D9 and reject other graphics/shader DLLs")
+    parser.add_argument("--d3d9", action="store_true", help="require Direct3D9 and reject optional graphics/shader DLLs")
+    parser.add_argument("--with-wgpu", action="store_true", help="require and allow Win7 WGL imports")
     parser.add_argument("--json", action="store_true", help="print machine-readable audit results")
     args = parser.parse_args()
     reports = []
     for binary in args.binaries:
         try:
-            report = audit(Path(binary).read_bytes(), args.architecture, args.d3d9)
+            report = audit(Path(binary).read_bytes(), args.architecture, args.d3d9, args.with_wgpu)
         except (OSError, PEError) as error:
             report = {"passed": False, "problems": [str(error)]}
         report["file"] = binary

@@ -79,7 +79,7 @@ fn ids(events: &[MobEvent]) -> Vec<String> {
     ));
     let mut server = crate::audio::Audio::silent(&source);
     let mut remote = crate::audio::Audio::silent(&source);
-    server.capture = Some(vec![]);
+    server.set_capture(vec![]);
     for event in events {
         match event {
             MobEvent::Sound(id, at, volume, pitch) => {

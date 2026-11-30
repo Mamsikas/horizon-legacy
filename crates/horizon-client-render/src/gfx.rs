@@ -556,6 +556,7 @@ mod pack_hand;
 mod pack_images;
 mod pack_lines;
 mod pack_post;
+pub use pack_post::Refused;
 mod pack_shadow;
 mod pack_sky;
 mod pack_textures;

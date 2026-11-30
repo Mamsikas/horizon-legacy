@@ -55,7 +55,7 @@ impl Game<'_> {
         };
         let renderer = self.renderer.as_ref()?;
         let batch = HudBatch::new(
-            [renderer.config.width, renderer.config.height],
+            [renderer.config().width, renderer.config().height],
             self.settings.gui_scale_inputs(),
         );
         Some(ScreenView::from(mod_api::__private::built::ScreenView {
@@ -185,7 +185,7 @@ impl Game<'_> {
         let rect = match &self.renderer {
             Some(renderer) => self.screen_rect(
                 &HudBatch::new(
-                    [renderer.config.width, renderer.config.height],
+                    [renderer.config().width, renderer.config().height],
                     self.settings.gui_scale_inputs(),
                 ),
                 screen,
@@ -1045,7 +1045,7 @@ impl Game<'_> {
         }
         let renderer = self.renderer.as_ref()?;
         let batch = HudBatch::new(
-            [renderer.config.width, renderer.config.height],
+            [renderer.config().width, renderer.config().height],
             self.settings.gui_scale_inputs(),
         );
         if self.screen != Screen::Playing {
@@ -3176,7 +3176,7 @@ impl Game<'_> {
         let s = self.shown_native_screen()?;
         let r = self.renderer.as_ref()?;
         let batch = HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         );
         let (ox, oy) = self.inventory_origin(&batch);

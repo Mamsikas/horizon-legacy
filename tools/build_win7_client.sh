@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The client uses its own Tier 3 std and DX9 feature; no modern toolchain/default is lowered.
+# The client uses its own Tier 3 std and opens the renderer on the selected GPU.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 toolchain=${WIN7_TOOLCHAIN:-nightly-2026-11-11}
@@ -9,8 +9,8 @@ default_dev=0
 build_branch=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-$(git -C "$repo" branch --show-current)}}
 if [[ $build_branch == dx9-dev ]]; then default_dev=1; fi
 dev_build=${WIN7_D3D9_DEV:-$default_dev}
-metadata_features=horizon-game/legacy-d3d9,horizon-game/audio
-game_features=legacy-d3d9,audio
+metadata_features=horizon-game/win7-wgpu,horizon-game/audio
+game_features=win7-wgpu,audio
 case "$dev_build" in
     1)
         metadata_features+=,horizon-game/legacy-d3d9-dev
@@ -89,7 +89,7 @@ cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizo
     --target "$target" -Z build-std=std,panic_abort \
     --no-default-features --features "$game_features" -- "${link_args[@]}"
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
-if ! python3 tools/check_win7_imports.py --architecture "$architecture" --d3d9 --json "$binary" > "$work/imports-client-win7-$architecture.json"; then
+if ! python3 tools/check_win7_imports.py --architecture "$architecture" --d3d9 --with-wgpu --json "$binary" > "$work/imports-client-win7-$architecture.json"; then
     cat "$work/imports-client-win7-$architecture.json" >&2
     exit 1
 fi
@@ -103,6 +103,7 @@ rm -f "$stage/horizon-ctl.exe" "$stage"/imports-control-win7-*.json
 rustc "+$toolchain" -Vv > "$stage/build-info.txt"
 printf '%s\n' 'profile=legacy opt-level=3 lto=thin codegen-units=1' >> "$stage/build-info.txt"
 printf '%s\n' "dev_diagnostics=$dev_build" "source_dirty=$HORIZON_D3D9_BUILD_DIRTY" >> "$stage/build-info.txt"
+printf '%s\n' 'renderer_selection=wgpu-d3d9' >> "$stage/build-info.txt"
 { printf '%s\n' "$HORIZON_D3D9_BUILD_SHA" "$HORIZON_D3D9_BUILD_CC" "$target" "$RUSTFLAGS"; } >> "$stage/build-info.txt"
 cp "$work/imports-client-win7-$architecture.json" "$stage/"
 python3 - "$binary" "$repo/packaging/win7-client/TESTING.txt" "$out" "$architecture" <<'PY'

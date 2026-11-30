@@ -66,6 +66,17 @@ class Win7Imports(unittest.TestCase):
             report = CHECK.audit(fixture("opengl32.dll", "wglCreateContext", delayed=delayed), d3d9=True)
             self.assertIn("DX9 artifact imports a modern graphics/shader dependency: opengl32.dll", report["problems"])
 
+    def test_wgpu_contract_allows_win7_wgl_but_rejects_static_optional_graphics(self):
+        for delayed in (False, True):
+            gl = fixture("opengl32.dll", "wglCreateContext", delayed=delayed)
+            report = CHECK.audit(gl, d3d9=True, with_wgpu=True)
+            self.assertEqual(report["problems"], ["DX9 artifact does not import Direct3DCreate9"])
+            self.assertFalse(CHECK.audit(fixture("opengl32.dll", "glDispatchCompute", delayed=delayed),
+                                         with_wgpu=True)["passed"])
+            self.assertFalse(CHECK.audit(fixture("d3d9.dll", "Direct3DCreate9", delayed=delayed),
+                                         d3d9=True, with_wgpu=True)["passed"])
+            self.assertFalse(CHECK.audit(fixture("vulkan-1.dll", "vkGetInstanceProcAddr", delayed=delayed),
+                                         d3d9=True, with_wgpu=True)["passed"])
 
     def test_reads_named_load_and_delay_imports(self):
         for delayed in (False, True):

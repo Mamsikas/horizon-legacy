@@ -145,6 +145,8 @@ impl DisplayValues {
 /// One renderer's output as applied, with what its destination offers and reports.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectiveOutput {
+    /// Whether the window uses the legacy renderer's capabilities.
+    pub(crate) d3d9: bool,
     /// The HDR output this renderer's destination offers.
     pub(crate) offered: Option<Output>,
     /// What this renderer's display last reported (`DisplayReading`).
@@ -200,6 +202,11 @@ impl EffectiveOutput {
     /// No destination yet: nothing offered or reported, SDR on an 8-bit frame. No device has
     /// refused HDR's frame either.
     pub(crate) const NONE: Self = Self {
+        d3d9: cfg!(all(
+            windows,
+            feature = "legacy-d3d9",
+            not(feature = "win7-wgpu")
+        )),
         offered: None,
         system_hdr: None,
         reported: None,
@@ -334,6 +341,7 @@ pub(crate) fn resolve_output(
 ) -> EffectiveOutput {
     let wanted = wanted(settings, caps, reading);
     EffectiveOutput {
+        d3d9: false,
         offered: caps.hdr,
         system_hdr: reading.hdr,
         reported: reading.luminance,

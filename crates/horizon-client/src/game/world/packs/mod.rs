@@ -645,7 +645,7 @@ impl Game<'_> {
             // The old one's size: a splitscreen player's view is smaller than the window the new
             // one was sized from (it drew a window-sized frame into the view, cut off).
             if let Some(old) = &self.renderer {
-                renderer.resize(old.config.width, old.config.height);
+                renderer.resize(old.config().width, old.config().height);
             }
             self.renderer = Some(renderer);
             self.apply_ui_settings();

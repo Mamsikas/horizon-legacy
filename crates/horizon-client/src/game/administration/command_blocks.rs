@@ -834,7 +834,7 @@ impl Game<'_> {
         let size = self
             .renderer
             .as_ref()
-            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+            .map_or([1, 1], |r| [r.config().width, r.config().height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let fallback;
         let buttons = match self.built_command_block(b.width, b.height) {

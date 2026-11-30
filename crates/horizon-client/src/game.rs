@@ -5224,13 +5224,16 @@ impl Game<'_> {
     fn dx9_block_model_columns(
         &self,
         camera: glam::DVec3,
-    ) -> impl Fn([i32; 3]) -> bool + Copy + '_ {
+    ) -> Option<impl Fn([i32; 3]) -> bool + Copy + '_> {
+        if !self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            return None;
+        }
         let near = Renderer::block_model_columns(camera, self.terrain_distance());
         let chunks = &self.world.chunks;
-        move |pos| {
+        Some(move |pos: [i32; 3]| {
             let column = (pos[0] >> 4, pos[2] >> 4);
             near(column.0, column.1) && chunks.contains_key(&column)
-        }
+        })
     }
 
     fn entity_geometry(
@@ -5536,7 +5539,7 @@ impl Game<'_> {
                 .filter(|(block, section_inside)| {
                     let (pos, state) = **block;
                     #[cfg(all(windows, feature = "legacy-d3d9"))]
-                    if !block_model_columns(pos) {
+                    if block_model_columns.is_some_and(|keep| !keep(pos)) {
                         return false;
                     }
                     self.live_block_entity_render(pos, state)
@@ -5960,11 +5963,33 @@ impl Game<'_> {
         self.mark_stage(out.len(), "PARTICLES");
         let world = &self.world;
         let particle_mode = self.settings.horizon.particle_culling;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_columns = self.dx9_block_model_columns(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let keep = |pos| in_columns.is_none_or(|visible| visible(pos));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let particle_columns: Option<&dyn Fn([i32; 3]) -> bool> = if in_columns.is_some() {
+            Some(&keep)
+        } else {
+            None
+        };
         if particle_mode == horizon_client::graphics::ParticleCullingMode::Off {
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
             self.particles.render(
                 camera,
                 self.particle_rotation(),
                 alpha as f32,
+                &|b| world.light(b[0], b[1], b[2]),
+                out,
+            );
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            self.particles.render_in_columns(
+                camera,
+                self.particle_rotation(),
+                alpha as f32,
+                None,
+                |_, _| false,
+                particle_columns,
                 &|b| world.light(b[0], b[1], b[2]),
                 out,
             );
@@ -5973,13 +5998,14 @@ impl Game<'_> {
             let pixel_focal_length = self.renderer.as_ref().map_or(0.0, |renderer| {
                 let tangent = (f64::from(fov_degrees).to_radians() * 0.5).tan();
                 if tangent.is_finite() && tangent > 0.0 {
-                    (f64::from(renderer.config.height.max(1)) / (2.0 * tangent)) as f32
+                    (f64::from(renderer.config().height.max(1)) / (2.0 * tangent)) as f32
                 } else {
                     0.0
                 }
             });
             {
                 let mut particle_culling = self.particle_occlusion_context(camera);
+                #[cfg(not(all(windows, feature = "legacy-d3d9")))]
                 self.particles.render_culled(
                     camera,
                     self.particle_rotation(),
@@ -5988,6 +6014,17 @@ impl Game<'_> {
                     true,
                     frustum.as_ref(),
                     &mut |min, max| particle_culling.hidden(min, max),
+                    &|b| world.light(b[0], b[1], b[2]),
+                    out,
+                );
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                self.particles.render_in_columns(
+                    camera,
+                    self.particle_rotation(),
+                    alpha as f32,
+                    Some((pixel_focal_length, frustum.as_ref())),
+                    |min, max| particle_culling.hidden(min, max),
+                    particle_columns,
                     &|b| world.light(b[0], b[1], b[2]),
                     out,
                 );
@@ -7251,8 +7288,18 @@ impl Game<'_> {
             );
             horizon_client::graphics::lose_gpu_culling();
         }
-        let (screenshot, screenshot_result) = (old.screenshot.take(), old.screenshot_result.take());
+        let (screenshot, screenshot_result) = (
+            old.screenshot_mut().take(),
+            old.screenshot_result_mut().take(),
+        );
         let display = old.display_reading();
+        let api = self.settings.horizon.effective_api();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let api = if old.is_d3d9() {
+            horizon_client::graphics::GraphicsApi::LegacyD3d9
+        } else {
+            api
+        };
         drop(old);
         let mut renderer = build_renderer(
             window,
@@ -7261,7 +7308,7 @@ impl Game<'_> {
             &self.gui,
             None,
             None,
-            self.settings.horizon.effective_api(),
+            api,
             self.settings.horizon.translucent_batching,
             self.settings.vsync,
             &self.settings.horizon,
@@ -7272,7 +7319,8 @@ impl Game<'_> {
                 self.settings.file.int("maxAnisotropyBit"),
             ),
         )?;
-        (renderer.screenshot, renderer.screenshot_result) = (screenshot, screenshot_result);
+        *renderer.screenshot_mut() = screenshot;
+        *renderer.screenshot_result_mut() = screenshot_result;
         self.adopt_renderer(renderer);
         self.safe_start_proof.recovered(Instant::now());
         log::info!("Horizon: graphics device recovered; rebuilding world meshes");
@@ -7944,7 +7992,7 @@ impl Game<'_> {
                 });
                 if let Some(renderer) = &mut self.renderer {
                     let mut hud = HudBatch::new(
-                        [renderer.config.width, renderer.config.height],
+                        [renderer.config().width, renderer.config().height],
                         self.settings.gui_scale_inputs(),
                     );
                     horizon_client::level_loading::draw_file_fixer(
@@ -7968,7 +8016,7 @@ impl Game<'_> {
             });
             if let Some(renderer) = &mut self.renderer {
                 let mut hud = HudBatch::new(
-                    [renderer.config.width, renderer.config.height],
+                    [renderer.config().width, renderer.config().height],
                     self.settings.gui_scale_inputs(),
                 );
                 let (w, h) = (hud.width, hud.height);
@@ -8009,7 +8057,7 @@ impl Game<'_> {
                     screen_info::level_loading(Some(loader.progress.fraction()), &screen_info::tr)
                 });
                 let mut hud = HudBatch::new(
-                    [renderer.config.width, renderer.config.height],
+                    [renderer.config().width, renderer.config().height],
                     self.settings.gui_scale_inputs(),
                 );
                 horizon_client::level_loading::draw_progress(
@@ -8029,7 +8077,7 @@ impl Game<'_> {
         if let Some(reload) = &self.pack_reload {
             if let Some(renderer) = &mut self.renderer {
                 let mut hud = HudBatch::new(
-                    [renderer.config.width, renderer.config.height],
+                    [renderer.config().width, renderer.config().height],
                     self.settings.gui_scale_inputs(),
                 );
                 horizon_client::level_loading::draw_loading_overlay(
@@ -8048,7 +8096,7 @@ impl Game<'_> {
         let Some(size) = self
             .renderer
             .as_ref()
-            .map(|r| [r.config.width, r.config.height])
+            .map(|r| [r.config().width, r.config().height])
         else {
             return Ok(false);
         };
@@ -9010,7 +9058,7 @@ impl Game<'_> {
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some(r) = &self.renderer {
                         let b = HudBatch::new(
-                            [r.config.width, r.config.height],
+                            [r.config().width, r.config().height],
                             self.settings.gui_scale_inputs(),
                         );
                         self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
@@ -9321,7 +9369,7 @@ impl Game<'_> {
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some(r) = &self.renderer {
                         let b = HudBatch::new(
-                            [r.config.width, r.config.height],
+                            [r.config().width, r.config().height],
                             self.settings.gui_scale_inputs(),
                         );
                         let previous = self.cursor;
@@ -9587,7 +9635,7 @@ impl Game<'_> {
                     let size = self
                         .renderer
                         .as_ref()
-                        .map(|r| [r.config.width, r.config.height])
+                        .map(|r| [r.config().width, r.config().height])
                         .unwrap_or([1, 1]);
                     let b = HudBatch::new(size, self.settings.gui_scale_inputs());
                     let atlas = &self.gui.atlas;
@@ -9617,7 +9665,7 @@ impl Game<'_> {
                     let size = self
                         .renderer
                         .as_ref()
-                        .map(|r| [r.config.width, r.config.height])
+                        .map(|r| [r.config().width, r.config().height])
                         .unwrap_or([1, 1]);
                     let b = HudBatch::new(size, self.settings.gui_scale_inputs());
                     if let Some(title) = self.title.as_mut() {
@@ -9630,7 +9678,7 @@ impl Game<'_> {
                         let size = self
                             .renderer
                             .as_ref()
-                            .map(|r| [r.config.width, r.config.height])
+                            .map(|r| [r.config().width, r.config().height])
                             .unwrap_or([1, 1]);
                         self.book_click(size);
                     }
@@ -9640,7 +9688,7 @@ impl Game<'_> {
                         let size = self
                             .renderer
                             .as_ref()
-                            .map(|r| [r.config.width, r.config.height])
+                            .map(|r| [r.config().width, r.config().height])
                             .unwrap_or([1, 1]);
                         self.sign_edit_click(size);
                     }
@@ -9800,14 +9848,14 @@ impl Game<'_> {
                             let size = self
                                 .renderer
                                 .as_ref()
-                                .map_or([1, 1], |r| [r.config.width, r.config.height]);
+                                .map_or([1, 1], |r| [r.config().width, r.config().height]);
                             self.advancements_mouse(pressed, size);
                         }
                         Screen::Stats if pressed && button == MouseButton::Left => {
                             let size = self
                                 .renderer
                                 .as_ref()
-                                .map_or([1, 1], |r| [r.config.width, r.config.height]);
+                                .map_or([1, 1], |r| [r.config().width, r.config().height]);
                             self.stats_click(size);
                         }
                         Screen::Stats if button == MouseButton::Left => self.stats_release(),
@@ -10225,17 +10273,17 @@ impl Game<'_> {
                     };
                     let mut perf_times = None;
                     if let Some(r) = self.renderer.as_mut() {
-                        let cpu = now.elapsed().saturating_sub(r.last_wait);
+                        let cpu = now.elapsed().saturating_sub(r.last_wait());
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
                         if rendered {
                             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
-                            perf_times = Some((ms(cpu), r.gpu_times.last().copied()));
+                            perf_times = Some((ms(cpu), r.gpu_times().last().copied()));
                             self.frame_graph.record(
                                 ms(elapsed),
                                 ms(cpu),
-                                r.gpu_times.last().copied(),
+                                r.gpu_times().last().copied(),
                             );
-                            if let Some(&gpu) = r.gpu_times.last() {
+                            if let Some(&gpu) = r.gpu_times().last() {
                                 self.gpu_utilization =
                                     f64::from(gpu) * 100.0 / f64::from(ms(cpu).max(0.001));
                             }
@@ -10252,18 +10300,18 @@ impl Game<'_> {
                                 );
                             }
                             self.frame_stats.record_cpu(ms(cpu));
-                            let render = r.last_encode;
+                            let render = r.last_encode();
                             self.frame_stats.record_phases([
                                 ms(updated - now),
                                 ms(ticked - updated),
-                                ms(ticked.elapsed().saturating_sub(r.last_wait + render)),
+                                ms(ticked.elapsed().saturating_sub(r.last_wait() + render)),
                                 ms(render),
                             ]);
                             self.frame_stats
                                 .record_block_entities(r.static_block_entity_frame_stats());
                         }
-                        self.frame_stats.record_gpu(&r.gpu_times);
-                        r.gpu_times.clear();
+                        self.frame_stats.record_gpu(r.gpu_times());
+                        r.clear_gpu_times();
                     }
                     if !exporting {
                         self.limit_frame();
@@ -10292,7 +10340,7 @@ impl Game<'_> {
                     let finished = self
                         .renderer
                         .as_mut()
-                        .and_then(|r| r.screenshot_result.take())
+                        .and_then(|r| r.screenshot_result_mut().take())
                         .and_then(|result| match result {
                             Ok(pending) => self.save_screenshot(pending),
                             Err(error) => {
@@ -10316,7 +10364,7 @@ impl Game<'_> {
                         consumed = true;
                     }
                     if let Some(result) =
-                        self.renderer.as_mut().and_then(|r| r.capture_result.take())
+                        self.renderer.as_mut().and_then(|r| r.take_capture_result())
                         && let Some(reply) = self.pending_render_capture.take()
                     {
                         let value = result.unwrap_or_else(|e| serde_json::json!({ "error": e }));

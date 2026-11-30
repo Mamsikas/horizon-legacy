@@ -713,7 +713,7 @@ impl Game<'_> {
         let block_model_columns = self.dx9_block_model_columns(camera);
         for f in &self.item_frames {
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if !block_model_columns(f.pos) {
+            if block_model_columns.is_some_and(|keep| !keep(f.pos)) {
                 continue;
             }
             // LevelExtractor: the camera entity is not drawn from its own eyes.

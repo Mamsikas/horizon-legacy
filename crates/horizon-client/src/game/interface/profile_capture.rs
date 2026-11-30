@@ -832,7 +832,11 @@ impl Game<'_> {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-        let tree = with_dx9_route_commands(tree);
+        let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            with_dx9_route_commands(tree)
+        } else {
+            tree
+        };
         let parse = tree.parse(&line, &Registries::default());
         let (literals, name, id) = match parse.executable() {
             Ok((context, _)) => (

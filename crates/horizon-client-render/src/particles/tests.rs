@@ -374,6 +374,29 @@ fn disabled_culled_render_matches_the_regular_particle_path() {
     assert_eq!(attributes(&disabled), attributes(&regular));
 }
 
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[test]
+fn dx9_particles_require_a_loaded_view_column_in_every_culling_mode() {
+    let engine = smoke_at(&[[-0.5, 0.0, -3.0], [0.5, 0.0, -3.0], [-16.5, 0.0, -3.0]]);
+    let keep = |block: [i32; 3]| block[0] >> 4 == -1;
+    for culling in [None, Some((0.0, None))] {
+        let mut out = Vec::new();
+        engine.render_in_columns(
+            DVec3::ZERO,
+            Quat::IDENTITY,
+            0.5,
+            culling,
+            |_, _| false,
+            Some(&keep),
+            &|_| 0xf0,
+            &mut out,
+        );
+        assert_eq!(out.len(), 4);
+        let center_x = out.iter().map(|v| v.pos[0]).sum::<f32>() / 4.0;
+        assert!((center_x + 0.5).abs() < 0.001);
+    }
+}
+
 /// An engine whose smoke particles stand at `positions`, camera-relative (the camera is at
 /// the origin looking down -z, like `Mat4::IDENTITY` as a view).
 fn smoke_at(positions: &[[f64; 3]]) -> ParticleEngine {

@@ -1,16 +1,19 @@
-Horizon DX9 - Windows 7 SP1 - x64/x86 Thin LTO distribution
+Horizon - Windows 7 SP1 - x64/x86 Thin LTO distribution
 
-Extract this ZIP once: horizon-client.exe is directly inside. Select it as your
-launcher's native client. Supply your own legal prepared Minecraft 26.3 resources.
+Extract the ZIP and start horizon-client.exe. It opens a hardware wgpu device
+in the usual Horizon API order. DX9 HAL is the fallback on GMA3150.
+OpenGL and Vulkan on Win7 require a compatible driver. The DX12 path needs
+the system support used by standard wgpu on newer Windows.
+Supply your own legal prepared Minecraft 26.3 resources.
 No game assets, Java, shader compiler or external control tool are included.
 
 Requirements: D3D9 HAL driver, Win7 SP1; x64 SSE3/SSSE3 or x86 SSE3. x86 is
 large-address-aware. Subsystem/API target stays Win7. XP + OneCoreAPI is an
 owner experiment with known input/long-session issues, not native XP support.
 
-Default initial window: 854x480. Explicit --width/--height/fullscreen wins.
-Graphics > Direct3D 9 offers Auto/Hardware/Software VP and 16/32-bit
-color; these require restart. Software VP transforms on the CPU and rasterizes
+DX9 starts at 854x480 by default. Explicit --width/--height/fullscreen wins.
+When DX9 is active, Graphics > Direct3D 9 offers Auto/Hardware/Software VP and
+16/32-bit color. They apply on restart. Software VP transforms on the CPU and rasterizes
 on the GPU. GMA3150 uses it automatically. RGB565 is preferred with 32-bit fallback;
 D24 depth takes priority. Exclusive fullscreen is not required. No fixed 128 MiB
 cap, forced low preset or render-distance/FPS reduction is installed.
@@ -22,6 +25,8 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
   follow Glint Speed. Ordinary items should have no extra pass. Custom CIT glint
   remains unsupported. Two-stage adapters approximate glint filtering.
 - Immediate breaking/placement, ice/water, F5 skin, depth and GUI transitions.
+- At two chunks, check block particles on both sides of the terrain boundary
+  with Particle Culling Off and Sync. DX9 draws particles in loaded view columns.
 - Ignite TNT and activate a TNT minecart. Their TNT faces flash white before
   detonation and remain subject to the same lightmap and fog.
 - Resolution Scale 100/75/50: only the world changes resolution; HUD stays sharp.
@@ -31,6 +36,10 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
 - CPU entity/particle culling Off/Sync/Async. Unsupported API effects stay disabled
   with a reason, preserving saved values. New upstream interfaces must not silently
   enable unsupported GPU pipelines or import newer mandatory Windows APIs.
+- On a supported GPU, check Auto and an explicit wgpu API in the ordinary graphics
+  settings and API name in F3. The Direct3D 9 page is absent with wgpu active.
+  On GMA3150, start horizon-client.exe and check F3 for Direct3D9 (software VP).
+  HORIZON_GRAPHICS_API=legacy-d3d9 can select DX9 directly for a comparison.
 
 For TZ3 use the same hardware, route, world state, window, distance, warmup and
 saved settings. The source baseline is 9ef29e6bba219e1805f5be1d6636b67a0cfce0c6;
@@ -53,14 +62,12 @@ See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 
 For the solid gap comparison in one dev SWVP client, use these commands
 at the same warmed-up route start:
+  /profiler start client route_a
   /profiler start client route_b
-  /profiler start client route_c
-The game displays the mode. B uses the current 512-vertex gap split.
-C also tests gaps between visible clusters inside a solid packet.
-Both draw from the original resident arenas. Start with one full route
-per mode. Use /profiler stop client at the same endpoint. Keep the same
-route and graphics settings and attach both captures and latest.log.
-The unsplit control is still available as /profiler start client route_a.
+The game displays the mode. A is the unsplit control. B is the current
+512-vertex gap split. Both draw from the original resident arenas.
+Use /profiler stop client at the same endpoint. Keep the same route and
+graphics settings and attach both captures and latest.log.
 For an ordinary dev route capture, /profiler start client gpu selects the
 current gameplay plan and includes DX9 EVENT measurements in latest.log.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds

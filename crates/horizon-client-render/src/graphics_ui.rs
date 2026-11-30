@@ -1228,37 +1228,39 @@ impl Item {
             return Some("This feature is not yet available in Horizon.");
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if matches!(
-            self,
-            Item::Horizon(
-                H::LodDistance
-                    | H::FarDetail
-                    | H::PresentMode
-                    | H::DynamicResolution
-                    | H::TargetFps
-                    | H::Antialiasing
-                    | H::Upscaling
-                    | H::UpscalingSharpness
-                    | H::FrameGeneration
-                    | H::Hdr
-                    | H::HdrBlackLevel
-                    | H::HdrCalibrate
-                    | H::HdrPeak
-                    | H::HdrPaperWhite
-                    | H::HdrUiBrightness
-                    | H::HdrLook
-                    | H::ShaderPacks
-                    | H::ShadowCache
-                    | H::ScreenshotQuality
-                    | H::TranslucentBatching
-            ) | Item::Vanilla(
-                Opt::Clouds
-                    | Opt::CloudRange
-                    | Opt::ImprovedTransparency
-                    | Opt::ChunkFade
-                    | Opt::MenuBlur
+        if out.d3d9
+            && matches!(
+                self,
+                Item::Horizon(
+                    H::LodDistance
+                        | H::FarDetail
+                        | H::PresentMode
+                        | H::DynamicResolution
+                        | H::TargetFps
+                        | H::Antialiasing
+                        | H::Upscaling
+                        | H::UpscalingSharpness
+                        | H::FrameGeneration
+                        | H::Hdr
+                        | H::HdrBlackLevel
+                        | H::HdrCalibrate
+                        | H::HdrPeak
+                        | H::HdrPaperWhite
+                        | H::HdrUiBrightness
+                        | H::HdrLook
+                        | H::ShaderPacks
+                        | H::ShadowCache
+                        | H::ScreenshotQuality
+                        | H::TranslucentBatching
+                ) | Item::Vanilla(
+                    Opt::Clouds
+                        | Opt::CloudRange
+                        | Opt::ImprovedTransparency
+                        | Opt::ChunkFade
+                        | Opt::MenuBlur
+                )
             )
-        ) {
+        {
             return Some("Direct3D 9 does not support this feature.");
         }
         match self {
@@ -1626,7 +1628,18 @@ impl Screen for GraphicsScreen {
             listed: true,
             heading: None,
         };
-        rows().into_iter().map(sheet).collect()
+        rows()
+            .into_iter()
+            .filter(|(page, _)| {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if *page == Page::D3d9 {
+                    return self.output.d3d9;
+                }
+                let _ = page;
+                true
+            })
+            .map(sheet)
+            .collect()
     }
     fn press(&mut self, s: &mut Settings, item: Item, back: bool) -> Vec<Output> {
         match item {
@@ -1816,6 +1829,7 @@ mod tests {
         let size = (427.0, 240.0);
         let mut s = Settings::default();
         let mut ui = ui();
+        ui.screen.output.d3d9 = true;
         let index = Page::ALL.iter().position(|&p| p == Page::D3d9).unwrap();
         let [x, y, w, h] = Columns::of(size.0, size.1).page(index);
         assert_eq!(
@@ -1841,8 +1855,28 @@ mod tests {
 
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     #[test]
+    fn wgpu_output_has_the_standard_graphics_pages() {
+        let mut ui = ui();
+        ui.screen.output.d3d9 = false;
+        let s = Settings::default();
+        assert!(
+            ui.screen
+                .sheets(&s)
+                .into_iter()
+                .all(|sheet| sheet.id != Page::D3d9)
+        );
+        assert!(
+            Item::Horizon(H::ShaderPacks)
+                .blocked(&s, &ui.screen.output)
+                .is_none()
+        );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
     fn legacy_api_limits_leave_scale_and_cpu_culling_available_without_changing_values() {
         let mut s = Settings::default();
+        let output = EffectiveOutput { d3d9: true, ..NONE };
         s.horizon.taa = true;
         s.horizon.resolution_scale = 50;
         s.horizon.lod_distance = 64;
@@ -1855,12 +1889,12 @@ mod tests {
             H::LodDistance,
         ] {
             assert_eq!(
-                Item::Horizon(h).blocked(&s, &NONE),
+                Item::Horizon(h).blocked(&s, &output),
                 Some("Direct3D 9 does not support this feature.")
             );
         }
         for h in [H::ResolutionScale, H::EntityCulling, H::ParticleCulling] {
-            assert_eq!(Item::Horizon(h).blocked(&s, &NONE), None);
+            assert_eq!(Item::Horizon(h).blocked(&s, &output), None);
         }
         assert!(s.horizon.taa);
         assert_eq!(
@@ -1921,7 +1955,7 @@ mod tests {
         let mut ui = ui();
         let cols = Columns::of(size.0, size.1);
         assert!((cols.bottom - cols.top) / style::ROW >= 5.0);
-        let [x, y, w, h] = cols.page(Page::ALL.len() - 1);
+        let [x, y, w, h] = cols.page(ui.screen.sheets(&s).len() - 1);
         assert!(y >= 0.0 && x + w <= size.0);
         // Undo, over Done, stays clear of the page list.
         assert!(cols.button(1)[1] >= y + h);
@@ -1975,7 +2009,7 @@ mod tests {
             [general(Item::Vanilla(Opt::FovEffects))]
         );
         ui.set_search("hdr");
-        let [x, y, w, h] = cols.page(Page::ALL.len() - 1);
+        let [x, y, w, h] = cols.page(ui.screen.sheets(&s).len() - 1);
         press(&mut ui, &mut s, (x + w / 2.0, y + h / 2.0));
         assert_eq!(ui.current_page(&s, SIZE), Some(Page::Hdr));
         let [x, y, ..] = cols.clear();

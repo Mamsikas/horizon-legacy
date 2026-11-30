@@ -25,7 +25,7 @@ pub(super) fn observe(
     if !settled {
         return;
     }
-    let gpu_ms = r.gpu_times.last().copied();
+    let gpu_ms = r.gpu_times().last().copied();
     // GPU Culling's Auto, only where it can be switched.
     if g.gpu_culling == GpuCullingMode::Auto
         && horizon_client::graphics::gpu_culling_offer()

@@ -676,7 +676,7 @@ impl Game<'_> {
         if !renderer.supports_frame_export() {
             return Err("frame export needs an idle offscreen renderer".into());
         }
-        if renderer.screenshot.is_some() {
+        if renderer.screenshot().is_some() {
             return Err("a screenshot is already pending".into());
         }
         start
@@ -916,7 +916,7 @@ impl Game<'_> {
             if let Some(size) = self.resize_state.map(|state| state.size)
                 && let Some(renderer) = &mut self.renderer
                 && !renderer.device_lost()
-                && (size.width, size.height) != (renderer.config.width, renderer.config.height)
+                && (size.width, size.height) != (renderer.config().width, renderer.config().height)
             {
                 renderer.resize(size.width, size.height);
             }

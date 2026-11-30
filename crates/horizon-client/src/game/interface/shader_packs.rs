@@ -84,7 +84,10 @@ pub(super) fn dev_pack() -> Option<&'static str> {
 }
 
 pub(super) fn picked_pack(settings: &horizon_client::settings::Settings) -> &str {
-    if cfg!(all(windows, feature = "legacy-d3d9")) {
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    if settings.horizon.effective_api().with_env()
+        == horizon_client::graphics::GraphicsApi::LegacyD3d9
+    {
         return "";
     }
     active_pack(
@@ -374,7 +377,11 @@ impl Game<'_> {
                 .free(std::mem::take(&mut self.pending_uploads));
             self.streaming.reload_sections(&mut self.world);
         }
-        let selected = picked_pack(&self.settings).to_owned();
+        let selected = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            String::new()
+        } else {
+            picked_pack(&self.settings).to_owned()
+        };
         let path = self.native_shaders.resolve_path(
             &Self::shader_packs_dir(),
             &selected,

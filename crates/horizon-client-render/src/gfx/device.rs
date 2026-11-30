@@ -36,7 +36,7 @@ pub(crate) fn instance_descriptor(
     // FXC spends about 2.6 s on every start compiling the pipelines (DXC about
     // 1 s); what it compiled once is kept in the game folder and read back
     // after that (third_party/wgpu-hal/src/dx12/disk_cache.rs).
-    #[cfg(all(windows, not(target_vendor = "win7")))]
+    #[cfg(all(windows, any(not(target_vendor = "win7"), feature = "win7-wgpu")))]
     if dx12 {
         wgpu::hal::dx12::disk_cache::set_file(dx12_shader_cache(&crate::logging::game_home()));
     }
@@ -327,6 +327,9 @@ async fn open_device_search(
     needs: surface_setup::DeviceNeeds,
     active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
+    // The Win7 package can use its DX9 HAL when no wgpu backend opens a
+    // hardware device. Offscreen and upstream builds keep their CPU fallback.
+    let require_hardware = cfg!(all(target_vendor = "win7", feature = "win7-wgpu")) && !offscreen;
     let tries = device_search(
         api.with_env(),
         std::env::consts::OS,
@@ -336,6 +339,9 @@ async fn open_device_search(
     );
     let mut first = None;
     for (order, allow_cpu) in tries {
+        if require_hardware && allow_cpu {
+            break;
+        }
         match open_device_with(&window, offscreen, &order, needs, allow_cpu, active_api).await {
             Ok(opened) => {
                 if let Some(first) = &first {
@@ -355,8 +361,28 @@ async fn open_device_search(
             }
         }
     }
-    Err(first.unwrap_or_else(|| NO_GPU_DRIVER.into()))
+    let error = first.unwrap_or_else(|| NO_GPU_DRIVER.into());
+    #[cfg(all(target_vendor = "win7", feature = "win7-wgpu"))]
+    if require_hardware {
+        return Err(Box::new(NoHardwareDevice(error)));
+    }
+    Err(error)
 }
+
+/// The packaged wgpu client exhausted its startup search for a hardware device.
+#[cfg(all(target_vendor = "win7", feature = "win7-wgpu"))]
+#[derive(Debug)]
+pub struct NoHardwareDevice(Box<dyn std::error::Error>);
+
+#[cfg(all(target_vendor = "win7", feature = "win7-wgpu"))]
+impl std::fmt::Display for NoHardwareDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(all(target_vendor = "win7", feature = "win7-wgpu"))]
+impl std::error::Error for NoHardwareDevice {}
 /// Arms the device search's watchdog (#16769): the search blocks inside the graphics
 /// driver, where nothing in this process can interrupt it, so when it outlives its timeout
 /// the driver hung and waiting longer cannot end. It waits one `grace` more for the log's

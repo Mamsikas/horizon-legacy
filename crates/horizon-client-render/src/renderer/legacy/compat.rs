@@ -240,7 +240,10 @@ impl Renderer {
     }
     pub fn set_hdr_calibration(&mut self, calibration: Option<gfx::HdrCalibration>) {}
     pub fn output(&self) -> output::EffectiveOutput {
-        output::EffectiveOutput::default()
+        output::EffectiveOutput {
+            d3d9: true,
+            ..Default::default()
+        }
     }
     pub fn display_reading(&self) -> output::DisplayReading {
         Default::default()
@@ -568,16 +571,6 @@ fn refused() -> Refused {
     }
 }
 
-#[derive(Debug)]
-pub struct Refused {
-    pub reason: String,
-    pub notes: Vec<String>,
-}
-impl Refused {
-    pub fn is_cancelled(&self) -> bool {
-        false
-    }
-}
 impl Renderer {
     pub fn max_texture_dimension(&self) -> u32 {
         self.device.caps.max_texture

@@ -1,9 +1,9 @@
 # Horizon DX9: maintenance and handoff
 
-This fork provides one native Minecraft Java Edition 26.3 client using Direct3D 9,
-primarily for Atom N455 / Intel GMA3150 and Windows 7. It is a renderer/backend port,
-not a different game implementation. Preserve vanilla gameplay, protocol, resources,
-lighting inputs and player choices. Deep performance work is the next task (TZ 3).
+This fork packages the native Minecraft Java Edition 26.3 client for Windows 7,
+with a Direct3D 9 HAL fallback for hardware such as Atom N455 / Intel GMA3150.
+Preserve vanilla gameplay, protocol, resources, lighting inputs and player choices.
+The DX9 performance work is tracked in TZ 3.
 
 ## Repository and upstream
 
@@ -20,8 +20,9 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
   fork fixes once the equivalent upstream behavior exists. The November integration
   removes duplicate Windows process CPU/RSS sampling in favor of `horizon-system`.
   The system-wide Windows CPU probe remains needed. This sync retains the DX9
-  API selection, light launcher, preparer heap and cancellation controls, and
-  Win7 stack and paste support. The offline encrypted-login
+  API selection, preparer heap and cancellation controls, and Win7 stack and
+  paste support. The lightweight launcher lives on `win7-lite-launcher`.
+  The offline encrypted-login
   fix remains separate: an offline profile sends the encryption response and the
   server decides admission; signed-in session authentication is unchanged.
 - Keep this document and the fork-specific instructions in `AGENTS.md` current.
@@ -61,7 +62,7 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
 | Area | Files / contract |
 | --- | --- |
 | Native Windows/D3D9 facade | `crates/horizon-client-d3d9/src/`: COM, pointers, locked memory and Win32 stay here. Device/resources are !Send/!Sync and retain their owner. |
-| Backend selection | `horizon-client-render/src/renderer.rs`: compile-time DX9 alias on Windows + legacy-d3d9. Shared gfx Frame/types remain usable without creating a wgpu device. |
+| Backend selection | `horizon-client-render/src/renderer/unified.rs` runs Horizon's device search before opening the DX9 HAL fallback. The active backend owns its resources through the loading screen and world handoff. |
 | World renderer | `renderer/legacy.rs`, `legacy/frame.rs`, `legacy/compat.rs`: Frame consumption, lighting, state, unsupported capabilities. |
 | Geometry transfer | `legacy/mesh.rs`, `mesh/{convert,upload,arrival,compact,shadows}.rs`, `solid_cache.rs`, `resident.rs`: owned/bounded conversion, immutable arenas, visibility/index plans. |
 | CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `texture_pages.rs`, `shadow_queue.rs`: lossless shadows, original encoded layouts and bounded jobs. |
@@ -73,7 +74,7 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
 | Win7 COM imports | `third_party/windows-link`: only the Win7 target routes classic CoTaskMemAlloc/Free/Realloc through Ole32. Keep combase and other WinRT imports rejected; preserve the narrow patch when updating bindings. |
 | Thread stack compatibility | `horizon-guest-stack/src/win7_stack.rs`: VirtualQuery walks the current reservation instead of importing Win8's GetCurrentThreadStackLimits. The upstream stack-size policy is preserved. |
 | Shared game logic | Upstream `horizon-client`, `horizon-client-gameplay`, `horizon-gameplay`; do not optimize those as a substitute for improving DX9. Adapt interfaces only as needed for this port. |
-| Distribution entry | Upstream moved the `horizon-client` executable into package `horizon-game`; the Win7 script must build that package with legacy-d3d9,audio. |
+| Distribution entry | `tools/build_win7_client.sh` builds `horizon-game` with `win7-wgpu,audio` for the audited Win7 target. The renderer feature includes the native DX9 backend. |
 
 ## Rendering and performance invariants
 
@@ -81,6 +82,9 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
   culling and HUD. Sync/Async/Off culling runs before DX9 receives surviving vertices;
   unsupported GPU occlusion is a separate feature. Pending sections are not current
   occluders. Do not bypass conservative readiness checks.
+- The DX9 particle draw checks the interpolated position against the same loaded
+  view columns as block entities. This includes additive and mod particle groups.
+  It runs independently of the optional particle occlusion mode.
 - Bulk SectionMesh ownership moves into the existing bounded staging worker. Recycle
   buffers through the mesher's pool off the frame thread, including cancellation.
   Keep epoch/revision guards, job/byte quotas, grouping and nearest-first pressure.
@@ -147,11 +151,15 @@ geometry; new multi-view and native GPU pipeline interfaces are explicitly
 unavailable. Empty mod pipeline sets remain valid. Leave unavailable controls visible and disabled
 with the API reason, preserving stored values. Do not claim OpenGL/Vulkan parity.
 
-This is currently one DX9-only EXE. A combined executable with optional modern APIs
-is feasible, but requires runtime backend selection and a complete startup-import
-review. Missing modern DLLs must allow DX9 fallback. Source/build-time native bundles
-could carry the backend after an early seam is added; late render hooks cannot fix
-an EXE that the Windows loader already refused. These remain future integration work.
+The Win7 archive contains one `horizon-client.exe`. Hardware wgpu uses the
+ordinary Horizon API order and renderer. An unsuccessful hardware device search
+opens a DX9 HAL device on the same window. Vulkan and DX12 load their runtimes
+dynamically. OpenGL uses Win7's system WGL exports and driver entry points.
+Win7 OpenGL and Vulkan require suitable native drivers. Standard wgpu DX12
+requires a supported newer Windows system. The existing
+`HORIZON_GRAPHICS_API=legacy-d3d9` setting explicitly selects DX9.
+VP and color choices persist across starts. The Direct3D 9 page appears
+while that renderer is active.
 
 ## Profiling and TZ 3 baseline
 

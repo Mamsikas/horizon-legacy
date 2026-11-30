@@ -300,7 +300,7 @@ impl Game<'_> {
             return Ok(());
         };
         let mut hud = HudBatch::new(
-            [renderer.config.width, renderer.config.height],
+            [renderer.config().width, renderer.config().height],
             self.settings.gui_scale_inputs(),
         );
         let progress = match self.pending_save.as_ref().map(|save| &save.stage) {
@@ -355,10 +355,10 @@ impl Game<'_> {
         // countRenderedSections() > 10: a client that joined its server
         // thread has nothing pending before the first chunks arrive, and the
         // icon would be only sky.
-        if renderer.drawn_sections <= 10 {
+        if renderer.drawn_sections() <= 10 {
             return;
         }
-        if renderer.screenshot.is_some() {
+        if renderer.screenshot().is_some() {
             // F2's or an agent's screenshot owns the frame this time; ours
             // comes around again with the next attempt.
             return;
@@ -367,7 +367,7 @@ impl Game<'_> {
         if let Some(icon) = self.world_icon.as_mut() {
             icon.last_attempt = Some(Instant::now());
         }
-        renderer.screenshot = Some(horizon_client::gfx::ScreenshotRequest {
+        *renderer.screenshot_mut() = Some(horizon_client::gfx::ScreenshotRequest {
             path,
             size: Some([64, 64]),
             scaled: false,
