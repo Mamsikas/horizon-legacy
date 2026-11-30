@@ -3620,3 +3620,34 @@ The submitted ranges show how many were actually saved. More splits
 increase driver calls, and additional frustum checks cost CPU time.
 Check terrain at the screen edges while turning and through a resize.
 The FPS and visual result require the native GMA3150 comparison.
+
+#### Audited Win7 packages for route C and the TNT flash
+
+Build `a527da31ee85493b331d6a235552d9ec181e9ebf` includes the route C experiment
+and the DX9 TNT flash. `benchmark.rs` adds the route arm. `device.rs`
+gates it on software VP and `submit_profile.rs` logs its vertex count.
+`legacy.rs` invalidates the plan when the arm changes. `solid_cache.rs`
+tests and records the interior ranges. `frame.rs` submits the plan and
+maps entity overlay 5 to the existing white OverlayTexture texel.
+Primed TNT and TNT minecarts reuse the existing overlay shader and
+capability-dependent fixed-function fallback. The client test steps
+are in `packaging/win7-client/TESTING.txt`.
+[Route C commit](https://github.com/Mamsikas/horizon-legacy/commit/438dd89acf382b03a67eb7e1553bb436c99e7cfb)
+[TNT flash commit](https://github.com/Mamsikas/horizon-legacy/commit/a527da31ee85493b331d6a235552d9ec181e9ebf)
+
+Both Win7 dev Thin LTO packages passed the executable and COM import
+audits, the 15 import policy tests, and the CPU resource and SM2 shader
+tests. Ordinary and dev cross-checks, including compilation of renderer
+tests, passed on x64 and x86. The host passed 44 DX9 dev tests, route
+command parsing, the overlay texel tests, and the solid plan checks
+across different arena slice boundaries.
+[Run 46362025069](https://github.com/Mamsikas/horizon-legacy/actions/runs/46362025069)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46362025069/artifacts/15351523191) | `602aa220b53b23528caf27e64f40328c0e32f8de9d79a9336ac91d1a8df04386` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46362025069/artifacts/15352345183) | `a7e8f9c223fd8cd8a489113e211f669b9101b1b0a7fc0af6977960e065600438` |
+
+GMA3150 frame timing, turning and resize, and the TNT flash still need
+native checks. Start with one B run and one C run to measure the size
+of the saved vertex work before spending time on more repetitions.
