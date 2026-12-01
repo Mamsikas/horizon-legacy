@@ -624,11 +624,13 @@ fn preparation_libraries_repair_old_installs_without_changing_them() {
     let versions = source.join("versions/26.3");
     write(&versions.join("26.3.json"), &manifest);
     write(&versions.join("26.3.jar"), CLIENT);
-    let library = |root: &Path, name: &str| {
-        root.join(format!("libraries/org/fake/{name}/1/{name}-1.jar"))
-    };
+    let library =
+        |root: &Path, name: &str| root.join(format!("libraries/org/fake/{name}/1/{name}-1.jar"));
     write(&library(&source, "common"), COMMON);
-    write(&library(&source, "windows"), b"an older launcher-specific jar");
+    write(
+        &library(&source, "windows"),
+        b"an older launcher-specific jar",
+    );
     write(&library(&cache, "not-osx"), b"an interrupted cache entry");
 
     let mut wrong_files = files.clone();

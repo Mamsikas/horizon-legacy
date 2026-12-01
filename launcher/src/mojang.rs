@@ -175,7 +175,8 @@ pub(crate) fn prepare_libraries(
         ));
     }
     let manifest_path = versions.join(format!("{}.json", pins.version));
-    let bytes = fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let bytes =
+        fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     if !pins.manifests.contains(&sha1_hex(&bytes)) {
         return Err(crate::i18n::trf(
             "The Minecraft version file at {path} does not match the pinned official metadata.",
