@@ -3763,3 +3763,21 @@ run `route_b`, `route_fine`, `route_fine`, `route_b` with
 `dip_ranges`, solid plus plan time, p95 and p99. Check the edges
 while turning. Repeat on the fixed two-chunk route if standing shows
 an appreciable saving in submitted work without higher frame time.
+
+Build `a13af4956281015ba0bd43d77f6863fbb2a9f4f5` passed the x64
+and x86 Win7 Thin LTO builds, executable and COM import audits,
+17 import policy tests, and DX9 resource and SM2 tests in Actions.
+The local DX9 dev suite passed 44 tests, including exact row swizzles
+with unaligned buffers and partial SIMD groups. The three solid
+clipping tests and route command parsing passed in host harnesses.
+The portable texture module emits `pshufb` inside the CPUID-selected
+function. The old fault RVA has yet to be matched against the
+original executable. Native Athlon II startup and the GMA3150
+`route_fine` comparison are pending.
+[Changes](https://github.com/Mamsikas/horizon-legacy/compare/6ac1e74a74...a13af49562)
+[Build run](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15484513013) | `49ebf3654a205ac1fcfebd7fbe9483bb67fdeaa05994062e680593bb9c25fb8a` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15485717331) | `d8dbb87f9d0e1bf31a57ae84a7e03859a83016caa630f39ec8589cc4a8f9811b` |
