@@ -7,7 +7,7 @@ the system support used by standard wgpu on newer Windows.
 Supply your own legal prepared Minecraft 26.3 resources.
 No game assets, Java, shader compiler or external control tool are included.
 
-Requirements: D3D9 HAL driver, Win7 SP1; x64 SSE3/SSSE3 or x86 SSE3. x86 is
+Requirements: D3D9 HAL driver, Win7 SP1 and SSE3 on x64 or x86. x86 is
 large-address-aware. Subsystem/API target stays Win7. XP + OneCoreAPI is an
 owner experiment with known input/long-session issues, not native XP support.
 
@@ -38,6 +38,7 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
   enable unsupported GPU pipelines or import newer mandatory Windows APIs.
 - On a supported GPU, check Auto and an explicit wgpu API in the ordinary graphics
   settings and API name in F3. The Direct3D 9 page is absent with wgpu active.
+  Choose Direct3D 9 in Graphics API, restart, and verify the saved selection in F3.
   On GMA3150, start horizon-client.exe and check F3 for Direct3D9 (software VP).
   HORIZON_GRAPHICS_API=legacy-d3d9 can select DX9 directly for a comparison.
 

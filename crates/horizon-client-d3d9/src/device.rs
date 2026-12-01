@@ -1652,17 +1652,12 @@ impl Device {
             let dest = locked.pBits.cast::<u8>();
             let pitch = locked.Pitch as usize;
             if let Some(rgba) = rgba {
+                let copy_row = crate::texture_upload::row_copy(row_bytes);
                 for row in 0..height as usize {
                     let dest = std::slice::from_raw_parts_mut(dest.add(row * pitch), row_bytes);
                     let source = &rgba[row * row_bytes..(row + 1) * row_bytes];
-                    for (d, s) in dest
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(source.as_chunks::<4>().0)
-                    {
-                        d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
-                    }
+                    // The row copier checks CPU support before selecting the SIMD function.
+                    copy_row(dest, source);
                 }
             } else {
                 zero_texture_rows(dest, row_bytes, pitch, height as usize);

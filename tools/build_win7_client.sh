@@ -25,7 +25,7 @@ case "$architecture" in
         target=x86_64-win7-windows-gnu
         prefix=x86_64-w64-mingw32
         import_package=windows_x86_64_gnu
-        cpu_flags='-C target-cpu=x86-64 -C target-feature=+sse3,+ssse3,+crt-static'
+        cpu_flags='-C target-cpu=x86-64 -C target-feature=+sse3,+crt-static'
         default_work="$repo/work/win7-client"
         ;;
     x86)
@@ -57,8 +57,8 @@ export "CC_$target_key=$cc"
 export "AR_$target_key=$prefix-ar"
 export WINDRES="$cross/usr/bin/$prefix-windres"
 unset CARGO_ENCODED_RUSTFLAGS
-# x64 retains N455's SSE3/SSSE3; x86 permits SSE3 as requested by the owner.
-# Neither inherits the build host's SSE4/POPCNT/AVX.
+# Both targets use SSE3 so the x64 client can also start on Athlon II/K10.
+# Neither inherits the build host's SSSE3/SSE4/POPCNT/AVX.
 export RUSTFLAGS="--cfg windows_slim_errors $cpu_flags -C panic=abort -C link-arg=-Wl,--major-subsystem-version,6 -C link-arg=-Wl,--minor-subsystem-version,1 -C link-arg=-static"
 cd -- "$repo"
 export HORIZON_D3D9_BUILD_SHA=$(git rev-parse HEAD)

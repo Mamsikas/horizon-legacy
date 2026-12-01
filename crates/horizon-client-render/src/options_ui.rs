@@ -802,24 +802,15 @@ impl Opt {
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
             ][s.file.int("textureFiltering").clamp(0, 2) as usize]),
-            #[cfg(all(
-                windows,
-                feature = "legacy-d3d9",
-                not(all(target_vendor = "win7", feature = "win7-wgpu"))
-            ))]
-            Opt::GraphicsBackend => {
-                Text::literal(lang::get_or("options.graphicsApi.legacyD3d9", "Direct3D 9"))
-            }
-            #[cfg(not(all(
-                windows,
-                feature = "legacy-d3d9",
-                not(all(target_vendor = "win7", feature = "win7-wgpu"))
-            )))]
-            Opt::GraphicsBackend => tr(match s.horizon.api {
-                crate::graphics::GraphicsApi::OpenGl => "options.graphicsApi.opengl",
-                crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkan",
-                _ => "options.graphicsApi.default",
-            }),
+            Opt::GraphicsBackend => match s.horizon.api.selected() {
+                crate::graphics::GraphicsApi::OpenGl => tr("options.graphicsApi.opengl"),
+                crate::graphics::GraphicsApi::Vulkan => tr("options.graphicsApi.vulkan"),
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                crate::graphics::GraphicsApi::LegacyD3d9 => {
+                    Text::literal(lang::get_or("options.graphicsApi.legacyD3d9", "Direct3D 9"))
+                }
+                _ => tr("options.graphicsApi.default"),
+            },
             Opt::SmoothLighting => on_off(s.smooth_lighting),
             Opt::Clouds => tr(match s.clouds.as_str() {
                 "false" => "options.off",
@@ -6310,21 +6301,32 @@ mod tests {
         let mut s = Settings::default();
         s.startup_api = s.horizon.api;
         let offered = GraphicsApi::choices();
+        let count = offered.len() - usize::from(offered.contains(&GraphicsApi::Dx12));
         let mut seen = vec![s.horizon.api];
-        for _ in 1..offered.len() {
+        for _ in 1..count {
             Opt::GraphicsBackend.cycle(&mut s, false, [854, 480]);
             seen.push(s.horizon.api);
         }
         // Dx12 is Horizon's own Graphics page's; this option has the three of vanilla.
         assert!(!seen.contains(&GraphicsApi::Dx12));
         assert_eq!(seen[0], GraphicsApi::default());
-        if offered.len() == 3 {
+        if count == 3 {
             assert_eq!(seen[1..], [GraphicsApi::OpenGl, GraphicsApi::Vulkan]);
             assert_eq!(s.file.name("preferredGraphicsBackend"), "vulkan");
             Opt::GraphicsBackend.cycle(&mut s, false, [854, 480]);
             assert_eq!(s.horizon.api, GraphicsApi::Auto);
             assert_eq!(s.file.name("preferredGraphicsBackend"), "default");
         }
+        #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+        assert_eq!(
+            seen,
+            [
+                GraphicsApi::Auto,
+                GraphicsApi::OpenGl,
+                GraphicsApi::Vulkan,
+                GraphicsApi::LegacyD3d9
+            ]
+        );
     }
 
     #[test]

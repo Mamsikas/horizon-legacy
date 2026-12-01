@@ -14,8 +14,8 @@ The DX9 performance work is tracked in TZ 3.
   564 commits after the November 18 baseline `df50a07e73`.
   Record the exact upstream revision whenever updating; do not chase a moving head
   during validation. Merge history, never replace it with a force-push.
-- `archive/dx9-before-nov18` preserves the last pre-integration source, `42f0b42d47`.
-  Previous measurements and binaries refer to that source, not the new LTO build.
+- The last pre-integration source is `42f0b42d47` in the `dx9-dev` history.
+  The old measurements and binaries refer to that revision.
 - After an upstream merge, resolve moved code in its new home. Remove redundant
   fork fixes once the equivalent upstream behavior exists. The November integration
   removes duplicate Windows process CPU/RSS sampling in favor of `horizon-system`.
@@ -33,8 +33,8 @@ The DX9 performance work is tracked in TZ 3.
 
 - Windows 7 SP1 and a real Direct3D 9 HAL driver. REF/WARP or CPU rasterization
   is not selected. Software *vertex processing* still rasterizes on the GPU.
-- x64 permits SSE3/SSSE3, matching N455; x86 requires SSE3 and is large-address-aware.
-  Do not use host-native SSE4, POPCNT or AVX. K8 with SSE3 need not have SSSE3.
+- The x64 and x86 clients require SSE3. x86 is large-address-aware.
+  SSSE3 and newer instructions require runtime dispatch on compatible CPUs.
 - The Windows D3D9 runtime is required; an external shader compiler/DXC is not.
   Basic geometry uses FFP with two texture stages. Full environmental/distance fog
   uses embedded PS2 when available, with FFP fallback. Hardware VS2 enables smaller
@@ -51,6 +51,7 @@ The DX9 performance work is tracked in TZ 3.
 - VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
   Graphics. They persist and require restart. A developer environment VP override
   takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
+  Graphics API offers Direct3D 9 as an explicit restart choice in the combined build.
 - No forced low preset, distance reduction, FPS cap or fixed 128 MiB cap. Advisory
   budgets follow driver/system memory, with bounded paging/fallback under pressure.
   Ordinary tests should remove old HORIZON_D3D9_MESH_MIB/TEXTURE_MIB overrides.

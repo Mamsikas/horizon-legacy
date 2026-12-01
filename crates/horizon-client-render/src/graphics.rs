@@ -304,11 +304,13 @@ impl GraphicsApi {
             feature = "legacy-d3d9",
             not(all(target_vendor = "win7", feature = "win7-wgpu"))
         )))]
-        const WINDOWS: [GraphicsApi; 4] = [
+        const WINDOWS: [GraphicsApi; 4 + cfg!(all(windows, feature = "legacy-d3d9")) as usize] = [
             GraphicsApi::Auto,
             GraphicsApi::Vulkan,
             GraphicsApi::Dx12,
             GraphicsApi::OpenGl,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            GraphicsApi::LegacyD3d9,
         ];
         const LINUX: [GraphicsApi; 3] =
             [GraphicsApi::Auto, GraphicsApi::Vulkan, GraphicsApi::OpenGl];
@@ -1265,14 +1267,7 @@ impl Graphics {
                 "batteryMode" => g.battery = flag(g.battery),
                 "shadowCache" => g.shadow_cache = flag(g.shadow_cache),
                 "batchTranslucent" => g.translucent_batching = flag(g.translucent_batching),
-                "graphicsApi" => {
-                    g.api = GraphicsApi::from_name(value).unwrap_or_default();
-                    // Older DX9-only builds wrote their default as a fixed API.
-                    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
-                    if g.api == GraphicsApi::LegacyD3d9 {
-                        g.api = GraphicsApi::Auto;
-                    }
-                }
+                "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
                 #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
                 "d3d9VertexProcessing" => {
                     if let Some(vp) = horizon_client_d3d9::VertexProcessing::parse(value) {
@@ -1673,7 +1668,9 @@ mod tests {
                     GraphicsApi::Auto,
                     GraphicsApi::Vulkan,
                     GraphicsApi::Dx12,
-                    GraphicsApi::OpenGl
+                    GraphicsApi::OpenGl,
+                    #[cfg(all(windows, feature = "legacy-d3d9"))]
+                    GraphicsApi::LegacyD3d9,
                 ]
             );
         } else if cfg!(target_os = "macos") {
@@ -1684,6 +1681,15 @@ mod tests {
                 [GraphicsApi::Auto, GraphicsApi::Vulkan, GraphicsApi::OpenGl]
             );
         }
+    }
+
+    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+    #[test]
+    fn an_explicit_d3d9_choice_survives_restart() {
+        assert_eq!(Graphics::default().effective_api(), GraphicsApi::Auto);
+        let graphics = Graphics::parse("graphicsApi:legacy-d3d9\n");
+        let loaded = Graphics::parse(&graphics.serialize());
+        assert_eq!(loaded.effective_api(), GraphicsApi::LegacyD3d9);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
