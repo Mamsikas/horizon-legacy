@@ -1253,11 +1253,7 @@ impl Item {
                         | H::ScreenshotQuality
                         | H::TranslucentBatching
                 ) | Item::Vanilla(
-                    Opt::Clouds
-                        | Opt::CloudRange
-                        | Opt::ImprovedTransparency
-                        | Opt::ChunkFade
-                        | Opt::MenuBlur
+                    Opt::Clouds | Opt::CloudRange | Opt::ImprovedTransparency | Opt::ChunkFade
                 )
             )
         {
@@ -1850,6 +1846,19 @@ mod tests {
                 (Page::D3d9, Item::Horizon(H::D3d9VertexProcessing)),
                 (Page::D3d9, Item::Horizon(H::D3d9ColorDepth)),
             ]
+        );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn dx9_offers_menu_blur() {
+        let mut ui = ui();
+        ui.screen.output.d3d9 = true;
+        let s = Settings::default();
+        assert!(
+            Item::Vanilla(Opt::MenuBlur)
+                .blocked(&s, &ui.screen.output)
+                .is_none()
         );
     }
 
