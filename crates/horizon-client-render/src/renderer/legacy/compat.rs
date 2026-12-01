@@ -118,6 +118,7 @@ impl Renderer {
         &mut self,
         disc: Option<&crate::core_shader::CoreProgram>,
         stars: Option<&crate::core_shader::CoreProgram>,
+        sunrise: Option<&crate::core_shader::CoreProgram>,
     ) {
     }
     pub fn release_surface(&mut self) {
@@ -427,8 +428,13 @@ impl Renderer {
             Ok(Vec::new())
         }
     }
-    pub fn pack_inputs(&mut self) -> horizon_shaders::GameInputs {
-        Default::default()
+    pub fn pack_inputs(
+        &mut self,
+    ) -> std::result::Result<horizon_shaders::GameInputs, gfx::Refused> {
+        Err(gfx::Refused {
+            reason: "Shader packs are unavailable on Direct3D9".into(),
+            notes: Vec::new(),
+        })
     }
     pub fn set_pass_timing(&mut self, on: bool) {}
     pub fn set_pass_detail(&mut self, on: bool) {}
