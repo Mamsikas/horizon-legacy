@@ -428,6 +428,19 @@ impl Renderer {
             Ok(Vec::new())
         }
     }
+    pub fn native_pack_loading(&self) -> bool {
+        false
+    }
+    pub fn shader_pack_out_of_room(&self) -> bool {
+        false
+    }
+    pub fn shader_pack_material_maps(&self) -> bool {
+        false
+    }
+    pub fn pack_jitters(&self) -> bool {
+        false
+    }
+    pub fn unload_shader_pack(&mut self) {}
     pub fn pack_inputs(
         &mut self,
     ) -> std::result::Result<horizon_shaders::GameInputs, gfx::Refused> {
