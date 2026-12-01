@@ -3676,3 +3676,52 @@ the next render. This is enough to reject the strategy for its small
 coverage. The pair does not establish a hardware regression of
 0.11 FPS. Keep B, retire route C and its counter, and retain the
 audited experimental packages for reference.
+
+In B, the 79 sampled solid intervals total 2,050 ms wall and
+1,997 ms of render-thread CPU. That supports prioritizing software
+vertex processing and submission on this route. The EVENT queries
+give completion bounds. GPU elapsed time and VRAM usage are unknown.
+
+After the single-client smoke test, check whether tighter bounds on
+smaller runs of consecutive solid quads during DX9 mesh conversion
+can remove appreciably more SWVP work. Horizon's meshlets provide a
+reference for computing conservative sub-section bounds within the
+existing facing and material groups. First compare submitted
+`NumVertices`, draws after arena coalescing and additional plan work
+against B. Preserve vertex and draw order within each packet and use
+the existing per-section bounds budget. If the counts warrant a
+native comparison, use the warmed heavy standing scene first and
+then compare the promising arm against B on the two-chunk route.
+[Horizon meshlet partitioning](../crates/horizon-client-render/src/mesher/meshlet.rs)
+
+#### Audited Win7 package with both renderers
+
+Build `18e465ff72e2ce534b2af6642aacc1556ba68b1f` packages one
+`horizon-client.exe` from `horizon-game`. Auto uses Horizon's hardware
+backend search and falls back to the DX9 HAL. The DX9 tab and particle
+column filter follow the active renderer. The filter shares the loaded
+column rule used for block entities and attached models.
+[Backend selection](https://github.com/Mamsikas/horizon-legacy/commit/b5f0d4aff4c34d881ce562206db3b19983cdbdcf)
+
+The PE audits passed for x86 and x64, including the COM probe and
+the executable's static and delay import tables. The combined audit
+checks the exact Win7 WGL, DXGI 1.1 and SetupAPI imports. Vulkan,
+DX12 and the shader compilers remain optional loads. The 17 import
+policy tests and the CPU resource and SM2 fog tests passed in Actions.
+Local cross-checks passed for ordinary and dev Win7 x86 and x64,
+including compilation of renderer tests. The upstream wgpu build
+without legacy support passed the Linux compile check.
+[Import policy](https://github.com/Mamsikas/horizon-legacy/commit/18e465ff72e2ce534b2af6642aacc1556ba68b1f)
+[Build run](https://github.com/Mamsikas/horizon-legacy/actions/runs/46439565507)
+
+| Package | Actions artifact SHA-256 |
+| --- | --- |
+| [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46439565507/artifacts/15391515643) | `88e3ebd3b8c76ebbcf048a6e3ac6b20f7e86038e028b9169c73ee4f0b7ba56ac` |
+| [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46439565507/artifacts/15391606172) | `030b16532ec0cce1a8ac011088c995882e3fbf45e2acf5f8a02877be5a8f5305` |
+
+Native checks remain open. On the GMA3150, check the DX9 software VP
+fallback, the Direct3D 9 tab, and block-break particles at the
+two-chunk view boundary. On TeraScale 2 with Win7, select OpenGL,
+restart, and check the backend in F3 and the ordinary Graphics pages.
+The driver's WGL context and resources determine whether it can open
+the wgpu device. Keep `latest.log` from each startup.
