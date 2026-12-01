@@ -3781,3 +3781,58 @@ original executable. Native Athlon II startup and the GMA3150
 | --- | --- |
 | [x64](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15484513013) | `49ebf3654a205ac1fcfebd7fbe9483bb67fdeaa05994062e680593bb9c25fb8a` |
 | [x86](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15485717331) | `d8dbb87f9d0e1bf31a57ae84a7e03859a83016caa630f39ec8589cc4a8f9811b` |
+
+### Fine solid bounds on the GMA3150
+
+All four captures are from the same Win7 x64 dev build
+`a13af4956281015ba0bd43d77f6863fbb2a9f4f5`. The matching log shows Chell 1.8b
+HAL, software VP, 1024×600 RGB565 and 81 resident columns. The configured
+render distance was two chunks. B uses baseline solid clusters with gap
+splitting. Fine also tests smaller bounds before coalescing the draw ranges.
+
+| Capture | Seconds | Frames | FPS | Frame p50/p95/p99 ms | Slowest 1% mean ms | DX9 ms | Solid + plan ms | Entities ms | DIP / NumVertices per frame |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| b.hzperf | 90.093 | 1416 | 15.72 | 62.65 / 68.73 / 71.91 | 82.70 | 45.28 | 21.52 | 15.76 | 134.35 / 67742 |
+| fine.hzperf | 89.999 | 1472 | 16.36 | 60.12 / 66.20 / 69.00 | 75.09 | 44.41 | 21.01 | 15.41 | 121.59 / 67436 |
+| fine2.hzperf | 90.247 | 1429 | 15.83 | 62.19 / 68.01 / 70.35 | 73.69 | 44.96 | 21.28 | 15.69 | 129.00 / 67436 |
+| b2.hzperf | 90.865 | 1443 | 15.88 | 62.11 / 68.18 / 70.55 | 75.00 | 45.34 | 21.37 | 15.79 | 130.95 / 68060 |
+
+Fine rejected 2,600 additional candidate vertices in the sampled frames.
+Coalescing reduced the net submitted difference to 306 and 624 vertices per
+frame. Solid with plan construction used 0.51 and 0.09 ms less in the adjacent
+pairs. The full-frame differences included shared prepare variation. This is
+a repeatable directional signal in solid and needs a matched timing run before
+adopting Fine. The GMA exposes an EVENT query in these logs. The elapsed spans
+include driver waits and give no GPU timestamps.
+
+The dev SWVP command `/profiler start client` runs 600 seconds, then saves and
+restores the baseline. It alternates B and Fine (arm C) across four 150-second
+blocks with B–C–C–B and C–B–B–C order. Two seconds of each slot are warmup,
+leaving 284 nominal seconds per arm. Use the `trial=SolidFineClusters` and
+`measuring=true` markers. The manual route commands and the old four-arm
+`/profiler start client solid_pack` experiment are also available.
+
+### Upstream sync and cold mesh comparison
+
+Synced `rdbtCVS/horizon` at `8c402229c92778294e2a729623355f8427372a3c`,
+789 commits after `10b9f3472770ed9307e3d92a509d753f94a03a42`. The heap in
+`streaming.rs` from `cbac118119` replaces the full pending-upload sort. The
+DX9 submit adapter still lets edits to resident or staging sections pass
+arrivals and transfers bulk input ownership to a bounded worker. Direct
+player edits still take the immediate path. The upstream mesh job scheduling,
+block-entity traversal, and frame/model resolution changes also apply to DX9
+before it receives the shared geometry. GPU meshlets and Hi-Z remain specific
+to the modern renderer. Preserved the fork's Win7 workflows, launcher tree,
+README and roadmap.
+
+The GMA captures above have about 0.01 ms/frame in `d3d9_arrival_uploads`.
+They characterize a two-chunk workload. The 16-chunk Athlon observation still
+needs its own cold profile. Compared with the wgpu arena upload, DX9 additionally
+maps the atlas pages, converts vertices, retains compressed CPU shadows and
+uploads native buffers. Mesh worker/driver overlap and the real share of those
+steps must be measured during arrival. For a matched GMA check use the same saved
+color, render distance, position and camera angle on `a13af4956` and the synced
+client. Keep both on `route_b`. Measure the warm interval before F3+A, then
+mark the remesh and measure the backlog and time until the view settles. FPS,
+frame percentiles, `pr_entities`, entity convert/submit and local upload spans
+have distinct interpretations. Compare both files and their logs.
