@@ -20,6 +20,7 @@ const ENTITY_PAGE_BREAKS: usize = 16;
 #[derive(Clone)]
 pub(super) enum GuiCommand {
     ClearDepth,
+    Blur(f32),
     Draw {
         page: usize,
         state: DrawState,
@@ -1566,7 +1567,26 @@ impl Renderer {
         self.gui_commands.clear();
         self.gui_cache.begin();
         self.gui_depth.begin();
-        for (range, blend) in h.runs() {
+        let mut blur = frame.menu_blur.map(|radius| (h.blur_at, radius));
+        let mut runs = h.runs();
+        if let Some((at, _)) = blur {
+            // A run of the same blend can span the backdrop/foreground boundary.
+            if let Some(i) = runs.iter().position(|(r, _)| r.start < at && at < r.end) {
+                let (range, blend) = &mut runs[i];
+                let rest = (at..range.end, *blend);
+                range.end = at;
+                runs.insert(i + 1, rest);
+            }
+        } else {
+            self.device.release_menu_blur();
+        }
+        for (range, blend) in runs {
+            if let Some((at, radius)) = blur
+                && range.start >= at
+            {
+                self.gui_commands.push(GuiCommand::Blur(radius));
+                blur = None;
+            }
             let input = &h.vertices[range.start as usize..range.end as usize];
             let (scissor, depth) = match blend {
                 crate::hud::Blend::Depth(r) | crate::hud::Blend::DepthGlint(r) => (Some(r), true),
@@ -1623,6 +1643,9 @@ impl Renderer {
                 &mut self.gui_commands,
             );
         }
+        if let Some((_, radius)) = blur {
+            self.gui_commands.push(GuiCommand::Blur(radius));
+        }
         self.gui_cache.finish();
         phases.lap("d3d9_gui_prepare");
         self.gui_screen.clear();
@@ -1667,15 +1690,23 @@ impl Renderer {
         };
         phases.lap("d3d9_gui_upload");
         for command in &self.gui_commands {
-            let GuiCommand::Draw {
-                page,
-                state,
-                picture,
-                range,
-            } = command
-            else {
-                self.device.clear_gui_depth()?;
-                continue;
+            let (page, state, picture, range) = match command {
+                GuiCommand::ClearDepth => {
+                    self.device.clear_gui_depth()?;
+                    continue;
+                }
+                GuiCommand::Blur(radius) => {
+                    crate::spans::time("d3d9_menu_blur", || {
+                        self.device.blur_menu_background(*radius)
+                    })?;
+                    continue;
+                }
+                GuiCommand::Draw {
+                    page,
+                    state,
+                    picture,
+                    range,
+                } => (page, state, picture, range),
             };
             let pixels = picture
                 .and_then(|id| self.pictures.get(&id))

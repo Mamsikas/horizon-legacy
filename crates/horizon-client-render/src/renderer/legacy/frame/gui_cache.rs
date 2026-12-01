@@ -130,7 +130,7 @@ impl GuiCache {
                             });
                         }
                     }
-                    GuiCommand::ClearDepth => commands.push(GuiCommand::ClearDepth),
+                    barrier => commands.push(barrier.clone()),
                 }
             }
             // Retain only bounded prepared data; the current frame still draws everything.

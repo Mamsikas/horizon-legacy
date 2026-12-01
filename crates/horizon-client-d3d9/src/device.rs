@@ -60,6 +60,8 @@ mod terrain_device;
 use terrain_device::TerrainPipeline;
 #[path = "gui_device.rs"]
 mod gui_device;
+#[path = "menu_blur.rs"]
+mod menu_blur;
 #[path = "presentation_formats.rs"]
 mod presentation_formats;
 #[path = "texture_levels.rs"]
@@ -144,6 +146,7 @@ struct Inner {
     default_meshes: RefCell<Vec<Weak<MeshHandle>>>,
     presentation: RefCell<Option<Presentation>>,
     world: RefCell<world_target::State>,
+    menu_blur: RefCell<menu_blur::State>,
     device: IDirect3DDevice9,
     _d3d: IDirect3D9,
     _window: Arc<Window>,
@@ -712,6 +715,7 @@ impl Device {
                 default_meshes: RefCell::new(Vec::new()),
                 presentation: RefCell::new(None),
                 world: RefCell::new(world_target::State::default()),
+                menu_blur: RefCell::default(),
                 device,
                 _d3d: d3d,
                 _window: window,
@@ -1089,6 +1093,7 @@ impl Device {
         }
         self.inner.presentation.borrow_mut().take();
         *self.inner.world.borrow_mut() = world_target::State::default();
+        self.release_menu_blur();
     }
     fn create_presentation(&mut self) -> Result<()> {
         self.detach_presentation();
