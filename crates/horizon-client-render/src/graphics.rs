@@ -1503,19 +1503,20 @@ mod tests {
     #[test]
     fn d3d9_device_preferences_survive_round_trip_and_invalid_values() {
         use horizon_client_d3d9::{ColorDepth, Preferences, VertexProcessing};
-        let g = Graphics::parse("d3d9VertexProcessing:software\nd3d9ColorBits:32\n");
+        let g = Graphics::parse("d3d9VertexProcessing:software\nd3d9ColorBits:16\n");
         assert_eq!(
             g.d3d9,
             Preferences {
                 vertex_processing: VertexProcessing::Software,
-                color_depth: ColorDepth::Bits32,
+                color_depth: ColorDepth::Bits16,
             }
         );
         assert_eq!(Graphics::parse(&g.serialize()).d3d9, g.d3d9);
         assert_eq!(
             Graphics::parse("d3d9ColorBits:bad").d3d9.color_depth,
-            ColorDepth::Bits16
+            ColorDepth::Bits32
         );
+        assert_eq!(Graphics::parse("").d3d9.color_depth, ColorDepth::Bits32);
         assert_eq!(
             Graphics::parse("").d3d9.vertex_processing,
             VertexProcessing::Auto
