@@ -1297,14 +1297,11 @@ impl Item {
                         | H::HdrLook
                         | H::ShaderPacks
                         | H::ShadowCache
+                        | H::RayTracing
                         | H::ScreenshotQuality
                         | H::TranslucentBatching
                 ) | Item::Vanilla(
-                    Opt::Clouds
-                        | Opt::CloudRange
-                        | Opt::ImprovedTransparency
-                        | Opt::ChunkFade
-                        | Opt::MenuBlur
+                    Opt::Clouds | Opt::CloudRange | Opt::ImprovedTransparency | Opt::ChunkFade
                 )
             )
         {
@@ -1939,6 +1936,24 @@ mod tests {
 
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     #[test]
+    fn dx9_offers_menu_blur_and_blocks_ray_tracing() {
+        let mut ui = ui();
+        ui.screen.output.d3d9 = true;
+        let s = Settings::default();
+        assert!(
+            Item::Vanilla(Opt::MenuBlur)
+                .blocked(&s, &ui.screen.output)
+                .is_none()
+        );
+        assert!(
+            Item::Horizon(H::RayTracing)
+                .blocked(&s, &ui.screen.output)
+                .is_some()
+        );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
     fn wgpu_output_has_the_standard_graphics_pages() {
         let mut ui = ui();
         ui.screen.output.d3d9 = false;
@@ -2104,7 +2119,9 @@ mod tests {
             [general(Item::Vanilla(Opt::FovEffects))]
         );
         ui.set_search("hdr");
-        let hdr = ui.screen.sheets(&s)
+        let hdr = ui
+            .screen
+            .sheets(&s)
             .iter()
             .position(|page| page.id == Page::Hdr)
             .unwrap();
