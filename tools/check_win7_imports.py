@@ -241,6 +241,10 @@ CLIENT_IMPORTS = {'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA I
 for _dll, _names in CLIENT_IMPORTS.items():
     SAFE_IMPORTS[_dll] = SAFE_IMPORTS.get(_dll, "") + " " + _names
 
+# The upstream power sampler uses this Kernel32 export documented since Windows XP.
+# https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getsystempowerstatus
+SAFE_IMPORTS["kernel32.dll"] += " GetSystemPowerStatus"
+
 # Windows XP Kernel32 exports for the video export worker's process and thread handles.
 # https://learn.microsoft.com/windows/win32/api/jobapi2/nf-jobapi2-createjobobjectw
 # https://learn.microsoft.com/windows/win32/api/tlhelp32/nf-tlhelp32-thread32first

@@ -3790,7 +3790,7 @@ HAL, software VP, 1024×600 RGB565 and 81 resident columns. The configured
 render distance was two chunks. B uses baseline solid clusters with gap
 splitting. Fine also tests smaller bounds before coalescing the draw ranges.
 
-| Capture | Seconds | Frames | FPS | Frame p50/p95/p99 ms | Slowest 1% mean ms | DX9 ms | Solid + plan ms | Entities ms | DIP / NumVertices per frame |
+| Capture | Seconds | Frames | FPS | Frame p50/p95/p99 ms | Slowest 1% mean ms | DX9 ms | Solid + plan ms | Entities ms | Solid DIP / NumVertices per frame |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
 | b.hzperf | 90.093 | 1416 | 15.72 | 62.65 / 68.73 / 71.91 | 82.70 | 45.28 | 21.52 | 15.76 | 134.35 / 67742 |
 | fine.hzperf | 89.999 | 1472 | 16.36 | 60.12 / 66.20 / 69.00 | 75.09 | 44.41 | 21.01 | 15.41 | 121.59 / 67436 |
@@ -3826,11 +3826,19 @@ to the modern renderer. Preserved the fork's Win7 workflows, launcher tree,
 README and roadmap.
 
 The GMA captures above have about 0.01 ms/frame in `d3d9_arrival_uploads`.
-They characterize a two-chunk workload. The 16-chunk Athlon observation still
-needs its own cold profile. Compared with the wgpu arena upload, DX9 additionally
-maps the atlas pages, converts vertices, retains compressed CPU shadows and
-uploads native buffers. Mesh worker/driver overlap and the real share of those
-steps must be measured during arrival. For a matched GMA check use the same saved
+They characterize warmed submissions. The full log also covers entering the
+world. Its first two windows with completed conversions reported 7.34 and
+3.32 ms average conversion wall time per section. Queue wall time averaged
+114 and 81 ms, with peaks of 568 and 1,136 ms. In the second window 18 frames
+submitted about 37,517 solid vertices per frame and spent 188.6 ms/frame in
+the solid pass. The warm B arms submitted 67,742 to 68,060 vertices per frame
+at 21.4 to 21.5 ms in that pass. Render-thread execution was about 22% of the
+cold window. This makes submit waits and scheduling during arrival worth
+measuring alongside conversion. The wall times do not isolate GPU execution.
+
+Compared with the wgpu arena upload, DX9 also maps the atlas pages, converts
+vertices, retains compressed CPU shadows and uploads native buffers. The
+16-chunk Athlon observation needs its own cold capture. For a matched GMA check use the same saved
 color, render distance, position and camera angle on `a13af4956` and the synced
 client. Keep both on `route_b`. Measure the warm interval before F3+A, then
 mark the remesh and measure the backlog and time until the view settles. FPS,
