@@ -172,8 +172,33 @@ impl Scratch {
                 source,
                 bucket: bucket as u8,
                 clusters: start..solid_clusters.len() as u16,
+                #[cfg(feature = "legacy-d3d9-dev")]
+                fine_clusters: 0..0,
             });
             vertices.extend_from_slice(part);
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if self.cull_solid {
+            // Keep the original coarse boxes for the control. Fine boxes use
+            // only the remaining section budget and follow the same vertex order.
+            for packet in &mut solid {
+                let width = fine_cluster_vertices(packet.count) as usize;
+                let count = packet.count as usize;
+                let start = solid_clusters.len();
+                if packet.clusters.is_empty()
+                    || count <= width
+                    || start + count.div_ceil(width) > MAX_SOLID_CLUSTERS
+                {
+                    continue;
+                }
+                let first = packet.first as usize;
+                solid_clusters.extend(
+                    vertices[first..first + count]
+                        .chunks(width)
+                        .map(|part| position_bounds(part, offset)),
+                );
+                packet.fine_clusters = start as u16..solid_clusters.len() as u16;
+            }
         }
         for group in &mut self.groups {
             group.clear();

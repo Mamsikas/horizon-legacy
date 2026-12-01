@@ -69,6 +69,11 @@ The game displays the mode. A is the unsplit control. B is the current
 512-vertex gap split. Both draw from the original resident arenas.
 Use /profiler stop client at the same endpoint. Keep the same route and
 graphics settings and attach both captures and latest.log.
+For the finer solid cluster experiment in the warmed heavy standing scene,
+compare route_b with route_fine in the same client. Run B, Fine, Fine, B for
+90 seconds each with the same position and camera. Use /profiler stop client
+after each capture. Compare solid plus plan time, NumVertices, DIP calls and
+frame p95/p99. Check terrain at the screen edges when turning after the runs.
 For an ordinary dev route capture, /profiler start client gpu selects the
 current gameplay plan and includes DX9 EVENT measurements in latest.log.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds

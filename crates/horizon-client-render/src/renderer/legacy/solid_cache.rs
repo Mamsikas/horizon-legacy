@@ -10,6 +10,8 @@ pub(super) struct Clip<'a> {
     pub camera: DVec3,
     pub layout: ColumnLayout,
     pub clusters: bool,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fine_clusters: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -86,6 +88,8 @@ impl SolidCache {
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
         self.visible_buckets.clear();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
             if section.solid.is_empty() {
@@ -152,7 +156,21 @@ impl SolidCache {
                     }
                     let clusters = &section.solid_clusters
                         [usize::from(packet.clusters.start)..usize::from(packet.clusters.end)];
-                    let range = cluster_window(clusters, packet.count, &clipper);
+                    let width = mesh::cluster_vertices(packet.count);
+                    let range = cluster_window(clusters, packet.count, width, &clipper);
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    let range = if fine_clusters && !packet.fine_clusters.is_empty() {
+                        let fine = &section.solid_clusters[usize::from(packet.fine_clusters.start)
+                            ..usize::from(packet.fine_clusters.end)];
+                        refine_cluster_window(
+                            fine,
+                            range,
+                            mesh::fine_cluster_vertices(packet.count),
+                            &clipper,
+                        )
+                    } else {
+                        range
+                    };
                     if range.len() != packet.count as usize {
                         self.trimmed_vertices += (packet.count as usize - range.len()) as u64;
                         self.probe_trims.push(Trim {
@@ -222,7 +240,12 @@ fn visible_buckets(bounds: &mesh::SolidBounds, clipper: &Clipper<'_>) -> u8 {
     keep
 }
 
-fn cluster_window(clusters: &[mesh::Bounds], count: u32, clipper: &Clipper<'_>) -> Range<u32> {
+fn cluster_window(
+    clusters: &[mesh::Bounds],
+    count: u32,
+    width: u32,
+    clipper: &Clipper<'_>,
+) -> Range<u32> {
     let Some(first) = clusters.iter().position(|&bounds| !clipper.outside(bounds)) else {
         return 0..0;
     };
@@ -233,8 +256,34 @@ fn cluster_window(clusters: &[mesh::Bounds], count: u32, clipper: &Clipper<'_>) 
             .iter()
             .rposition(|&bounds| !clipper.outside(bounds))
             .unwrap_or(0);
-    let width = mesh::cluster_vertices(count);
     first as u32 * width..((last + 1) as u32 * width).min(count)
+}
+
+#[cfg(feature = "legacy-d3d9-dev")]
+fn refine_cluster_window(
+    clusters: &[mesh::Bounds],
+    coarse: Range<u32>,
+    width: u32,
+    clipper: &Clipper<'_>,
+) -> Range<u32> {
+    if coarse.is_empty() {
+        return coarse;
+    }
+    // Look only at fine clusters overlapping the coarse range. Intersect the
+    // two ranges, since a fine cluster can straddle a coarse boundary.
+    let first = coarse.start / width;
+    let end = coarse.end.div_ceil(width);
+    let offset = first * width;
+    let trimmed = cluster_window(
+        &clusters[first as usize..end as usize],
+        coarse.end - offset,
+        width,
+        clipper,
+    );
+    if trimmed.is_empty() {
+        return 0..0;
+    }
+    coarse.start.max(offset + trimmed.start)..offset + trimmed.end
 }
 
 pub(super) fn section_fog(
@@ -282,11 +331,37 @@ mod tests {
             cluster_window(
                 &[outside, inside, outside, unknown, outside],
                 1028,
+                256,
                 &clipper
             ),
             256..1024
         );
-        assert_eq!(cluster_window(&[outside], 4, &clipper), 0..0);
-        assert_eq!(cluster_window(&[unknown], 4, &clipper), 0..4);
+        assert_eq!(cluster_window(&[outside], 4, 256, &clipper), 0..0);
+        assert_eq!(cluster_window(&[unknown], 4, 256, &clipper), 0..4);
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    #[test]
+    fn fine_clusters_trim_the_coarse_range_and_keep_grazing_or_unknown_quads() {
+        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
+        let clipper = Clipper::new(&frustum, Vec3::ZERO);
+        let outside = [Vec3::splat(2.0), Vec3::splat(3.0)];
+        let grazing = [Vec3::splat(1.005), Vec3::splat(2.0)];
+        let unknown = [Vec3::splat(f32::NAN); 2];
+        let fine = [unknown, outside, grazing, outside, unknown];
+
+        assert_eq!(
+            refine_cluster_window(&fine, 160..500, 128, &clipper),
+            256..384
+        );
+        assert_eq!(
+            refine_cluster_window(&fine, 260..380, 128, &clipper),
+            260..380
+        );
+        assert_eq!(refine_cluster_window(&fine, 128..256, 128, &clipper), 0..0);
+        assert_eq!(
+            refine_cluster_window(&fine, 512..544, 128, &clipper),
+            512..544
+        );
     }
 }

@@ -118,6 +118,8 @@ mod tests {
             source: first / 4..first / 4 + 1,
             bucket: 0,
             clusters: 0..0,
+            #[cfg(feature = "legacy-d3d9-dev")]
+            fine_clusters: 0..0,
         }
     }
 

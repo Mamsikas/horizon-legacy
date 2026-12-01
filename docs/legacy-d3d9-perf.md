@@ -3725,3 +3725,41 @@ two-chunk view boundary. On TeraScale 2 with Win7, select OpenGL,
 restart, and check the backend in F3 and the ordinary Graphics pages.
 The driver's WGL context and resources determine whether it can open
 the wgpu device. Keep `latest.log` from each startup.
+
+#### Athlon II M320 startup and the finer solid cluster trial
+
+On GMA3150 the owner confirmed startup and that block particles stay
+inside the loaded view. The confirmation did not include paired FPS
+measurements. On Win7 x64 with Athlon II M320 and TeraScale, the same
+package reported `0xc000001d` in `horizon-client.exe` at RVA
+`0x54f566a`. Its log ended at `Horizon 0.1.0`, before adapter
+selection was reported. The old x64 target enabled global SSSE3.
+Athlon II Family 10h supports SSE3 and SSE4a.
+[AMD processor data sheet](https://manuals.plus/m/62331680fdce097332364daf20150de4d88b5e2630f1b7ff7b52ddacf24e7931)
+
+Both Win7 packages now target SSE3. DX9 selects an SSSE3 byte shuffle
+for RGBA to BGRA texture rows of at least four pixels only after a
+runtime CPU feature check. It uses the scalar channel order otherwise
+and for the tail. Row pitch and alpha are preserved. Dev startup logs
+the build SHA and detected SSE3/SSSE3. Graphics API offers Direct3D 9
+as a saved restart choice. Auto still uses the normal backend search.
+
+The dev SWVP trial `route_fine` adds smaller adjacent quad bounds
+during DX9 atlas conversion. The existing coarse bounds are built
+first. Both sets share the 128-box per-section limit (3 KiB of boxes).
+A packet gets fine bounds when all its finer groups fit in the
+remaining budget. The trial trims the ends of the original range
+using only overlapping finer bounds. It retains the original
+vertex order, material, arena, fog and 512-vertex gap rule. Invalid
+bounds are conservative and the plan stamp tracks exact ranges.
+Transitions invalidate the solid plan. Both arms build the same
+metadata, so this measures submission after warmup.
+
+On GMA3150, use the heavy server standing scene. Warm it up, then
+run `route_b`, `route_fine`, `route_fine`, `route_b` with
+`/profiler start client <mode>` for 90 seconds each, with
+`/profiler stop client` after each. The candidate logs
+`trial=SolidFineClustersRoute arm=C`. Compare `dip_num_vertices`,
+`dip_ranges`, solid plus plan time, p95 and p99. Check the edges
+while turning. Repeat on the fixed two-chunk route if standing shows
+an appreciable saving in submitted work without higher frame time.

@@ -441,6 +441,13 @@ impl Device {
         crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
     }
     #[cfg(feature = "dev-diagnostics")]
+    pub fn fine_solid_clusters(&self) -> bool {
+        self.caps.software_vertices
+            && self
+                .benchmark_slot
+                .is_some_and(crate::benchmark::Slot::fine_clusters)
+    }
+    #[cfg(feature = "dev-diagnostics")]
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
     }

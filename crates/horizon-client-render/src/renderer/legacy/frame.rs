@@ -645,6 +645,7 @@ impl Renderer {
                     clusters: self
                         .device
                         .trial_enabled(dx::benchmark::Trial::SolidClusters),
+                    fine_clusters: self.device.fine_solid_clusters(),
                 });
             #[cfg(not(feature = "legacy-d3d9-dev"))]
             let clip = None;

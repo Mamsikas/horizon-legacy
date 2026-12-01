@@ -35,15 +35,17 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 pub enum RouteArm {
     A,
     B,
+    FineClusters,
 }
 
 impl RouteArm {
-    pub const ARMS: [Self; 2] = [Self::A, Self::B];
+    pub const ARMS: [Self; 3] = [Self::A, Self::B, Self::FineClusters];
 
     pub fn command(self) -> &'static str {
         match self {
             Self::A => "route_a",
             Self::B => "route_b",
+            Self::FineClusters => "route_fine",
         }
     }
 
@@ -53,6 +55,7 @@ impl RouteArm {
             arm: match self {
                 Self::A => 0,
                 Self::B => 1,
+                Self::FineClusters => 2,
             },
             measuring: true,
             route: true,
@@ -84,7 +87,11 @@ impl Slot {
     }
 
     pub(super) fn solid_gap_min_vertices(self) -> Option<u32> {
-        (self.arm & 1 != 0).then_some(SOLID_GAP_VERTICES)
+        (self.arm & 1 != 0 || self.fine_clusters()).then_some(SOLID_GAP_VERTICES)
+    }
+
+    pub(super) fn fine_clusters(self) -> bool {
+        self.route && self.arm == 2
     }
 
     pub(super) fn pack_visible_solid(self) -> bool {
@@ -99,7 +106,9 @@ impl Slot {
         format!(
             "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
-            if self.route {
+            if self.fine_clusters() {
+                "SolidFineClustersRoute"
+            } else if self.route {
                 "SolidGapsRoute"
             } else {
                 "SolidPack"
@@ -180,7 +189,7 @@ mod tests {
 
     #[test]
     fn dev_software_vertex_processing_defaults_to_b_and_route_a_overrides_it() {
-        let [control, split] = RouteArm::ARMS.map(RouteArm::slot);
+        let [control, split, fine] = RouteArm::ARMS.map(RouteArm::slot);
         assert_eq!(solid_gap_min_vertices(true, None), Some(512));
         assert_eq!(solid_gap_min_vertices(true, Some(control)), None);
         assert_eq!(solid_gap_min_vertices(true, Some(split)), Some(512));
@@ -188,6 +197,11 @@ mod tests {
         assert_eq!(solid_gap_min_vertices(false, Some(split)), None);
         assert!(!control.pack_visible_solid());
         assert!(!split.pack_visible_solid());
+        assert_eq!(solid_gap_min_vertices(true, Some(fine)), Some(512));
+        assert!(!split.fine_clusters());
+        assert!(!fine.pack_visible_solid());
+        assert!(fine.fine_clusters());
+        assert!(fine.marker().contains("trial=SolidFineClustersRoute arm=C"));
         assert!(
             split
                 .marker()
