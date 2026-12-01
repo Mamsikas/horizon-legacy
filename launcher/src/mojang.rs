@@ -72,28 +72,7 @@ pub fn download(
         size: client["size"].as_u64(),
         path: versions.join(format!("{v}.jar")),
     }];
-    let libraries = manifest["libraries"]
-        .as_array()
-        .ok_or("The version file has no libraries")?;
-    for library in libraries.iter().filter(|l| allowed(l, os)) {
-        // Before 1.19 a library's natives for this system are a classifier of its own.
-        let native = native_classifier(library, os)
-            .map(|key| &library["downloads"]["classifiers"][key.as_str()]);
-        for artifact in [Some(&library["downloads"]["artifact"]), native]
-            .into_iter()
-            .flatten()
-            .filter(|a| !a.is_null())
-        {
-            game.push(File {
-                url: text(artifact, "url")?,
-                sha1: text(artifact, "sha1")?,
-                size: artifact["size"].as_u64(),
-                path: dir
-                    .join("libraries")
-                    .join(relative(&text(artifact, "path")?)?),
-            });
-        }
-    }
+    game.extend(library_files(&manifest, dir, os)?);
     let libraries = game.len() - 1;
     // The logging setup the game is started with (`logging.client.argument`): for 1.7 to 1.18,
     // Mojang's fixed one is what keeps Log4Shell out.
@@ -145,6 +124,102 @@ pub fn download(
         Ok(()) => {}
     }
     Ok(())
+}
+
+/// The same checked library plan used by game downloads and preparation.
+fn library_files(manifest: &Value, dir: &Path, os: &str) -> Result<Vec<File>, String> {
+    let mut files = Vec::new();
+    let libraries = manifest["libraries"]
+        .as_array()
+        .ok_or("The version file has no libraries")?;
+    for library in libraries.iter().filter(|l| allowed(l, os)) {
+        // Before 1.19 a library's natives for this system are a classifier of its own.
+        let native = native_classifier(library, os)
+            .map(|key| &library["downloads"]["classifiers"][key.as_str()]);
+        for artifact in [Some(&library["downloads"]["artifact"]), native]
+            .into_iter()
+            .flatten()
+            .filter(|a| !a.is_null())
+        {
+            files.push(File {
+                url: text(artifact, "url")?,
+                sha1: text(artifact, "sha1")?,
+                size: artifact["size"].as_u64(),
+                path: dir
+                    .join("libraries")
+                    .join(relative(&text(artifact, "path")?)?),
+            });
+        }
+    }
+    Ok(files)
+}
+
+/// Complete a private preparation cache without changing another launcher's files.
+/// The installed client and metadata must match their pins before any library is fetched.
+#[cfg(any(all(feature = "win7", not(target_arch = "x86")), test))]
+pub(crate) fn prepare_libraries(
+    pins: &Pins,
+    minecraft: &Path,
+    cache: &Path,
+    os: &str,
+    fetch: Fetch,
+    cancel: &AtomicBool,
+    log: &dyn Fn(String),
+) -> Result<PathBuf, String> {
+    let versions = minecraft.join("versions").join(&pins.version);
+    let client = versions.join(format!("{}.jar", pins.version));
+    if pins.client_sha1.is_empty() || sha1_file(&client).as_ref() != Some(&pins.client_sha1) {
+        return Err(crate::i18n::trf(
+            "The selected folder no longer contains the verified Minecraft {version} client.",
+            &[("version", &pins.version)],
+        ));
+    }
+    let manifest_path = versions.join(format!("{}.json", pins.version));
+    let bytes = fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    if !pins.manifests.contains(&sha1_hex(&bytes)) {
+        return Err(crate::i18n::trf(
+            "The Minecraft version file at {path} does not match the pinned official metadata.",
+            &[("path", &manifest_path.display().to_string())],
+        ));
+    }
+    let manifest: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let files = library_files(&manifest, cache, os)?;
+    log(crate::i18n::trf(
+        "Checking {count} preparation libraries in {path}",
+        &[
+            ("count", &files.len().to_string()),
+            ("path", &cache.join("libraries").display().to_string()),
+        ],
+    ));
+    for file in &files {
+        if cancel.load(Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        if !file.url.starts_with("https://") {
+            return Err(crate::i18n::tr("A preparation library has no HTTPS download URL.").into());
+        }
+        if sha1_file(&file.path).as_ref() == Some(&file.sha1) {
+            continue;
+        }
+        let relative = file.path.strip_prefix(cache).map_err(|e| e.to_string())?;
+        let source = minecraft.join(relative);
+        if sha1_file(&source).as_ref() == Some(&file.sha1) {
+            // Copying keeps repairs, replacements and future source updates independent.
+            fs::create_dir_all(file.path.parent().unwrap()).map_err(|e| e.to_string())?;
+            let partial = file.path.with_extension("jar.partial");
+            fs::copy(&source, &partial)
+                .and_then(|_| fs::rename(&partial, &file.path))
+                .map_err(|e| format!("{}: {e}", file.path.display()))?;
+        } else {
+            log(crate::i18n::trf(
+                "Downloading the official preparation library {path}",
+                &[("path", &relative.display().to_string())],
+            ));
+        }
+    }
+    // Keep size/hash verification, whole-file writes, cancellation and resume in the core.
+    fetch_all(&files, 1, fetch, cancel, log)?;
+    Ok(cache.join("libraries"))
 }
 
 /// Mojang's name for this system in its Java runtime index.

@@ -68,6 +68,32 @@ jobs:
           print(json.dumps({"previous_asset_index_sha1": pinned["assetIndex"]["sha1"]}), flush=True)
           assert fonts(pinned) == fonts(current), "Pinned FreeType metadata is outdated"
           PY
+  libraries:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host compiler dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - name: Check library repair and existing downloads
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/launcher-library-tests
+          CARGO_BUILD_JOBS: 2
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          export HORIZON_HOME="$scratch/game"
+          export HORIZON_LAUNCHER_HOME="$scratch/launcher"
+          export HORIZON_LAUNCHER_TRASH="$scratch/trash"
+          export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
+          export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
+          export XDG_DATA_HOME="$scratch/data"
+          export XDG_CONFIG_HOME="$scratch/config"
+          export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
+          rustfmt --edition 2021 --check launcher/src/mojang.rs launcher/src/mojang_tests.rs launcher/src/win7/flow.rs launcher/src/win7/window.rs
+          cargo test --locked --manifest-path launcher/Cargo.toml --no-default-features --features win7 --lib mojang::tests::
   package:
     needs: metadata
     runs-on: ubuntu-24.04

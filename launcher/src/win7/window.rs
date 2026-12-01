@@ -483,6 +483,7 @@ impl App {
             return;
         }
         let _ = fs::remove_file(flow::cancel_path());
+        crate::mojang::CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
         self.log.take();
         let previous = flow::log_path().with_file_name("win7-launcher.previous.log");
         let _ = fs::remove_file(&previous);
@@ -542,6 +543,7 @@ impl App {
     fn cancel(&mut self) {
         if self.receiver.is_some() && !self.playing {
             let _ = fs::write(flow::cancel_path(), b"cancel");
+            crate::mojang::CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
             set(
                 self.status,
                 tr("Cancelling — finishing the current file operation…"),

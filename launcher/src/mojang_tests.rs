@@ -605,3 +605,138 @@ fn a_download_goes_on_past_an_asset_that_keeps_failing() {
     assert!(last.contains("1 of 2 files failed"), "{last}");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn preparation_libraries_repair_old_installs_without_changing_them() {
+    let (pins, files) = mojang();
+    let manifest_url = format!(
+        "https://piston-meta.mojang.com/v1/packages/{}/26.3.json",
+        pins.manifests[0]
+    );
+    let manifest = files[&manifest_url].clone();
+    let dir = scratch("preparation-libraries");
+    let source = dir.join("Legacy Minecraft 旧");
+    let cache = dir.join("private-cache");
+    let write = |path: &Path, bytes: &[u8]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    let versions = source.join("versions/26.3");
+    write(&versions.join("26.3.json"), &manifest);
+    write(&versions.join("26.3.jar"), CLIENT);
+    let library = |root: &Path, name: &str| {
+        root.join(format!("libraries/org/fake/{name}/1/{name}-1.jar"))
+    };
+    write(&library(&source, "common"), COMMON);
+    write(&library(&source, "windows"), b"an older launcher-specific jar");
+    write(&library(&cache, "not-osx"), b"an interrupted cache entry");
+
+    let mut wrong_files = files.clone();
+    let url = "https://libraries.minecraft.net/org/fake/not-osx/1/not-osx-1.jar";
+    wrong_files.insert(url.into(), b"wrong library bytes".to_vec());
+    let wrong = Server {
+        files: wrong_files,
+        asked: Mutex::new(Vec::new()),
+    };
+    let error = prepare_libraries(
+        &pins,
+        &source,
+        &cache,
+        "windows",
+        &|url| wrong.fetch(url),
+        &GO,
+        &|_| {},
+    )
+    .unwrap_err();
+    assert!(error.contains("is not the one Horizon pins"), "{error}");
+    assert_eq!(fs::read(library(&cache, "common")).unwrap(), COMMON);
+    assert_eq!(
+        fs::read(library(&cache, "not-osx")).unwrap(),
+        b"an interrupted cache entry"
+    );
+
+    let server = Server {
+        files,
+        asked: Mutex::new(Vec::new()),
+    };
+    let libraries = prepare_libraries(
+        &pins,
+        &source,
+        &cache,
+        "windows",
+        &|url| server.fetch(url),
+        &GO,
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(libraries, cache.join("libraries"));
+    assert_eq!(fs::read(library(&cache, "windows")).unwrap(), b"w");
+    assert_eq!(fs::read(library(&cache, "not-osx")).unwrap(), COMMON);
+    assert!(!library(&cache, "linux").exists());
+    let asked = server.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let prefix = "https://libraries.minecraft.net/";
+    assert!(asked.iter().all(|url| url.starts_with(prefix)));
+    assert_eq!(
+        fs::read(library(&source, "windows")).unwrap(),
+        b"an older launcher-specific jar"
+    );
+    assert!(!library(&source, "not-osx").exists());
+    assert_eq!(fs::read(versions.join("26.3.jar")).unwrap(), CLIENT);
+    assert_eq!(fs::read(versions.join("26.3.json")).unwrap(), manifest);
+
+    // A completed private cache needs no network; cancellation keeps verified files.
+    prepare_libraries(
+        &pins,
+        &source,
+        &cache,
+        "windows",
+        &|_| Err("offline".into()),
+        &GO,
+        &|_| {},
+    )
+    .unwrap();
+    fs::remove_file(library(&cache, "windows")).unwrap();
+    let cancel = AtomicBool::new(true);
+    assert_eq!(
+        prepare_libraries(
+            &pins,
+            &source,
+            &cache,
+            "windows",
+            &|url| server.fetch(url),
+            &cancel,
+            &|_| {},
+        ),
+        Err(CANCELLED.into())
+    );
+    assert!(server.asked().is_empty());
+    cancel.store(false, Relaxed);
+    prepare_libraries(
+        &pins,
+        &source,
+        &cache,
+        "windows",
+        &|url| server.fetch(url),
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        server.asked(),
+        ["https://libraries.minecraft.net/org/fake/windows/1/windows-1.jar"]
+    );
+    write(&versions.join("26.3.json"), b"changed untrusted metadata");
+    assert!(prepare_libraries(
+        &pins,
+        &source,
+        &cache,
+        "windows",
+        &|_| Err("must not fetch".into()),
+        &GO,
+        &|_| {},
+    )
+    .unwrap_err()
+    .contains("does not match the pinned official metadata"));
+    fs::remove_dir_all(dir).unwrap();
+}

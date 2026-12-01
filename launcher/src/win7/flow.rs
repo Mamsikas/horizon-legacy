@@ -544,6 +544,21 @@ fn resources(chosen: &Path, emit: &dyn Fn(Event)) -> Result<PathBuf, String> {
     let manifest: Value =
         serde_json::from_slice(&fs::read(manifest_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+    emit(Event::Status(tr("Checking preparation libraries…").into()));
+    let fetch_library = |url: &str| {
+        backend::check_cancelled()?;
+        backend::get_bytes(url)
+    };
+    let libraries = crate::mojang::prepare_libraries(
+        &source_pins,
+        &minecraft,
+        &root.join("minecraft-dependencies"),
+        "windows",
+        &fetch_library,
+        &crate::mojang::CANCEL,
+        &log,
+    )?;
+    backend::check_cancelled()?;
     let server = root.join("server.jar");
     let expected = pins["minecraft"]["server_sha1"]
         .as_str()
@@ -585,7 +600,10 @@ fn resources(chosen: &Path, emit: &dyn Fn(Event)) -> Result<PathBuf, String> {
             minecraft_dir: Some(minecraft.clone()),
             server_jar: Some(server),
             java_home: Some(java),
-            inputs: Default::default(),
+            inputs: prepare::artifacts::Inputs {
+                libraries_dir: Some(libraries),
+                ..Default::default()
+            },
             output: None,
         },
         &|s| log(s.into()),
