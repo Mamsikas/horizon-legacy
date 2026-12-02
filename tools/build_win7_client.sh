@@ -51,11 +51,13 @@ command -v rustup >/dev/null || { echo 'Install rustup first (use the work-local
 [[ -x "$cc" ]] || { echo "Run tools/bootstrap_win7_cross.sh '$cross' '$architecture' first (or set WIN7_CC)." >&2; exit 1; }
 
 build_jobs=2
-build_timer=()
+build_command=()
+rustc_diagnostics=()
 if [[ "$architecture" == x64 && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     # Give the x64 ThinLTO build backing memory on this disposable VM.
     build_jobs=1
-    build_timer=(/usr/bin/time -v)
+    build_command=(python3 -u "$repo/tools/monitor_win7_build.py")
+    rustc_diagnostics=(-Ztime-passes)
     gib=$((1024 * 1024 * 1024))
     swap_dir=$work
     available=$(df -B1 --output=avail "$work" | tail -n 1)
@@ -121,9 +123,32 @@ cargo "+$toolchain" rustc --locked --profile legacy -p horizon-guest-stack --exa
     --target "$target" -Z build-std=std,panic_abort -- "${link_args[@]}"
 python3 tools/check_win7_imports.py --architecture "$architecture" \
     "$CARGO_TARGET_DIR/$target/legacy/examples/win7_com_imports.exe"
-"${build_timer[@]}" cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
+if (( ${#build_command[@]} )); then
+    # Keep the Actions worker outside the compiler's memory limit. The compiler
+    # can page to the configured swap and still runs as the original CI user.
+    ram_kib=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)
+    runner_reserve_kib=$((2 * 1024 * 1024))
+    if (( ram_kib > 3 * runner_reserve_kib )); then
+        compiler_limit_kib=$((ram_kib - runner_reserve_kib))
+        compiler_scope=(sudo -n -E /usr/bin/systemd-run --scope --quiet
+            --property="MemoryMax=${compiler_limit_kib}K" --
+            /usr/bin/setpriv --reuid "$UID" --regid "$(id -g)" --init-groups --
+            /usr/bin/env "PATH=$PATH")
+        if "${compiler_scope[@]}" /usr/bin/true; then
+            build_command+=("${compiler_scope[@]}")
+            printf '::notice title=Win7 x64 build memory::Compiler scope RAM cap %s MiB with a 2 GiB host reserve\n' \
+                "$((compiler_limit_kib / 1024))"
+        else
+            echo '::warning::Compiler memory scope is unavailable on this runner'
+        fi
+    fi
+    if [[ -x /usr/bin/time ]]; then
+        build_command+=(/usr/bin/time -v)
+    fi
+fi
+"${build_command[@]}" cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
-    --no-default-features --features "$game_features" -- "${link_args[@]}"
+    --no-default-features --features "$game_features" -- "${link_args[@]}" "${rustc_diagnostics[@]}"
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
 if ! python3 tools/check_win7_imports.py --architecture "$architecture" --d3d9 --with-wgpu --json "$binary" > "$work/imports-client-win7-$architecture.json"; then
     cat "$work/imports-client-win7-$architecture.json" >&2

@@ -3870,10 +3870,47 @@ The [x64 Actions job](https://github.com/Mamsikas/horizon-legacy/actions/runs/46
 was stopped during the final build on repeat attempts. The local compiler hit
 the 8 GiB environment limit. Restricting compiler concurrency, freeing allocator
 pages sooner and reducing the final ThinLTO workload still produced an OOM kill.
-The source and CI build configuration remain as above. There is no audited x64
-archive for this source yet.
+That run published only the audited x86 package.
 
 For a matched sync comparison with available packages, use
 [the previous x86 archive](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15485717331)
 and the Win7 x86 archive above. Keep their architecture and game settings the
 same. The existing `b` and `fine` captures used x64 and are reported separately.
+
+#### Hosted Win7 package rebuild
+
+Source `b3122ee4e79dc25028ad3c05e0547cef5cb2d62d` keeps the client code from
+`8d3248bb06` and updates the build host setup and packaged test instructions.
+GitHub-hosted x64 builds default to one Cargo job and can enable up to 16 GiB
+of temporary runner-local swap. The pinned compiler, SSE3 and ThinLTO flags
+stay the same. The preparatory Actions run confirmed that the host enabled
+16 GiB of extra swap before it was cancelled for the newer commit.
+
+| Target | GitHub Actions artifact | Archive SHA-256 |
+| --- | --- | --- |
+| Win7 x86 | [15592931782](https://github.com/Mamsikas/horizon-legacy/actions/runs/46855430621/artifacts/15592931782) | `95c4f9eb3f74c61cb6baee69d81d07999a66880d4ee783fc5339c672f80014d4` |
+
+The x86 build and import audit took 24m15s. All 17 import policy tests and 39
+DX9 library tests passed. The first [x64 job](https://github.com/Mamsikas/horizon-legacy/actions/runs/46855430621/job/143370853667)
+lost communication with GitHub after 76m04s and published neither a job log
+nor a package. The server annotation leaves the cause undetermined. Only
+x64 was retried at the same source and flags. The existing
+[Win7 x64 control](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15484513013)
+from `a13af4956` remains available.
+
+The two pre-swap x64 runs after the sync reached `Compiling horizon-game`
+roughly 11 minutes into their build steps. The successful x64 control reached
+it at the same point. Both failures ended with runner shutdown and exit 143
+about seven minutes later. The Win7 build script, hosted image version, pinned
+toolchain and compiler flags matched the control. This locates the failures
+late in compilation and leaves the operating-system cause unproven.
+
+On hosted x64, the next build samples host RAM, swap traffic and the largest
+Rust compiler process every 30 seconds. It reports key compiler processes
+and the first low-memory sample as Actions annotations. The final executable's
+rustc invocation also prints its pass timings. Where systemd scopes are
+available, the Cargo build runs as the normal runner user with a compiler RAM
+cap that leaves 2 GiB of the host outside the scope. This preserves compiler
+flags and lets the compiler fail separately if its memory limit is reached.
+Verified the sampler's exit-status handling and the scripted package paths for
+local x64, hosted x64 with and without the scope, and hosted x86 with mock tools.
