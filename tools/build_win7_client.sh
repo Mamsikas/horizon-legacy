@@ -57,11 +57,9 @@ rustc_diagnostics=()
 profile_config=()
 profile_details=()
 if [[ "$architecture" == x64 ]]; then
-    # Split the largest ThinLTO inputs so the final link can optimize smaller modules.
-    for crate in horizon-client horizon-client-render; do
-        profile_config+=(--config "profile.legacy.package.$crate.codegen-units=4")
-        profile_details+=("codegen-units.$crate=4")
-    done
+    # A single module from this crate hits LLVM's SmallVector limit in x64 ThinLTO.
+    profile_config=(--config profile.legacy.package.horizon-client-lib.codegen-units=8)
+    profile_details=(codegen-units.horizon-client-lib=8)
 fi
 if [[ "$architecture" == x64 && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     # Give the x64 ThinLTO build backing memory on this disposable VM.

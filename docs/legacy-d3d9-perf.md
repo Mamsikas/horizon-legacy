@@ -3949,3 +3949,12 @@ The package passed the Win7 import audit, 17 audit-policy tests and 37 DX9 tests
 | Target | GitHub Actions artifact | Archive SHA-256 |
 | --- | --- | --- |
 | Win7 x64 control | [15602413875](https://github.com/Mamsikas/horizon-legacy/actions/runs/46877499356/artifacts/15602413875) | `f79d793278685feaa3626fbf4f11b84de5753c219b8e1ae1ce2df3adf8306767` |
+
+The [32 GiB swap run](https://github.com/Mamsikas/horizon-legacy/actions/runs/46882878567/job/143466282732)
+at `545ce72469ab7ee3a93d05c5e47d558dea7dace7` reached LLVM's actual error.
+With 15,657 MiB of free host swap in the last sample, the final compiler
+aborted after `running thin lto passes over horizon_client_lib...-cgu.0`.
+LLVM reported `SmallVector unable to grow` at requested capacity 4,294,967,296.
+The linker never ran. The next x64 package gives only `horizon-client-lib`
+eight codegen units and uses the base setting for the other libraries.
+The matching control must be rebuilt under that same per-package override.
