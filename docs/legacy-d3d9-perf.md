@@ -3844,3 +3844,36 @@ client. Keep both on `route_b`. Measure the warm interval before F3+A, then
 mark the remesh and measure the backlog and time until the view settles. FPS,
 frame percentiles, `pr_entities`, entity convert/submit and local upload spans
 have distinct interpretations. Compare both files and their logs.
+
+#### Win7 build validation
+
+Package source is `8d3248bb06252aecb1106eb7b1b199fbaacef38a`.
+The Win7 script uses one client, the pinned November 11 nightly with
+`build-std`, ThinLTO and the SSE3 baseline. The x86 archive passed its
+static PE 6.1 import audit in Actions. The archive includes per-file hashes,
+build settings and the JSON import report.
+
+| Target | GitHub Actions artifact | Archive SHA-256 |
+| --- | --- | --- |
+| Win7 x86 | [15515965405](https://github.com/Mamsikas/horizon-legacy/actions/runs/46694342947/artifacts/15515965405) | `f5227637f2c457de67ddedf333bc615f693f38f8cc7235509a9540b997eba2df` |
+
+The static import audit still rejects unknown and post-Win7 APIs. The new
+Horizon power probe adds one verified Kernel32 export, `GetSystemPowerStatus`,
+which Microsoft documents from Windows XP. Local checks also passed for the
+Win7 x64 and x86 targets and the ordinary wgpu client. Host tests passed for
+DX9 kernels and benchmark timing (47), the mesh upload queue (6), graphics UI
+(36, one daily test skipped) and PE verification (17). The 24 menu shader
+variants disassembled and translated with vkd3d. Native HAL startup, blur,
+resize and performance still need a device test with this source.
+
+The [x64 Actions job](https://github.com/Mamsikas/horizon-legacy/actions/runs/46694342947)
+was stopped during the final build on repeat attempts. The local compiler hit
+the 8 GiB environment limit. Restricting compiler concurrency, freeing allocator
+pages sooner and reducing the final ThinLTO workload still produced an OOM kill.
+The source and CI build configuration remain as above. There is no audited x64
+archive for this source yet.
+
+For a matched sync comparison with available packages, use
+[the previous x86 archive](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15485717331)
+and the Win7 x86 archive above. Keep their architecture and game settings the
+same. The existing `b` and `fine` captures used x64 and are reported separately.
