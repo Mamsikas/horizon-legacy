@@ -3926,7 +3926,7 @@ exact LLVM pass and the process that sent SIGTERM unresolved.
 The next x64 test keeps `opt-level=3`, ThinLTO and SSE3. The package script
 sets four codegen units for `horizon-client` and `horizon-client-render`.
 The base profile still uses one elsewhere. The script records the overrides
-in `build-info.txt`. The `before_sync` workflow dispatch runs the same script
+in `build-info.txt`. The `source=before-sync` workflow dispatch runs the same script
 on `a13af4956` to produce a matching x64 control. The older x64 archive used
 one unit per package and remains a separate reference.
 
@@ -3973,3 +3973,11 @@ on the remaining single `horizon_client` module. The last sample still showed
 [control](https://github.com/Mamsikas/horizon-legacy/actions/runs/46897055114/artifacts/15616202520)
 passed the Win7 audit and used no swap. The next trial applies four units to
 `horizon-client` as well and installs GDB for the one-shot x64 compiler stack.
+
+To isolate the sync, `source=sync-checkpoint` starts from merge
+`d61ff382159c47911429e0b57eff18539a8167b0`. It applies the missing DX9 shader-pack
+interface methods from `0e5119f723` and the audited import policy from
+`8d3248bb06`. This source predates the later menu blur, color default and
+benchmark changes. It uses the original one-unit `legacy` profile and the
+same pinned LLVM with the memory and stack probes. Record its result as a
+compiler diagnostic.

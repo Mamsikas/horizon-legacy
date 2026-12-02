@@ -56,7 +56,7 @@ build_command=()
 rustc_diagnostics=()
 profile_config=()
 profile_details=()
-if [[ "$architecture" == x64 ]]; then
+if [[ "$architecture" == x64 && "${WIN7_BASE_CODEGEN:-0}" != 1 ]]; then
     # These crates have hit LLVM's SmallVector limit as single modules in x64 ThinLTO.
     profile_config=(
         --config profile.legacy.package.horizon-client.codegen-units=4
