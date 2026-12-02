@@ -3914,3 +3914,18 @@ cap that leaves 2 GiB of the host outside the scope. This preserves compiler
 flags and lets the compiler fail separately if its memory limit is reached.
 Verified the sampler's exit-status handling and the scripted package paths for
 local x64, hosted x64 with and without the scope, and hosted x86 with mock tools.
+
+The [instrumented x64 run](https://github.com/Mamsikas/horizon-legacy/actions/runs/46870677122/job/143423846604)
+at `bffff618407c4b439364bc2dc38fc85cc469d20b` activated the compiler scope
+and saved its log. The final `horizon_client/bin` Rust compiler rose from
+1.5 GiB RSS to 13.4 GiB. In two minutes, host free swap fell from 19,455 MiB to
+3,241 MiB. The run ended at exit 143 before completing the executable. This
+establishes late x64 compiler memory pressure. The last samples leave the
+exact LLVM pass and the process that sent SIGTERM unresolved.
+
+The next x64 test keeps `opt-level=3`, ThinLTO and SSE3. The package script
+sets four codegen units for `horizon-client` and `horizon-client-render`.
+The base profile still uses one elsewhere. The script records the overrides
+in `build-info.txt`. The `before_sync` workflow dispatch runs the same script
+on `a13af4956` to produce a matching x64 control. The older x64 archive used
+one unit per package and remains a separate reference.

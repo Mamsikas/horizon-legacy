@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The client uses its own Tier 3 std and opens the renderer on the selected GPU.
 set -euo pipefail
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+build_tools=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+repo=${WIN7_SOURCE_ROOT:-$build_tools}
 toolchain=${WIN7_TOOLCHAIN:-nightly-2026-11-11}
 # dx9-dev packages carry opt-in instrumentation and log it by default. The same
 # EXE supports HORIZON_D3D9_LOG_STATS=0 for an instrumentation-overhead pair.
@@ -53,10 +54,19 @@ command -v rustup >/dev/null || { echo 'Install rustup first (use the work-local
 build_jobs=2
 build_command=()
 rustc_diagnostics=()
+profile_config=()
+profile_details=()
+if [[ "$architecture" == x64 ]]; then
+    # Split the largest ThinLTO inputs so the final link can optimize smaller modules.
+    for crate in horizon-client horizon-client-render; do
+        profile_config+=(--config "profile.legacy.package.$crate.codegen-units=4")
+        profile_details+=("codegen-units.$crate=4")
+    done
+fi
 if [[ "$architecture" == x64 && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     # Give the x64 ThinLTO build backing memory on this disposable VM.
     build_jobs=1
-    build_command=(python3 -u "$repo/tools/monitor_win7_build.py")
+    build_command=(python3 -u "$build_tools/tools/monitor_win7_build.py")
     rustc_diagnostics=(-Ztime-passes)
     gib=$((1024 * 1024 * 1024))
     swap_dir=$work
@@ -146,7 +156,7 @@ if (( ${#build_command[@]} )); then
         build_command+=(/usr/bin/time -v)
     fi
 fi
-"${build_command[@]}" cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
+"${build_command[@]}" cargo "+$toolchain" "${profile_config[@]}" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
     --no-default-features --features "$game_features" -- "${link_args[@]}" "${rustc_diagnostics[@]}"
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
@@ -163,6 +173,9 @@ mkdir -p "$stage"
 rm -f "$stage/horizon-ctl.exe" "$stage"/imports-control-win7-*.json
 rustc "+$toolchain" -Vv > "$stage/build-info.txt"
 printf '%s\n' 'profile=legacy opt-level=3 lto=thin codegen-units=1' >> "$stage/build-info.txt"
+if (( ${#profile_details[@]} )); then
+    printf '%s\n' "${profile_details[@]}" >> "$stage/build-info.txt"
+fi
 printf '%s\n' "dev_diagnostics=$dev_build" "source_dirty=$HORIZON_D3D9_BUILD_DIRTY" >> "$stage/build-info.txt"
 printf '%s\n' 'renderer_selection=wgpu-d3d9' >> "$stage/build-info.txt"
 { printf '%s\n' "$HORIZON_D3D9_BUILD_SHA" "$HORIZON_D3D9_BUILD_CC" "$target" "$RUSTFLAGS"; } >> "$stage/build-info.txt"
