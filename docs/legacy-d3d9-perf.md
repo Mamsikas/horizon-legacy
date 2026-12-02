@@ -3965,3 +3965,11 @@ encountered the identical LLVM error while processing the unsplit
 Test the two affected crates together: eight units for `horizon-client-lib`
 and four for `horizon-client-render`. The compiler probe can capture one
 short stack trace on memory pressure when GDB is available.
+
+The combined [candidate](https://github.com/Mamsikas/horizon-legacy/actions/runs/46896960939/job/143515858656)
+at `5ffadfa120ccac65b2947a28bd05c28d81743281` failed with the same LLVM error
+on the remaining single `horizon_client` module. The last sample still showed
+18,427 MiB of free swap. GDB was absent on the runner. The corresponding
+[control](https://github.com/Mamsikas/horizon-legacy/actions/runs/46897055114/artifacts/15616202520)
+passed the Win7 audit and used no swap. The next trial applies four units to
+`horizon-client` as well and installs GDB for the one-shot x64 compiler stack.

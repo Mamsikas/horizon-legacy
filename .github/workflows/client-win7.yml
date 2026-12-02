@@ -62,6 +62,9 @@ jobs:
           persist-credentials: false
       - name: Cross compiler host libraries
         run: sudo apt-get update && sudo apt-get install -y libmpc3 libisl23
+      - name: Install the compiler stack debugger
+        if: env.WIN7_ARCH == 'x64'
+        run: sudo apt-get install -y gdb || echo '::notice::Compiler stack debugger is unavailable'
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ inputs.before_sync && 'work/win7-reference -> ../win7-client/target' || '. -> work/win7-client/target' }}
