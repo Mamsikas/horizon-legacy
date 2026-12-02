@@ -3982,6 +3982,14 @@ benchmark changes. It uses the original one-unit `legacy` profile and the
 same pinned LLVM with the memory and stack probes. Record its result as a
 compiler diagnostic.
 
+[Run 46912434018](https://github.com/Mamsikas/horizon-legacy/actions/runs/46912434018/job/143571207560)
+reproduced the `SmallVector` limit failure and the `ScheduleDAGRRList` stack
+on this checkpoint. Its final compiler hit the error while emitting the
+`horizon_client_render` module. This places the trigger at the merge plus
+the required compatibility fixes. The later menu blur, color default and
+benchmark commits are outside this source. The precise input change within
+the merge was not isolated.
+
 The [all-three split candidate](https://github.com/Mamsikas/horizon-legacy/actions/runs/46910890187/job/143565677856)
 at `c569559e4e6e326b79e3a722c97ca1d6d57b48b3` still hit the LLVM size limit.
 The GDB sample shows `ScheduleDAGRRList::Schedule` growing a `SmallVector`
@@ -3999,3 +4007,22 @@ scheduler crashed during a small local x64 ThinLTO compile and was discarded.
 The chosen scheduler built a small `x86_64-win7-windows-gnu` program locally
 with the pinned toolchain and `build-std`. That PE 6.1 passed the static import
 audit.
+
+#### Audited Win7 x64 comparison with MachineScheduler
+
+The synced candidate `5f4877585268cbe15d1cb4015aa83e5b293cbb4d` completed with
+the targeted scheduler. Its game build took 30m23.54s, with 600.084s in
+ThinLTO and 0.587s in the native linker. The final compiler peaked at
+2,643 MiB RSS across 21 samples and host swap traffic was zero. The build
+and Win7 audit succeeded, with 17 import-policy tests and 39 DX9 tests.
+The client Rust source matches `8d3248bb06`.
+
+The matching pre-sync control uses the same final rustc arguments. Its game
+build took 35m12.19s and the final compiler peaked at 2,538 MiB across 25
+samples. It recorded zero swap traffic. The Win7 audit, 17 import-policy tests
+and 37 DX9 tests passed. Both archives are ready for matched GMA captures.
+
+| Package | Source revision | GitHub Actions artifact | Archive SHA-256 |
+| --- | --- | --- | --- |
+| A, pre-sync x64 | `a13af4956281015ba0bd43d77f6863fbb2a9f4f5` | [15629927987](https://github.com/Mamsikas/horizon-legacy/actions/runs/46918910066/artifacts/15629927987) | `a3cf98afd13b6ae79e19e707ffdd2b9194c20b46fb32933aea62fddb54a13bc6` |
+| B, synced x64 | `5f4877585268cbe15d1cb4015aa83e5b293cbb4d` | [15630546675](https://github.com/Mamsikas/horizon-legacy/actions/runs/46918826991/artifacts/15630546675) | `f786d5d0abdac729fe0fa498eb7e3bd46b39a486a96af7821dc1cc0a0eef8f22` |
