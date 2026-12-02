@@ -439,9 +439,17 @@ impl Device {
     pub fn trial_enabled(&self, trial: crate::benchmark::Trial) -> bool {
         trial.enabled(self.caps.software_vertices)
     }
-    #[cfg(feature = "dev-diagnostics")]
     pub fn solid_gap_min_vertices(&self) -> Option<u32> {
-        crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
+        #[cfg(feature = "dev-diagnostics")]
+        {
+            crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
+        }
+        #[cfg(not(feature = "dev-diagnostics"))]
+        {
+            self.caps
+                .software_vertices
+                .then_some(crate::SOLID_GAP_VERTICES)
+        }
     }
     #[cfg(feature = "dev-diagnostics")]
     pub fn fine_solid_clusters(&self) -> bool {
@@ -450,7 +458,6 @@ impl Device {
                 .benchmark_slot
                 .is_some_and(crate::benchmark::Slot::fine_clusters)
     }
-    #[cfg(feature = "dev-diagnostics")]
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
     }
@@ -1876,7 +1883,7 @@ impl Device {
                 &self.inner,
                 raw,
                 mesh.stride() as u32,
-                crate::development_build() && self.caps.software_vertices,
+                self.caps.software_vertices,
             )?;
             profile_call!(
                 self.inner,
@@ -2026,7 +2033,7 @@ impl Device {
                 &self.inner,
                 raw,
                 mesh.stride() as u32,
-                crate::development_build() && self.caps.software_vertices,
+                self.caps.software_vertices,
             )?;
         }
         for window in windows {
@@ -2072,7 +2079,6 @@ impl Device {
         if self.cached_state == Some(key) {
             return Ok(());
         }
-        #[cfg(feature = "dev-diagnostics")]
         let previous = self.cached_state;
         // Publish the whole key only after the native calls have succeeded.
         self.cached_state = None;
@@ -2090,8 +2096,7 @@ impl Device {
         }
         // All remaining settings for an ordinary unclipped draw depend on
         // DrawState, the auxiliary texture, and the current device settings.
-        #[cfg(feature = "dev-diagnostics")]
-        if self.trial_enabled(crate::benchmark::Trial::BaseTextureReuse)
+        if self.caps.software_vertices
             && state.scissor.is_none()
             && state.hurt_overlay.is_none()
             && state.glint == 0
@@ -2464,7 +2469,7 @@ impl Device {
                 &self.inner,
                 raw,
                 mesh.stride() as u32,
-                crate::development_build() && self.caps.software_vertices,
+                self.caps.software_vertices,
             )?;
             profile_call!(
                 self.inner,
@@ -2521,7 +2526,7 @@ impl Device {
                     &self.inner,
                     buffer,
                     size_of::<Vertex>() as u32,
-                    crate::development_build() && self.caps.software_vertices,
+                    self.caps.software_vertices,
                 )?;
                 if kind == 2 {
                     profile_call!(
@@ -2628,7 +2633,7 @@ impl Device {
                 &self.inner,
                 buffer,
                 size_of::<Vertex>() as u32,
-                crate::development_build() && self.caps.software_vertices,
+                self.caps.software_vertices,
             )?;
             self.submit_transient_quads(base, count)?;
         }
@@ -2678,7 +2683,7 @@ impl Device {
                 &self.inner,
                 buffer,
                 size_of::<Vertex>() as u32,
-                crate::development_build() && self.caps.software_vertices,
+                self.caps.software_vertices,
             )?;
             profile_call!(
                 self.inner,

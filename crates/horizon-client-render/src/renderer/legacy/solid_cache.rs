@@ -9,7 +9,6 @@ pub(super) struct Clip<'a> {
     pub frustum: &'a Frustum,
     pub camera: DVec3,
     pub layout: ColumnLayout,
-    pub clusters: bool,
     #[cfg(feature = "legacy-d3d9-dev")]
     pub fine_clusters: bool,
 }
@@ -113,13 +112,11 @@ impl SolidCache {
                     return None;
                 }
                 let region = mesh::region_origin(mesh::region_key(v.key), clip.layout, clip.camera);
-                Some((Clipper::new(clip.frustum, region), bounds, clip.clusters))
+                Some((Clipper::new(clip.frustum, region), bounds))
             });
             let buckets = clipper
                 .as_ref()
-                .map_or(ALL_BUCKETS, |(clipper, bounds, _)| {
-                    visible_buckets(bounds, clipper)
-                });
+                .map_or(ALL_BUCKETS, |(clipper, bounds)| visible_buckets(bounds, clipper));
             if clip.is_some() {
                 self.visible_buckets.push(buckets);
             }
@@ -142,7 +139,7 @@ impl SolidCache {
                 stamp.ranges[0] = [0, u32::MAX];
                 stamp.count = 1;
             }
-            if let Some((clipper, _, true)) = clipper
+            if let Some((clipper, _)) = clipper
                 && !section.solid_clusters.is_empty()
             {
                 for (i, packet) in section.solid.iter().enumerate() {

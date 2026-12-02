@@ -94,7 +94,7 @@ impl MeshData {
         // Vertex deltas have repeated colours/light and short position/UV
         // changes. Byte planes let LZ4 see those runs without losing one bit
         // (including signed zero/NaN payloads). Small blocks bound decode scratch.
-        if crate::development_build() && encoding == crate::VertexEncoding::Full {
+        if encoding == crate::VertexEncoding::Full {
             write_full_deltas(raw, shuffled);
         } else {
             shuffled.clear();

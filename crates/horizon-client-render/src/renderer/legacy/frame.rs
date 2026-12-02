@@ -546,7 +546,9 @@ impl Renderer {
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
             self.hud.atlas.drop_entity_page();
             texture_bytes = self.texture_bytes();
-            log::info!("D3D9 dynamic entity page released to stay within the texture budget");
+            if self.diagnostics {
+                log::info!("D3D9 dynamic entity page released to stay within the texture budget");
+            }
         }
         if texture_bytes > self.texture_budget && !self.texture_target_warned {
             log::warn!(
@@ -634,7 +636,6 @@ impl Renderer {
                 .filter(|s| s.gpu.is_empty())
                 .map(|s| s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64)
                 .sum();
-            #[cfg(feature = "legacy-d3d9-dev")]
             let clip = self
                 .device
                 .caps
@@ -643,13 +644,9 @@ impl Renderer {
                     frustum: &frustum,
                     camera: frame.camera,
                     layout: self.layout,
-                    clusters: self
-                        .device
-                        .trial_enabled(dx::benchmark::Trial::SolidClusters),
+                    #[cfg(feature = "legacy-d3d9-dev")]
                     fine_clusters: self.device.fine_solid_clusters(),
                 });
-            #[cfg(not(feature = "legacy-d3d9-dev"))]
-            let clip = None;
             self.solid_reused = self.solid_cache.update(
                 &self.sections,
                 &visible,
@@ -669,10 +666,7 @@ impl Renderer {
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
             if !self.solid_reused {
-                #[cfg(feature = "legacy-d3d9-dev")]
                 let min_gap = self.device.solid_gap_min_vertices();
-                #[cfg(not(feature = "legacy-d3d9-dev"))]
-                let min_gap = None;
                 let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
@@ -1271,14 +1265,18 @@ impl Renderer {
                     >= atlas::ENTITY_PAGE_BYTES
                 {
                     match self.hud.atlas.enable_entity_page() {
-                        Ok(()) => log::info!(
-                            "D3D9 dynamic entity page enabled after {page_breaks} adjacent page breaks"
-                        ),
+                        Ok(()) => {
+                            if self.diagnostics {
+                                log::info!(
+                                    "D3D9 dynamic entity page enabled after {page_breaks} adjacent page breaks"
+                                );
+                            }
+                        }
                         Err(error) => {
                             log::warn!("D3D9 dynamic entity page metadata unavailable ({error})")
                         }
                     }
-                } else {
+                } else if self.diagnostics {
                     log::info!("D3D9 dynamic entity page skipped for the current texture budget");
                 }
             }
@@ -1342,10 +1340,7 @@ impl Renderer {
         if count == 0 {
             return Ok(false);
         }
-        #[cfg(feature = "legacy-d3d9-dev")]
         let direct = self.device.direct_entity_slices();
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let direct = false;
         let upload = if direct {
             let slices = {
                 #[cfg(feature = "legacy-d3d9-dev")]

@@ -120,7 +120,9 @@ The DX9 performance work is tracked in TZ 3.
   is restored. The two DEFAULT-pool textures take at most 64 MiB combined and are
   freed when the effect ends, on window target replacement and before Reset.
   An unsupported shader, format or allocation leaves the menu drawable and logs
-  the reason. Draws outside a blurred screen keep the ordinary HUD path.
+  the failing stage once per device. The GMA3150 RGB565 benchmark used that
+  fallback after an invalid-call error. Draws outside a blurred screen use the
+  ordinary HUD path.
 - Scale 100% has no extra target/resolve. Scaling the world selects its target before
   Clear, then resolves before HUD. Release DEFAULT targets on Reset and when unused.
   No CPU readback is involved. The saved option survives driver/allocation fallback.
@@ -129,10 +131,12 @@ The DX9 performance work is tracked in TZ 3.
   or frozen frames. Native anisotropy is capped by the driver. RGSS remains a linear
   approximation. Do not silently rewrite unsupported settings or pretend they work.
 - Keep normal logs quiet: startup identity/capability and actionable warnings only.
-  Dev packages enable periodic renderer diagnostics by default; the existing
-  `HORIZON_D3D9_LOG_STATS=0/1` override remains. Per-frame profiler spans remain.
-  The dev SWVP entity-upload and stream-binding trials are tracked in
-  [legacy-d3d9-perf.md](legacy-d3d9-perf.md), including their GMA measurements.
+  Dev packages enable periodic renderer diagnostics by default and honor
+  `HORIZON_D3D9_LOG_STATS=0/1`. Distribution packages use the ordinary chat
+  profiler. On software VP they use ordered entity uploads, stream and
+  base-texture state reuse, conservative solid cluster bounds and the
+  512-vertex split for culled gaps. The [performance journal](legacy-d3d9-perf.md)
+  records the GMA measurements and the Fine comparison.
 
 ## Supported scope and explicit gaps
 

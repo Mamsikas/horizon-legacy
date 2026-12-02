@@ -378,7 +378,7 @@ impl Renderer {
                 (key, section.revision, section.vertices.clone())
             })
             .collect();
-        let material_runs = if dx::development_build() && self.device.caps.software_vertices {
+        let material_runs = if self.device.caps.software_vertices {
             materials::plan(
                 sections
                     .iter()

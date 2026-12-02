@@ -4042,3 +4042,34 @@ and its original toolchain configuration. The development workflow still
 builds x64 automatically and allows manual x86 builds. Preserve the
 historical results above. Assess selective ports from upstream against this
 base, after confirming native startup.
+
+### Fine standing comparison for 0.1
+
+Three native 600-second runs used the recovered x64 dev build
+`6abb1c7bceb16f2e7e69abc92a4b89bf37fe6db5` on Atom N455 with GMA3150,
+Chell 1.8b, HAL software VP and 1024×600 RGB565. The captures contain every
+frame's wall time. Compute frame percentiles inside the measured slots and
+use complete five-second blocks for the phase means. The log closes the
+submission window before changing its arm label.
+
+| Capture UTC | B → Fine FPS | Solid + plan B → Fine, ms/frame | Frame p95 B → Fine, ms | Frame p99 B → Fine, ms | Slowest 1% mean B → Fine, ms | Solid NumVertices B → Fine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 17:30:37 | 16.31 → 16.35 | 21.05 → 21.06 | 66.27 → 65.67 | 69.10 → 69.81 | 72.25 → 88.46 | 67,557 → 66,520 |
+| 17:41:25 | 16.11 → 16.42 | 21.31 → 21.14 | 67.27 → 65.37 | 95.18 → 70.78 | 102.84 → 89.97 | 68,143 → 66,999 |
+| 17:58:23 | 16.11 → 16.28 | 21.35 → 21.19 | 67.20 → 66.24 | 95.60 → 90.07 | 104.47 → 99.88 | 68,181 → 67,411 |
+
+Fine submits fewer vertices in each run. Draw count is about level, and
+index-plan time rises by about 0.075 ms per frame. Out of 24 adjacent B/Fine
+pairs, 15 favor Fine for solid plus plan and 19 favor it for mean frame time.
+Median paired solid plus plan savings are 0.08 ms. The first capture's tail
+contains a burst around 390–397 seconds, with both solid and other frame work
+visible in the slow events. These captures do not isolate its cause.
+
+Use B for the distribution package. It clips the existing coarse bounds and
+splits at already culled gaps of at least 512 vertices. Fine stays a dev trial.
+The distribution build promotes the measured SWVP entity upload and binding
+paths and uses the exact atlas UV and FFP shadow encoders. The benchmark,
+GPU query diagnostics and periodic DX9 statistics are dev features. Native
+startup was verified on the recovered dev build. The distribution candidate
+requires its own hardware check. These standing runs contain little mesh
+arrival work and do not measure the port of upstream `96d758bf25`.

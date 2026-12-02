@@ -137,7 +137,7 @@ impl Device {
                 &self.inner,
                 buffer,
                 size_of::<ScreenVertex>() as u32,
-                crate::development_build() && self.caps.software_vertices,
+                self.caps.software_vertices,
             )?;
             profile_call!(
                 self.inner,

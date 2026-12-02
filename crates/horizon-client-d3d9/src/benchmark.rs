@@ -1,5 +1,7 @@
 //! Balanced intervals for the dev SWVP standing suite.
 
+use crate::SOLID_GAP_VERTICES;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trial {
     DenseIndices,
@@ -24,7 +26,6 @@ const FINE_ORDER: [[u8; 4]; 4] = [[1, 2, 2, 1], [2, 1, 1, 2], [1, 2, 2, 1], [2, 
 const ENDS: [u32; 4] = [38, 75, 113, 150];
 const BLOCK_SECONDS: u32 = ENDS[3];
 const WARMUP_SECONDS: u32 = 2;
-const SOLID_GAP_VERTICES: u32 = 512;
 pub const SECONDS: u32 = BLOCK_SECONDS * ORDER.len() as u32;
 
 pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>) -> Option<u32> {

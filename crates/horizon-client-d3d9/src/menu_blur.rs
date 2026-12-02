@@ -40,9 +40,19 @@ pub(super) struct State {
     targets: Option<[Target; 2]>,
     shaders: [Option<IDirect3DPixelShader9>; MAX_TAPS],
     refused: bool,
+    reported_unavailable: bool,
 }
 
 impl State {
+    fn refuse(&mut self, reason: std::fmt::Arguments<'_>) {
+        self.refused = true;
+        self.targets = None;
+        if !self.reported_unavailable {
+            self.reported_unavailable = true;
+            log::warn!("D3D9 menu blur unavailable ({reason})");
+        }
+    }
+
     fn prepare(
         &mut self,
         device: &IDirect3DDevice9,
@@ -95,8 +105,7 @@ impl Device {
                 .all(|n| n != 0 && n <= self.caps.max_texture)
             && bytes <= TARGET_BUDGET;
         if !available {
-            blur.refused = true;
-            log::warn!("D3D9 menu blur unavailable for {size:?}: shader, filter or target limits");
+            blur.refuse(format_args!("shader, filter or target limits for {size:?}"));
             return Ok(());
         }
         if let Err(error) = blur.prepare(
@@ -105,7 +114,7 @@ impl Device {
             self.present.BackBufferFormat,
             radius as usize + 1,
         ) {
-            return Self::menu_blur_failed(&mut blur, error);
+            return Self::menu_blur_failed(&mut blur, "preparing targets or shaders", error);
         }
 
         let targets = blur.targets.as_ref().unwrap();
@@ -122,7 +131,7 @@ impl Device {
         };
         if let Err(error) = self.copy_menu_background(&main, &targets[0].surface) {
             return if self.scene {
-                Self::menu_blur_failed(&mut blur, error)
+                Self::menu_blur_failed(&mut blur, "copying the backdrop", error)
             } else {
                 Err(error)
             };
@@ -149,12 +158,12 @@ impl Device {
         self.terrain_encoding = None;
         restored?;
         if let Err(error) = passes {
-            return Self::menu_blur_failed(&mut blur, error);
+            return Self::menu_blur_failed(&mut blur, "drawing filter passes", error);
         }
         // Six passes end on the first target. Publish only a complete effect.
         if let Err(error) = self.copy_menu_background(&targets[0].surface, &main) {
             return if self.scene {
-                Self::menu_blur_failed(&mut blur, error)
+                Self::menu_blur_failed(&mut blur, "publishing the backdrop", error)
             } else {
                 Err(error)
             };
@@ -162,13 +171,15 @@ impl Device {
         Ok(())
     }
 
-    fn menu_blur_failed(blur: &mut State, error: Box<dyn std::error::Error>) -> Result<()> {
+    fn menu_blur_failed(
+        blur: &mut State,
+        stage: &str,
+        error: Box<dyn std::error::Error>,
+    ) -> Result<()> {
         if is_device_lost(error.as_ref()) {
             return Err(error);
         }
-        blur.refused = true;
-        blur.targets = None;
-        log::warn!("D3D9 menu blur unavailable for this screen: {error}");
+        blur.refuse(format_args!("{stage}, {error}"));
         Ok(())
     }
 

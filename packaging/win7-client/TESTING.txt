@@ -32,8 +32,9 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
   detonation and remain subject to the same lightmap and fog.
 - Resolution Scale 100/75/50: only the world changes resolution; HUD stays sharp.
   Return to 100 for performance comparisons. Check resize/minimize/restore.
-- Open pause and inventory with menu blur enabled. The backdrop blurs and the
-  foreground stays sharp. Recheck after resize and with the blur slider at zero.
+- Open pause and inventory with menu blur enabled. On a compatible device the
+  backdrop blurs and the foreground stays sharp. Recheck after resize and with
+  the blur slider at zero. The GMA3150 RGB565 run used the unblurred fallback.
 - Mipmap Levels 0/2/4, including changes while Animated Textures is Off. Native
   anisotropy follows driver caps; RGSS is still approximated by linear filtering.
 - CPU entity/particle culling Off/Sync/Async. Unsupported API effects stay disabled
@@ -45,69 +46,20 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
   On GMA3150, start horizon-client.exe and check F3 for Direct3D9 (software VP).
   HORIZON_GRAPHICS_API=legacy-d3d9 can select DX9 directly for a comparison.
 
-For TZ3 use the same hardware, route, world state, window, distance, warmup and
-saved settings. The source baseline is 9ef29e6bba219e1805f5be1d6636b67a0cfce0c6;
-42f0b42d47 captures belong to an older integration. Record EXE/package hashes and
-build-info.txt. Repeat the standing scene and fixed server route independently.
-A different scene or a successful CPU test does not establish hardware FPS parity.
+Use one session to verify startup, F3 and gameplay. For the GMA3150 performance
+check, warm the usual heavy standing scene at the same position and camera.
+Keep resolution, render distance, color depth and the rest of the saved settings.
+Record 180 seconds with the standard chat profiler.
 
-Profile through game chat, with no --control or other launcher argument:
   /profiler start client
-For the dev SWVP standing comparison, warm the terrain in the demanding server
-scene before starting. Hold the same position, camera and settings until the
-capture-saved message in chat, about 600 seconds later. The test alternates B
-and Fine (arm C). Both split solid draws at already culled gaps of at least 512
-vertices. Fine tests smaller cluster bounds before coalescing draw ranges.
-The first two seconds of each slot are warmup. Compare windows marked
-trial=SolidFineClusters and measuring=true. Compare solid plus plan time,
-NumVertices, DIP calls and frame p95/p99. Attach the captures and latest.log.
+  /profiler stop client
 
-The original four-arm comparison is available through:
-  /profiler start client solid_pack
-Its A uses unsplit solid draws, B splits at culled gaps, C packs eligible
-ranges into an immutable VB and D combines B and C. See docs/legacy-d3d9-perf.md
-for the schedules and counter labels.
+For movement, capture the fixed route with the same start and end points.
+Record build-info.txt with the resulting .hzperf and latest.log. Frame and pass
+times include time spent in the driver.
 
-For the solid gap comparison in one dev SWVP client, use these commands
-at the same warmed-up route start:
-  /profiler start client route_a
-  /profiler start client route_b
-The game displays the mode. A is the unsplit control. B is the current
-512-vertex gap split. Both draw from the original resident arenas.
-Use /profiler stop client at the same endpoint. Keep the same route and
-graphics settings and attach both captures and latest.log.
-For a comparison between client builds, use route_b on both with the same
-architecture and effective settings. Record 60 seconds in the warmed scene.
-Then enter /profiler mark reload, press F3+A and wait for the terrain to settle.
-Keep recording for another 30 seconds and use /profiler stop client. The mark
-separates steady rendering from the local rebuild of already received chunks.
-For an ordinary dev route capture, /profiler start client gpu selects the
-current gameplay plan and includes DX9 EVENT measurements in latest.log.
-On hardware VP and ordinary packages, record the fixed route for 60-90 seconds
-and finish with /profiler stop client. Send the local .hzperf and latest.log.
-The .hzperf phase times include driver waits. Process CPU/RSS use the existing
-Windows probes.
-Dev packages (build-info.txt: dev_diagnostics=1) log DX9 stats by default, including
-5-second per-pass submission totals and sampled render-thread CPU durations.
-The dev log reports DX9 timestamps where the HAL supports them. On EVENT-only
-drivers it starts completion polls immediately after Present.
-HORIZON_D3D9_LOG_STATS=0 disables diagnostics
-when explicitly needed. Keep diagnostics on for renderer experiments;
-the first diagnostic-overhead pair has already been collected.
-Ordinary packages keep periodic logs off; HORIZON_D3D9_LOG_STATS=1 enables their
-existing coarse stats.
-
-The dev software VP package combines the two measured changes. Dynamic entity
-base draws share a transient upload per eligible early or late phase. Identical
-stream-0 bindings reuse the current VB. The startup log says
-"D3D9 entity quad staging enabled=true" and "D3D9 stream0_cache enabled=true".
-Both strategies are selected at startup from the dev feature and software VP caps.
-
-Check DynamicEntities VB locks and SetStreamSource calls against stream_requests,
-draws, NumVertices and upload payload. The entity staging log also reports total
-groups and fallbacks. Check entity skins, items, armour and glint, alpha order,
-HUD transitions, resize and minimize/restore as part of hardware smoke testing.
-
-No new hardware FPS claim is made by this package. Shared generation/gameplay
-optimization is not the renderer task. See docs/legacy-d3d9.md in the repository
-for architecture and docs/legacy-d3d9-perf.md for the P0a scope and TZ3 handoff.
+Distribution packages identify themselves with dev_diagnostics=0 in
+build-info.txt. They use the SWVP solid plan with a 512-vertex split at culled
+gaps, ordered dynamic entity uploads, and binding reuse. The dev benchmark
+commands and periodic statistics require a dev package. See the fork's
+docs/legacy-d3d9.md and docs/legacy-d3d9-perf.md for the hardware evidence.

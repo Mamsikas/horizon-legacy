@@ -751,13 +751,8 @@ impl<'a> PixelView<'a> {
         });
         let axis = [image.width, image.height];
         let tile_counts = [image.columns, image.rows];
-        let tile_at = |texel: u32, axis_index: usize| {
-            if dx::development_build() {
-                (texel >> tile_shift).min(tile_counts[axis_index] - 1)
-            } else {
-                (texel / tile).min(axis[axis_index].div_ceil(tile) - 1)
-            }
-        };
+        let tile_at =
+            |texel: u32, axis_index: usize| (texel >> tile_shift).min(tile_counts[axis_index] - 1);
         let start =
             std::array::from_fn::<_, 2, _>(|k| tile_at((min[k] * axis[k] as f32) as u32, k));
         let end = std::array::from_fn::<_, 2, _>(|k| {
@@ -769,15 +764,15 @@ impl<'a> PixelView<'a> {
                 if !image.present(id) {
                     continue;
                 }
-                let (page, ox, oy, side, inverse_side) = compact
+                let (page, ox, oy, inverse_side) = compact
                     .as_mut()
                     .and_then(|s| {
                         s.place(image, id)
-                            .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.side, s.inverse_side))
+                            .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.inverse_side))
                     })
                     .unwrap_or_else(|| {
                         let (page, x, y) = main.place(image, id).unwrap();
-                        (page, x, y, main.side, main.inverse_side)
+                        (page, x, y, main.inverse_side)
                     });
                 let mut polygon: smallvec::SmallVec<[dx::Vertex; 8]> = if start == end {
                     smallvec::SmallVec::from_slice(input)
@@ -797,13 +792,7 @@ impl<'a> PixelView<'a> {
                 if polygon.len() < 3 {
                     continue;
                 }
-                let normalize = |texel: f32| {
-                    if dx::development_build() {
-                        texel * inverse_side
-                    } else {
-                        texel / side as f32
-                    }
-                };
+                let normalize = |texel: f32| texel * inverse_side;
                 for v in &mut polygon {
                     v.uv = [
                         normalize(

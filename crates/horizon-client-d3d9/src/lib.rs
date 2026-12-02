@@ -3,6 +3,8 @@
 pub const fn development_build() -> bool {
     cfg!(feature = "dev-diagnostics")
 }
+#[cfg(any(windows, feature = "dev-diagnostics"))]
+const SOLID_GAP_VERTICES: u32 = 512;
 #[cfg(feature = "dev-diagnostics")]
 pub mod benchmark;
 #[cfg(any(windows, test))]
@@ -61,8 +63,15 @@ pub use world_size::world_buffer_size;
 mod glint;
 pub use glint::{ArmorGlint, glint_color, glint_pixels};
 
-/// No settings file is read or written. Explicit runtime values take precedence.
+/// Statistics require an instrumented build.
 pub fn log_stats_enabled() -> bool {
-    std::env::var_os("HORIZON_D3D9_LOG_STATS")
-        .map_or(cfg!(feature = "dev-diagnostics"), |value| value == "1")
+    #[cfg(feature = "submit-profile")]
+    {
+        std::env::var_os("HORIZON_D3D9_LOG_STATS")
+            .map_or(cfg!(feature = "dev-diagnostics"), |value| value == "1")
+    }
+    #[cfg(not(feature = "submit-profile"))]
+    {
+        false
+    }
 }
