@@ -44,12 +44,48 @@ export CARGO_HOME=${CARGO_HOME:-"$work/cargo"}
 export RUSTUP_HOME=${RUSTUP_HOME:-"$work/rustup"}
 export PATH="$CARGO_HOME/bin:$PATH"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$work/target"}
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 cross=${WIN7_CROSS_ROOT:-"$work/cross"}
 export PATH="$cross/usr/bin:$PATH"
 cc=${WIN7_CC:-"$cross/usr/bin/$prefix-gcc-posix"}
 command -v rustup >/dev/null || { echo 'Install rustup first (use the work-local CARGO_HOME and RUSTUP_HOME).' >&2; exit 1; }
 [[ -x "$cc" ]] || { echo "Run tools/bootstrap_win7_cross.sh '$cross' '$architecture' first (or set WIN7_CC)." >&2; exit 1; }
+
+build_jobs=2
+build_timer=()
+if [[ "$architecture" == x64 && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    # Give the x64 ThinLTO build backing memory on this disposable VM.
+    build_jobs=1
+    build_timer=(/usr/bin/time -v)
+    gib=$((1024 * 1024 * 1024))
+    swap_dir=$work
+    available=$(df -B1 --output=avail "$work" | tail -n 1)
+    swap_gib=$((available / gib - 8))
+    if mountpoint -q /mnt && [[ "$(stat -c %d /mnt)" != "$(stat -c %d "$work")" ]]; then
+        available=$(df -B1 --output=avail /mnt | tail -n 1)
+        scratch_gib=$((available / gib - 2))
+        if (( scratch_gib > swap_gib )); then
+            swap_dir=/mnt
+            swap_gib=$scratch_gib
+        fi
+    fi
+    if (( swap_gib > 16 )); then swap_gib=16; fi
+    if (( swap_gib > 0 )); then
+        swap_file=$(sudo mktemp "$swap_dir/horizon-win7-x64.swap.XXXXXX")
+        if sudo fallocate -l "${swap_gib}G" "$swap_file" && sudo mkswap "$swap_file" && sudo swapon "$swap_file"; then
+            trap 'sudo swapoff "$swap_file" && sudo rm -f -- "$swap_file"' EXIT
+            printf 'Added %s GiB of x64 build swap in %s\n' "$swap_gib" "$swap_dir"
+        else
+            sudo rm -f -- "$swap_file"
+            echo '::warning::Could not enable x64 build swap'
+        fi
+    else
+        echo '::warning::Insufficient scratch space for x64 build swap'
+    fi
+    free -h
+    df -h "$work" "$swap_dir"
+fi
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$build_jobs}
+
 rustup toolchain install "$toolchain" --profile minimal --component rust-src
 target_key=${target//-/_}
 export "CARGO_TARGET_${target_key^^}_LINKER=$cc"
@@ -85,7 +121,7 @@ cargo "+$toolchain" rustc --locked --profile legacy -p horizon-guest-stack --exa
     --target "$target" -Z build-std=std,panic_abort -- "${link_args[@]}"
 python3 tools/check_win7_imports.py --architecture "$architecture" \
     "$CARGO_TARGET_DIR/$target/legacy/examples/win7_com_imports.exe"
-cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
+"${build_timer[@]}" cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
     --no-default-features --features "$game_features" -- "${link_args[@]}"
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
