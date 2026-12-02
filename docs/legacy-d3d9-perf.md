@@ -3958,3 +3958,10 @@ LLVM reported `SmallVector unable to grow` at requested capacity 4,294,967,296.
 The linker never ran. The next x64 package gives only `horizon-client-lib`
 eight codegen units and uses the base setting for the other libraries.
 The matching control must be rebuilt under that same per-package override.
+
+With that override, [run 46890033775](https://github.com/Mamsikas/horizon-legacy/actions/runs/46890033775/job/143491318283)
+encountered the identical LLVM error while processing the unsplit
+`horizon_client_render` module, after finishing the `horizon_client` module.
+Test the two affected crates together: eight units for `horizon-client-lib`
+and four for `horizon-client-render`. The compiler probe can capture one
+short stack trace on memory pressure when GDB is available.

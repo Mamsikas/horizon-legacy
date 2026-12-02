@@ -13,7 +13,7 @@ def largest_rustc():
         text=True,
     ).stdout.splitlines()
     if not processes:
-        return "idle", 0
+        return "idle", 0, None
     pid, rss_kib = processes[0].split()
     phase = "rustc"
     try:
@@ -25,7 +25,7 @@ def largest_rustc():
     else:
         if re.fullmatch(rb"[a-zA-Z0-9_]+", crate) and re.fullmatch(rb"[a-z-]+", crate_type):
             phase = f"{crate.decode()}/{crate_type.decode()}"
-    return phase, int(rss_kib) // 1024
+    return phase, int(rss_kib) // 1024, int(pid)
 
 
 def snapshot():
@@ -39,7 +39,7 @@ def snapshot():
         key, value = line.split()
         if key in ("pswpin", "pswpout"):
             swap_pages[key] = int(value)
-    phase, rss_mib = largest_rustc()
+    phase, rss_mib, pid = largest_rustc()
     available = meminfo["MemAvailable"]
     swap_free = meminfo["SwapFree"]
     swap_total = meminfo["SwapTotal"]
@@ -48,7 +48,24 @@ def snapshot():
         f"free swap {swap_free}/{swap_total} MiB, "
         f"swap pages read/written {swap_pages['pswpin']}/{swap_pages['pswpout']}"
     )
-    return message, phase, available < 2048 or (swap_total > 0 and swap_free < 1024)
+    return message, phase, pid, available < 2048 or (swap_total > 0 and swap_free < 1024)
+
+
+def capture_compiler_stack(pid):
+    debugger = Path("/usr/bin/gdb")
+    if not debugger.is_file():
+        print("Win7 x64 compiler stack unavailable: gdb is missing", flush=True)
+        return
+    print("Win7 x64 compiler stack during memory pressure", flush=True)
+    try:
+        subprocess.run([
+            "sudo", "-n", "/usr/bin/timeout", "--kill-after=3s", "12s", str(debugger),
+            "-nx", "-batch", "-iex", "set auto-load off",
+            "-ex", "set debuginfod enabled off", "-ex", "set print frame-arguments none",
+            "-ex", f"attach {pid}", "-ex", "thread apply all bt 16", "-ex", "detach",
+        ], check=False)
+    except OSError as error:
+        print(f"Win7 x64 compiler stack unavailable: {error}", flush=True)
 
 
 def main():
@@ -59,7 +76,7 @@ def main():
                 status = build.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 try:
-                    message, phase, tight_memory = snapshot()
+                    message, phase, pid, tight_memory = snapshot()
                 except (OSError, KeyError, ValueError) as error:
                     print(f"Win7 x64 build host sample unavailable: {error}", flush=True)
                     continue
@@ -70,6 +87,9 @@ def main():
                 if tight_memory and "pressure" not in notices:
                     notices.add("pressure")
                     print(f"::notice title=Win7 x64 build memory pressure::{message}", flush=True)
+                if tight_memory and phase == "horizon_client/bin" and pid is not None and "stack" not in notices:
+                    notices.add("stack")
+                    capture_compiler_stack(pid)
             else:
                 return status if status >= 0 else 128 - status
 
