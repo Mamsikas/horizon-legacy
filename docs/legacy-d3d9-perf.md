@@ -3929,3 +3929,10 @@ The base profile still uses one elsewhere. The script records the overrides
 in `build-info.txt`. The `before_sync` workflow dispatch runs the same script
 on `a13af4956` to produce a matching x64 control. The older x64 archive used
 one unit per package and remains a separate reference.
+
+The first [split candidate](https://github.com/Mamsikas/horizon-legacy/actions/runs/46877424514/job/143447179256)
+at `7841034566d0277330c3aefea8563eabca79ef1d` again ended at exit 143 in the
+final Rust compiler. Its last sample had 13,711 MiB of compiler RSS and
+2,165 MiB of free swap out of 19,455 MiB. Retain the same codegen settings for
+the comparison. Raise the temporary hosted x64 swap ceiling to 32 GiB when
+the runner has space, and record ThinLTO module starts to localize the spike.

@@ -80,7 +80,7 @@ if [[ "$architecture" == x64 && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIR
             swap_gib=$scratch_gib
         fi
     fi
-    if (( swap_gib > 16 )); then swap_gib=16; fi
+    if (( swap_gib > 32 )); then swap_gib=32; fi
     if (( swap_gib > 0 )); then
         swap_file=$(sudo mktemp "$swap_dir/horizon-win7-x64.swap.XXXXXX")
         if sudo fallocate -l "${swap_gib}G" "$swap_file" && sudo mkswap "$swap_file" && sudo swapon "$swap_file"; then
@@ -155,6 +155,7 @@ if (( ${#build_command[@]} )); then
     if [[ -x /usr/bin/time ]]; then
         build_command+=(/usr/bin/time -v)
     fi
+    build_command+=(env "RUSTC_LOG=${RUSTC_LOG:-rustc_codegen_llvm::back::lto=info}")
 fi
 "${build_command[@]}" cargo "+$toolchain" "${profile_config[@]}" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
