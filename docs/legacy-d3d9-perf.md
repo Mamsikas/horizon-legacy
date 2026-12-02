@@ -3936,3 +3936,16 @@ final Rust compiler. Its last sample had 13,711 MiB of compiler RSS and
 2,165 MiB of free swap out of 19,455 MiB. Retain the same codegen settings for
 the comparison. Raise the temporary hosted x64 swap ceiling to 32 GiB when
 the runner has space, and record ThinLTO module starts to localize the spike.
+
+The matched x64 control `a13af4956281015ba0bd43d77f6863fbb2a9f4f5` built
+successfully using the same codegen settings in
+[run 46877499356](https://github.com/Mamsikas/horizon-legacy/actions/runs/46877499356).
+Cargo used 32m28.57s. The final compiler measured at most 1,964 MiB RSS in
+23 samples and the host recorded no swap traffic. ThinLTO took 662.58s and the
+native linker took 0.789s. The pre-sync control therefore stays well below the
+post-sync candidate's memory pressure on the same toolchain and profile.
+The package passed the Win7 import audit, 17 audit-policy tests and 37 DX9 tests.
+
+| Target | GitHub Actions artifact | Archive SHA-256 |
+| --- | --- | --- |
+| Win7 x64 control | [15602413875](https://github.com/Mamsikas/horizon-legacy/actions/runs/46877499356/artifacts/15602413875) | `f79d793278685feaa3626fbf4f11b84de5753c219b8e1ae1ce2df3adf8306767` |
