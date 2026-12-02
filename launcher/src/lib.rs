@@ -33,7 +33,6 @@ pub mod launch;
 pub mod loaders;
 #[cfg(target_os = "macos")]
 mod mac_update;
-pub mod min_launcher;
 pub mod minecraft_versions;
 pub mod modpacks;
 pub mod mojang;
@@ -48,7 +47,6 @@ pub mod pictures;
 pub mod private_window;
 pub mod process;
 pub mod proxy;
-pub mod refusals;
 pub mod relocation;
 mod run_leases;
 pub mod rust_toolchain;
@@ -72,6 +70,12 @@ mod windows_runtime;
 pub mod worlds;
 
 pub mod jars;
+#[cfg(feature = "win7")]
+mod legacy_java;
+#[cfg(feature = "win7")]
+pub mod win7;
+#[cfg(all(windows, not(feature = "gui")))]
+mod win7_shell;
 
 pub mod storage;
 

@@ -263,11 +263,16 @@ pub fn install(need: &Need, log: &dyn Fn(String)) -> Result<Runtime, String> {
             need.major
         ));
     }
-    let fetch = crate::downloads::install_metadata;
-    let home = mojang::java_runtime_http(
+    let fetch = |url: &str| -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut backend::get(url)?.into_reader(), &mut body)
+            .map_err(|e| e.to_string())?;
+        Ok(body)
+    };
+    let home = mojang::java_runtime(
         &need.component,
         &runtimes_dir(),
-        mojang::JOBS,
+        8,
         &fetch,
         &mojang::CANCEL,
         log,

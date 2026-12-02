@@ -4,21 +4,38 @@ version = "0.2.0"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 description = "Downloads, prepares and starts Horizon builds"
+default-run = "horizon-launcher"
 
 [workspace]
 
+[features]
+default = ["gui"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:wgpu", "dep:windows", "dep:trash"]
+win7 = []
+
+[[bin]]
+name = "horizon-launcher"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "horizon-launcher-win7"
+path = "src/bin/horizon-launcher-win7.rs"
+required-features = ["win7"]
+
 [dependencies]
+horizon-mod-point-emit = { path = "../crates/horizon-mod-point-emit" }
 horizon-addresses = { path = "../crates/horizon-addresses" }
 # Reads the object members out of the mods' rlibs for the API route's C link (`native_mods/api_route.rs`).
 object = { version = "0.39", default-features = false, features = ["read_core", "archive", "pe", "std"] }
 # The catalog and mod-owned trait injections share their generation rules.
 # GPUI Fast (longbridge/gpui-fast): Zed's GPUI with retained views and cached scroll layers, under
 # its own name. wgpu renders on Linux, not blade (#3812).
-gpui = { package = "gpui-fast", version = "0.1.13" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.13", features = ["wayland", "x11", "font-kit"] }
+gpui = { package = "gpui-fast", version = "0.1.13", optional = true }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.13", features = ["wayland", "x11", "font-kit"], optional = true }
 ureq = { version = "2", features = ["json", "tls"], default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 # Validate trait injection bindings before passing them to the shared generator.
 syn = { version = "2", features = ["full", "visit"] }
 # Match generated helpers to the compiler's byte spans, without depending on formatting.
@@ -67,8 +84,6 @@ horizon-shader-api = { path = "../crates/horizon-shader-api" }
 horizon-release-sign = { path = "../crates/horizon-release-sign" }
 # Opt-in data collection: the consent, the outbox and its upload (docs/telemetry.md).
 horizon-telemetry = { path = "../crates/horizon-telemetry" }
-# Deleting a world moves it to the system's trash
-trash = "5"
 # Backup names carry the local time, as vanilla's do
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -83,6 +98,9 @@ cap-std = "3"
 cap-fs-ext = "3"
 
 # Native builds at low priority (rust_toolchain::low_priority); already in the lockfile.
+[target.'cfg(not(windows))'.dependencies]
+trash = "5"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # Microsoft account secrets in the OS keychain: the Secret Service on Linux through oo7 (the same
@@ -90,7 +108,7 @@ libc = "0.2"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # The GPU's texture limit, which caps the pictures made for GPUI's atlas (`pictures::gpu_limit`): the
 # wgpu GPUI itself uses on Linux.
-wgpu = { version = "=30.0.1", default-features = false, features = ["std", "vulkan", "gles"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "vulkan", "gles"], optional = true }
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -103,14 +121,13 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAcce
 raw-window-handle = "0.6"
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+trash = { version = "5", optional = true }
 # Java's heap slider reads the computer's memory; the uninstaller hides its running copy; an
-# abandoned launcher update is one whose process has gone; a pre-launch command runs in a job
-# (launch/hook.rs). Already in the lockfile.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# abandoned launcher update is one whose process has gone. Already in the lockfile.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 # Shortcuts written by the shell itself (shortcut::write_windows_link): the hand-laid Shell Link has
 # no target ID list, so Explorer shows an empty target and starts nothing.
-# Move Data reads Task Scheduler for background servers (servers::scheduled_tasks).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"], optional = true }
 # Per-user setup: the Uninstall entry and the launcher's own key under HKCU (installer.rs).
 winreg = "0.56"
 
@@ -121,13 +138,10 @@ winresource = "0.1"
 [dev-dependencies]
 # The mod inventory's `Side` in tests (`mod_api::Side`, which the launcher does not depend on).
 horizon-mod-vocab = { path = "../crates/horizon-mod-vocab" }
-horizon-mod-api-gen = { path = "../crates/horizon-mod-api-gen" }
+horizon-mod-api-gen = { path = "../crates/horizon-mod-api-gen", features = ["listener-fixture"] }
 libc = "0.2"
 # Tokenize source strings for the translation completeness test, including multiline calls.
 syn = "2"
-# Headless layout tests: GPUI's test platform draws without a GPU or a real window, and its
-# NoopTextSystem shapes deterministically (glass_server_dialog.rs's foot tests).
-gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"] }
 
 [profile.release]
 strip = true

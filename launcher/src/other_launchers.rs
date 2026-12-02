@@ -83,14 +83,17 @@ const SHARED: [&str; 9] = [
     "servers.dat",
     "optionsshaders.txt",
 ];
-/// What is never copied from an instance's own game folder: logs and the CurseForge app's own
-/// files.
-const SKIPPED: [&str; 6] = [
+/// What is never copied from an instance's own game folder: logs, the CurseForge app's own
+/// files, and the BlueMap web maps the game asks for tiles around the player
+/// (`horizon_client_render::bluemap::SERVERS_FILE`): only the player names those, never a pack
+/// the other launcher installed.
+const SKIPPED: [&str; 7] = [
     "logs",
     "crash-reports",
     "minecraftinstance.json",
     ".curseclient",
-    // Far terrain's copies of what servers sent.
+    "horizon-bluemap.txt",
+    // Far terrain's copies of what servers sent, and of their web maps.
     "server-terrain",
     // The browser's list of what it installed (and may delete): only this launcher writes it.
     "mod-browser.json",

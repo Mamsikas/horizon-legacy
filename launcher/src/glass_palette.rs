@@ -156,7 +156,8 @@ impl Launcher {
                 crate::glass_toast::open(cx, &home);
             }
             Run::Install(p) => {
-                self.mods_install(crate::mods_page::InstallRequest::Palette(p));
+                let p = *p;
+                self.mods_install(p.source, p.id.clone(), Some(p));
             }
             Run::Remove(id) => {
                 let _ = self.mods_remove(&id);
