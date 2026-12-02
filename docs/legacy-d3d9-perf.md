@@ -3981,3 +3981,21 @@ interface methods from `0e5119f723` and the audited import policy from
 benchmark changes. It uses the original one-unit `legacy` profile and the
 same pinned LLVM with the memory and stack probes. Record its result as a
 compiler diagnostic.
+
+The [all-three split candidate](https://github.com/Mamsikas/horizon-legacy/actions/runs/46910890187/job/143565677856)
+at `c569559e4e6e326b79e3a722c97ca1d6d57b48b3` still hit the LLVM size limit.
+The GDB sample shows `ScheduleDAGRRList::Schedule` growing a `SmallVector`
+through `SelectionDAGISel::CodeGenAndEmitDAG` during x64 ThinLTO code emission.
+Another Win64 program reports the same scheduler and error in LLVM 23 and 24.
+[LLVM issue 233209](https://github.com/llvm/llvm-project/issues/233209)
+
+Restore one codegen unit per package. The targeted Win7 x64 workaround uses
+`-pre-RA-sched=linearize -enable-misched` on the final rustc invocation.
+It bypasses the SelectionDAG scheduler that failed and schedules the emitted
+instructions with MachineScheduler. ThinLTO, SSE3 and `opt-level=3` remain in
+the profile. Win7 x86 uses its original scheduler. Use the same x64 scheduler
+for both gameplay comparison packages. The alternative `fast` SelectionDAG
+scheduler crashed during a small local x64 ThinLTO compile and was discarded.
+The chosen scheduler built a small `x86_64-win7-windows-gnu` program locally
+with the pinned toolchain and `build-std`. That PE 6.1 passed the static import
+audit.

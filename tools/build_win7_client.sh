@@ -53,27 +53,19 @@ command -v rustup >/dev/null || { echo 'Install rustup first (use the work-local
 
 build_jobs=2
 build_command=()
-rustc_diagnostics=()
-profile_config=()
-profile_details=()
+rustc_args=()
+llvm_scheduler_args=''
 if [[ "$architecture" == x64 && "${WIN7_BASE_CODEGEN:-0}" != 1 ]]; then
-    # These crates have hit LLVM's SmallVector limit as single modules in x64 ThinLTO.
-    profile_config=(
-        --config profile.legacy.package.horizon-client.codegen-units=4
-        --config profile.legacy.package.horizon-client-lib.codegen-units=8
-        --config profile.legacy.package.horizon-client-render.codegen-units=4
-    )
-    profile_details=(
-        codegen-units.horizon-client=4
-        codegen-units.horizon-client-lib=8
-        codegen-units.horizon-client-render=4
-    )
+    # LLVM #233209 affects the Win64 SelectionDAG register-reduction scheduler.
+    # Emit the DAG in order and let MachineScheduler schedule the instructions.
+    llvm_scheduler_args='-pre-RA-sched=linearize -enable-misched'
+    rustc_args+=(-C "llvm-args=$llvm_scheduler_args")
 fi
 if [[ "$architecture" == x64 && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     # Give the x64 ThinLTO build backing memory on this disposable VM.
     build_jobs=1
     build_command=(python3 -u "$build_tools/tools/monitor_win7_build.py")
-    rustc_diagnostics=(-Ztime-passes)
+    rustc_args+=(-Ztime-passes)
     gib=$((1024 * 1024 * 1024))
     swap_dir=$work
     available=$(df -B1 --output=avail "$work" | tail -n 1)
@@ -163,9 +155,9 @@ if (( ${#build_command[@]} )); then
     fi
     build_command+=(env "RUSTC_LOG=${RUSTC_LOG:-rustc_codegen_llvm::back::lto=info}")
 fi
-"${build_command[@]}" cargo "+$toolchain" "${profile_config[@]}" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
+"${build_command[@]}" cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
-    --no-default-features --features "$game_features" -- "${link_args[@]}" "${rustc_diagnostics[@]}"
+    --no-default-features --features "$game_features" -- "${link_args[@]}" "${rustc_args[@]}"
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
 if ! python3 tools/check_win7_imports.py --architecture "$architecture" --d3d9 --with-wgpu --json "$binary" > "$work/imports-client-win7-$architecture.json"; then
     cat "$work/imports-client-win7-$architecture.json" >&2
@@ -180,8 +172,8 @@ mkdir -p "$stage"
 rm -f "$stage/horizon-ctl.exe" "$stage"/imports-control-win7-*.json
 rustc "+$toolchain" -Vv > "$stage/build-info.txt"
 printf '%s\n' 'profile=legacy opt-level=3 lto=thin codegen-units=1' >> "$stage/build-info.txt"
-if (( ${#profile_details[@]} )); then
-    printf '%s\n' "${profile_details[@]}" >> "$stage/build-info.txt"
+if [[ -n "$llvm_scheduler_args" ]]; then
+    printf 'final_rustc_llvm_args=%s\n' "$llvm_scheduler_args" >> "$stage/build-info.txt"
 fi
 printf '%s\n' "dev_diagnostics=$dev_build" "source_dirty=$HORIZON_D3D9_BUILD_DIRTY" >> "$stage/build-info.txt"
 printf '%s\n' 'renderer_selection=wgpu-d3d9' >> "$stage/build-info.txt"
