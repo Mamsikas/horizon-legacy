@@ -601,7 +601,6 @@ impl Game<'_> {
             let (new, entity) = (!m.has_effect(id), m.id as i32);
             m.add_effect(id, ticks, amplifier);
             self.mod_effect_added(id, Some(entity), amplifier, new);
-            self.effect_added_detail(id, Some(entity), amplifier, ticks, new, "unknown");
         }
     }
     /// `minecraft:post_attack` explode effects on the attacker (wind burst):
@@ -1040,14 +1039,10 @@ impl Game<'_> {
             if repaired == 0 {
                 return amount;
             }
-            // The XP vanilla spends on this repair. A listener can change how
-            // much durability is restored and how much of the orb is consumed;
-            // with no listener both values arrive unchanged, so the result is
-            // vanilla's. The event runs before the write so its answer is used.
-            let spent = amount.saturating_sub(remaining);
+            stack.damage -= repaired;
             let item = stack.item.to_string();
-            let mut repair = repaired;
-            let mut experience = amount;
+            *self.player_slot_mut(slot) = Some(stack);
+
             if let Some(player) = player
                 && let Some(name) = self
                     .native_server_players()
@@ -1055,20 +1050,12 @@ impl Game<'_> {
                     .find(|p| p.uuid() == player)
                     .and_then(|p| self.player_name(p))
             {
-                self.native_player_item_mend(player, &name, &item, &mut repair, &mut experience);
+                self.native_player_item_mend(player, &name, &item, repaired, amount);
             }
-            stack.damage = stack.damage.saturating_sub(repair);
-            *self.player_slot_mut(slot) = Some(stack);
-            let left = experience.saturating_sub(spent);
-            // A listener can refuse the repair without spending XP. Nothing
-            // changed, so trying the same stack again would loop forever.
-            if repair == 0 && left >= amount {
-                return left;
-            }
-            if left == 0 {
+            if remaining == 0 {
                 return 0;
             }
-            amount = left;
+            amount = remaining;
         }
     }
     /// The repair Mending gives `stack` for `experience` points: `vanilla`
@@ -1285,16 +1272,6 @@ impl Game<'_> {
     /// for an armor stand: run location effects before travel (including a
     /// piston push), on landing, and for newly equipped items.
     pub(super) fn armor_stand_location_effects(&mut self, index: usize, landed: bool) {
-        // Nothing to tell: read without a `&mut`, which the list would count as a touch.
-        {
-            let stand = &self.armor_stands[index];
-            if !landed
-                && stand.enchantment_block == Some(BlockPos::containing(stand.position))
-                && (0..8).all(|i| stand.equipment[i] == stand.enchantment_equipment[i])
-            {
-                return;
-            }
-        }
         let stand = &mut self.armor_stands[index];
         let block = BlockPos::containing(stand.position);
         let moved = !landed && stand.enchantment_block.replace(block) != Some(block);

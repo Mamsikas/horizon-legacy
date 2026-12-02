@@ -6,8 +6,6 @@ pub const fn development_build() -> bool {
 #[cfg(feature = "dev-diagnostics")]
 pub mod benchmark;
 #[cfg(any(windows, test))]
-mod menu_blur_program;
-#[cfg(any(windows, test))]
 mod stream_cache;
 // Pass markers compile to empty inline methods in ordinary Windows builds.
 #[cfg(any(windows, all(test, feature = "submit-profile")))]

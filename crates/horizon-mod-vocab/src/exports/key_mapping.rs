@@ -1,1 +1,1 @@
-pub use client::key_mapping::{KeyConflictContext, KeyRegistration, RegisteredKeyBind};
+pub use client::key_mapping::{KeyConflictContext, KeyRegistration};

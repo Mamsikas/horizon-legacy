@@ -103,7 +103,7 @@ fn adjacent_manifests(executable: &Path) -> Vec<horizon_mod_package::Manifest> {
 }
 
 impl Game<'_> {
-    pub(in crate::game) fn title_state(&self) -> TitleState {
+    fn title_state(&self) -> TitleState {
         if self.screen != Screen::Playing {
             return TitleState::Elsewhere;
         }

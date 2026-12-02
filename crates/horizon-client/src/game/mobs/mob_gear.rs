@@ -8,7 +8,7 @@ use super::Game;
 mod drowned_spawn_tests;
 use horizon_client::{
     mobs::{
-        drops::SLOTS,
+        drops::{self, SLOTS},
         finalize::equip_stack,
         gear::{self, MAIN},
         spawner::equipment_table,
@@ -42,7 +42,7 @@ impl Game<'_> {
             return;
         }
         let params = EntityLootParams {
-            this: self.mob_loot_entity(m),
+            this: drops::loot_entity(m, None),
             ..EntityLootParams::default()
         };
         let seed = self.level.seed;

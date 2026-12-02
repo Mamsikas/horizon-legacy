@@ -3,8 +3,7 @@
 
 pub trait Hooks {
     /// A mob entered love mode after player interaction. `player` is the
-    /// feeder when known. Use [`Hooks::entity_enter_love_mode_pre`] to
-    /// decide whether entry is allowed.
+    /// feeder when known.
     #[hook(
         side = "server",
         contract = "listen",

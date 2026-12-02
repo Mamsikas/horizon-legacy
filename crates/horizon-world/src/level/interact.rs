@@ -916,9 +916,7 @@ impl Behaviours {
         }
     }
     /// `BlockState.useItemOn`: the result, or `None` for
-    /// `TRY_WITH_EMPTY_HAND`. The off hand's turn calls this alone:
-    /// `ServerPlayerGameMode.useItemOn` follows a `TRY_WITH_EMPTY_HAND` with
-    /// `useWithoutItem` for the main hand only.
+    /// `TRY_WITH_EMPTY_HAND`.
     pub fn block_use_item_on<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,

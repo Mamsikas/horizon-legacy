@@ -80,7 +80,7 @@ impl Title {
         else {
             return;
         };
-        if horizon_core::java_character::is_blank(name) {
+        if name.trim().is_empty() {
             return;
         }
         let folder = world.folder.clone();

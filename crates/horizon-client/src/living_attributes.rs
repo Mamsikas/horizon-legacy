@@ -12,11 +12,7 @@ use horizon_items::{
     equipment::Equipment,
     items::{ItemStack, Items},
 };
-use std::{
-    convert::Infallible,
-    fmt, io,
-    sync::{Arc, OnceLock},
-};
+use std::{cell::OnceCell, convert::Infallible, fmt, io, sync::Arc};
 use {
     horizon_core::nbt::Tag,
     horizon_world::{
@@ -251,7 +247,7 @@ impl Default for ClampLog {
 /// map stays until `invalidate` drops it.
 #[derive(Clone, Default)]
 pub struct LivingAttributes {
-    map: OnceLock<Box<Live>>,
+    map: OnceCell<Box<Live>>,
     /// The items whose modifiers the map holds, by `EquipmentSlot` ordinal
     /// (`LivingEntity.lastEquipmentItems`).
     worn: Option<Box<[Option<ItemStack>; 8]>>,

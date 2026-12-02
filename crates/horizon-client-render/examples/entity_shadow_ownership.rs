@@ -146,7 +146,7 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
                 "",
                 &properties,
                 &macros,
-                &renderer.pack_inputs().unwrap(),
+                &renderer.pack_inputs(),
             );
             if name == "failed-translation" {
                 assert!(post.shadow_entities.is_none());

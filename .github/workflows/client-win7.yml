@@ -7,11 +7,6 @@ on:
         type: choice
         default: auto
         options: [auto, x64, x86]
-      source:
-        description: Source for a Win7 x64 comparison or sync diagnostic
-        type: choice
-        default: current
-        options: [current, before-sync, sync-checkpoint]
   push:
     branches: [main, dx9-dev]
     paths:
@@ -39,16 +34,14 @@ on:
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
 concurrency:
-  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ (inputs.source == 'before-sync' || inputs.source == 'sync-checkpoint') && format('-{0}', inputs.source) || inputs.architecture == 'x86' && '-manual-x86' || '' }}
+  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || '' }}
   cancel-in-progress: true
 permissions:
   contents: read
-env:
-  WIN7_REFERENCE: ${{ inputs.source == 'before-sync' && 'a13af4956281015ba0bd43d77f6863fbb2a9f4f5' || inputs.source == 'sync-checkpoint' && 'd61ff382159c47911429e0b57eff18539a8167b0' || '' }}
 jobs:
   package-x64:
     name: Package x64
-    if: inputs.source == 'before-sync' || inputs.source == 'sync-checkpoint' || inputs.architecture != 'x86'
+    if: inputs.architecture != 'x86'
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x64
@@ -56,33 +49,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Checkout the x64 comparison source
-        if: env.WIN7_REFERENCE != ''
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.WIN7_REFERENCE }}
-          path: work/win7-reference
-          persist-credentials: false
-      - name: Apply the narrow post-merge compatibility fixes
-        if: inputs.source == 'sync-checkpoint'
-        run: |
-          set -euo pipefail
-          checkpoint=work/win7-reference
-          git -C "$checkpoint" fetch --no-tags --depth=2 origin 0e5119f7237b48618f495d9acd7020185e0a9314
-          git -C "$checkpoint" show --format= FETCH_HEAD -- crates/horizon-client-render/src/renderer/legacy/compat.rs \
-            | git -C "$checkpoint" apply -
-          cp tools/check_win7_imports.py "$checkpoint/tools/check_win7_imports.py"
-          cp tests/test_check_win7_imports.py "$checkpoint/tests/test_check_win7_imports.py"
-          git -C "$checkpoint" diff --stat
       - name: Cross compiler host libraries
         run: sudo apt-get update && sudo apt-get install -y libmpc3 libisl23
-      - name: Install the compiler stack debugger
-        if: env.WIN7_ARCH == 'x64'
-        run: sudo apt-get install -y gdb || echo '::notice::Compiler stack debugger is unavailable'
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ${{ env.WIN7_REFERENCE != '' && 'work/win7-reference -> ../win7-client/target' || '. -> work/win7-client/target' }}
-          shared-key: win7-d3d9-nov11-${{ env.WIN7_ARCH }}${{ env.WIN7_REFERENCE != '' && format('-{0}', inputs.source) || '' }}
+          workspaces: ". -> work/win7-client/target"
+          shared-key: win7-d3d9-nov11-${{ env.WIN7_ARCH }}
           cache-on-failure: true
       - name: Install pinned cross compiler
         run: tools/bootstrap_win7_cross.sh "$RUNNER_TEMP/win7-client/cross" "$WIN7_ARCH"
@@ -91,23 +63,18 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
           WIN7_BUILD_ROOT: ${{ runner.temp }}/win7-client
           WIN7_CROSS_ROOT: ${{ runner.temp }}/win7-client/cross
-          WIN7_SOURCE_ROOT: ${{ env.WIN7_REFERENCE != '' && format('{0}/work/win7-reference', github.workspace) || github.workspace }}
-          WIN7_BASE_CODEGEN: ${{ inputs.source == 'sync-checkpoint' && '1' || '0' }}
           CARGO_HOME: /home/runner/.cargo
           RUSTUP_HOME: /home/runner/.rustup
         run: tools/build_win7_client.sh
       - name: Check Win7 import policy
-        working-directory: ${{ env.WIN7_REFERENCE != '' && 'work/win7-reference' || '.' }}
         run: python3 -m unittest discover -s tests -p test_check_win7_imports.py
       - name: Check CPU resource plans and embedded SM2 fog
-        working-directory: ${{ env.WIN7_REFERENCE != '' && 'work/win7-reference' || '.' }}
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
         run: cargo +nightly-2026-11-11 test --locked -p horizon-client-d3d9 --lib
       - uses: actions/upload-artifact@v4
-        if: inputs.source != 'sync-checkpoint'
         with:
-          name: horizon-client-win7-${{ env.WIN7_ARCH }}${{ inputs.source == 'before-sync' && '-before-sync' || '' }}
+          name: horizon-client-win7-${{ env.WIN7_ARCH }}
           retention-days: 30
           if-no-files-found: error
           path: ${{ runner.temp }}/win7-client/artifacts/package/*
@@ -116,7 +83,7 @@ jobs:
     needs: package-x64
     # Also run after an x64 failure or when an x86-only dispatch skips x64.
     if: >-
-      ${{ !cancelled() && inputs.source != 'before-sync' && inputs.source != 'sync-checkpoint' && (inputs.architecture == 'x86' ||
+      ${{ !cancelled() && (inputs.architecture == 'x86' ||
         (inputs.architecture != 'x64' && (github.ref == 'refs/heads/main' || github.base_ref == 'main'))) }}
     runs-on: ubuntu-24.04
     env:

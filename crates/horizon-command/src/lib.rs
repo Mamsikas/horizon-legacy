@@ -168,20 +168,14 @@ impl<'a> Reader<'a> {
     pub fn new(string: &'a str) -> Self {
         Self { string, cursor: 0 }
     }
-    #[inline]
     pub fn can_read(&self) -> bool {
         self.cursor < self.string.len()
     }
     pub fn can_read_n(&self, n: usize) -> bool {
         self.string[self.cursor..].chars().take(n).count() == n
     }
-    #[inline]
     pub fn peek(&self) -> char {
-        match self.string.as_bytes().get(self.cursor) {
-            Some(&b) if b < 0x80 => char::from(b),
-            Some(_) => self.string[self.cursor..].chars().next().unwrap_or('\0'),
-            None => '\0',
-        }
+        self.string[self.cursor..].chars().next().unwrap_or('\0')
     }
     pub fn peek_at(&self, offset: usize) -> char {
         self.string[self.cursor..]
@@ -189,60 +183,20 @@ impl<'a> Reader<'a> {
             .nth(offset)
             .unwrap_or('\0')
     }
-    #[inline]
     pub fn skip(&mut self) {
-        match self.string.as_bytes().get(self.cursor) {
-            Some(&b) if b < 0x80 => self.cursor += 1,
-            Some(_) => {
-                if let Some(c) = self.string[self.cursor..].chars().next() {
-                    self.cursor += c.len_utf8();
-                }
-            }
-            None => self.cursor += 1,
-        }
+        self.cursor += self.peek().len_utf8();
     }
-    #[inline]
     pub fn read(&mut self) -> char {
-        match self.string.as_bytes().get(self.cursor) {
-            Some(&b) if b < 0x80 => {
-                self.cursor += 1;
-                char::from(b)
-            }
-            Some(_) => {
-                let c = self.string[self.cursor..].chars().next().unwrap_or('\0');
-                self.cursor += c.len_utf8();
-                c
-            }
-            None => {
-                self.cursor += 1;
-                '\0'
-            }
-        }
+        let c = self.peek();
+        self.skip();
+        c
     }
-    #[inline]
     pub fn remaining(&self) -> &'a str {
         &self.string[self.cursor..]
     }
-    #[inline]
     pub fn skip_whitespace(&mut self) {
-        let bytes = self.string.as_bytes();
-        while let Some(&b) = bytes.get(self.cursor) {
-            if b < 0x80 {
-                if matches!(b, 0x09..=0x0d | 0x1c..=0x20) {
-                    self.cursor += 1;
-                } else {
-                    return;
-                }
-            } else {
-                let Some(c) = self.string[self.cursor..].chars().next() else {
-                    return;
-                };
-                if Self::is_java_whitespace(c) {
-                    self.cursor += c.len_utf8();
-                } else {
-                    return;
-                }
-            }
+        while self.can_read() && Self::is_java_whitespace(self.peek()) {
+            self.skip();
         }
     }
     pub fn is_java_whitespace(c: char) -> bool {
@@ -265,19 +219,12 @@ impl<'a> Reader<'a> {
     pub fn is_allowed_in_unquoted(c: char) -> bool {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
     }
-    #[inline]
     fn read_number_text(&mut self) -> &'a str {
-        let bytes = self.string.as_bytes();
         let start = self.cursor;
-        let mut end = start;
-        while let Some(&b) = bytes.get(end) {
-            if !b.is_ascii_digit() && b != b'.' && b != b'-' {
-                break;
-            }
-            end += 1;
+        while self.can_read() && Self::is_allowed_number(self.peek()) {
+            self.skip();
         }
-        self.cursor = end;
-        &self.string[start..end]
+        &self.string[start..self.cursor]
     }
     fn number<T: std::str::FromStr>(&mut self, kind: &str) -> CmdResult<T> {
         let start = self.cursor;
@@ -311,29 +258,11 @@ impl<'a> Reader<'a> {
     pub fn read_float(&mut self) -> CmdResult<f32> {
         self.number("float")
     }
-    #[inline]
     pub fn read_unquoted_string(&mut self) -> &'a str {
-        let bytes = self.string.as_bytes();
         let start = self.cursor;
-        let mut end = start;
-        while let Some(&b) = bytes.get(end) {
-            if !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.' | b'+') {
-                break;
-            }
-            end += 1;
+        while self.can_read() && Self::is_allowed_in_unquoted(self.peek()) {
+            self.skip();
         }
-        self.cursor = end;
-        &self.string[start..end]
-    }
-    /// Every character up to the next space or the end of the line: a token that may hold `*`,
-    /// `:` or `/`. Empty when the reader is at a space or at the end.
-    #[inline]
-    pub fn read_token(&mut self) -> &'a str {
-        let bytes = self.string.as_bytes();
-        let start = self.cursor;
-        let rest = &bytes[start..];
-        let len = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
-        self.cursor = start + len;
         &self.string[start..self.cursor]
     }
     pub fn read_string_until(&mut self, terminator: char) -> CmdResult<String> {
@@ -441,9 +370,6 @@ pub enum Suggests {
     /// SuggestionProviders.ASK_SERVER: the server completes the node
     /// (ClientSuggestionProvider.customSuggestion); nothing locally.
     AskServer,
-    /// TagCommand: the tags of the parsed `targets` (`getTags`), which only
-    /// the server can resolve; the answer comes as the server's reply.
-    EntityTags,
     /// OpCommand: the online players who are not operators.
     NonOperators,
     /// DeOpCommands: the operators' names (PlayerList.getOpNames).
@@ -892,7 +818,7 @@ impl Suggests {
             Suggests::Whitelisted => {
                 builder.suggest_matching(reg.whitelisted.iter().map(String::as_str))
             }
-            Suggests::Nothing | Suggests::AskServer | Suggests::EntityTags => {}
+            Suggests::Nothing | Suggests::AskServer => {}
         }
     }
 }
@@ -903,21 +829,6 @@ impl Suggests {
 /// the server thread). Far above any real command chain; vanilla likewise caps
 /// command nesting.
 const MAX_PARSE_DEPTH: usize = 128;
-
-/// The most children one parse examines, over all its branches: each child a node's selection
-/// looks at counts once, and each child it then tries once more. Depth alone does not bound the
-/// work: a server's tree whose every level has two arguments leading to the same next level
-/// doubles the branches per word, so 40 words were 2^41 tries (Brigadier does the same), and a
-/// node with many children reached on many branches is scanned on each. A parse of vanilla's
-/// tree looks at the root's hundred-odd children and a few dozen more per level, so an
-/// `execute` nested almost to [`MAX_PARSE_DEPTH`] stays far below this; past it the whole
-/// command fails to parse.
-const MAX_PARSE_VISITS: usize = 100_000;
-
-/// The most nodes one usage line follows down a chain of single children before it ends in
-/// "...". Vanilla's longest such chain is 8 nodes; a server's tree may chain hundreds of
-/// thousands, which Brigadier follows by recursion and string concatenation per node.
-const MAX_USAGE_CHAIN: usize = 64;
 
 /// The command tree (CommandDispatcher). Node 0 is the root.
 #[derive(Clone, Debug)]
@@ -1088,14 +999,8 @@ impl Dispatcher {
             .copied()
             .find(|&c| self.nodes[c].name() == name)
     }
-    /// The children of `node` worth trying (Brigadier's `getRelevantNodes`). Looking at them is
-    /// charged to `visits` first, and past [`MAX_PARSE_VISITS`] none are.
-    fn relevant(&self, node: usize, reader: &Reader, visits: &mut usize) -> Vec<usize> {
+    fn relevant(&self, node: usize, reader: &Reader) -> Vec<usize> {
         let children = &self.nodes[node].children;
-        *visits = visits.saturating_add(children.len());
-        if *visits > MAX_PARSE_VISITS {
-            return Vec::new();
-        }
         let literals: Vec<usize> = children
             .iter()
             .copied()
@@ -1163,14 +1068,12 @@ impl Dispatcher {
         reg: &Registries,
         level: u8,
         depth: usize,
-        visits: &mut usize,
     ) -> ParseResults {
-        if depth >= MAX_PARSE_DEPTH || *visits > MAX_PARSE_VISITS {
+        if depth >= MAX_PARSE_DEPTH {
             // A crafted command nested through `execute … run` (which redirects
             // back to the root) recurses here per level; stop before it
             // overflows the parsing thread's stack. The branch yields no result,
-            // so the whole command simply fails to parse. Past the visit budget
-            // every branch stops the same way, and `parse_counted` fails the parse.
+            // so the whole command simply fails to parse.
             return ParseResults {
                 context: so_far.clone(),
                 input: input.to_owned(),
@@ -1184,13 +1087,9 @@ impl Dispatcher {
             string: input,
             cursor,
         };
-        for child in self.relevant(node, &original, visits) {
+        for child in self.relevant(node, &original) {
             if self.nodes[child].permission > level {
                 continue;
-            }
-            *visits += 1;
-            if *visits > MAX_PARSE_VISITS {
-                break;
             }
             let mut context = so_far.clone();
             let mut reader = original.clone();
@@ -1227,7 +1126,6 @@ impl Dispatcher {
                         reg,
                         level,
                         depth + 1,
-                        visits,
                     );
                     context.child = Some(Box::new(parse.context));
                     return ParseResults {
@@ -1245,7 +1143,6 @@ impl Dispatcher {
                     reg,
                     level,
                     depth + 1,
-                    visits,
                 ));
             } else {
                 potentials.push(ParseResults {
@@ -1275,34 +1172,8 @@ impl Dispatcher {
     }
     /// Parse starting at byte `start` (after a leading '/').
     pub fn parse_at(&self, input: &str, start: usize, reg: &Registries) -> ParseResults {
-        self.parse_counted(input, start, reg).0
-    }
-    /// [`Self::parse_at`], and how many children the parse examined. A parse past
-    /// [`MAX_PARSE_VISITS`] fails as a whole, as an unknown command: what it found before the
-    /// budget ran out depends on the order it went in.
-    fn parse_counted(&self, input: &str, start: usize, reg: &Registries) -> (ParseResults, usize) {
         let context = Context::new(0, start);
-        let mut visits = 0;
-        let parse = self.parse_nodes(
-            0,
-            input,
-            start,
-            &context,
-            reg,
-            reg.permission,
-            0,
-            &mut visits,
-        );
-        if visits > MAX_PARSE_VISITS {
-            let failed = ParseResults {
-                context,
-                input: input.to_owned(),
-                cursor: start,
-                errors: Vec::new(),
-            };
-            return (failed, visits);
-        }
-        (parse, visits)
+        self.parse_nodes(0, input, start, &context, reg, reg.permission, 0)
     }
     /// Brigadier's completion suggestions at `cursor`: it
     /// lists every child, whatever its requirement.
@@ -1337,22 +1208,6 @@ impl Dispatcher {
     ) -> (Range, Vec<Suggestion>, bool) {
         self.suggestions_within(parse, cursor, reg, reg.permission)
     }
-    /// The custom provider of the node the completion at `cursor` comes from,
-    /// for a source at `permission` (`suggestions_within` skips the others).
-    pub fn suggests_at(
-        &self,
-        parse: &ParseResults,
-        cursor: usize,
-        permission: u8,
-    ) -> Option<&Suggests> {
-        let (parent, _, _) = parse.context.suggestion_context(cursor);
-        self.nodes[parent].children.iter().find_map(|&child| {
-            let node = &self.nodes[child];
-            (node.permission <= permission)
-                .then_some(node.suggests.as_ref())
-                .flatten()
-        })
-    }
     fn suggestions_within(
         &self,
         parse: &ParseResults,
@@ -1369,8 +1224,6 @@ impl Dispatcher {
             if self.nodes[child].permission > permission {
                 continue;
             }
-            // EntityTags is a server-side provider; only a received
-            // AskServer node can send a request from the client tree.
             ask |= matches!(self.nodes[child].suggests, Some(Suggests::AskServer));
             let mut builder = SuggestionsBuilder::new(truncated, start);
             match &self.nodes[child].kind {
@@ -1400,45 +1253,30 @@ impl Dispatcher {
         };
         (range, list, ask)
     }
-    /// Brigadier's `getSmartUsage(node, source, optional, deep)`. Brigadier recurses once per
-    /// node of a chain of single children and prefixes each level's text on the way back; this
-    /// walks the chain in a loop and joins the parts once, and stops after
-    /// [`MAX_USAGE_CHAIN`] nodes with "...".
     fn smart_usage_of(&self, node: usize, optional: bool, deep: bool, level: u8) -> Option<String> {
-        if self.nodes[node].permission > level {
+        let n = &self.nodes[node];
+        if n.permission > level {
             return None;
         }
-        let mut parts: Vec<String> = Vec::new();
-        let (mut node, mut optional, mut deep) = (node, optional, deep);
-        loop {
-            if parts.len() >= MAX_USAGE_CHAIN {
-                parts.push("...".to_owned());
-                break;
-            }
-            let n = &self.nodes[node];
-            let this = if optional {
-                format!("[{}]", n.usage_text())
-            } else {
-                n.usage_text()
-            };
-            let child_optional = n.command.is_some();
-            let (open, close) = if child_optional {
-                ("[", "]")
-            } else {
-                ("(", ")")
-            };
-            if deep {
-                parts.push(this);
-                break;
-            }
+        let this = if optional {
+            format!("[{}]", n.usage_text())
+        } else {
+            n.usage_text()
+        };
+        let child_optional = n.command.is_some();
+        let (open, close) = if child_optional {
+            ("[", "]")
+        } else {
+            ("(", ")")
+        };
+        if !deep {
             if let Some(r) = n.redirect {
                 let target = if r == 0 {
                     "...".to_owned()
                 } else {
                     format!("-> {}", self.nodes[r].usage_text())
                 };
-                parts.push(format!("{this} {target}"));
-                break;
+                return Some(format!("{this} {target}"));
             }
             let children: Vec<usize> = n
                 .children
@@ -1447,13 +1285,12 @@ impl Dispatcher {
                 .filter(|&c| self.nodes[c].permission <= level)
                 .collect();
             if children.len() == 1 {
-                // The child's permission passed the filter, so its usage exists: follow it.
-                parts.push(this);
-                (node, optional, deep) = (children[0], child_optional, child_optional);
-                continue;
-            }
-            if children.len() > 1 {
-                // Each child's usage here is deep: its own text only, no further recursion.
+                if let Some(usage) =
+                    self.smart_usage_of(children[0], child_optional, child_optional, level)
+                {
+                    return Some(format!("{this} {usage}"));
+                }
+            } else if children.len() > 1 {
                 let mut child_usage: Vec<String> = Vec::new();
                 for &c in &children {
                     if let Some(u) = self.smart_usage_of(c, child_optional, true, level)
@@ -1464,7 +1301,7 @@ impl Dispatcher {
                 }
                 if child_usage.len() == 1 {
                     let usage = &child_usage[0];
-                    parts.push(format!(
+                    return Some(format!(
                         "{this} {}",
                         if child_optional {
                             format!("[{usage}]")
@@ -1472,21 +1309,17 @@ impl Dispatcher {
                             usage.clone()
                         }
                     ));
-                    break;
                 }
                 if child_usage.len() > 1 {
                     let alternatives: Vec<String> = children
                         .iter()
                         .map(|&c| self.nodes[c].usage_text())
                         .collect();
-                    parts.push(format!("{this} {open}{}{close}", alternatives.join("|")));
-                    break;
+                    return Some(format!("{this} {open}{}{close}", alternatives.join("|")));
                 }
             }
-            parts.push(this);
-            break;
         }
-        Some(parts.join(" "))
+        Some(this)
     }
     /// Brigadier's smart usage: one line per child of `node`.
     pub fn smart_usage(&self, node: usize, level: u8) -> Vec<(usize, String)> {

@@ -3812,7 +3812,7 @@ leaving 284 nominal seconds per arm. Use the `trial=SolidFineClusters` and
 `measuring=true` markers. The manual route commands and the old four-arm
 `/profiler start client solid_pack` experiment are also available.
 
-### Upstream sync and cold mesh comparison
+### Rolled-back upstream sync and cold mesh comparison
 
 Synced `rdbtCVS/horizon` at `8c402229c92778294e2a729623355f8427372a3c`,
 789 commits after `10b9f3472770ed9307e3d92a509d753f94a03a42`. The heap in
@@ -4008,7 +4008,7 @@ The chosen scheduler built a small `x86_64-win7-windows-gnu` program locally
 with the pinned toolchain and `build-std`. That PE 6.1 passed the static import
 audit.
 
-#### Audited Win7 x64 comparison with MachineScheduler
+#### Failed GMA startup after the MachineScheduler rebuild
 
 The synced candidate `5f4877585268cbe15d1cb4015aa83e5b293cbb4d` completed with
 the targeted scheduler. Its game build took 30m23.54s, with 600.084s in
@@ -4020,9 +4020,25 @@ The client Rust source matches `8d3248bb06`.
 The matching pre-sync control uses the same final rustc arguments. Its game
 build took 35m12.19s and the final compiler peaked at 2,538 MiB across 25
 samples. It recorded zero swap traffic. The Win7 audit, 17 import-policy tests
-and 37 DX9 tests passed. Both archives are ready for matched GMA captures.
+and 37 DX9 tests passed. On native Win7 with N455/GMA3150, both archives
+immediately exited with `0xc0000005` before producing a game log. They are
+excluded from performance comparisons.
 
 | Package | Source revision | GitHub Actions artifact | Archive SHA-256 |
 | --- | --- | --- | --- |
 | A, pre-sync x64 | `a13af4956281015ba0bd43d77f6863fbb2a9f4f5` | [15629927987](https://github.com/Mamsikas/horizon-legacy/actions/runs/46918910066/artifacts/15629927987) | `a3cf98afd13b6ae79e19e707ffdd2b9194c20b46fb32933aea62fddb54a13bc6` |
 | B, synced x64 | `5f4877585268cbe15d1cb4015aa83e5b293cbb4d` | [15630546675](https://github.com/Mamsikas/horizon-legacy/actions/runs/46918826991/artifacts/15630546675) | `f786d5d0abdac729fe0fa498eb7e3bd46b39a486a96af7821dc1cc0a0eef8f22` |
+
+The source of A also produced the previously working [original x64
+archive](https://github.com/Mamsikas/horizon-legacy/actions/runs/46637214987/artifacts/15484513013)
+with the default LLVM scheduler. The common x64 codegen override is the
+leading suspect. The faulting instruction was not captured. Also, the
+compiler stack identifies the failing LLVM pass, while the triggering source
+change within the full sync remains unknown. A package and PE import audit
+cannot establish startup on the native driver.
+
+Restore the pre-sync source at `acfd044fca39a4a70f268a58f8e397a19c171cba`
+and its original toolchain configuration. The development workflow still
+builds x64 automatically and allows manual x86 builds. Preserve the
+historical results above. Assess selective ports from upstream against this
+base, after confirming native startup.

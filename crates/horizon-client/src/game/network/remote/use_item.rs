@@ -41,9 +41,11 @@ impl Game<'_> {
         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
         // the armor slot and the hand change at once (the server confirms).
         if crate::game::armor_stands::hand_equip_slot(&held, self.items()).is_some()
-            && let Some(ends) = self.with_hand(hand, |g| g.equip_use(&held))
+            && self.with_hand(hand, |g| g.equip_from_hand(&held))
         {
-            return ends;
+            // Equippable.swapWithEquipmentSlot's SUCCESS (SwingSource.CLIENT).
+            self.with_hand(hand, Game::swing_arm);
+            return true;
         }
         // `ItemStack.use` runs on this client too: a bucket's own ray and its
         // pick/empty contents decide whether the click succeeds (a failed

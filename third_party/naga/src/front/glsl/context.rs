@@ -8,7 +8,7 @@ use super::{
     },
     error::{Error, ErrorKind},
     types::{scalar_components, type_power},
-    Frontend, Nesting, Result,
+    Frontend, Result,
 };
 use crate::{
     front::Typifier, proc::Emitter, proc::Layouter, AddressSpace, Arena, BinaryOperator, Block,
@@ -77,7 +77,6 @@ pub(crate) struct Context<'a> {
     layouter: Layouter,
     emitter: Emitter,
     stmt_ctx: Option<StmtContext>,
-    nesting: Nesting,
     pub body: Block,
     pub module: &'a mut crate::Module,
     pub is_const: bool,
@@ -110,7 +109,6 @@ impl<'a> Context<'a> {
             layouter: Layouter::default(),
             emitter: Emitter::default(),
             stmt_ctx: Some(StmtContext::new()),
-            nesting: frontend.nesting,
             body: Block::new(),
             module,
             is_const: false,
@@ -443,9 +441,7 @@ impl<'a> Context<'a> {
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Option<Handle<Expression>>, Span)> {
-        let previous = core::mem::replace(&mut self.nesting, frontend.nesting);
         let res = self.lower_inner(&stmt, frontend, expr, pos);
-        self.nesting = previous;
 
         stmt.hir_exprs.clear();
         self.stmt_ctx = Some(stmt);
@@ -460,12 +456,17 @@ impl<'a> Context<'a> {
     /// used again later.
     pub fn lower_expect(
         &mut self,
-        stmt: StmtContext,
+        mut stmt: StmtContext,
         frontend: &mut Frontend,
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Handle<Expression>, Span)> {
-        Self::expect_value(self.lower(stmt, frontend, expr, pos)?)
+        let res = self.lower_expect_inner(&stmt, frontend, expr, pos);
+
+        stmt.hir_exprs.clear();
+        self.stmt_ctx = Some(stmt);
+
+        res
     }
 
     /// internal implementation of [`lower_expect`](Self::lower_expect)
@@ -480,12 +481,8 @@ impl<'a> Context<'a> {
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Handle<Expression>, Span)> {
-        Self::expect_value(self.lower_inner(stmt, frontend, expr, pos)?)
-    }
+        let (maybe_expr, meta) = self.lower_inner(stmt, frontend, expr, pos)?;
 
-    fn expect_value(
-        (maybe_expr, meta): (Option<Handle<Expression>>, Span),
-    ) -> Result<(Handle<Expression>, Span)> {
         let expr = match maybe_expr {
             Some(e) => e,
             None => {
@@ -595,45 +592,24 @@ impl<'a> Context<'a> {
         }
         // shortcut: aggregates of more than 64 scalars stay whole copies (atomic members in them
         // fail validation); split them too if a pack needs it.
-        // Count integer/scalar leaves and bound the depth before copying:
-        // aggregate loads and stores visit the children of an accepted type.
-        fn leaves(
-            types: &crate::UniqueArena<Type>,
-            ty: Handle<Type>,
-            nesting: Nesting,
-            meta: Span,
-        ) -> Result<Option<(bool, u64)>> {
-            let info = match types[ty].inner {
+        /// Whether `ty` holds an integer scalar, and how many scalars it holds.
+        fn leaves(types: &crate::UniqueArena<Type>, ty: Handle<Type>) -> Option<(bool, u64)> {
+            Some(match types[ty].inner {
                 TypeInner::Scalar(s) => (matches!(s.kind, ScalarKind::Sint | ScalarKind::Uint), 1),
                 TypeInner::Vector { size, .. } => (false, size as u64),
                 TypeInner::Matrix { columns, rows, .. } => (false, columns as u64 * rows as u64),
                 TypeInner::Struct { ref members, .. } => {
-                    let nesting = nesting.descend(meta)?;
-                    let (mut any, mut sum) = (false, 0u64);
-                    for member in members {
-                        let Some((integer, count)) = leaves(types, member.ty, nesting, meta)?
-                        else {
-                            return Ok(None);
-                        };
-                        any |= integer;
-                        sum = sum.saturating_add(count);
-                    }
-                    (any, sum)
+                    members.iter().try_fold((false, 0), |(any, sum), m| {
+                        leaves(types, m.ty).map(|(i, n)| (any | i, n.saturating_add(sum)))
+                    })?
                 }
                 TypeInner::Array {
                     base,
                     size: crate::ArraySize::Constant(n),
                     ..
-                } => {
-                    let nesting = nesting.descend(meta)?;
-                    let Some((integer, count)) = leaves(types, base, nesting, meta)? else {
-                        return Ok(None);
-                    };
-                    (integer, count.saturating_mul(n.get() as u64))
-                }
-                _ => return Ok(None),
-            };
-            Ok(Some(info))
+                } => leaves(types, base).map(|(i, c)| (i, c.saturating_mul(n.get() as u64)))?,
+                _ => return None,
+            })
         }
         let types = &self.module.types;
         let count = match types[base].inner {
@@ -644,13 +620,11 @@ impl<'a> Context<'a> {
             } => n.get(),
             _ => return Ok(None),
         };
-        let scalar_info = leaves(types, base, self.nesting, meta)?;
-        Ok(matches!(scalar_info, Some((true, n)) if n <= 64).then_some((base, count)))
+        Ok(matches!(leaves(types, base), Some((true, n)) if n <= 64).then_some((base, count)))
     }
 
-    /// HIR built by parser loops (e.g. binary and postfix chains) may be
-    /// deeper than the parser's call stack. Bound its recursive lowering too,
-    /// using the budget that remains at the point of lowering.
+    /// Internal implementation of [`lower`](Self::lower)
+    #[allow(clippy::large_stack_frames)] // TODO(https://github.com/gfx-rs/wgpu/issues/9456)
     fn lower_inner(
         &mut self,
         stmt: &StmtContext,
@@ -658,24 +632,7 @@ impl<'a> Context<'a> {
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Option<Handle<Expression>>, Span)> {
-        let hir = &stmt.hir_exprs[expr];
-        let previous = self.nesting;
-        self.nesting = previous.descend(hir.meta)?;
-        let result = self.lower_inner_impl(stmt, frontend, expr, hir, pos);
-        self.nesting = previous;
-        result
-    }
-
-    #[allow(clippy::large_stack_frames)] // TODO(https://github.com/gfx-rs/wgpu/issues/9456)
-    fn lower_inner_impl(
-        &mut self,
-        stmt: &StmtContext,
-        frontend: &mut Frontend,
-        expr: Handle<HirExpr>,
-        hir: &HirExpr,
-        pos: ExprPos,
-    ) -> Result<(Option<Handle<Expression>>, Span)> {
-        let HirExpr { ref kind, meta } = *hir;
+        let HirExpr { ref kind, meta } = stmt.hir_exprs[expr];
 
         log::debug!("Lowering {expr:?} (kind {kind:?}, pos {pos:?})");
 
@@ -1546,7 +1503,8 @@ impl<'a> Context<'a> {
             _ => {
                 return Err(Error {
                     kind: ErrorKind::SemanticError(
-                        format!("{hir:?} cannot be in the left hand side").into(),
+                        format!("{:?} cannot be in the left hand side", stmt.hir_exprs[expr])
+                            .into(),
                     ),
                     meta,
                 })

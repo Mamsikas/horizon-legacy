@@ -18,7 +18,7 @@ impl Streaming {
         sections: Vec<Light>,
         snapshot: u64,
     ) {
-        let Some((first, mark_modified, changed)) = world.chunks.mutate_chunk((x, z), |chunk| {
+        if let Some(chunk) = world.chunks.get_mut(&(x, z)) {
             let chunk = Arc::make_mut(chunk);
             // Keep blocks edited since the snapshot; take only light.
             // A chunk relit (a neighbour loaded or changed) remeshes
@@ -33,26 +33,22 @@ impl Streaming {
             }
             // Saved unlit (at the edge of what was loaded), or its light
             // changed: saved again.
-            let mark_modified = (first && !chunk.light_loaded) || !changed.is_empty();
+            if (first && !chunk.light_loaded) || !changed.is_empty() {
+                world.modified.insert((x, z));
+            }
             chunk.lit = true;
-            (first, mark_modified, changed)
-        }) else {
-            return;
-        };
-        if mark_modified {
-            world.modified.insert((x, z));
-        }
-        if first {
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    for sy in 0..world.layout().sections() as i32 {
-                        world.dirty_sections.insert((x + dx, sy, z + dz));
+            if first {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        for sy in 0..world.layout().sections() as i32 {
+                            world.dirty_sections.insert((x + dx, sy, z + dz));
+                        }
                     }
                 }
+            } else {
+                Self::mark_light_changes(world, &changed);
             }
-        } else {
-            Self::mark_light_changes(world, &changed);
+            self.replay_light_edits(world, x, z, snapshot);
         }
-        self.replay_light_edits(world, x, z, snapshot);
     }
 }

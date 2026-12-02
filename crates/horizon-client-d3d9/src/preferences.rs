@@ -45,8 +45,8 @@ impl VertexProcessing {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorDepth {
-    Bits16,
     #[default]
+    Bits16,
     Bits32,
 }
 impl ColorDepth {

@@ -340,21 +340,18 @@ mod tests {
                 match (x + z) % 5 {
                     0 => {
                         game.world.set(x, 65, z, stone).unwrap();
-                        if let Some(id) = game.spawn_item(stack(1), [fx, 65.3, fz], [0.0; 3], 10) {
-                            escaping.push(id);
-                        }
+                        game.spawn_item(stack(1), [fx, 65.3, fz], [0.0; 3], 10);
+                        escaping.push(game.dropped.last().unwrap().id);
                     }
                     1 => {
                         game.world.set(x, 65, z, water).unwrap();
-                        let _ = game.spawn_item(stack(1), [fx, 65.5, fz], [0.0; 3], 10);
+                        game.spawn_item(stack(1), [fx, 65.5, fz], [0.0; 3], 10);
                     }
                     2 => {
-                        let _ = game.spawn_item(stack(1), [fx, 66.0, fz], [0.0; 3], 0);
-                        let _ = game.spawn_item(stack(5), [fx, 66.0, fz], [0.0; 3], 0);
+                        game.spawn_item(stack(1), [fx, 66.0, fz], [0.0; 3], 0);
+                        game.spawn_item(stack(5), [fx, 66.0, fz], [0.0; 3], 0);
                     }
-                    _ => {
-                        let _ = game.spawn_item(stack(1), [fx, 67.0, fz], [0.1, 0.2, -0.1], 10);
-                    }
+                    _ => game.spawn_item(stack(1), [fx, 67.0, fz], [0.1, 0.2, -0.1], 10),
                 }
             }
         }
@@ -369,32 +366,29 @@ mod tests {
         );
         let boat_top = boat.bounds().max_position().y;
         game.boats.push(boat);
-        let caught = game
-            .spawn_item(
-                ItemStack::new("minecraft:iron_ingot", 1),
-                [8.5, 80.2, 8.5],
-                [0.0; 3],
-                10,
-            )
-            .expect("spawned iron ingot");
+        game.spawn_item(
+            ItemStack::new("minecraft:iron_ingot", 1),
+            [8.5, 80.2, 8.5],
+            [0.0; 3],
+            10,
+        );
+        let caught = game.dropped.last().unwrap().id;
         escaping.push(caught);
-        let landing = game
-            .spawn_item(
-                ItemStack::new("minecraft:gold_ingot", 1),
-                [8.5, 81.0, 8.5],
-                [0.0, -1.0, 0.0],
-                10,
-            )
-            .expect("spawned gold ingot");
+        game.spawn_item(
+            ItemStack::new("minecraft:gold_ingot", 1),
+            [8.5, 81.0, 8.5],
+            [0.0, -1.0, 0.0],
+            10,
+        );
+        let landing = game.dropped.last().unwrap().id;
         // The border cuts the box even though the centre is still inside it.
-        let border = game
-            .spawn_item(
-                ItemStack::new("minecraft:diamond", 1),
-                [15.99, 80.0, 8.5],
-                [0.0; 3],
-                10,
-            )
-            .expect("spawned diamond");
+        game.spawn_item(
+            ItemStack::new("minecraft:diamond", 1),
+            [15.99, 80.0, 8.5],
+            [0.0; 3],
+            10,
+        );
+        let border = game.dropped.last().unwrap().id;
         escaping.push(border);
         let boxes = game.item_entity_collisions();
         for id in [caught, border] {
@@ -529,7 +523,7 @@ mod tests {
             for z in 0..16 {
                 game.world.set(x, 65, z, farmland).unwrap();
                 let at = [f64::from(x) + 0.5, 66.0, f64::from(z) + 0.5];
-                let _ = game.spawn_item(
+                game.spawn_item(
                     ItemStack::new("minecraft:stone", 1),
                     at,
                     [0.0, -0.5, 0.0],

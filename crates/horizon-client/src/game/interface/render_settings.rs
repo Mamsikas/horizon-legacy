@@ -175,21 +175,18 @@ impl Game<'_> {
                 s.biome_blend,
                 s.smooth_lighting,
                 s.cutout_leaves,
-                s.better_grass_mode(),
                 s.horizon.opaque_ice,
                 leaf_culling,
             ) != (
                 st.biome_blend,
                 st.smooth_lighting,
                 st.cutout_leaves,
-                st.better_grass_mode,
                 st.opaque_ice,
                 st.leaf_culling,
             );
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
         self.streaming.cutout_leaves = self.settings.cutout_leaves;
-        self.streaming.better_grass_mode = self.settings.better_grass_mode();
         self.streaming.opaque_ice = self.settings.horizon.opaque_ice;
         self.streaming.leaf_culling = leaf_culling;
         if reload {
@@ -233,10 +230,15 @@ impl Game<'_> {
         self.remote.as_ref()?.far_terrain
     }
 
-    /// LOD Distance as far terrain uses it.
+    /// LOD Distance as far terrain uses it (`graphics::lod_distance_capped`).
     pub(super) fn lod_distance(&self) -> u32 {
         let (distance, _) = self.far_terrain_choice();
-        distance.min(horizon_client::lod::MAX_CHUNKS)
+        match &self.renderer {
+            Some(renderer) => {
+                horizon_client::graphics::lod_distance_capped(distance, &renderer.info())
+            }
+            None => distance.min(horizon_client::lod::MAX_CHUNKS),
+        }
     }
 
     /// Only enabled LOD worlds extend the renderer's range, never simulation.
@@ -272,8 +274,6 @@ impl Game<'_> {
         self.map_patches.clear();
         self.text_patches.get_mut().clear();
         self.kept_block_entities.get_mut().clear();
-        // Mods' dynamic textures keep their names: only their pixels go up again.
-        self.dynamic_textures.forget_uploads();
         horizon_client::ui_theme::reset_atlas();
     }
 
@@ -315,7 +315,8 @@ impl Game<'_> {
     /// discarded, then every loaded section is rebuilt.
     pub(super) fn all_sections_changed(&mut self) {
         self.clear_lod();
-        self.streaming.free(self.pending_uploads.take_all());
+        self.streaming
+            .free(std::mem::take(&mut self.pending_uploads));
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.clear_sections(self.world.layout());
         }

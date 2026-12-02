@@ -18,8 +18,6 @@ pub enum CustomArgumentKind {
     Word,
     /// The rest of the line, spaces included.
     Greedy,
-    /// One token: every character up to the next space or the end of the line, at least one.
-    Token,
 }
 
 /// One completion a registered custom argument offers.
@@ -221,8 +219,6 @@ pub enum ArgType {
     SlotSource,
     /// ResourceOrIdArgument over a registry: an id or an inline SNBT value.
     ResourceOrId(&'static str),
-    /// A received loot table argument: the server owns the registry and codec lookup.
-    ServerLootTable,
     /// ResourceSelectorArgument: a `*`/`?` pattern over a registry's ids.
     ResourceSelector(&'static str),
     /// A registered argument type: the mod's parser and suggestions.
@@ -529,11 +525,6 @@ pub enum Arg {
     },
 }
 
-#[inline]
-fn is_id_byte(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')
-}
-
 pub fn is_id_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | ':' | '/')
 }
@@ -544,17 +535,11 @@ pub fn read_id(reader: &mut Reader) -> CmdResult<String> {
 }
 /// Identifier.read.
 pub fn read_identifier(reader: &mut Reader) -> CmdResult<String> {
-    let bytes = reader.string.as_bytes();
     let start = reader.cursor;
-    let mut end = start;
-    while let Some(&b) = bytes.get(end) {
-        if !is_id_byte(b) {
-            break;
-        }
-        end += 1;
+    while reader.can_read() && is_id_char(reader.peek()) {
+        reader.skip();
     }
-    reader.cursor = end;
-    let raw = &reader.string[start..end];
+    let raw = &reader.string[start..reader.cursor];
     match parse_identifier(raw) {
         Some(id) => Ok(id),
         None => {
@@ -647,19 +632,18 @@ fn read_bounds<T: Copy>(
     }
     let start = reader.cursor;
     let number = |reader: &mut Reader| -> CmdResult<Option<T>> {
-        let bytes = reader.string.as_bytes();
         let s = reader.cursor;
-        let mut end = s;
-        while let Some(&b) = bytes.get(end) {
-            let allowed =
-                b.is_ascii_digit() || b == b'-' || (b == b'.' && bytes.get(end + 1) != Some(&b'.'));
+        while reader.can_read() {
+            let c = reader.peek();
+            let allowed = c.is_ascii_digit()
+                || c == '-'
+                || (c == '.' && !(reader.can_read_n(2) && reader.peek_at(1) == '.'));
             if !allowed {
                 break;
             }
-            end += 1;
+            reader.skip();
         }
-        reader.cursor = end;
-        let text = &reader.string[s..end];
+        let text = &reader.string[s..reader.cursor];
         if text.is_empty() {
             return Ok(None);
         }
@@ -670,13 +654,9 @@ fn read_bounds<T: Copy>(
     };
     let result = (|| {
         let min = number(reader)?;
-        let max = if reader
-            .string
-            .as_bytes()
-            .get(reader.cursor..reader.cursor + 2)
-            == Some(b"..")
-        {
-            reader.cursor += 2;
+        let max = if reader.can_read_n(2) && reader.peek() == '.' && reader.peek_at(1) == '.' {
+            reader.skip();
+            reader.skip();
             number(reader)?
         } else {
             min
@@ -718,34 +698,16 @@ pub fn read_double_bounds(reader: &mut Reader) -> CmdResult<DoubleRange> {
 }
 /// MinMaxBounds.FloatDegrees.fromReader (no swap check).
 pub fn read_float_bounds(reader: &mut Reader) -> CmdResult<(Option<f32>, Option<f32>)> {
-    read_bounds(reader, parse_float_bound, "parsing.float.invalid")
-}
-/// Java float parsing (`Float.parseFloat`) in a single IEEE-754 rounding over the
-/// characters `read_bounds` admits (`[0-9.-]`).
-fn parse_float_bound(s: &str) -> Option<f32> {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    let mut chars = body.chars().peekable();
-    let mut digits = 0;
-    while chars.peek().is_some_and(char::is_ascii_digit) {
-        chars.next();
-        digits += 1;
-    }
-    if chars.peek() == Some(&'.') {
-        chars.next();
-        while chars.peek().is_some_and(char::is_ascii_digit) {
-            chars.next();
-            digits += 1;
-        }
-    }
-    if digits == 0 || chars.next().is_some() {
-        return None;
-    }
-    s.parse::<f32>().ok()
+    read_bounds(
+        reader,
+        |s| java_parse_double(s).map(|v| v as f32),
+        "parsing.float.invalid",
+    )
 }
 /// Java integer parsing over number characters.
 pub fn java_parse_int(s: &str) -> Option<i32> {
     let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
     s.parse().ok()
@@ -767,43 +729,43 @@ pub fn java_parse_double(s: &str) -> Option<f64> {
             f64::INFINITY
         }));
     }
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    let mut digits = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
+    let mut chars = body.chars().peekable();
+    let mut digits = 0;
+    while chars.peek().is_some_and(char::is_ascii_digit) {
+        chars.next();
         digits += 1;
     }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+    if chars.peek() == Some(&'.') {
+        chars.next();
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
             digits += 1;
         }
     }
     if digits == 0 {
         return None;
     }
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-            i += 1;
+    if matches!(chars.peek(), Some('e' | 'E')) {
+        chars.next();
+        if matches!(chars.peek(), Some('+' | '-')) {
+            chars.next();
         }
-        let mut exp = 0usize;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+        let mut exp = 0;
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
             exp += 1;
         }
         if exp == 0 {
             return None;
         }
     }
-    if i < bytes.len() {
+    if chars.next().is_some() {
         return None;
     }
-    let clean = t
+    let clean: String = t
         .trim_end_matches(['d', 'D', 'f', 'F'])
-        .trim_start_matches('+');
+        .trim_start_matches('+')
+        .to_owned();
     clean.parse::<f64>().ok()
 }
 fn parse_coord_int(reader: &mut Reader) -> CmdResult<Coord> {
@@ -1925,10 +1887,6 @@ impl ArgType {
                 super::codec::resource_or_id(reader, reg, registry)?;
                 Arg::Resource(reader.string[start..reader.cursor].to_owned())
             }
-            ArgType::ServerLootTable => {
-                super::codec::resource_or_id_syntax(reader)?;
-                Arg::Resource(reader.string[start..reader.cursor].to_owned())
-            }
             ArgType::NbtPath => {
                 parse_nbt_path(reader)?;
                 Arg::Str(reader.string[start..reader.cursor].to_owned())
@@ -1959,17 +1917,6 @@ impl ArgType {
                         let text = reader.remaining().to_owned();
                         reader.cursor = reader.string.len();
                         text
-                    }
-                    CustomArgumentKind::Token => {
-                        let token = reader.read_token().to_owned();
-                        if token.is_empty() {
-                            return Err(CommandError::tr_at(
-                                "parsing.expected",
-                                &[&"a token"],
-                                reader,
-                            ));
-                        }
-                        token
                     }
                 };
                 match (custom.parse)(&text) {
@@ -2158,7 +2105,7 @@ impl ArgType {
             }
             ArgType::Anchor => builder.suggest_matching(["eyes", "feet"]),
             ArgType::Component | ArgType::Style | ArgType::NbtTag => super::snbt::suggest(builder),
-            ArgType::Swizzle | ArgType::Message | ArgType::Nbt | ArgType::ServerLootTable => {}
+            ArgType::Swizzle | ArgType::Message | ArgType::Nbt => {}
             ArgType::Custom(custom) => {
                 let prefix = builder.remaining().to_owned();
                 for suggestion in (custom.suggest)(reg, &prefix) {
@@ -2185,31 +2132,5 @@ impl ArgType {
             }
             _ => {}
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_float_bounds_avoids_double_rounding() {
-        // Strictly below the f32 midpoint 16777219.0 (between 16777218 and 16777220):
-        // f64 rounds up to 16777219.0 and casting to f32 then ties-to-even up to 16777220.0,
-        // whereas single-rounding Float.parseFloat lands on 16777218.0.
-        let boundary = "16777218.9999999999";
-        assert_eq!(
-            java_parse_double(boundary).map(|v| v as f32),
-            Some(16_777_220.0)
-        );
-        let mut reader = Reader::new(boundary);
-        assert_eq!(
-            read_float_bounds(&mut reader).unwrap(),
-            (Some(16_777_218.0), Some(16_777_218.0))
-        );
-        // Reject malformed bound tokens that read_bounds can slice.
-        assert_eq!(parse_float_bound("."), None);
-        assert_eq!(parse_float_bound("-."), None);
-        assert_eq!(parse_float_bound("1.2.3"), None);
     }
 }

@@ -60,13 +60,12 @@ impl Game<'_> {
         switcher.hover(w, h, (self.cursor.0 as i32, self.cursor.1 as i32));
         let selected = switcher.selected;
         let atlas = &self.gui.atlas;
-        // `GameModeSwitcherScreen.extractBackground` blits the original texture.
-        batch.texture_blit(
+        batch.sprite_region(
             atlas,
             "gui/container/gamemode_switcher",
             [(w / 2 - 62) as f32, (h / 2 - 58) as f32, 125.0, 75.0],
-            [0.0; 2],
-            [128.0; 2],
+            128.0,
+            128.0,
         );
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         let title = Text::translate(&format!("gameMode.{}", selected.name()), &[]);

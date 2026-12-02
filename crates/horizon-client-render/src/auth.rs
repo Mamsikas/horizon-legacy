@@ -145,8 +145,6 @@ pub enum JoinError {
     InsufficientPrivileges,
     /// multiplayer.access.banned or FORCED_USERNAME_CHANGE.
     Banned,
-    /// HTTP 429, with the service's message.
-    RateLimited(String),
     /// Anything else, with the service's message.
     Other(String),
 }
@@ -164,17 +162,11 @@ impl JoinError {
         match status {
             401 => Self::InvalidSession,
             500.. => Self::Unavailable,
-            _ => {
-                let message = v
-                    .get("errorMessage")
+            _ => Self::Other(
+                v.get("errorMessage")
                     .and_then(|m| m.as_str())
-                    .map_or_else(|| format!("Status: {status}"), str::to_owned);
-                if status == 429 {
-                    Self::RateLimited(message)
-                } else {
-                    Self::Other(message)
-                }
-            }
+                    .map_or_else(|| format!("Status: {status}"), str::to_owned),
+            ),
         }
     }
     /// ClientHandshakePacketListenerImpl.authenticateServer's message: the
@@ -185,7 +177,7 @@ impl JoinError {
             Self::InvalidSession => Ok("disconnect.loginFailedInfo.invalidSession"),
             Self::InsufficientPrivileges => Ok("disconnect.loginFailedInfo.insufficientPrivileges"),
             Self::Banned => Ok("disconnect.loginFailedInfo.userBanned"),
-            Self::RateLimited(message) | Self::Other(message) => Err(message),
+            Self::Other(message) => Err(message),
         }
     }
 }
@@ -669,7 +661,7 @@ mod tests {
             JoinError::InvalidSession,
             JoinError::Banned,
             JoinError::InsufficientPrivileges,
-            JoinError::RateLimited("Status: 429".into()),
+            JoinError::Other("Status: 429".into()),
         ] {
             assert_eq!(joined(&[Err(refused.clone())]), (Err(refused), 1));
         }
@@ -810,7 +802,7 @@ mod tests {
         assert_eq!(e(503, "down"), JoinError::Unavailable);
         assert_eq!(
             e(429, r#"{"errorMessage":"Too many"}"#),
-            JoinError::RateLimited("Too many".into())
+            JoinError::Other("Too many".into())
         );
         assert_eq!(
             JoinError::InvalidSession.reason(),

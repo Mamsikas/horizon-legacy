@@ -79,9 +79,6 @@ macro_rules! renderer_state {
             pub fn set_screenshot_quality(&mut self, quality: u32) {
                 self.screenshot_quality = quality;
             }
-            pub fn suspended(&self) -> bool {
-                self.suspended
-            }
             pub fn set_suspended(&mut self, suspended: bool) {
                 self.suspended = suspended;
             }

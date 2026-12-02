@@ -281,7 +281,6 @@ pub fn tick(m: &mut Mob, now: i64) {
 /// A hurt sleeper wakes up (`LivingEntity.hurtServer`; the `checkBedExists`
 /// wake runs earlier in `LivingEntity.tick`, for AI-less mobs too), and lies
 /// the way its bed faces (`getBedOrientation`). The brain does the rest.
-#[horizon_mod_api_macros::replaceable]
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if sleeping(m) {
         let bed = sleeping_pos(m).filter(|p| w.block_name(p[0], p[1], p[2]).ends_with("_bed"));
@@ -373,9 +372,8 @@ pub struct Ext {
     /// `CanContinueSleepingEvent.mayContinueSleeping`, set by the game before the tick
     /// when a native mod may overwrite the bed check; empty means vanilla's.
     pub may_continue_sleeping: Option<bool>,
-    /// `Villager.DATA_VILLAGER_DATA_FINALIZED` / `ZombieVillager.villagerDataFinalized`:
-    /// false until `finalizeVillagerType` runs or a save carries
-    /// `VillagerDataFinalized: 1b` or `VillagerData`.
+    /// `ZombieVillager.villagerDataFinalized`: only a save with
+    /// `VillagerDataFinalized` or `VillagerData` sets it.
     pub data_finalized: bool,
     /// The villager's brain, built at its first tick.
     pub brain: Option<Box<super::villager_brain::Brain>>,
@@ -530,28 +528,6 @@ pub fn is_farmer(m: &Mob) -> bool {
 /// `SimpleContainer(8)`: stacks the villager carries.
 const INVENTORY_SLOTS: usize = 8;
 
-/// A villager's or piglin's eight carried slots read again from its saved
-/// `tag`, each stack taken in against the world's item `prototypes` before it
-/// merges; other mobs are left as they are. A villager keeps them in its
-/// [`Ext`], a piglin in the mob's own inventory.
-pub(crate) fn reload_container(
-    m: &mut Mob,
-    tag: &horizon_core::nbt::Tag,
-    prototypes: &crate::item_data::ItemPrototypes,
-) {
-    use crate::mobs::Species;
-    if matches!(m.species(), Species::Villager | Species::Piglin)
-        && let Some(horizon_core::nbt::Tag::List(items)) = tag.get("Inventory")
-    {
-        let inventory = load_container(m, items, INVENTORY_SLOTS, prototypes);
-        if m.species() == Species::Villager {
-            ext_mut(m).inventory = inventory;
-        } else {
-            m.extra.inventory = inventory;
-        }
-    }
-}
-
 /// `SimpleContainer.addItem` on a container of `slots` slots held as its
 /// occupied stacks in slot order: fill the stacks of the same item and
 /// components below `max_stack`, then free slots; the part that did not fit
@@ -581,18 +557,14 @@ pub(crate) fn add_to_container(
 }
 
 /// `SimpleContainer.fromItemList`: clear, then `addItem` each saved stack
-/// at the type's limit for it; what does not fit is dropped. Each stack is
-/// taken in against the world's item `prototypes` (`ItemStack.CODEC`,
-/// `applyPatch`) before it merges.
+/// at the type's limit for it; what does not fit is dropped.
 pub(crate) fn load_container(
     m: &Mob,
     items: &[horizon_core::nbt::Tag],
     slots: usize,
-    prototypes: &crate::item_data::ItemPrototypes,
 ) -> Vec<ItemStack> {
     let mut inventory = Vec::new();
-    for mut stack in items.iter().filter_map(crate::save::item_from_nbt) {
-        crate::item_data::clean_stack(&mut stack, prototypes);
+    for stack in items.iter().filter_map(crate::save::item_from_nbt) {
         let max = m.kind.inventory_stack_limit(&stack);
         let _ = add_to_container(&mut inventory, stack, max, slots);
     }
@@ -1180,10 +1152,6 @@ pub fn read_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
         |v| int(Some(v)),
     );
     let e = ext_mut(m);
-    // `Villager.readAdditionalSaveData`: finalized iff `VillagerDataFinalized`
-    // is true or `VillagerData` decoded from the save.
-    e.data_finalized = matches!(tag.get("VillagerData"), Some(Tag::Compound(_)))
-        || crate::entity_nbt::flag(tag, "VillagerDataFinalized");
     // `getByteOr("FoodLevel", 0)`: any number, narrowed to a byte.
     e.food_level = i32::from(int(tag.get("FoodLevel")).unwrap_or(0) as i8);
     e.gossips = tag
@@ -1203,8 +1171,7 @@ pub fn read_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     let asleep = e.sleeping_pos.is_some();
     // InventoryCarrier.readInventoryFromTag -> SimpleContainer.fromItemList.
     if let Some(Tag::List(items)) = tag.get("Inventory") {
-        // Without the world's prototypes here; `Mob::clean_saved_stacks` reads it again.
-        let inventory = load_container(m, items, INVENTORY_SLOTS, &Default::default());
+        let inventory = load_container(m, items, INVENTORY_SLOTS);
         ext_mut(m).inventory = inventory;
     }
     if asleep {
@@ -1888,33 +1855,5 @@ mod tests {
         assert_eq!(hungry.villager.as_ref().map(|v| v.food_points), Some(0));
         assert!(!hungry.in_love && hungry.villager.unwrap().wants_more_food());
         assert!(can_breed(&m, &vanilla) && !can_breed(&m, &starved));
-    }
-
-    #[test]
-    fn villager_data_finalized_matches_vanilla_load_and_save() {
-        use horizon_core::nbt::Tag;
-        let finalized_byte = |m: &Mob| {
-            crate::entity_nbt::mob_to_nbt(m, [1, 2, 3, 4], None, None, |_| None)
-                .get("VillagerDataFinalized")
-                .cloned()
-        };
-        let mut bare = villager();
-        assert_eq!(finalized_byte(&bare), Some(Tag::Byte(0)));
-        let empty = horizon_core::nbt::parse_snbt("{NoAI:1b}").unwrap().0;
-        read_nbt(&mut bare, &empty);
-        assert_eq!(finalized_byte(&bare), Some(Tag::Byte(0)));
-
-        let with_data = horizon_core::nbt::parse_snbt("{VillagerData:{}}")
-            .unwrap()
-            .0;
-        read_nbt(&mut bare, &with_data);
-        assert_eq!(finalized_byte(&bare), Some(Tag::Byte(1)));
-
-        let mut flagged = villager();
-        let flag_tag = horizon_core::nbt::parse_snbt("{VillagerDataFinalized:1b}")
-            .unwrap()
-            .0;
-        read_nbt(&mut flagged, &flag_tag);
-        assert_eq!(finalized_byte(&flagged), Some(Tag::Byte(1)));
     }
 }

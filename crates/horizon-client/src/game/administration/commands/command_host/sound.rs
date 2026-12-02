@@ -5,10 +5,8 @@ use horizon_core::random::RandomSource;
 use horizon_gameplay::commands::{entity::EntityRef, sound::SoundHost};
 
 impl SoundHost for Game<'_> {
-    fn source_player(&self) -> Option<EntityRef> {
-        self.source_entity()
-            .filter(|t| t.is_player())
-            .map(entity_ref)
+    fn player_in_place(&self) -> EntityRef {
+        entity_ref(Target::Player)
     }
     fn hears_sounds(&self, entity: EntityRef) -> bool {
         let t = target_of(entity);

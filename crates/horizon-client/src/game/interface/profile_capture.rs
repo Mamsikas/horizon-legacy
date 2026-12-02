@@ -122,33 +122,7 @@ enum Job {
 #[derive(Clone, Copy)]
 struct Dx9Benchmark {
     started: f64,
-    mode: Dx9BenchmarkMode,
-}
-
-#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-#[derive(Clone, Copy)]
-enum Dx9BenchmarkMode {
-    FineStanding,
-    SolidPack,
-    Route(RouteArm),
-}
-
-#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-impl Dx9BenchmarkMode {
-    fn command(self) -> &'static str {
-        match self {
-            Self::FineStanding => "fine_standing",
-            Self::SolidPack => "solid_pack",
-            Self::Route(arm) => arm.command(),
-        }
-    }
-
-    fn seconds(self) -> Option<u32> {
-        match self {
-            Self::Route(_) => None,
-            _ => Some(dx9_benchmark::SECONDS),
-        }
-    }
+    route: Option<RouteArm>,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
@@ -157,12 +131,8 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in RouteArm::ARMS
-            .map(RouteArm::command)
-            .into_iter()
-            .chain(["solid_pack"])
-        {
-            let node = tree.literal(client, command);
+        for arm in RouteArm::ARMS {
+            let node = tree.literal(client, arm.command());
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
     }
@@ -650,10 +620,10 @@ impl Game<'_> {
         if benchmark_options.is_some() {
             self.profile.dx9_benchmark = Some(Dx9Benchmark {
                 started: t,
-                mode: Dx9BenchmarkMode::FineStanding,
+                route: None,
             });
             log::info!(
-                "D3D9 standing benchmark mode=fine_standing seconds={} samples=false",
+                "D3D9 standing benchmark seconds={} samples=false",
                 dx9_benchmark::SECONDS
             );
             self.advance_dx9_benchmark(t);
@@ -781,11 +751,9 @@ impl Game<'_> {
         };
         if let Some(renderer) = &mut self.renderer {
             let slot = if renderer.supports_benchmark() {
-                let elapsed = (now - benchmark.started) as u32;
-                match benchmark.mode {
-                    Dx9BenchmarkMode::FineStanding => dx9_benchmark::Slot::fine_at(elapsed),
-                    Dx9BenchmarkMode::SolidPack => dx9_benchmark::Slot::at(elapsed),
-                    Dx9BenchmarkMode::Route(arm) => Some(arm.slot()),
+                match benchmark.route {
+                    Some(arm) => Some(arm.slot()),
+                    None => dx9_benchmark::Slot::at((now - benchmark.started) as u32),
                 }
             } else {
                 None
@@ -806,15 +774,19 @@ impl Game<'_> {
             }
             let elapsed = now - benchmark.started;
             self.profile.stopped_after.get_or_insert(elapsed);
-            log::info!(
-                "D3D9 benchmark finished mode={} elapsed={elapsed:.3}",
-                benchmark.mode.command(),
-            );
+            if let Some(arm) = benchmark.route {
+                log::info!(
+                    "D3D9 route benchmark finished mode={} elapsed={elapsed:.3}",
+                    arm.command()
+                );
+            } else {
+                log::info!("D3D9 standing benchmark finished elapsed={elapsed:.3}");
+            }
         }
     }
 
     #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-    fn start_dx9_trial(&mut self, mode: Dx9BenchmarkMode) {
+    fn start_dx9_route(&mut self, arm: RouteArm) {
         if self.profile_busy() {
             self.profiler_status();
             return;
@@ -825,12 +797,11 @@ impl Game<'_> {
             .is_some_and(|r| r.supports_benchmark())
         {
             self.notify(lines::error(
-                "Direct3D 9 benchmark requires software vertex processing and DX9 stats",
+                "Direct3D 9 route profiling requires software vertex processing and DX9 stats",
             ));
             return;
         }
         let options = StartOptions {
-            seconds: mode.seconds(),
             samples: false,
             gpu: GpuSwitch::Passes,
             ..StartOptions::default()
@@ -838,11 +809,14 @@ impl Game<'_> {
         let started = self.profile.perf.now();
         match self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command) {
             Ok(_) => {
-                self.profile.dx9_benchmark = Some(Dx9Benchmark { started, mode });
-                log::info!("D3D9 benchmark mode={} samples=false", mode.command());
+                self.profile.dx9_benchmark = Some(Dx9Benchmark {
+                    started,
+                    route: Some(arm),
+                });
+                log::info!("D3D9 route benchmark mode={} samples=false", arm.command());
                 self.advance_dx9_benchmark(started);
                 self.notify(lines::started(Some(ProfileSide::Client)));
-                self.notify(lines::marked(mode.command()));
+                self.notify(lines::marked(arm.command()));
             }
             Err(error) => self.notify(lines::error(&error.to_string())),
         }
@@ -882,13 +856,9 @@ impl Game<'_> {
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
             && side == "client"
+            && let Some(arm) = RouteArm::ARMS.into_iter().find(|arm| arm.command() == mode)
         {
-            if mode == "solid_pack" {
-                return self.start_dx9_trial(Dx9BenchmarkMode::SolidPack);
-            }
-            if let Some(arm) = RouteArm::ARMS.into_iter().find(|arm| arm.command() == mode) {
-                return self.start_dx9_trial(Dx9BenchmarkMode::Route(arm));
-            }
+            return self.start_dx9_route(arm);
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
@@ -1102,9 +1072,6 @@ impl Game<'_> {
             self.profile.memory_due = None;
             return;
         }
-        if self.export_server_calls_blocked() {
-            return;
-        }
         let now = self.profile.perf.now();
         match self.profile.memory_due {
             None => {
@@ -1248,10 +1215,8 @@ impl Game<'_> {
             let now = self.profile.perf.now();
             if !self.profile.perf.capturing() {
                 self.end_dx9_benchmark(now);
-            } else if benchmark
-                .mode
-                .seconds()
-                .is_some_and(|seconds| now - benchmark.started >= f64::from(seconds))
+            } else if benchmark.route.is_none()
+                && now - benchmark.started >= f64::from(dx9_benchmark::SECONDS)
                 && let Err(error) = self.stop_profile(StopReason::Normal)
             {
                 self.end_dx9_benchmark(now);

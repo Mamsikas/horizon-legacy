@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use horizon_perf_format::v1::{
-    Kind as CaptureKind, Options, SampleProfile, Side, Start, Stop, StringEntry, Unit,
+    Kind as CaptureKind, SampleProfile, Side, Start, Stop, StringEntry, Unit,
 };
 use horizon_perf_format::{CaptureWriter, Field};
 use horizon_threads::profile::{self, Aggregate, Config, Profile};
@@ -531,21 +531,15 @@ fn a_converted_profile_written_to_a_file_reads_back_through_the_queries() {
     agg.finish();
     let config = Config {
         sampler: sampler::Config {
-            hz: 1000,
+            hz: 100,
             ..sampler::Config::default()
         },
         ..Config::default()
     };
-    let mut profile = profile_of(agg, config);
-    profile.stats.cpu_hz = Some(250.0);
-    let c = convert(&profile);
+    let c = convert(&profile_of(agg, config));
     let mut fields = vec![Field::Start(Start {
         side: Side::Server as i32,
         kind: CaptureKind::Dedicated as i32,
-        options: Some(Options {
-            hz: 1000,
-            ..Default::default()
-        }),
         ..Default::default()
     })];
     fields.extend(c.strings.into_iter().map(Field::String));
@@ -553,7 +547,6 @@ fn a_converted_profile_written_to_a_file_reads_back_through_the_queries() {
     fields.push(Field::Stop(Stop {
         side: Side::Server as i32,
         t: 10.0,
-        overhead: Some(overhead(&profile, None)),
         ..Default::default()
     }));
     let dir = std::env::temp_dir().join(format!("horizon-render-perf-{}", std::process::id()));
@@ -565,13 +558,13 @@ fn a_converted_profile_written_to_a_file_reads_back_through_the_queries() {
     }
     writer.finish().unwrap();
 
-    // Nominal 1 ms weights stay unchanged: alpha has 5 over the tick thread's 2 ticks.
+    // 10 ms samples: alpha has 5 over the tick thread's 2 ticks.
     let hot = ask(&file, &["hot"]);
     let alpha = hot.rows().iter().find_map(|r| match r {
         horizon_perf::query::Row::Hot(h) if h.full.ends_with("alpha") => Some(h),
         _ => None,
     });
-    assert_eq!(alpha.map(|h| (h.self_ms, h.samples)), Some((2.5, 5)));
+    assert_eq!(alpha.map(|h| (h.self_ms, h.samples)), Some((25.0, 5)));
     let worker = ask(&file, &["split", "t:worker", "--by", "thread"]);
     let sel = worker.selection.as_ref().unwrap();
     assert_eq!(
@@ -586,19 +579,7 @@ fn a_converted_profile_written_to_a_file_reads_back_through_the_queries() {
             other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(values, [(Some("t:worker".to_owned()), 3.0)]);
-    let meta = ask(&file, &["meta"]);
-    let hz = meta.rows().iter().find_map(|r| match r {
-        horizon_perf::query::Row::Meta(m) => m.stop.as_ref()?.overhead.as_ref()?.effective_cpu_hz,
-        _ => None,
-    });
-    assert_eq!(hz, Some(250.0));
-    let capture = horizon_perf::read_capture(&std::fs::read(&file).unwrap()).unwrap();
-    let summary = horizon_perf::summarize(&capture, "real.hzperf", &Default::default()).unwrap();
-    assert!(
-        summary.contains("sampling CPU 250 Hz achieved (1000 Hz requested)"),
-        "{summary}"
-    );
+    assert_eq!(values, [(Some("t:worker".to_owned()), 30.0)]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -18,9 +18,6 @@ impl Trial {
 // Each arm appears once in every position, and every ordered pair of
 // different arms occurs once within a block.
 const ORDER: [[u8; 4]; 4] = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
-// B and the finer bounds each occupy every position twice, alternating
-// the order of adjacent pairs to balance scene drift.
-const FINE_ORDER: [[u8; 4]; 4] = [[1, 2, 2, 1], [2, 1, 1, 2], [1, 2, 2, 1], [2, 1, 1, 2]];
 const ENDS: [u32; 4] = [38, 75, 113, 150];
 const BLOCK_SECONDS: u32 = ENDS[3];
 const WARMUP_SECONDS: u32 = 2;
@@ -61,7 +58,7 @@ impl RouteArm {
                 Self::FineClusters => 2,
             },
             measuring: true,
-            trial: TrialKind::Route,
+            route: true,
         }
     }
 }
@@ -71,28 +68,13 @@ pub struct Slot {
     pub number: u32,
     arm: u8,
     pub measuring: bool,
-    trial: TrialKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrialKind {
-    SolidPack,
-    FineStanding,
-    Route,
+    route: bool,
 }
 
 impl Slot {
     pub fn at(elapsed_seconds: u32) -> Option<Self> {
-        Self::scheduled(elapsed_seconds, &ORDER, TrialKind::SolidPack)
-    }
-
-    pub fn fine_at(elapsed_seconds: u32) -> Option<Self> {
-        Self::scheduled(elapsed_seconds, &FINE_ORDER, TrialKind::FineStanding)
-    }
-
-    fn scheduled(elapsed_seconds: u32, schedule: &[[u8; 4]; 4], trial: TrialKind) -> Option<Self> {
         let block = elapsed_seconds / BLOCK_SECONDS;
-        let order = schedule.get(block as usize)?;
+        let order = ORDER.get(block as usize)?;
         let within = elapsed_seconds % BLOCK_SECONDS;
         let position = ENDS.partition_point(|&end| end <= within);
         let start = if position == 0 { 0 } else { ENDS[position - 1] };
@@ -100,7 +82,7 @@ impl Slot {
             number: block * 4 + position as u32,
             arm: order[position],
             measuring: within - start >= WARMUP_SECONDS,
-            trial,
+            route: false,
         })
     }
 
@@ -109,11 +91,11 @@ impl Slot {
     }
 
     pub(super) fn fine_clusters(self) -> bool {
-        self.trial != TrialKind::SolidPack && self.arm == 2
+        self.route && self.arm == 2
     }
 
     pub(super) fn pack_visible_solid(self) -> bool {
-        self.trial == TrialKind::SolidPack && self.arm & 2 != 0
+        !self.route && self.arm & 2 != 0
     }
 
     pub(super) fn arm(self) -> char {
@@ -124,11 +106,12 @@ impl Slot {
         format!(
             "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
-            match self.trial {
-                TrialKind::SolidPack => "SolidPack",
-                TrialKind::FineStanding => "SolidFineClusters",
-                TrialKind::Route if self.fine_clusters() => "SolidFineClustersRoute",
-                TrialKind::Route => "SolidGapsRoute",
+            if self.fine_clusters() {
+                "SolidFineClustersRoute"
+            } else if self.route {
+                "SolidGapsRoute"
+            } else {
+                "SolidPack"
             },
             self.arm(),
             self.measuring,
@@ -168,27 +151,6 @@ mod tests {
     }
 
     #[test]
-    fn fine_standing_compares_against_b_with_equal_exposure() {
-        let mut seconds = [0; 4];
-        let mut order = Vec::new();
-        for second in 0..SECONDS {
-            let slot = Slot::fine_at(second).unwrap();
-            assert_eq!(slot.solid_gap_min_vertices(), Some(512));
-            assert!(!slot.pack_visible_solid());
-            assert_eq!(slot.fine_clusters(), slot.arm() == 'C');
-            if !slot.measuring && order.len() == slot.number as usize {
-                order.push(slot.arm());
-            }
-            if slot.measuring {
-                seconds[usize::from(slot.arm)] += 1;
-            }
-        }
-        assert_eq!(order.into_iter().collect::<String>(), "BCCBCBBCBCCBCBBC");
-        assert_eq!(seconds, [0, 284, 284, 0]);
-        assert!(Slot::fine_at(SECONDS).is_none());
-    }
-
-    #[test]
     fn only_swvp_uses_the_measured_baseline_optimizations() {
         assert!(Trial::SolidClusters.enabled(true));
         assert!(Trial::BaseTextureReuse.enabled(true));
@@ -212,7 +174,7 @@ mod tests {
                     number: 0,
                     arm,
                     measuring: true,
-                    trial: TrialKind::SolidPack,
+                    route: false,
                 };
                 (slot.solid_gap_min_vertices(), slot.pack_visible_solid())
             }),

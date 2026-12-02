@@ -808,7 +808,7 @@ impl B {
                     return false;
                 }
                 mem(m).look_target.set(Tracker::Entity(target, true));
-                m.swing_for_attack(false);
+                m.swing();
                 let mut gcx = Cx {
                     w,
                     level: cx.level,

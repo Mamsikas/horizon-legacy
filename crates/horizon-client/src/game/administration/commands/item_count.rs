@@ -3,8 +3,19 @@
 
 use horizon_core::nbt::Tag;
 
-/// `MinMaxBounds.Ints.matches` on the stack count: an exact numeric tag, or a
-/// compound with optional numeric `min` and `max` (`min <= max`).
+/// `MinMaxBounds.Ints.matches` on the stack count: an exact Int, or a
+/// compound with optional Int `min` and `max`.
 pub(super) fn matches(count: impl Into<i64>, want: &Tag) -> bool {
-    super::item_predicate::matches_int_bounds(count.into(), want)
+    let n = count.into();
+    match want {
+        Tag::Compound(_) => {
+            let get = |k: &str| match want.get(k) {
+                Some(Tag::Int(i)) => Some(i64::from(*i)),
+                _ => None,
+            };
+            get("min").is_none_or(|m| n >= m) && get("max").is_none_or(|m| n <= m)
+        }
+        Tag::Int(i) => n == i64::from(*i),
+        _ => false,
+    }
 }

@@ -45,10 +45,9 @@ The DX9 performance work is tracked in TZ 3.
   Both packages still use the Win7 ABI and PE subsystem 6.1; do not call them XP builds.
 - Prepared legal Horizon resources for Minecraft 26.3 are supplied by the player.
   Never commit or ship Mojang assets, jars, decompiled sources, resources or saves.
-- The initial window defaults to 854×480. An explicit size or fullscreen selection
-  takes precedence. New DX9 settings default to 32-bit color. The saved 16-bit choice
-  requests RGB565 with a checked 32-bit fallback. D24 depth takes priority over that
-  request. Textures and alpha remain 32-bit.
+- Default initial window: 854x480; explicit size/fullscreen wins. Prefer RGB565 with
+  checked 32-bit fallback. D24 depth takes priority over 16-bit color. Exclusive
+  fullscreen is not required. Textures/alpha stay 32-bit; RGB565 can introduce banding.
 - VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
   Graphics. They persist and require restart. A developer environment VP override
   takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
@@ -115,12 +114,6 @@ The DX9 performance work is tracked in TZ 3.
   existing TEX2 GUI upload for foil; transient foil uploads would invalidate its
   staged serial. SWVP foil uses the separate transient stream, leaving XYZRHW
   ordinary GUI valid. Include glint strength/tint in cached geometry inputs.
-- Menu blur applies the six separable box passes after the world and the HUD prefix.
-  The foreground uses the same staged geometry and depth surface after native state
-  is restored. The two DEFAULT-pool textures take at most 64 MiB combined and are
-  freed when the effect ends, on window target replacement and before Reset.
-  An unsupported shader, format or allocation leaves the menu drawable and logs
-  the reason. Draws outside a blurred screen keep the ordinary HUD path.
 - Scale 100% has no extra target/resolve. Scaling the world selects its target before
   Clear, then resolves before HUD. Release DEFAULT targets on Reset and when unused.
   No CPU readback is involved. The saved option survives driver/allocation fallback.
@@ -153,7 +146,7 @@ device can apply the tint with the existing fixed-function fog approximation.
 
 Clouds/star field, glowing outlines, shader packs/core shaders, PBR, LOD/BlueMap,
 GPU culling/skinning, HDR, MSAA/TAA/FXAA, advanced upscaling, dynamic resolution,
-frame generation, offscreen video export, improved transparency, custom CIT glint and split-screen
+frame generation, offscreen video export, improved transparency, menu blur, custom CIT glint and split-screen
 composition are not implemented. Upstream prepared GPU models fall back to CPU
 geometry; new multi-view and native GPU pipeline interfaces are explicitly
 unavailable. Empty mod pipeline sets remain valid. Leave unavailable controls visible and disabled

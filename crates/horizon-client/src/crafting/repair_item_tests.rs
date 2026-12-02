@@ -35,11 +35,10 @@ fn run(item: &str, maxes: [Option<i32>; 2], damages: [u32; 2], remove: bool) -> 
         );
     }
     let input = Input::of(&cells, 2).unwrap();
-    let stacks = InputStacks::from_input(&input);
-    if !Special::RepairItem.matches(&ctx, &input, stacks.as_slice()) {
+    if !Special::RepairItem.matches(&ctx, &input) {
         return None;
     }
-    Special::RepairItem.assemble(&ctx, &input, stacks.as_slice())
+    Special::RepairItem.assemble(&ctx, &input)
 }
 
 #[test]
@@ -89,11 +88,7 @@ fn repair_plain_pickaxes() {
         false,
     )
     .unwrap();
-    // The prototype's 1561 is no part of the result's patch (`set` leaves it out).
-    assert!(
-        out.data()
-            .is_none_or(|d| d.other("minecraft:max_damage").is_none())
-    );
+    assert_eq!(out.max_damage(None), 1561);
     assert_eq!(out.damage, 561);
 }
 

@@ -15,6 +15,12 @@ impl MeshRecycler {
     }
 }
 
+pub(super) fn many(shared: &Shared, meshes: Vec<((i32, i32, i32), SectionMesh)>) {
+    for (_, mesh) in meshes {
+        put(shared, mesh);
+    }
+}
+
 impl Streaming {
     pub fn mesh_recycler(&self) -> MeshRecycler {
         MeshRecycler(self.shared.clone())

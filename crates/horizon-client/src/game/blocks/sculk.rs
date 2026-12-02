@@ -99,8 +99,7 @@ pub(super) struct SculkState {
     falling_items: HashSet<u32>,
     /// The vehicle each rider had last tick and where it stood.
     mounts: FxHashMap<Who, (u32, [f64; 3])>,
-    /// How many health-taking hits were already posted for each mob.
-    damaged: FxHashMap<u32, u64>,
+    damaged: FxHashMap<u32, i64>,
     /// Set while the mobs' events are posted (`tick_mob_sculk_events`).
     mob_slots: Option<MobSlots>,
     last_health: Option<f32>,
@@ -887,14 +886,14 @@ impl Game<'_> {
         self.post_game_event(event, center((pos[0], pos[1], pos[2])), ctx);
     }
     /// `LivingEntity.actuallyHurt`'s damage vibration, heard as the hit lands;
-    /// the end-of-tick scan then knows this hit was posted.
+    /// the end-of-tick scan then knows this damage.
     pub(super) fn mob_damage_event(&mut self, id: u32) {
-        if let Some(count) = self
+        if let Some(t) = self
             .mob_index
             .get(&self.mobs, id)
-            .map(|m| m.combat.damage_count())
+            .and_then(|m| m.last_damage.map(|(_, t)| t))
         {
-            self.sculk.damaged.insert(id, count);
+            self.sculk.damaged.insert(id, t);
         }
         self.post_entity_event("minecraft:entity_damage", Who::Mob(id));
     }
@@ -1040,16 +1039,6 @@ impl Game<'_> {
 
     /// `Warden.VibrationUser`: accept a vibration for the warden at `index`.
     fn warden_listen(&mut self, index: usize, event: &'static str, pos: [f64; 3], ctx: &Context) {
-        // Warden.VibrationUser.canReceiveVibration: ignore a vibration whose
-        // source block is outside the world border.
-        let src = [pos[0].floor() as i32, pos[2].floor() as i32];
-        if !self
-            .border
-            .geometry()
-            .is_within_bounds(f64::from(src[0]), f64::from(src[1]), 0.0)
-        {
-            return;
-        }
         let now = self.world.game_time;
         let ctx = warden::heard_by(*ctx, &self.mob_teams(), self.mobs[index].id);
         let (occludes, world) = (&self.sculk.tables.occludes, &self.world);
@@ -1898,7 +1887,7 @@ impl Game<'_> {
         }
         self.lan_send_particles(super::lan_particles::QueuedParticle {
             dimension: self.dim.id(),
-            options: options.into(),
+            options,
             state: None,
             at: from,
             spread: [0.0; 3],
@@ -2250,14 +2239,14 @@ impl Game<'_> {
         }))
     }
 
-    pub(super) fn tick_mob_sculk_events(&mut self) {
+    fn tick_mob_sculk_events(&mut self) {
         let snapshot: Vec<(
             u32,
             [f64; 3],
             bool,
             bool,
             Species,
-            u64,
+            Option<i64>,
             Option<u32>,
             u32,
             bool,
@@ -2272,7 +2261,7 @@ impl Game<'_> {
                     m.on_ground,
                     m.fluids.in_water,
                     m.species(),
-                    m.combat.damage_count(),
+                    m.last_damage.map(|(_, t)| t),
                     m.extra.mount,
                     m.age,
                     m.species() == Species::Bat && horizon_client::mobs::bat::resting(m),
@@ -2351,19 +2340,11 @@ impl Game<'_> {
                     }
                 }
             }
-            let seen = self.sculk.damaged.get(&id).copied().unwrap_or(0);
-            // A fresh tracker under a reused id starts from zero: all of its
-            // hits are new.
-            let fresh = if damaged >= seen {
-                damaged - seen
-            } else {
-                damaged
-            };
-            if fresh > 0 {
-                self.sculk.damaged.insert(id, damaged);
-                for _ in 0..fresh {
-                    self.post_entity_event("minecraft:entity_damage", Who::Mob(id));
-                }
+            if let Some(t) = damaged
+                && self.sculk.damaged.get(&id) != Some(&t)
+            {
+                self.sculk.damaged.insert(id, t);
+                self.post_entity_event("minecraft:entity_damage", Who::Mob(id));
             }
         }
         self.sculk.mob_slots = None;
@@ -3141,7 +3122,10 @@ mod command_damage_listener_tests {
                     Some(horizon_client_core::who::EventSource::Mob(id))
                 );
                 assert_eq!(tick, before);
-                assert_eq!(game.sculk.damaged.get(&id).copied(), Some(1));
+                assert_eq!(
+                    game.sculk.damaged.get(&id).copied(),
+                    mob.last_damage.map(|(_, tick)| tick)
+                );
             } else {
                 assert!(selected(&game, origin).is_none());
                 assert!(!game.sculk.damaged.contains_key(&id));

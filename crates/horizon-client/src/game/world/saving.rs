@@ -1,8 +1,7 @@
 //! The save screen freezes simulation, but keeps pumping window events while
 //! snapshots are prepared in small batches and the region workers drain.
 use super::{ClientQuit, Game, loading_frame};
-use horizon_client::{Result, hud::HudBatch, text::Text};
-use mod_api::{ClosingSaveOperation, ClosingSaveStage};
+use horizon_client::{Result, hud::HudBatch};
 use std::{
     collections::{HashSet, VecDeque},
     time::{Duration, Instant},
@@ -14,14 +13,7 @@ pub(super) struct ClosingSave {
     reply: Option<std::sync::mpsc::Sender<String>>,
     started: Instant,
     stage: Stage,
-    disconnect_reason: Option<Text>,
 }
-impl ClosingSave {
-    pub(super) fn disconnecting(&self) -> bool {
-        self.disconnect_reason.is_some()
-    }
-}
-
 enum Stage {
     Generation,
     Chunks(VecDeque<(i32, i32)>),
@@ -29,12 +21,6 @@ enum Stage {
     Writes,
     Server,
     Quit,
-}
-
-/// Joining a stopped server can surface its tick error and immediately end
-/// the event loop. Keep polling export output and its manifest first.
-pub(super) fn integrated_save_ready(stopped: bool, pending_mod_export: bool) -> bool {
-    stopped && !pending_mod_export
 }
 
 // Bound the work in both sparse and block-entity-heavy worlds. A single chunk
@@ -72,7 +58,6 @@ impl Game<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Quit,
-                disconnect_reason: None,
             });
             return Ok(());
         }
@@ -92,7 +77,6 @@ impl Game<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Server,
-                disconnect_reason: None,
             });
         } else if self.remote.is_some() {
             if !quit {
@@ -109,7 +93,6 @@ impl Game<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Quit,
-                disconnect_reason: None,
             });
         } else {
             self.close_container();
@@ -122,18 +105,9 @@ impl Game<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Generation,
-                disconnect_reason: None,
             });
         }
         self.capture(false);
-        Ok(())
-    }
-
-    pub(super) fn begin_integrated_disconnect(&mut self, reason: Text) -> Result<()> {
-        self.begin_closing_save(false)?;
-        if let Some(save) = &mut self.pending_save {
-            save.disconnect_reason = Some(reason);
-        }
         Ok(())
     }
 
@@ -162,7 +136,6 @@ impl Game<'_> {
             reply: Some(reply),
             started: Instant::now(),
             stage: Stage::Generation,
-            disconnect_reason: None,
         });
         Ok(())
     }
@@ -181,7 +154,7 @@ impl Game<'_> {
                         .integrated
                         .as_ref()
                         .ok_or("the integrated server stopped with an error")?;
-                    if !integrated_save_ready(server.stopped(), self.pending_mod_export()) {
+                    if !server.stopped() {
                         return Ok(false);
                     }
                     // Drop/join only after completion; leave_server's teardown
@@ -189,7 +162,7 @@ impl Game<'_> {
                     if save.quit {
                         self.integrated.take().unwrap().stop()?;
                     } else {
-                        self.leave_server(save.disconnect_reason.take())?;
+                        self.leave_server(None)?;
                     }
                     Ok(true)
                 }
@@ -308,10 +281,10 @@ impl Game<'_> {
     }
 
     pub(super) fn render_closing_save(&mut self) -> Result<()> {
-        let Some(save) = &self.pending_save else {
-            return Ok(());
-        };
-        if matches!(save.stage, Stage::Quit) {
+        if matches!(
+            self.pending_save.as_ref().map(|save| &save.stage),
+            Some(Stage::Quit)
+        ) {
             return Ok(());
         }
         // disconnectWithSavingScreen: a GenericMessageScreen, its title and
@@ -323,58 +296,26 @@ impl Game<'_> {
             )
             .without_navigation()
         });
-        let Some(renderer) = &self.renderer else {
+        let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
         let mut hud = HudBatch::new(
             [renderer.config().width, renderer.config().height],
             self.settings.gui_scale_inputs(),
         );
-        let progress = match save.stage {
-            Stage::Chunks(_) => Some(0.25),
-            Stage::Entities(_) => Some(0.5),
-            Stage::Writes => Some(0.9),
-            _ => None,
+        let progress = match self.pending_save.as_ref().map(|save| &save.stage) {
+            Some(Stage::Chunks(_)) => 0.25,
+            Some(Stage::Entities(_)) => 0.5,
+            Some(Stage::Writes) => 0.9,
+            _ => 0.0,
         };
-        let mut replacement = None;
-        if !renderer.suspended()
-            && mod_api::__private::listened(mod_api::HookId::ClosingSaveScreenDraw)
-        {
-            let operation = if !save.close {
-                ClosingSaveOperation::ExplicitSave
-            } else if save.quit {
-                ClosingSaveOperation::QuitClient
-            } else {
-                ClosingSaveOperation::LeaveWorld
-            };
-            let stage = match save.stage {
-                Stage::Generation => ClosingSaveStage::Generation,
-                Stage::Chunks(_) => ClosingSaveStage::Chunks,
-                Stage::Entities(_) => ClosingSaveStage::Entities,
-                Stage::Writes => ClosingSaveStage::Writes,
-                Stage::Server => ClosingSaveStage::Server,
-                Stage::Quit => unreachable!("quit without a saving screen"),
-            };
-            self.native_closing_save_screen_draw(
-                operation,
-                stage,
-                progress,
-                &mut hud,
-                &mut replacement,
-            );
-        }
-        if replacement.is_none() {
-            horizon_client::level_loading::draw_progress(
-                &mut hud,
-                &self.gui.atlas,
-                "Saving world...",
-                progress.unwrap_or(0.0),
-            );
-        }
-        self.renderer
-            .as_mut()
-            .unwrap()
-            .render(&loading_frame(&hud))?;
+        horizon_client::level_loading::draw_progress(
+            &mut hud,
+            &self.gui.atlas,
+            "Saving world...",
+            progress,
+        );
+        renderer.render(&loading_frame(&hud))?;
         Ok(())
     }
 

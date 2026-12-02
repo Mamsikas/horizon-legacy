@@ -454,7 +454,6 @@ fn undo_never_restores_a_held_hdr_start() {
     let mut screen = GraphicsScreen {
         framebuffer: FB,
         output: NONE,
-        benchmark: None,
     };
     let mut opened = Settings::default();
     opened.horizon.hdr = HdrMode::Auto;

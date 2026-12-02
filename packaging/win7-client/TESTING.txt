@@ -14,9 +14,8 @@ owner experiment with known input/long-session issues, not native XP support.
 DX9 starts at 854x480 by default. Explicit --width/--height/fullscreen wins.
 When DX9 is active, Graphics > Direct3D 9 offers Auto/Hardware/Software VP and
 16/32-bit color. They apply on restart. Software VP transforms on the CPU and rasterizes
-on the GPU. GMA3150 uses it automatically. New settings default to 32-bit color.
-A saved 16-bit setting requests RGB565 with a 32-bit fallback. D24 depth takes
-priority. Exclusive fullscreen is not required. No fixed 128 MiB
+on the GPU. GMA3150 uses it automatically. RGB565 is preferred with 32-bit fallback;
+D24 depth takes priority. Exclusive fullscreen is not required. No fixed 128 MiB
 cap, forced low preset or render-distance/FPS reduction is installed.
 
 This integration updates Horizon, enables Thin LTO (opt=3, one codegen unit,
@@ -32,8 +31,6 @@ panic=abort), restores enchantment shimmer and keeps ordinary logs quiet. Check:
   detonation and remain subject to the same lightmap and fog.
 - Resolution Scale 100/75/50: only the world changes resolution; HUD stays sharp.
   Return to 100 for performance comparisons. Check resize/minimize/restore.
-- Open pause and inventory with menu blur enabled. The backdrop blurs and the
-  foreground stays sharp. Recheck after resize and with the blur slider at zero.
 - Mipmap Levels 0/2/4, including changes while Animated Textures is Off. Native
   anisotropy follows driver caps; RGSS is still approximated by linear filtering.
 - CPU entity/particle culling Off/Sync/Async. Unsupported API effects stay disabled
@@ -55,18 +52,14 @@ Profile through game chat, with no --control or other launcher argument:
   /profiler start client
 For the dev SWVP standing comparison, warm the terrain in the demanding server
 scene before starting. Hold the same position, camera and settings until the
-capture-saved message in chat, about 600 seconds later. The test alternates B
-and Fine (arm C). Both split solid draws at already culled gaps of at least 512
-vertices. Fine tests smaller cluster bounds before coalescing draw ranges.
-The first two seconds of each slot are warmup. Compare windows marked
-trial=SolidFineClusters and measuring=true. Compare solid plus plan time,
-NumVertices, DIP calls and frame p95/p99. Attach the captures and latest.log.
-
-The original four-arm comparison is available through:
-  /profiler start client solid_pack
-Its A uses unsplit solid draws, B splits at culled gaps, C packs eligible
-ranges into an immutable VB and D combines B and C. See docs/legacy-d3d9-perf.md
-for the schedules and counter labels.
+capture-saved message in chat, about 600 seconds later. The SolidPack
+suite uses the unsplit control plan for A. B splits solid draws at
+already culled gaps of at least 512 vertices. C packs eligible solid draw
+ranges in an immutable VB. D combines the two changes. All four arms use
+direct dynamic entity uploads.
+Repeat three times and attach the captures and matching latest.log.
+The log includes pack attempts, uploads, resident bytes and solid draws saved.
+See docs/legacy-d3d9-perf.md for the schedule and counter labels.
 
 For the solid gap comparison in one dev SWVP client, use these commands
 at the same warmed-up route start:
@@ -76,11 +69,11 @@ The game displays the mode. A is the unsplit control. B is the current
 512-vertex gap split. Both draw from the original resident arenas.
 Use /profiler stop client at the same endpoint. Keep the same route and
 graphics settings and attach both captures and latest.log.
-For a comparison between client builds, use route_b on both with the same
-architecture and effective settings. Record 60 seconds in the warmed scene.
-Then enter /profiler mark reload, press F3+A and wait for the terrain to settle.
-Keep recording for another 30 seconds and use /profiler stop client. The mark
-separates steady rendering from the local rebuild of already received chunks.
+For the finer solid cluster experiment in the warmed heavy standing scene,
+compare route_b with route_fine in the same client. Run B, Fine, Fine, B for
+90 seconds each with the same position and camera. Use /profiler stop client
+after each capture. Compare solid plus plan time, NumVertices, DIP calls and
+frame p95/p99. Check terrain at the screen edges when turning after the runs.
 For an ordinary dev route capture, /profiler start client gpu selects the
 current gameplay plan and includes DX9 EVENT measurements in latest.log.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds

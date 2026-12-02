@@ -144,7 +144,7 @@ fn perf_wasm() -> Result<(), String> {
     let status = Command::new(&cargo)
         .current_dir(repo)
         .args([
-            "rustc",
+            "build",
             "--release",
             "--lib",
             "-p",
@@ -153,11 +153,9 @@ fn perf_wasm() -> Result<(), String> {
             "wasm",
             "--target",
             "wasm32-unknown-unknown",
-            "--crate-type",
-            "cdylib",
         ])
         .status()
-        .map_err(|e| format!("{cargo} rustc: {e}"))?;
+        .map_err(|e| format!("{cargo} build: {e}"))?;
     if !status.success() {
         return Err(
             "the wasm build failed; `rustup target add wasm32-unknown-unknown` installs the target"
