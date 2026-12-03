@@ -77,7 +77,10 @@ jobs:
           name: horizon-client-win7-${{ env.WIN7_ARCH }}
           retention-days: 30
           if-no-files-found: error
-          path: ${{ runner.temp }}/win7-client/artifacts/package/*
+          # The downloadable client artifact is intentionally a one-file ZIP.
+          # Build provenance and import reports are still produced and checked
+          # in the build workspace, but are not shipped beside the executable.
+          path: ${{ runner.temp }}/win7-client/artifacts/package/horizon-client.exe
   package-x86:
     name: Package x86
     needs: package-x64

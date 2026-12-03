@@ -231,10 +231,12 @@ build parallelism; do not turn LTO off silently. Benchmark its effect honestly.
 Actions keeps DX9 Win7 package/audit/tests, SDK shader validation and real x64/x86
 Windows tests comparing the Win7 stack query with the modern API. Upstream
 release/site/launcher/telemetry/mod publishing bots are not this fork's CI. Future
-merges must not reactivate them accidentally. Only x86 and x64 distribution
-artifacts are uploaded, as flat ZIPs containing EXE, TESTING.txt, build-info.txt,
-SHA256SUMS and the architecture's strict PE import report. No inner ZIP, smoke EXE,
-horizon-ctl, assets or saves. Artifact retention is finite.
+merges must not reactivate them accidentally. The downloadable x86 and x64 client
+artifacts are intentionally one-file ZIPs containing only `horizon-client.exe`.
+The build still creates and checks `TESTING.txt`, `build-info.txt`,
+`SHA256SUMS` and the architecture's strict PE import report in its private
+workspace; those audit files are not shipped beside the executable. No inner ZIP,
+smoke EXE, horizon-ctl, assets or saves is uploaded. Artifact retention is finite.
 
 Validation must cover CPU geometry/queue/index/mask contracts, Win7 architecture,
 subsystem and static/delay imports, Windows DX9 compilation and SDK shader checks.
