@@ -1,16 +1,6 @@
 # Horizon Legacy — Direct3D 9 / Windows 7
 
-This fork builds a native DX9 client for Minecraft Java Edition 26.3, primarily for
-Atom N455 / Intel GMA3150. `main` contains the DX9 distribution; further work goes
-through `dx9-dev` and pull requests into this fork's `main`.
-
-Get the x64/x86 flat packages from [DX9 build Actions](https://github.com/Mamsikas/horizon-legacy/actions/workflows/client-win7.yml).
-Both use Thin LTO and a Win7 ABI. XP with OneCoreAPI is experimental, not native XP support.
-The player supplies their own legal prepared resources; no game assets are included.
-
-See [the DX9 requirements, source map and maintenance handoff](docs/legacy-d3d9.md)
-and the package's TESTING.txt. The upstream Horizon documentation follows; features
-of its modern GPU backends are not all implemented by DX9.
+This fork implements a native Direct3D 9 rendering api for Horizon, enabling compatibility with older GPUs and legacy systems.
 
 ---
 
