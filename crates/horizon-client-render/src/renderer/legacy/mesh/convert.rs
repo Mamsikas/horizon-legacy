@@ -172,15 +172,12 @@ impl Scratch {
                 source,
                 bucket: bucket as u8,
                 clusters: start..solid_clusters.len() as u16,
-                #[cfg(feature = "legacy-d3d9-dev")]
                 fine_clusters: 0..0,
             });
             vertices.extend_from_slice(part);
         }
-        #[cfg(feature = "legacy-d3d9-dev")]
         if self.cull_solid {
-            // Keep the original coarse boxes for the control. Fine boxes use
-            // only the remaining section budget and follow the same vertex order.
+            // Fine boxes use the remaining section budget and follow vertex order.
             for packet in &mut solid {
                 let width = fine_cluster_vertices(packet.count) as usize;
                 let count = packet.count as usize;

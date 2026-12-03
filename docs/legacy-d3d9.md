@@ -134,9 +134,10 @@ The DX9 performance work is tracked in TZ 3.
   Dev packages enable periodic renderer diagnostics by default and honor
   `HORIZON_D3D9_LOG_STATS=0/1`. Distribution packages use the ordinary chat
   profiler. On software VP they use ordered entity uploads, stream and
-  base-texture state reuse, conservative solid cluster bounds and the
-  512-vertex split for culled gaps. The [performance journal](legacy-d3d9-perf.md)
-  records the GMA measurements and the Fine comparison.
+  base-texture state reuse and the Fine solid plan. It refines conservative
+  coarse bounds with smaller groups within the 128-box section budget and
+  splits draws at culled gaps of at least 512 vertices. The
+  [performance journal](legacy-d3d9-perf.md) records the GMA measurements.
 
 ## Supported scope and explicit gaps
 

@@ -9,7 +9,6 @@ pub(super) struct Clip<'a> {
     pub frustum: &'a Frustum,
     pub camera: DVec3,
     pub layout: ColumnLayout,
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub fine_clusters: bool,
 }
 
@@ -87,7 +86,6 @@ impl SolidCache {
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
         self.visible_buckets.clear();
-        #[cfg(feature = "legacy-d3d9-dev")]
         let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
@@ -155,7 +153,6 @@ impl SolidCache {
                         [usize::from(packet.clusters.start)..usize::from(packet.clusters.end)];
                     let width = mesh::cluster_vertices(packet.count);
                     let range = cluster_window(clusters, packet.count, width, &clipper);
-                    #[cfg(feature = "legacy-d3d9-dev")]
                     let range = if fine_clusters && !packet.fine_clusters.is_empty() {
                         let fine = &section.solid_clusters[usize::from(packet.fine_clusters.start)
                             ..usize::from(packet.fine_clusters.end)];
@@ -256,7 +253,6 @@ fn cluster_window(
     first as u32 * width..((last + 1) as u32 * width).min(count)
 }
 
-#[cfg(feature = "legacy-d3d9-dev")]
 fn refine_cluster_window(
     clusters: &[mesh::Bounds],
     coarse: Range<u32>,
@@ -337,7 +333,6 @@ mod tests {
         assert_eq!(cluster_window(&[unknown], 4, 256, &clipper), 0..4);
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
     #[test]
     fn fine_clusters_trim_the_coarse_range_and_keep_grazing_or_unknown_quads() {
         let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);

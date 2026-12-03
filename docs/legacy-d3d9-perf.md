@@ -4065,11 +4065,15 @@ Median paired solid plus plan savings are 0.08 ms. The first capture's tail
 contains a burst around 390–397 seconds, with both solid and other frame work
 visible in the slow events. These captures do not isolate its cause.
 
-Use B for the distribution package. It clips the existing coarse bounds and
-splits at already culled gaps of at least 512 vertices. Fine stays a dev trial.
-The distribution build promotes the measured SWVP entity upload and binding
-paths and uses the exact atlas UV and FFP shadow encoders. The benchmark,
-GPU query diagnostics and periodic DX9 statistics are dev features. Native
-startup was verified on the recovered dev build. The distribution candidate
-requires its own hardware check. These standing runs contain little mesh
-arrival work and do not measure the port of upstream `96d758bf25`.
+The initial distribution candidate `8a8c25356c` used B. The 0.1 candidate
+uses Fine on software VP after review of the three standing repeats.
+Mean FPS over the measured slots was 16.18 → 16.35, with p95 improving
+in each repeat. Fine uses the shared cap of 128 coarse and fine boxes per
+section and retains the 512-vertex split at culled gaps. The distribution
+build also uses the measured SWVP entity upload and binding paths and
+the exact atlas UV and FFP shadow encoders. The benchmark, GPU query
+diagnostics and periodic DX9 statistics are dev features. Native startup
+was verified on the recovered dev build. The distribution candidate's
+startup, visual checks and movement performance require a native run.
+These captures quantify steady rendering. They contain little mesh arrival
+work for evaluating the port of upstream `96d758bf25`.

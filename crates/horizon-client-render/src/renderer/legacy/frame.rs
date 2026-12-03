@@ -644,7 +644,6 @@ impl Renderer {
                     frustum: &frustum,
                     camera: frame.camera,
                     layout: self.layout,
-                    #[cfg(feature = "legacy-d3d9-dev")]
                     fine_clusters: self.device.fine_solid_clusters(),
                 });
             self.solid_reused = self.solid_cache.update(

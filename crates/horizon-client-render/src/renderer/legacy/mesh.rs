@@ -15,7 +15,6 @@ pub(super) struct Packet {
     pub source: Range<u32>,
     pub bucket: u8,
     pub clusters: Range<u16>,
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub fine_clusters: Range<u16>,
 }
 pub(super) type Bounds = [Vec3; 2];
@@ -27,7 +26,6 @@ pub(super) fn cluster_vertices(count: u32) -> u32 {
     (count / 4).div_ceil(8).max(64) * 4
 }
 
-#[cfg(feature = "legacy-d3d9-dev")]
 pub(super) fn fine_cluster_vertices(count: u32) -> u32 {
     // Half the coarse width, rounded down to a full quad.
     cluster_vertices(count) / 8 * 4

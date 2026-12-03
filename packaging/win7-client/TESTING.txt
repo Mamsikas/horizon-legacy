@@ -55,11 +55,13 @@ Record 180 seconds with the standard chat profiler.
   /profiler stop client
 
 For movement, capture the fixed route with the same start and end points.
+Check terrain at the screen edges while turning.
 Record build-info.txt with the resulting .hzperf and latest.log. Frame and pass
 times include time spent in the driver.
 
 Distribution packages identify themselves with dev_diagnostics=0 in
-build-info.txt. They use the SWVP solid plan with a 512-vertex split at culled
-gaps, ordered dynamic entity uploads, and binding reuse. The dev benchmark
+build-info.txt. Their SWVP path uses the Fine solid plan with smaller
+conservative groups and a 512-vertex split at culled gaps, ordered dynamic
+entity uploads, and binding reuse. The dev benchmark
 commands and periodic statistics require a dev package. See the fork's
 docs/legacy-d3d9.md and docs/legacy-d3d9-perf.md for the hardware evidence.

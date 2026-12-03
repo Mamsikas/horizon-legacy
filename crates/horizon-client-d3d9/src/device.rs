@@ -451,12 +451,12 @@ impl Device {
                 .then_some(crate::SOLID_GAP_VERTICES)
         }
     }
-    #[cfg(feature = "dev-diagnostics")]
     pub fn fine_solid_clusters(&self) -> bool {
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(slot) = self.benchmark_slot {
+            return self.caps.software_vertices && slot.fine_clusters();
+        }
         self.caps.software_vertices
-            && self
-                .benchmark_slot
-                .is_some_and(crate::benchmark::Slot::fine_clusters)
     }
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
