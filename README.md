@@ -1,6 +1,6 @@
 # Horizon Legacy — Direct3D 9 / Windows 7
 
-This fork implements a native Direct3D 9 rendering api for Horizon, enabling compatibility with older GPUs and legacy systems.
+This fork implements a native Direct3D 9 rendering api and windows 7 support for Horizon, enabling compatibility with older GPUs and legacy systems.
 
 ---
 
