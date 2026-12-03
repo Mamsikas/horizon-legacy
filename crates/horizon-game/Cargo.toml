@@ -25,7 +25,10 @@ test = false
 
 [features]
 legacy-d3d9 = ["horizon-client/legacy-d3d9"]
-default = ["audio", "controllers", "horizon-extras"]
+legacy-d3d9-dev = ["legacy-d3d9", "horizon-client/legacy-d3d9-dev"]
+win7-wgpu = ["horizon-client/win7-wgpu"]
+# horizon-client/client-lib-default: one build of the game whether or not horizon-client-lib is also named.
+default = ["audio", "controllers", "horizon-extras", "horizon-client/client-lib-default"]
 audio = ["horizon-client/audio"]
 controllers = ["horizon-client/controllers"]
 horizon-extras = ["horizon-client/horizon-extras"]

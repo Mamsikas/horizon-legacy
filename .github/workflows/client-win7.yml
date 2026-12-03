@@ -8,7 +8,7 @@ on:
         default: auto
         options: [auto, x64, x86]
   push:
-    branches: [main]
+    branches: [main, dx9-dev]
     paths:
       - 'crates/**'
       - 'third_party/**'

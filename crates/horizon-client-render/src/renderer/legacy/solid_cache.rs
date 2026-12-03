@@ -2,6 +2,23 @@
 //! Camera position/rotation alone are not a change to immutable geometry.
 use super::*;
 
+const ALL_BUCKETS: u8 = (1 << 7) - 1;
+
+#[derive(Clone, Copy)]
+pub(super) struct Clip<'a> {
+    pub frustum: &'a Frustum,
+    pub camera: DVec3,
+    pub layout: ColumnLayout,
+    pub fine_clusters: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Trim {
+    slot: u32,
+    pub packet: usize,
+    pub vertices: Range<u32>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     slot: u32,
@@ -9,17 +26,53 @@ struct Stamp {
     ranges: [[u32; 2]; 14],
     count: usize,
     fog: dx::FogProgram,
+    buckets: u8,
 }
 #[derive(Default)]
 pub(super) struct SolidCache {
     saved: Vec<Stamp>,
     probe: Vec<Stamp>,
+    visible_buckets: Vec<u8>,
+    saved_trims: Vec<Trim>,
+    probe_trims: Vec<Trim>,
+    trimmed_vertices: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn invalidate(&mut self) {
+        self.generation = None;
+    }
+
     pub fn bytes(&self) -> usize {
         (self.saved.capacity() + self.probe.capacity()) * size_of::<Stamp>()
+            + (self.saved_trims.capacity() + self.probe_trims.capacity()) * size_of::<Trim>()
+            + self.visible_buckets.capacity()
     }
+    pub fn buckets(&self, visible_index: usize) -> u8 {
+        self.visible_buckets
+            .get(visible_index)
+            .copied()
+            .unwrap_or(ALL_BUCKETS)
+    }
+    pub fn culled_buckets(&self) -> u32 {
+        self.visible_buckets
+            .iter()
+            .map(|mask| (ALL_BUCKETS ^ mask).count_ones())
+            .sum()
+    }
+    pub fn trimmed_vertices(&self) -> u64 {
+        self.trimmed_vertices
+    }
+    pub fn packet_trims(&self, slot: u32) -> &[Trim] {
+        if self.generation.is_none() {
+            return &[];
+        }
+        let start = self.saved_trims.partition_point(|trim| trim.slot < slot);
+        let end = self.saved_trims[start..].partition_point(|trim| trim.slot == slot);
+        &self.saved_trims[start..start + end]
+    }
+
     pub fn update(
         &mut self,
         sections: &resident::Sections,
@@ -27,16 +80,43 @@ impl SolidCache {
         generation: (u64, u64),
         sides: bool,
         fog: Option<dx::Fog>,
+        clip: Option<Clip<'_>>,
     ) -> bool {
         self.probe.clear();
+        self.probe_trims.clear();
+        self.trimmed_vertices = 0;
+        self.visible_buckets.clear();
+        let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
             if section.solid.is_empty() {
+                if clip.is_some() {
+                    self.visible_buckets.push(ALL_BUCKETS);
+                }
                 continue;
             }
             if section.gpu.is_empty() {
+                // Cold frames keep their original draws. The plan next frame
+                // must include all sections before any saved mask can be used.
+                self.visible_buckets.clear();
+                self.trimmed_vertices = 0;
                 self.generation = None;
                 return false;
+            }
+            let clipper = clip.and_then(|clip| {
+                let bounds = section.solid_bounds.as_deref()?;
+                let origin = Vec3::from_array(v.origin);
+                if clip.frustum.contains(origin, origin + Vec3::splat(16.0)) {
+                    return None;
+                }
+                let region = mesh::region_origin(mesh::region_key(v.key), clip.layout, clip.camera);
+                Some((Clipper::new(clip.frustum, region), bounds))
+            });
+            let buckets = clipper
+                .as_ref()
+                .map_or(ALL_BUCKETS, |(clipper, bounds)| visible_buckets(bounds, clipper));
+            if clip.is_some() {
+                self.visible_buckets.push(buckets);
             }
             let mut stamp = Stamp {
                 slot: v.slot,
@@ -44,6 +124,7 @@ impl SolidCache {
                 ranges: [[0; 2]; 14],
                 count: 0,
                 fog: section_fog(sections, v, fog),
+                buckets,
             };
             if sides {
                 section
@@ -56,19 +137,146 @@ impl SolidCache {
                 stamp.ranges[0] = [0, u32::MAX];
                 stamp.count = 1;
             }
+            if let Some((clipper, _)) = clipper
+                && !section.solid_clusters.is_empty()
+            {
+                for (i, packet) in section.solid.iter().enumerate() {
+                    if packet.clusters.is_empty()
+                        || buckets & (1 << packet.bucket) == 0
+                        || !stamp.ranges[..stamp.count].iter().any(|&[first, count]| {
+                            first < packet.source.end && packet.source.start < first + count
+                        })
+                    {
+                        continue;
+                    }
+                    let clusters = &section.solid_clusters
+                        [usize::from(packet.clusters.start)..usize::from(packet.clusters.end)];
+                    let width = mesh::cluster_vertices(packet.count);
+                    let range = cluster_window(clusters, packet.count, width, &clipper);
+                    let range = if fine_clusters && !packet.fine_clusters.is_empty() {
+                        let fine = &section.solid_clusters[usize::from(packet.fine_clusters.start)
+                            ..usize::from(packet.fine_clusters.end)];
+                        refine_cluster_window(
+                            fine,
+                            range,
+                            mesh::fine_cluster_vertices(packet.count),
+                            &clipper,
+                        )
+                    } else {
+                        range
+                    };
+                    if range.len() != packet.count as usize {
+                        self.trimmed_vertices += (packet.count as usize - range.len()) as u64;
+                        self.probe_trims.push(Trim {
+                            slot: v.slot,
+                            packet: i,
+                            vertices: packet.first + range.start..packet.first + range.end,
+                        });
+                    }
+                }
+            }
             self.probe.push(stamp);
         }
         // Resident slots identify data, not distance. No lossy fingerprint is
         // allowed to hide a changed section, camera-facing range or reset.
         self.probe.sort_unstable_by_key(|s| s.slot);
-        if self.generation == Some(generation) && self.saved == self.probe {
+        self.probe_trims
+            .sort_unstable_by_key(|trim| (trim.slot, trim.packet));
+        if self.generation == Some(generation)
+            && self.saved == self.probe
+            && self.saved_trims == self.probe_trims
+        {
             true
         } else {
             std::mem::swap(&mut self.saved, &mut self.probe);
+            std::mem::swap(&mut self.saved_trims, &mut self.probe_trims);
             self.generation = Some(generation);
             false
         }
     }
+}
+
+struct Clipper<'a> {
+    frustum: &'a Frustum,
+    min_offset: Vec3,
+    max_offset: Vec3,
+}
+
+impl<'a> Clipper<'a> {
+    fn new(frustum: &'a Frustum, origin: Vec3) -> Self {
+        // Round away from the clip planes to cover the f32 region transform
+        // and driver matrix arithmetic.
+        let pad =
+            Vec3::splat(1.0 / 64.0 + 16.0 * f32::EPSILON * (origin.abs().max_element() + 128.0));
+        Self {
+            frustum,
+            min_offset: origin - pad,
+            max_offset: origin + pad,
+        }
+    }
+    fn outside(&self, [lo, hi]: mesh::Bounds) -> bool {
+        lo.is_finite()
+            && hi.is_finite()
+            && lo.cmple(hi).all()
+            && !self
+                .frustum
+                .intersects(lo + self.min_offset, hi + self.max_offset)
+    }
+}
+
+fn visible_buckets(bounds: &mesh::SolidBounds, clipper: &Clipper<'_>) -> u8 {
+    let mut keep = ALL_BUCKETS;
+    for (i, &bounds) in bounds.iter().enumerate() {
+        if clipper.outside(bounds) {
+            keep &= !(1 << i);
+        }
+    }
+    keep
+}
+
+fn cluster_window(
+    clusters: &[mesh::Bounds],
+    count: u32,
+    width: u32,
+    clipper: &Clipper<'_>,
+) -> Range<u32> {
+    let Some(first) = clusters.iter().position(|&bounds| !clipper.outside(bounds)) else {
+        return 0..0;
+    };
+    // Only trim the two ends. A hole inside the window would add a draw
+    // and trade the saved SWVP vertices for a new driver submission.
+    let last = first
+        + clusters[first..]
+            .iter()
+            .rposition(|&bounds| !clipper.outside(bounds))
+            .unwrap_or(0);
+    first as u32 * width..((last + 1) as u32 * width).min(count)
+}
+
+fn refine_cluster_window(
+    clusters: &[mesh::Bounds],
+    coarse: Range<u32>,
+    width: u32,
+    clipper: &Clipper<'_>,
+) -> Range<u32> {
+    if coarse.is_empty() {
+        return coarse;
+    }
+    // Look only at fine clusters overlapping the coarse range. Intersect the
+    // two ranges, since a fine cluster can straddle a coarse boundary.
+    let first = coarse.start / width;
+    let end = coarse.end.div_ceil(width);
+    let offset = first * width;
+    let trimmed = cluster_window(
+        &clusters[first as usize..end as usize],
+        coarse.end - offset,
+        width,
+        clipper,
+    );
+    if trimmed.is_empty() {
+        return 0..0;
+    }
+    coarse.start.max(offset + trimmed.start)..offset + trimmed.end
 }
 
 pub(super) fn section_fog(
@@ -82,5 +290,70 @@ pub(super) fn section_fog(
             fog.program(bounds.map(|b| (b + origin).to_array()))
         }
         _ => dx::FogProgram::Dual,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_group_culling_keeps_clip_edges_and_unknown_bounds() {
+        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
+        let mut bounds = [[Vec3::splat(f32::NAN); 2]; 7];
+        bounds[0] = [Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0)];
+        bounds[1] = [Vec3::new(1.005, 0.0, 0.0), Vec3::new(2.0, 1.0, 1.0)];
+        assert_eq!(
+            visible_buckets(&bounds, &Clipper::new(&frustum, Vec3::ZERO)),
+            ALL_BUCKETS & !1
+        );
+        assert_eq!(
+            visible_buckets(&bounds, &Clipper::new(&frustum, Vec3::NEG_X)),
+            ALL_BUCKETS
+        );
+    }
+
+    #[test]
+    fn cluster_clipping_trims_only_ends_and_keeps_unknown_bounds() {
+        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
+        let clipper = Clipper::new(&frustum, Vec3::ZERO);
+        let outside = [Vec3::splat(2.0), Vec3::splat(3.0)];
+        let inside = [Vec3::ZERO, Vec3::ONE];
+        let unknown = [Vec3::splat(f32::NAN); 2];
+        assert_eq!(
+            cluster_window(
+                &[outside, inside, outside, unknown, outside],
+                1028,
+                256,
+                &clipper
+            ),
+            256..1024
+        );
+        assert_eq!(cluster_window(&[outside], 4, 256, &clipper), 0..0);
+        assert_eq!(cluster_window(&[unknown], 4, 256, &clipper), 0..4);
+    }
+
+    #[test]
+    fn fine_clusters_trim_the_coarse_range_and_keep_grazing_or_unknown_quads() {
+        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
+        let clipper = Clipper::new(&frustum, Vec3::ZERO);
+        let outside = [Vec3::splat(2.0), Vec3::splat(3.0)];
+        let grazing = [Vec3::splat(1.005), Vec3::splat(2.0)];
+        let unknown = [Vec3::splat(f32::NAN); 2];
+        let fine = [unknown, outside, grazing, outside, unknown];
+
+        assert_eq!(
+            refine_cluster_window(&fine, 160..500, 128, &clipper),
+            256..384
+        );
+        assert_eq!(
+            refine_cluster_window(&fine, 260..380, 128, &clipper),
+            260..380
+        );
+        assert_eq!(refine_cluster_window(&fine, 128..256, 128, &clipper), 0..0);
+        assert_eq!(
+            refine_cluster_window(&fine, 512..544, 128, &clipper),
+            512..544
+        );
     }
 }

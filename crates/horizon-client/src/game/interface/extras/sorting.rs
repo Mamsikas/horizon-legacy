@@ -90,7 +90,7 @@ impl Game<'_> {
             return false;
         };
         let batch = HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         );
         let (ox, oy) = self.inventory_origin(&batch);

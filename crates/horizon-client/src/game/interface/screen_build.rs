@@ -487,7 +487,7 @@ impl Game<'_> {
                     [size.width, size.height]
                 })
             },
-            |renderer| [renderer.config.width, renderer.config.height],
+            |renderer| [renderer.config().width, renderer.config().height],
         );
         let inputs = self.settings.gui_scale_inputs();
         let gui = GuiSize::new(framebuffer, inputs.requested, inputs.unicode);

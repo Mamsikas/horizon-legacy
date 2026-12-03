@@ -1,9 +1,8 @@
 //! Horizon's graphics settings screen: every video setting, vanilla's and
 //! Horizon's, on one list of pages (General, Quality, Performance, Shaders,
-//! Advanced, HDR), on the settings shell (`settings_shell`), which draws it, with
-//! a page list, a search field and a description of the hovered setting with its
-//! cost. Which settings it shows, in what pages, with what description and cost,
-//! and what they do live here.
+//! Advanced, Direct3D 9 on legacy clients, HDR). The settings shell
+//! (`settings_shell`) draws the page list, search field and the hovered
+//! setting's description and cost. This module supplies the pages and controls.
 use crate::{
     gfx::EffectiveOutput,
     graphics::{
@@ -31,16 +30,20 @@ pub enum Page {
     /// Shader packs, either kind (`shader_pack_list`), and what they cost.
     Shaders,
     Advanced,
+    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+    D3d9,
     /// HDR output's own settings.
     Hdr,
 }
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 6 + cfg!(all(windows, feature = "legacy-d3d9")) as usize] = [
         Page::General,
         Page::Quality,
         Page::Performance,
         Page::Shaders,
         Page::Advanced,
+        #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+        Page::D3d9,
         Page::Hdr,
     ];
     pub fn name(self) -> &'static str {
@@ -50,6 +53,8 @@ impl Page {
             Page::Performance => "Performance",
             Page::Shaders => "Shaders",
             Page::Advanced => "Advanced",
+            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+            Page::D3d9 => "Direct3D 9",
             Page::Hdr => "HDR",
         }
     }
@@ -61,6 +66,8 @@ impl Page {
             Page::Performance => "Chunk loading, culling and power use.",
             Page::Shaders => "Shader packs, Horizon's and shaders/ folder ones, and their options.",
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
+            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+            Page::D3d9 => "Changes take effect after restarting the game.",
             Page::Hdr => "Brighter-than-white output on an HDR display.",
         }
     }
@@ -72,8 +79,6 @@ pub enum H {
     Preset,
     LodDistance,
     FarDetail,
-    BlueMapAutoDetect,
-    BlueMapRadius,
     CaveCulling,
     GpuCulling,
     EntityCulling,
@@ -115,6 +120,7 @@ pub enum H {
     HdrPeak,
     HdrPaperWhite,
     HdrUiBrightness,
+    HdrColorBoost,
     HdrLook,
     BatteryMode,
     ShadowCache,
@@ -207,16 +213,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             "Coarse distant terrain in local worlds. Integrated GPUs stop at 128 chunks.",
                         ),
                         h(H::FarDetail, Medium, far),
-                        h(
-                            H::BlueMapAutoDetect,
-                            None,
-                            "On servers, finds their BlueMap web map for far terrain. Next join.",
-                        ),
-                        h(
-                            H::BlueMapRadius,
-                            None,
-                            "How far around you BlueMap tiles are downloaded. Next join.",
-                        ),
                         v(
                             Opt::SimulationDistance,
                             Medium,
@@ -390,7 +386,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         h(
                             H::Antialiasing,
                             Medium,
-                            "Smooths jagged edges. FXAA: softer. TAA: smoothest, moving things may trail.",
+                            "FXAA: softer. TAA: may trail. 4x MSAA: terrain and foliage, more GPU memory.",
                         ),
                         h(
                             H::Upscaling,
@@ -595,6 +591,25 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 ),
             ],
         ),
+        #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
+        (
+            Page::D3d9,
+            vec![(
+                "Device",
+                vec![
+                    h(
+                        H::D3d9VertexProcessing,
+                        None,
+                        "Software transforms vertices on the CPU; the GPU draws. Restart required.",
+                    ),
+                    h(
+                        H::D3d9ColorDepth,
+                        None,
+                        "16-bit saves bandwidth but may band. Falls back to 32-bit. Restart required.",
+                    ),
+                ],
+            )],
+        ),
         (
             Page::Hdr,
             vec![
@@ -637,6 +652,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             "How bright the HUD and menus are. Auto: at paper white.",
                         ),
                         h(
+                            H::HdrColorBoost,
+                            None,
+                            "0%: exact colours. More: stretched to your display's range, as SDR often is.",
+                        ),
+                        h(
                             H::HdrLook,
                             None,
                             "Horizon: light sources and the sun shine past white. Vanilla: just as SDR.",
@@ -646,25 +666,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
             ],
         ),
     ];
-    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-    pages[0].1.insert(
-        3,
-        (
-            "Direct3D 9",
-            vec![
-                h(
-                    H::D3d9VertexProcessing,
-                    None,
-                    "Software transforms vertices on the CPU; the GPU draws. Restart required.",
-                ),
-                h(
-                    H::D3d9ColorDepth,
-                    None,
-                    "16-bit saves bandwidth but may band. Falls back to 32-bit. Restart required.",
-                ),
-            ],
-        ),
-    );
     // The fork forces ticking serial, so Parallel Tick would be a no-op setting.
     for (_, groups) in &mut pages {
         for (_, rows) in groups {
@@ -688,8 +689,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
     pages
 }
 
-/// BlueMap download radii, in chunks.
-const BLUE_MAP_RADII: [u32; 5] = [16, 32, 64, 128, 256];
 const UPLOAD_STEPS: [u32; 8] = [0, 256, 512, 1024, 2048, 4096, 8192, 16384];
 /// What the LOD Distance slider stops at, in chunks: off, fine steps up to 256
 /// for a short ring of far terrain past a small render distance (a phone or an
@@ -729,6 +728,15 @@ fn setup(s: &Settings, out: &EffectiveOutput) -> Setup {
 /// What the HDR page says while HDR output is held back on this window's graphics driver
 /// (`EffectiveOutput::held`): picking a mode tries again (`H::cycle`).
 const HDR_HELD: &str = "HDR output stopped the game the last time it started with this graphics driver. Choose a mode to try again.";
+/// The same, held by a graphics device loss (`gfx::safe_start`).
+fn hdr_held(s: &Settings) -> &'static str {
+    match s.horizon.safe_start {
+        Some(_) => {
+            "An earlier start lost the graphics device, so HDR stays off. Choose a mode to try again."
+        }
+        None => HDR_HELD,
+    }
+}
 
 /// The description beside `item` where it depends on [`setup`]; `text` otherwise.
 fn description(
@@ -738,7 +746,7 @@ fn description(
     text: &'static str,
 ) -> &'static str {
     match (item, setup(s, out)) {
-        (Item::Horizon(H::Hdr), _) if out.held => HDR_HELD,
+        (Item::Horizon(H::Hdr), _) if out.held => hdr_held(s),
         (Item::Horizon(H::HdrCalibrate), Setup::Unknown) => {
             "Your display didn't say how bright it gets: calibrate to set it up."
         }
@@ -852,6 +860,7 @@ impl H {
                 n => (1.0 + crate::graphics::peak_step_of(n as f32)) / PEAK_POSITIONS as f32,
             }),
             H::HdrBlackLevel => Some(g.hdr_black_level as f32 / 100.0),
+            H::HdrColorBoost => Some(g.hdr_color_boost as f32 / 100.0),
             _ => None,
         }
     }
@@ -867,6 +876,8 @@ impl H {
             H::HdrPaperWhite | H::HdrUiBrightness => Some(crate::graphics::NITS_STEPS),
             H::HdrPeak => Some(PEAK_POSITIONS),
             H::HdrBlackLevel => Some(100),
+            // 0..100% by 5.
+            H::HdrColorBoost => Some(20),
             _ => None,
         }
     }
@@ -893,11 +904,6 @@ impl H {
                 n => labelled("LOD Distance", lang::tr("%s chunks", &[&n])),
             },
             H::FarDetail => labelled("Far Detail", g.far_detail.label()),
-            H::BlueMapAutoDetect => labelled("Find BlueMap", on_off(g.blue_map.auto_detect)),
-            H::BlueMapRadius => labelled(
-                "BlueMap Radius",
-                lang::tr("%s chunks", &[&g.blue_map.radius_chunks()]),
-            ),
             H::CaveCulling => labelled("Cave Culling", on_off(g.cave_culling)),
             // Greyed out where it isn't offered (`Item::blocked`): Off, as it is there, while
             // the saved value waits.
@@ -967,10 +973,11 @@ impl H {
             H::TargetFps => labelled("Target FPS", g.target_fps),
             H::Antialiasing => labelled(
                 "Anti-aliasing",
-                match (g.fxaa, g.taa) {
-                    (_, true) => "TAA",
-                    (true, false) => "FXAA",
-                    (false, false) => "Off",
+                match (g.msaa4x && out.msaa, g.fxaa, g.taa) {
+                    (true, _, _) => "4x MSAA",
+                    (_, _, true) => "TAA",
+                    (_, true, false) => "FXAA",
+                    (_, false, false) => "Off",
                 },
             ),
             H::Upscaling => labelled("Upscaling", g.upscaling.label()),
@@ -995,6 +1002,7 @@ impl H {
                 "Black Level",
                 lang::tr("%s nits", &[&format!("{:.2}", g.black_level_nits())]),
             ),
+            H::HdrColorBoost => labelled_percent("Color Boost", g.hdr_color_boost),
             // Under a shader pack the look is the pack's: its name, greyed (`Item::blocked`).
             H::HdrLook => Text::option_name_value(
                 Text::literal(lang::get_or("horizon.hdr.look", "Look")),
@@ -1060,6 +1068,7 @@ impl H {
                 }
             }
             H::HdrBlackLevel => g.hdr_black_level = (v * 100.0).round() as u32,
+            H::HdrColorBoost => g.hdr_color_boost = (v * 20.0).round() as u32 * 5,
             _ => {}
         }
     }
@@ -1079,10 +1088,6 @@ impl H {
         match self {
             H::FarDetail => {
                 g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
-            }
-            H::BlueMapAutoDetect => g.blue_map.auto_detect = !g.blue_map.auto_detect,
-            H::BlueMapRadius => {
-                g.blue_map.radius = step(&BLUE_MAP_RADII, g.blue_map.radius_chunks(), back)
             }
             H::CaveCulling => g.cave_culling = !g.cave_culling,
             H::GpuCulling => g.gpu_culling = step(&GpuCullingMode::ALL, g.gpu_culling, back),
@@ -1115,11 +1120,18 @@ impl H {
             H::DynamicResolution => g.dynamic_resolution = !g.dynamic_resolution,
             H::DitherCutoutMips => g.dither_cutout_mips = !g.dither_cutout_mips,
             H::PresentMode => g.present_mode = step(&PresentMode::ALL, g.present_mode, back),
-            // Off, FXAA, TAA.
+            // Off, FXAA, TAA, and 4x MSAA where the renderer can draw it.
             H::Antialiasing => {
-                let i = if g.taa { 2 } else { usize::from(g.fxaa) };
-                let i = (i + if back { 2 } else { 1 }) % 3;
-                (g.fxaa, g.taa) = (i == 1, i == 2);
+                let modes = if out.msaa { 4 } else { 3 };
+                let i = if g.msaa4x {
+                    3
+                } else if g.taa {
+                    2
+                } else {
+                    usize::from(g.fxaa)
+                };
+                let i = (i + if back { modes - 1 } else { 1 }) % modes;
+                (g.fxaa, g.taa, g.msaa4x) = (i == 1, i == 2, i == 3);
                 if !g.taa {
                     g.upscaling = Upscaling::Native;
                 }
@@ -1129,6 +1141,7 @@ impl H {
                 g.upscaling = step(&Upscaling::ALL, g.upscaling, back);
                 if g.upscaling != Upscaling::Native {
                     (g.fxaa, g.taa) = (false, true);
+                    g.msaa4x = false;
                 }
             }
             H::ScreenshotQuality => {
@@ -1144,6 +1157,7 @@ impl H {
             // Any choice tries HDR output again on a driver a start failed on.
             H::Hdr => {
                 g.hdr_failed_start = None;
+                g.safe_start = None;
                 g.hdr = step(&HdrMode::ALL, g.hdr, back);
                 if g.hdr == HdrMode::On && !out.hdr_offered() {
                     g.hdr = step(&HdrMode::ALL, g.hdr, back);
@@ -1152,7 +1166,11 @@ impl H {
             H::HdrLook => g.hdr_look = step(&HdrLook::ALL, g.hdr_look, back),
             H::BatteryMode => g.battery = !g.battery,
             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
-            H::GraphicsApi => g.api = step(GraphicsApi::choices(), g.api, back),
+            H::GraphicsApi => {
+                g.api = step(GraphicsApi::choices(), g.api, back);
+                g.watchdog_api = None;
+                g.watchdog_driver = None;
+            }
             #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
             H::D3d9VertexProcessing => {
                 g.d3d9.vertex_processing = step(
@@ -1188,7 +1206,7 @@ impl H {
     }
 }
 fn max_workers() -> u32 {
-    std::thread::available_parallelism().map_or(8, |n| n.get() as u32)
+    horizon_threads::available_parallelism().map_or(8, |n| n.get() as u32)
 }
 
 impl Item {
@@ -1210,39 +1228,35 @@ impl Item {
             return Some("This feature is not yet available in Horizon.");
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if matches!(
-            self,
-            Item::Horizon(
-                H::LodDistance
-                    | H::FarDetail
-                    | H::BlueMapAutoDetect
-                    | H::BlueMapRadius
-                    | H::PresentMode
-                    | H::DynamicResolution
-                    | H::TargetFps
-                    | H::Antialiasing
-                    | H::Upscaling
-                    | H::UpscalingSharpness
-                    | H::FrameGeneration
-                    | H::Hdr
-                    | H::HdrBlackLevel
-                    | H::HdrCalibrate
-                    | H::HdrPeak
-                    | H::HdrPaperWhite
-                    | H::HdrUiBrightness
-                    | H::HdrLook
-                    | H::ShaderPacks
-                    | H::ShadowCache
-                    | H::ScreenshotQuality
-                    | H::TranslucentBatching
-            ) | Item::Vanilla(
-                Opt::Clouds
-                    | Opt::CloudRange
-                    | Opt::ImprovedTransparency
-                    | Opt::ChunkFade
-                    | Opt::MenuBlur
+        if out.d3d9
+            && matches!(
+                self,
+                Item::Horizon(
+                    H::LodDistance
+                        | H::FarDetail
+                        | H::PresentMode
+                        | H::DynamicResolution
+                        | H::TargetFps
+                        | H::Antialiasing
+                        | H::Upscaling
+                        | H::UpscalingSharpness
+                        | H::FrameGeneration
+                        | H::Hdr
+                        | H::HdrBlackLevel
+                        | H::HdrCalibrate
+                        | H::HdrPeak
+                        | H::HdrPaperWhite
+                        | H::HdrUiBrightness
+                        | H::HdrLook
+                        | H::ShaderPacks
+                        | H::ShadowCache
+                        | H::ScreenshotQuality
+                        | H::TranslucentBatching
+                ) | Item::Vanilla(
+                    Opt::Clouds | Opt::CloudRange | Opt::ImprovedTransparency | Opt::ChunkFade
+                )
             )
-        ) {
+        {
             return Some("Direct3D 9 does not support this feature.");
         }
         match self {
@@ -1253,6 +1267,7 @@ impl Item {
                 | H::HdrPeak
                 | H::HdrPaperWhite
                 | H::HdrUiBrightness
+                | H::HdrColorBoost
                 | H::HdrLook,
             ) if !out.hdr_frame_supported => Some("Your GPU or graphics API doesn't support it."),
             Item::Horizon(
@@ -1261,6 +1276,7 @@ impl Item {
                 | H::HdrPeak
                 | H::HdrPaperWhite
                 | H::HdrUiBrightness
+                | H::HdrColorBoost
                 | H::HdrLook,
             ) if !out.hdr_offered() => Some("Your display or system doesn't offer HDR output."),
             Item::Horizon(
@@ -1269,15 +1285,19 @@ impl Item {
                 | H::HdrPeak
                 | H::HdrPaperWhite
                 | H::HdrUiBrightness
+                | H::HdrColorBoost
                 | H::HdrLook,
             ) if !out.requests_hdr(s.horizon.hdr) => Some(if out.held {
-                HDR_HELD
+                hdr_held(s)
             } else {
                 "Turn HDR on to use it."
             }),
             // HDR output without the HUD's layer: a `shaders/` pack's frame (`FrameRequest`).
             Item::Horizon(H::HdrUiBrightness) if out.hdr_on() && !out.frame.hud_layer => {
                 Some("The shader pack's picture is shown at Paper White.")
+            }
+            Item::Horizon(H::HdrColorBoost) if out.compositor_stretches() => {
+                Some("In scRGB, your desktop's own color setting applies.")
             }
             Item::Horizon(H::HdrLook) if out.pack_lights => {
                 Some(if out.hdr_on() && !out.frame.hud_layer {
@@ -1317,7 +1337,6 @@ impl Item {
     pub fn switch(self, s: &Settings) -> Option<bool> {
         let g = &s.horizon;
         Some(match self {
-            Item::Horizon(H::BlueMapAutoDetect) => g.blue_map.auto_detect,
             Item::Horizon(H::CaveCulling) => g.cave_culling,
             Item::Horizon(H::OpaqueIce) => g.opaque_ice,
             Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
@@ -1405,8 +1424,6 @@ impl Item {
             Item::Extra(_)
                 | Item::Horizon(
                     H::Preset
-                        | H::BlueMapAutoDetect
-                        | H::BlueMapRadius
                         | H::Overlay
                         | H::ScreenshotQuality
                         | H::Pacing
@@ -1592,6 +1609,7 @@ impl Screen for GraphicsScreen {
             id: page,
             name: lang::get(page.name()),
             about: lang::get(page.about()),
+            warning: None,
             groups: groups
                 .into_iter()
                 .map(|(name, settings)| Group {
@@ -1606,7 +1624,18 @@ impl Screen for GraphicsScreen {
             listed: true,
             heading: None,
         };
-        rows().into_iter().map(sheet).collect()
+        rows()
+            .into_iter()
+            .filter(|(page, _)| {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if *page == Page::D3d9 {
+                    return self.output.d3d9;
+                }
+                let _ = page;
+                true
+            })
+            .map(sheet)
+            .collect()
     }
     fn press(&mut self, s: &mut Settings, item: Item, back: bool) -> Vec<Output> {
         match item {
@@ -1792,8 +1821,71 @@ mod tests {
 
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     #[test]
+    fn compact_graphics_screen_opens_the_direct3d9_tab() {
+        let size = (427.0, 240.0);
+        let mut s = Settings::default();
+        let mut ui = ui();
+        ui.screen.output.d3d9 = true;
+        let index = Page::ALL.iter().position(|&p| p == Page::D3d9).unwrap();
+        let [x, y, w, h] = Columns::of(size.0, size.1).page(index);
+        assert_eq!(
+            ui.click(
+                &mut s,
+                (x + w / 2.0, y + h / 2.0),
+                size,
+                false,
+                false,
+                false
+            ),
+            [CLICK]
+        );
+        assert_eq!(ui.current_page(&s, size), Some(Page::D3d9));
+        assert_eq!(
+            ui.listed(&s, size),
+            [
+                (Page::D3d9, Item::Horizon(H::D3d9VertexProcessing)),
+                (Page::D3d9, Item::Horizon(H::D3d9ColorDepth)),
+            ]
+        );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn dx9_offers_menu_blur() {
+        let mut ui = ui();
+        ui.screen.output.d3d9 = true;
+        let s = Settings::default();
+        assert!(
+            Item::Vanilla(Opt::MenuBlur)
+                .blocked(&s, &ui.screen.output)
+                .is_none()
+        );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn wgpu_output_has_the_standard_graphics_pages() {
+        let mut ui = ui();
+        ui.screen.output.d3d9 = false;
+        let s = Settings::default();
+        assert!(
+            ui.screen
+                .sheets(&s)
+                .into_iter()
+                .all(|sheet| sheet.id != Page::D3d9)
+        );
+        assert!(
+            Item::Horizon(H::ShaderPacks)
+                .blocked(&s, &ui.screen.output)
+                .is_none()
+        );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
     fn legacy_api_limits_leave_scale_and_cpu_culling_available_without_changing_values() {
         let mut s = Settings::default();
+        let output = EffectiveOutput { d3d9: true, ..NONE };
         s.horizon.taa = true;
         s.horizon.resolution_scale = 50;
         s.horizon.lod_distance = 64;
@@ -1806,12 +1898,12 @@ mod tests {
             H::LodDistance,
         ] {
             assert_eq!(
-                Item::Horizon(h).blocked(&s, &NONE),
+                Item::Horizon(h).blocked(&s, &output),
                 Some("Direct3D 9 does not support this feature.")
             );
         }
         for h in [H::ResolutionScale, H::EntityCulling, H::ParticleCulling] {
-            assert_eq!(Item::Horizon(h).blocked(&s, &NONE), None);
+            assert_eq!(Item::Horizon(h).blocked(&s, &output), None);
         }
         assert!(s.horizon.taa);
         assert_eq!(
@@ -1872,7 +1964,7 @@ mod tests {
         let mut ui = ui();
         let cols = Columns::of(size.0, size.1);
         assert!((cols.bottom - cols.top) / style::ROW >= 5.0);
-        let [x, y, w, h] = cols.page(Page::ALL.len() - 1);
+        let [x, y, w, h] = cols.page(ui.screen.sheets(&s).len() - 1);
         assert!(y >= 0.0 && x + w <= size.0);
         // Undo, over Done, stays clear of the page list.
         assert!(cols.button(1)[1] >= y + h);
@@ -1926,7 +2018,7 @@ mod tests {
             [general(Item::Vanilla(Opt::FovEffects))]
         );
         ui.set_search("hdr");
-        let [x, y, w, h] = cols.page(Page::ALL.len() - 1);
+        let [x, y, w, h] = cols.page(ui.screen.sheets(&s).len() - 1);
         press(&mut ui, &mut s, (x + w / 2.0, y + h / 2.0));
         assert_eq!(ui.current_page(&s, SIZE), Some(Page::Hdr));
         let [x, y, ..] = cols.clear();
@@ -2366,34 +2458,6 @@ mod tests {
     }
 
     #[test]
-    fn blue_map_settings_sit_with_far_terrain() {
-        let mut s = Settings::default();
-        let find = Item::Horizon(H::BlueMapAutoDetect);
-        let radius = Item::Horizon(H::BlueMapRadius);
-        let distance: Vec<Item> = rows()
-            .into_iter()
-            .flat_map(|(_, groups)| groups)
-            .find(|(name, _)| *name == "Distance")
-            .unwrap()
-            .1
-            .iter()
-            .map(|r| r.item)
-            .collect();
-        assert!(distance.contains(&find) && distance.contains(&radius));
-        assert!(distance.contains(&Item::Horizon(H::FarDetail)));
-        assert_eq!(find.switch(&s), Some(false), "off by default");
-        assert_eq!(radius.label(&s, &NONE).plain(), "BlueMap Radius: 64 chunks");
-        find.cycle(&mut s, false, FB, &NONE);
-        assert!(s.horizon.blue_map.auto_detect);
-        radius.cycle(&mut s, false, FB, &NONE);
-        assert_eq!(s.horizon.blue_map.radius, 128);
-        radius.cycle(&mut s, true, FB, &NONE);
-        radius.cycle(&mut s, true, FB, &NONE);
-        assert_eq!(radius.label(&s, &NONE).plain(), "BlueMap Radius: 32 chunks");
-        assert_eq!(s.horizon.preset, Preset::Custom);
-    }
-
-    #[test]
     fn presets_set_vanilla_and_horizon_options() {
         let mut s = Settings::default();
         Item::Horizon(H::Preset).cycle(&mut s, false, [854, 480], &NONE);
@@ -2452,27 +2516,34 @@ mod tests {
     }
 
     #[test]
-    fn antialiasing_cycles_off_fxaa_taa() {
+    fn antialiasing_cycles_spatial_temporal_and_multisampled_modes() {
         let mut s = Settings::default();
         let item = Item::Horizon(H::Antialiasing);
-        for label in ["FXAA", "TAA", "Off"] {
-            item.cycle(&mut s, false, [854, 480], &NONE);
+        let msaa = EffectiveOutput { msaa: true, ..NONE };
+        for label in ["FXAA", "TAA", "4x MSAA", "Off"] {
+            item.cycle(&mut s, false, [854, 480], &msaa);
             assert_eq!(
-                item.label(&s, &NONE).plain(),
+                item.label(&s, &msaa).plain(),
                 format!("Anti-aliasing: {label}")
             );
         }
-        item.cycle(&mut s, true, [854, 480], &NONE);
-        assert_eq!((s.horizon.fxaa, s.horizon.taa), (false, true));
+        item.cycle(&mut s, true, [854, 480], &msaa);
+        assert_eq!(
+            (s.horizon.fxaa, s.horizon.taa, s.horizon.msaa4x),
+            (false, false, true)
+        );
 
         // Upscaling needs TAA: a ratio turns it on, leaving TAA goes back to Native.
         s.horizon.taa = false;
+        s.horizon.msaa4x = false;
         let upscaling = Item::Horizon(H::Upscaling);
         upscaling.cycle(&mut s, false, [854, 480], &NONE);
         assert_eq!(upscaling.label(&s, &NONE).plain(), "Upscaling: Quality");
         assert!(s.horizon.taa);
+        // A renderer that can't draw 4x MSAA goes from TAA to Off.
         item.cycle(&mut s, false, [854, 480], &NONE);
         assert_eq!(s.horizon.upscaling, Upscaling::Native);
+        assert_eq!(item.label(&s, &NONE).plain(), "Anti-aliasing: Off");
 
         // The Upscaling row is only on the screen while TAA is on.
         assert!(!shown(upscaling, &s));
@@ -2923,6 +2994,7 @@ mod tests {
             H::HdrPeak,
             H::HdrBlackLevel,
             H::HdrUiBrightness,
+            H::HdrColorBoost,
         ];
         for h in options {
             let item = Item::Horizon(h);

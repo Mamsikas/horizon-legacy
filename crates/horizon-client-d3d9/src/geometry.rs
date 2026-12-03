@@ -9,6 +9,41 @@ pub struct Vertex {
     pub light: [f32; 2],
 }
 
+/// Check each draw's quad alignment before allocating a shared transient range.
+#[cfg(any(windows, test))]
+pub(crate) fn staged_quad_count(slices: &[&[Vertex]], limit: usize) -> Option<usize> {
+    let count = slices.iter().try_fold(0usize, |count, vertices| {
+        if !vertices.len().is_multiple_of(4) {
+            return None;
+        }
+        count.checked_add(vertices.len()).filter(|&n| n <= limit)
+    })?;
+    (count != 0).then_some(count)
+}
+
+/// The shared quad IB starts at zero; its base must include the ring offset,
+/// while software VP sees only the drawn subrange, not the whole staged stream.
+#[cfg(any(windows, test))]
+pub(crate) fn staged_quad_range(
+    first: u32,
+    count: u32,
+    range: std::ops::Range<u32>,
+) -> Option<(i32, u32)> {
+    if count % 4 != 0
+        || range.start > range.end
+        || range.end > count
+        || range.start % 4 != 0
+        || range.end % 4 != 0
+    {
+        return None;
+    }
+    let end = first.checked_add(range.end)?;
+    if end > i32::MAX as u32 {
+        return None;
+    }
+    Some(((first + range.start) as i32, range.end - range.start))
+}
+
 pub struct MeshData {
     bytes: Vec<u8>,
     vertices: usize,
@@ -59,13 +94,17 @@ impl MeshData {
         // Vertex deltas have repeated colours/light and short position/UV
         // changes. Byte planes let LZ4 see those runs without losing one bit
         // (including signed zero/NaN payloads). Small blocks bound decode scratch.
-        shuffled.clear();
-        shuffled.extend_from_slice(raw);
-        let stride = encoding.stride();
-        for i in (stride..shuffled.len()).rev() {
-            shuffled[i] ^= shuffled[i - stride];
+        if encoding == crate::VertexEncoding::Full {
+            write_full_deltas(raw, shuffled);
+        } else {
+            shuffled.clear();
+            shuffled.extend_from_slice(raw);
+            let stride = encoding.stride();
+            for i in (stride..shuffled.len()).rev() {
+                shuffled[i] ^= shuffled[i - stride];
+            }
+            shuffle(shuffled, stride, false);
         }
-        shuffle(shuffled, stride, false);
         let compressed = lz4_flex::block::compress(shuffled);
         let use_compressed = compressed.len() < raw.len();
         Self {
@@ -96,12 +135,16 @@ impl MeshData {
         out.resize(self.vertices, bytemuck::Zeroable::zeroed());
         let stride = self.encoding.stride();
         let dest = &mut bytemuck::cast_slice_mut::<_, u8>(out)[..self.vertices * stride];
-        self.decode_bytes(dest)?;
+        self.decode_bytes(dest, false)?;
         crate::terrain::expand_in_place(self.encoding, out);
         Ok(())
     }
     /// Restore the original GPU layout without expanding/re-encoding its vertices.
-    pub(crate) fn decode_bytes(&self, dest: &mut [u8]) -> Result<(), String> {
+    pub(crate) fn decode_bytes(
+        &self,
+        dest: &mut [u8],
+        material_compaction: bool,
+    ) -> Result<(), String> {
         let stride = self.encoding.stride();
         if self.vertices.checked_mul(stride) != Some(dest.len()) {
             return Err("D3D9 mesh shadow destination length mismatch".into());
@@ -112,9 +155,13 @@ impl MeshData {
             if n != dest.len() {
                 return Err("D3D9 mesh shadow length mismatch".into());
             }
-            shuffle(dest, stride, true);
-            for i in stride..dest.len() {
-                dest[i] ^= dest[i - stride];
+            if material_compaction && self.encoding == crate::VertexEncoding::Full {
+                restore_full_deltas(dest);
+            } else {
+                shuffle(dest, stride, true);
+                for i in stride..dest.len() {
+                    dest[i] ^= dest[i - stride];
+                }
             }
         } else {
             dest.copy_from_slice(&self.bytes);
@@ -122,6 +169,58 @@ impl MeshData {
         Ok(())
     }
 }
+
+const SHADOW_BLOCK_VERTICES: usize = 16;
+
+fn write_full_deltas(raw: &[u8], shuffled: &mut Vec<u8>) {
+    const STRIDE: usize = size_of::<Vertex>();
+    const BLOCK_BYTES: usize = STRIDE * SHADOW_BLOCK_VERTICES;
+    debug_assert_eq!(raw.len() % STRIDE, 0);
+    let mut previous = [0u8; STRIDE];
+    shuffled.resize(raw.len(), 0);
+    for (input, output) in raw
+        .chunks(BLOCK_BYTES)
+        .zip(shuffled.chunks_mut(BLOCK_BYTES))
+    {
+        let count = input.len() / STRIDE;
+        // Emit the exact LZ4 input without materializing interleaved deltas.
+        // The last original byte in each plane is carried into the next block.
+        for (byte, (plane, previous)) in output
+            .chunks_exact_mut(count)
+            .zip(&mut previous)
+            .enumerate()
+        {
+            for (vertex, delta) in input.chunks_exact(STRIDE).zip(plane) {
+                let value = vertex[byte];
+                *delta = value ^ *previous;
+                *previous = value;
+            }
+        }
+    }
+}
+
+fn restore_full_deltas(bytes: &mut [u8]) {
+    const STRIDE: usize = size_of::<Vertex>();
+    let mut previous = [0u8; STRIDE];
+    let mut planes = [0u8; STRIDE * SHADOW_BLOCK_VERTICES];
+    for chunk in bytes.chunks_mut(planes.len()) {
+        planes[..chunk.len()].copy_from_slice(chunk);
+        let count = chunk.len() / STRIDE;
+        // Each byte plane is an XOR prefix. Carry the last restored byte
+        // into the next block while writing each vertex's original layout.
+        for (byte, previous) in previous.iter_mut().enumerate() {
+            let start = byte * count;
+            for (vertex, &delta) in chunk
+                .chunks_exact_mut(STRIDE)
+                .zip(&planes[start..start + count])
+            {
+                *previous ^= delta;
+                vertex[byte] = *previous;
+            }
+        }
+    }
+}
+
 fn shuffle(bytes: &mut [u8], stride: usize, inverse: bool) {
     match stride {
         20 => shuffle_fixed::<20>(bytes, inverse),
@@ -131,8 +230,8 @@ fn shuffle(bytes: &mut [u8], stride: usize, inverse: bool) {
     }
 }
 fn shuffle_fixed<const STRIDE: usize>(bytes: &mut [u8], inverse: bool) {
-    let mut scratch = [0u8; size_of::<Vertex>() * 16];
-    for chunk in bytes.chunks_mut(STRIDE * 16) {
+    let mut scratch = [0u8; size_of::<Vertex>() * SHADOW_BLOCK_VERTICES];
+    for chunk in bytes.chunks_mut(STRIDE * SHADOW_BLOCK_VERTICES) {
         scratch[..chunk.len()].copy_from_slice(chunk);
         let n = chunk.len() / STRIDE;
         for b in 0..STRIDE {
@@ -164,6 +263,11 @@ pub(crate) struct IndexWindow {
     pub count: u32,
     pub start: u32,
     pub end: u32,
+}
+#[derive(Clone, Copy, Default)]
+pub struct IndexSavings {
+    pub draws: u32,
+    pub extra_vertices: u32,
 }
 impl IndexBatch {
     pub fn clear(&mut self) {
@@ -205,6 +309,74 @@ impl IndexBatch {
         }
         self.end = self.end.max(end);
         Ok(())
+    }
+    /// Build ordered windows from canonical solid ranges. Each joined window
+    /// can expose at most 1/16 more vertices to software VP than it references.
+    pub fn dense_solid(
+        &mut self,
+        ranges: &[(u32, u32)],
+        max_primitives: u32,
+        byte_limit: u64,
+    ) -> Result<Option<IndexSavings>, String> {
+        const MAX_GAP: u32 = 32;
+        const MAX_MERGED_WIDTH: u32 = 2048;
+        // Allow for binding this IB and restoring the shared quad indices.
+        const MIN_SAVED_DRAWS: usize = 3;
+        self.clear();
+        if ranges.len() <= MIN_SAVED_DRAWS {
+            return Ok(None);
+        }
+        let mut offset = 0;
+        let mut extra_vertices = 0;
+        for &(first, count) in ranges {
+            let Some(end) = first.checked_add(count).filter(|&end| end <= 65536) else {
+                return Ok(None);
+            };
+            if count == 0 || count % 4 != 0 || first % 4 != 0 || count / 2 > max_primitives {
+                return Ok(None);
+            }
+            let index_count = count / 2 * 3;
+            let index_start = offset;
+            offset += index_count;
+            if let Some(window) = self.windows.last_mut() {
+                let Some(gap) = first.checked_sub(window.end) else {
+                    return Ok(None);
+                };
+                let selected = (window.count / 3) * 2 + count;
+                let width = end - window.start;
+                if gap <= MAX_GAP
+                    && width <= MAX_MERGED_WIDTH
+                    && width - selected <= selected / 16
+                    && selected / 2 <= max_primitives
+                {
+                    window.count += index_count;
+                    window.end = end;
+                    extra_vertices += gap;
+                    continue;
+                }
+            }
+            self.windows.push(IndexWindow {
+                first: index_start,
+                count: index_count,
+                start: first,
+                end,
+            });
+        }
+        let draws = ranges.len() - self.windows.len();
+        let bytes = u64::from(offset) * 2 + (self.windows.len() * size_of::<IndexWindow>()) as u64;
+        if draws < MIN_SAVED_DRAWS || bytes > byte_limit {
+            return Ok(None);
+        }
+        for &(first, count) in ranges {
+            self.append(first, count)?;
+        }
+        self.window_at = self.indices.len();
+        self.window_start = 0;
+        self.window_end = 0;
+        Ok(Some(IndexSavings {
+            draws: draws as u32,
+            extra_vertices,
+        }))
     }
     pub fn indices(&self) -> &[u16] {
         &self.indices
@@ -279,6 +451,36 @@ pub fn fog_interval(environment: (f32, f32), distance: (f32, f32)) -> (f32, f32)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staged_quad_slices_require_complete_draws_within_the_ring_limit() {
+        use bytemuck::Zeroable;
+        let vertices = [Vertex::zeroed(); 12];
+        let ordered = [&vertices[..4], &vertices[4..]];
+        let count = staged_quad_count(&ordered, 12).unwrap() as u32;
+        assert_eq!(staged_quad_range(5, count, 0..4), Some((5, 4)));
+        assert_eq!(staged_quad_range(5, count, 4..12), Some((9, 8)));
+        assert_eq!(staged_quad_count(&ordered, 8), None);
+        // The total is quad-aligned, but the two draw ranges are not.
+        assert_eq!(
+            staged_quad_count(&[&vertices[..5], &vertices[5..]], 12),
+            None
+        );
+        assert_eq!(staged_quad_count(&[&vertices[..0]], 12), None);
+    }
+
+    #[test]
+    fn staged_quads_keep_tight_bounds_at_a_non_quad_aligned_ring_offset() {
+        // A preceding triangle/line upload can leave a non-quad-aligned base.
+        assert_eq!(super::staged_quad_range(5, 20, 4..12), Some((9, 8)));
+        assert_eq!(super::staged_quad_range(5, 20, 20..20), Some((25, 0)));
+        assert_eq!(super::staged_quad_range(5, 20, 4..24), None);
+        assert_eq!(super::staged_quad_range(5, 20, 3..12), None);
+        assert_eq!(
+            super::staged_quad_range(5, 20, std::ops::Range { start: 12, end: 4 }),
+            None
+        );
+        assert_eq!(super::staged_quad_range(u32::MAX, 4, 0..4), None);
+    }
     use super::*;
     #[test]
     fn ordered_groups_preserve_quad_order_and_tight_per_draw_vertex_bounds() {
@@ -309,6 +511,69 @@ mod tests {
         assert_eq!(batch.finish_group(), Some(0));
         let w = &batch.windows()[0];
         assert_eq!((w.first, w.count, w.start, w.end), (0, 6, 4, 8));
+    }
+    #[test]
+    fn dense_solid_windows_preserve_indices_and_leave_wide_or_sparse_ranges_tight() {
+        let ranges = [
+            (0, 64),
+            (68, 64),
+            (136, 64),
+            (204, 64),
+            (512, 1024),
+            (1540, 1024), // Width would exceed 2048.
+            (2656, 4),
+            (2664, 4), // A four-vertex gap is too sparse for these quads.
+            (3000, 512),
+            (3548, 512), // A gap larger than 32 breaks the window.
+        ];
+        let mut baseline = IndexBatch::default();
+        for (first, count) in ranges {
+            baseline.append(first, count).unwrap();
+        }
+        let mut dense = IndexBatch::default();
+        let savings = dense.dense_solid(&ranges, 32768, 1 << 20).unwrap().unwrap();
+        assert!(dense.groups_complete());
+        assert_eq!(dense.indices(), baseline.indices());
+        assert_eq!((savings.draws, savings.extra_vertices), (3, 12));
+        let windows = dense.windows();
+        assert_eq!(windows.len(), ranges.len() - 3);
+        assert_eq!(
+            (windows[0].start, windows[0].end, windows[0].count),
+            (0, 268, 384)
+        );
+        for (window, &(first, count)) in windows[1..].iter().zip(&ranges[4..]) {
+            assert_eq!(
+                (window.start, window.end, window.count),
+                (first, first + count, count / 2 * 3)
+            );
+        }
+        for pair in windows.windows(2) {
+            assert_eq!(pair[0].first + pair[0].count, pair[1].first);
+        }
+    }
+    #[test]
+    fn dense_solid_declines_when_bounds_caps_or_budget_prevent_savings() {
+        let ranges = [(0, 64), (68, 64), (136, 64), (204, 64)];
+        let bytes = 256 * 3 + size_of::<IndexWindow>() as u64;
+        let mut dense = IndexBatch::default();
+        assert!(
+            dense
+                .dense_solid(&ranges, 128, bytes - 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(dense.dense_solid(&ranges, 127, bytes).unwrap().is_none());
+        assert!(
+            dense
+                .dense_solid(&ranges[..3], 128, bytes)
+                .unwrap()
+                .is_none()
+        );
+        let mut overlap = ranges;
+        overlap[1].0 = 60;
+        assert!(dense.dense_solid(&overlap, 128, bytes).unwrap().is_none());
+        assert!(dense.indices().is_empty());
+        assert!(dense.dense_solid(&ranges, 128, bytes).unwrap().is_some());
     }
     #[test]
     fn shadows_preserve_every_vertex_bit_and_reuse_decode_storage() {
@@ -356,6 +621,56 @@ mod tests {
         }
         MeshData::new(&[]).decode(&mut decoded).unwrap();
         assert!(decoded.is_empty());
+    }
+    #[test]
+    fn full_shadow_encoder_preserves_lz4_input_across_blocks_and_scratch_reuse() {
+        const STRIDE: usize = size_of::<Vertex>();
+        let mut scratch = Vec::new();
+        let mut bits = 0x49ab_8731u32;
+        for vertices in [64, 12, 16, 20, 4111, 1, 0, 32] {
+            let raw: Vec<_> = (0..vertices * STRIDE)
+                .map(|_| {
+                    bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (bits >> 24) as u8
+                })
+                .collect();
+            let mut reference = raw.clone();
+            for i in (STRIDE..reference.len()).rev() {
+                reference[i] ^= reference[i - STRIDE];
+            }
+            shuffle(&mut reference, STRIDE, false);
+            write_full_deltas(&raw, &mut scratch);
+            assert_eq!(scratch, reference);
+            restore_full_deltas(&mut scratch);
+            assert_eq!(scratch, raw);
+        }
+    }
+    #[test]
+    fn material_compaction_preserves_shadow_bytes_across_block_boundaries() {
+        use crate::{EncodedVertices, VertexEncoding};
+
+        for len in [12, 16, 20, 60, 64, 68, 4100] {
+            let vertices: Vec<_> = (0..len)
+                .map(|i| Vertex {
+                    pos: [(i % 16) as f32, -0.0, f32::from_bits(0x7fc0_0000 | i)],
+                    color: 0xff12_3456 ^ i,
+                    uv: [0.25, 0.75],
+                    light: [0.125, 0.875],
+                })
+                .collect();
+            let source = EncodedVertices::new(&vertices, false);
+            let compressed = MeshData::from_encoded(&source, &mut Vec::new());
+            assert!(compressed.compressed);
+            let mut combined = EncodedVertices::empty(VertexEncoding::Full);
+            for shadow in [compressed, MeshData::pending(&source)] {
+                combined
+                    .append_mesh_for_material_compaction(&shadow)
+                    .unwrap();
+            }
+            let (decoded, raw) = combined.bytes().split_at(source.bytes().len());
+            assert_eq!(decoded, source.bytes());
+            assert_eq!(raw, source.bytes());
+        }
     }
     #[test]
     fn disjoint_visible_quad_ranges_batch_without_drawing_hidden_faces() {

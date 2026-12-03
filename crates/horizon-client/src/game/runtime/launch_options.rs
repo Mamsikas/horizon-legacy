@@ -50,6 +50,8 @@ pub(crate) struct Options {
     /// `--width` and `--height` (vanilla's own arguments): the window's
     /// starting size, 1280x720 by default.
     pub(super) window_size: [u32; 2],
+    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+    explicit_window_size: [bool; 2],
     /// Multiplayer: `--server HOST[:PORT]` joins at start; `--name` is the offline player name.
     pub(super) server: Option<String>,
     /// `--name`, `HORIZON_PLAYER_NAME` or the signed-in account's name; else
@@ -85,12 +87,25 @@ pub(crate) struct Options {
 }
 
 impl Options {
-    pub(super) const DEFAULT_WINDOW_SIZE: [u32; 2] = if cfg!(all(windows, feature = "legacy-d3d9"))
-    {
+    pub(super) const DEFAULT_WINDOW_SIZE: [u32; 2] = if cfg!(all(
+        windows,
+        feature = "legacy-d3d9",
+        not(all(target_vendor = "win7", feature = "win7-wgpu"))
+    )) {
         [854, 480]
     } else {
         [1280, 720]
     };
+    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+    pub(super) fn d3d9_window_size(&self) -> [u32; 2] {
+        std::array::from_fn(|axis| {
+            if self.explicit_window_size[axis] {
+                self.window_size[axis]
+            } else {
+                [854, 480][axis]
+            }
+        })
+    }
     /// Whether this `Game` is the process's client start: not a dedicated server, and not
     /// a splitscreen guest, whose `run` is another local player joining the same process.
     pub(super) fn is_client_start(&self) -> bool {
@@ -221,6 +236,8 @@ impl Options {
             offscreen: false,
             headless: false,
             window_size: Self::DEFAULT_WINDOW_SIZE,
+            #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+            explicit_window_size: [false; 2],
             spikes: std::env::var("HORIZON_SPIKES")
                 .ok()
                 .and_then(|v| v.parse().ok()),
@@ -326,8 +343,14 @@ impl Options {
                             }
                             "--smoke-report" => o.report = Some(value.into()),
                             "--screenshot-after" => o.screenshot_after = Some(value.parse()?),
-                            "--width" => o.window_size[0] = value.parse::<u32>()?.max(1),
-                            "--height" => o.window_size[1] = value.parse::<u32>()?.max(1),
+                            "--width" | "--height" => {
+                                let axis = usize::from(arg == "--height");
+                                o.window_size[axis] = value.parse::<u32>()?.max(1);
+                                #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+                                {
+                                    o.explicit_window_size[axis] = true;
+                                }
+                            }
                             // Vanilla opens only a level id that is one folder of saves/. --world, for
                             // harnesses, also takes a path (tools/bundle_tooltip_e2e.py).
                             "--world" => o.world = Some(value),

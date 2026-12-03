@@ -503,7 +503,7 @@ impl Game<'_> {
                     &gui,
                     self.renderer.as_ref(),
                     Some(textures),
-                    self.settings.horizon.api,
+                    self.settings.horizon.effective_api(),
                     self.settings.horizon.translucent_batching,
                     self.settings.vsync,
                     &self.settings.horizon,
@@ -543,6 +543,10 @@ impl Game<'_> {
         self.armor_stand_assets.apply_resources(armor_stand_assets);
         self.random_tick_sections.clear();
         self.portals.sections.clear();
+        // Each level keeps its own portal answers: the parked ones are stale too.
+        for level in self.levels.parked.values_mut() {
+            level.portal_sections.clear();
+        }
         self.options.resources = root.clone();
         self.falling_vertices.get_mut().clear();
         self.pack = pack;
@@ -641,7 +645,7 @@ impl Game<'_> {
             // The old one's size: a splitscreen player's view is smaller than the window the new
             // one was sized from (it drew a window-sized frame into the view, cut off).
             if let Some(old) = &self.renderer {
-                renderer.resize(old.config.width, old.config.height);
+                renderer.resize(old.config().width, old.config().height);
             }
             self.renderer = Some(renderer);
             self.apply_ui_settings();

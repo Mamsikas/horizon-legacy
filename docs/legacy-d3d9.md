@@ -1,24 +1,28 @@
 # Horizon DX9: maintenance and handoff
 
-This fork provides one native Minecraft Java Edition 26.3 client using Direct3D 9,
-primarily for Atom N455 / Intel GMA3150 and Windows 7. It is a renderer/backend port,
-not a different game implementation. Preserve vanilla gameplay, protocol, resources,
-lighting inputs and player choices. Deep performance work is the next task (TZ 3).
+This fork packages the native Minecraft Java Edition 26.3 client for Windows 7,
+with a Direct3D 9 HAL fallback for hardware such as Atom N455 / Intel GMA3150.
+Preserve vanilla gameplay, protocol, resources, lighting inputs and player choices.
+The DX9 performance work is tracked in TZ 3.
 
 ## Repository and upstream
 
 - `main` is the DX9 distribution branch. Develop on `dx9-dev` or a focused branch,
   then open PRs against this repository's `main`, not the official Horizon repository.
-- Upstream is `https://github.com/horizon-rust/horizon`. This integration uses
-  `df50a07e73` (2026-11-18). It includes the fork's synced upstream `bc07dd266c`.
+- Upstream is `https://github.com/horizon-rust/horizon`. The November 22
+  `dx9-dev` integration pins `10b9f3472770ed9307e3d92a509d753f94a03a42`,
+  564 commits after the November 18 baseline `df50a07e73`.
   Record the exact upstream revision whenever updating; do not chase a moving head
   during validation. Merge history, never replace it with a force-push.
-- `archive/dx9-before-nov18` preserves the last pre-integration source, `42f0b42d47`.
-  Previous measurements and binaries refer to that source, not the new LTO build.
+- The last pre-integration source is `42f0b42d47` in the `dx9-dev` history.
+  The old measurements and binaries refer to that revision.
 - After an upstream merge, resolve moved code in its new home. Remove redundant
   fork fixes once the equivalent upstream behavior exists. The November integration
   removes duplicate Windows process CPU/RSS sampling in favor of `horizon-system`.
-  The system-wide Windows CPU probe remains needed. The offline encrypted-login
+  The system-wide Windows CPU probe remains needed. This sync retains the DX9
+  API selection, preparer heap and cancellation controls, and Win7 stack and
+  paste support. The lightweight launcher lives on `win7-lite-launcher`.
+  The offline encrypted-login
   fix remains separate: an offline profile sends the encryption response and the
   server decides admission; signed-in session authentication is unchanged.
 - Keep this document and the fork-specific instructions in `AGENTS.md` current.
@@ -29,8 +33,8 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
 
 - Windows 7 SP1 and a real Direct3D 9 HAL driver. REF/WARP or CPU rasterization
   is not selected. Software *vertex processing* still rasterizes on the GPU.
-- x64 permits SSE3/SSSE3, matching N455; x86 requires SSE3 and is large-address-aware.
-  Do not use host-native SSE4, POPCNT or AVX. K8 with SSE3 need not have SSSE3.
+- The x64 and x86 clients require SSE3. x86 is large-address-aware.
+  SSSE3 and newer instructions require runtime dispatch on compatible CPUs.
 - The Windows D3D9 runtime is required; an external shader compiler/DXC is not.
   Basic geometry uses FFP with two texture stages. Full environmental/distance fog
   uses embedded PS2 when available, with FFP fallback. Hardware VS2 enables smaller
@@ -41,12 +45,14 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
   Both packages still use the Win7 ABI and PE subsystem 6.1; do not call them XP builds.
 - Prepared legal Horizon resources for Minecraft 26.3 are supplied by the player.
   Never commit or ship Mojang assets, jars, decompiled sources, resources or saves.
-- Default initial window: 854x480; explicit size/fullscreen wins. Prefer RGB565 with
-  checked 32-bit fallback. D24 depth takes priority over 16-bit color. Exclusive
-  fullscreen is not required. Textures/alpha stay 32-bit; RGB565 can introduce banding.
-- VP Auto/Hardware/Software and Color Depth 16/32 are in Graphics > General >
-  Direct3D 9; they persist and require restart. A developer environment VP override
+- The initial window defaults to 854×480. An explicit size or fullscreen selection
+  takes precedence. New DX9 settings default to 32-bit color. The saved 16-bit choice
+  requests RGB565 with a checked 32-bit fallback. D24 depth takes priority over that
+  request. Textures and alpha remain 32-bit.
+- VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
+  Graphics. They persist and require restart. A developer environment VP override
   takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
+  Graphics API offers Direct3D 9 as an explicit restart choice in the combined build.
 - No forced low preset, distance reduction, FPS cap or fixed 128 MiB cap. Advisory
   budgets follow driver/system memory, with bounded paging/fallback under pressure.
   Ordinary tests should remove old HORIZON_D3D9_MESH_MIB/TEXTURE_MIB overrides.
@@ -58,7 +64,7 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
 | Area | Files / contract |
 | --- | --- |
 | Native Windows/D3D9 facade | `crates/horizon-client-d3d9/src/`: COM, pointers, locked memory and Win32 stay here. Device/resources are !Send/!Sync and retain their owner. |
-| Backend selection | `horizon-client-render/src/renderer.rs`: compile-time DX9 alias on Windows + legacy-d3d9. Shared gfx Frame/types remain usable without creating a wgpu device. |
+| Backend selection | `horizon-client-render/src/renderer/unified.rs` runs Horizon's device search before opening the DX9 HAL fallback. The active backend owns its resources through the loading screen and world handoff. |
 | World renderer | `renderer/legacy.rs`, `legacy/frame.rs`, `legacy/compat.rs`: Frame consumption, lighting, state, unsupported capabilities. |
 | Geometry transfer | `legacy/mesh.rs`, `mesh/{convert,upload,arrival,compact,shadows}.rs`, `solid_cache.rs`, `resident.rs`: owned/bounded conversion, immutable arenas, visibility/index plans. |
 | CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `texture_pages.rs`, `shadow_queue.rs`: lossless shadows, original encoded layouts and bounded jobs. |
@@ -70,7 +76,7 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
 | Win7 COM imports | `third_party/windows-link`: only the Win7 target routes classic CoTaskMemAlloc/Free/Realloc through Ole32. Keep combase and other WinRT imports rejected; preserve the narrow patch when updating bindings. |
 | Thread stack compatibility | `horizon-guest-stack/src/win7_stack.rs`: VirtualQuery walks the current reservation instead of importing Win8's GetCurrentThreadStackLimits. The upstream stack-size policy is preserved. |
 | Shared game logic | Upstream `horizon-client`, `horizon-client-gameplay`, `horizon-gameplay`; do not optimize those as a substitute for improving DX9. Adapt interfaces only as needed for this port. |
-| Distribution entry | Upstream moved the `horizon-client` executable into package `horizon-game`; the Win7 script must build that package with legacy-d3d9,audio. |
+| Distribution entry | `tools/build_win7_client.sh` builds `horizon-game` with `win7-wgpu,audio` for the audited Win7 target. The renderer feature includes the native DX9 backend. |
 
 ## Rendering and performance invariants
 
@@ -78,6 +84,9 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
   culling and HUD. Sync/Async/Off culling runs before DX9 receives surviving vertices;
   unsupported GPU occlusion is a separate feature. Pending sections are not current
   occluders. Do not bypass conservative readiness checks.
+- The DX9 particle draw checks the interpolated position against the same loaded
+  view columns as block entities. This includes additive and mod particle groups.
+  It runs independently of the optional particle occlusion mode.
 - Bulk SectionMesh ownership moves into the existing bounded staging worker. Recycle
   buffers through the mesher's pool off the frame thread, including cancellation.
   Keep epoch/revision guards, job/byte quotas, grouping and nearest-first pressure.
@@ -106,6 +115,14 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
   existing TEX2 GUI upload for foil; transient foil uploads would invalidate its
   staged serial. SWVP foil uses the separate transient stream, leaving XYZRHW
   ordinary GUI valid. Include glint strength/tint in cached geometry inputs.
+- Menu blur applies the six separable box passes after the world and the HUD prefix.
+  The foreground uses the same staged geometry and depth surface after native state
+  is restored. The two DEFAULT-pool textures take at most 64 MiB combined and are
+  freed when the effect ends, on window target replacement and before Reset.
+  An unsupported shader, format or allocation leaves the menu drawable and logs
+  the failing stage once per device. The GMA3150 RGB565 benchmark used that
+  fallback after an invalid-call error. Draws outside a blurred screen use the
+  ordinary HUD path.
 - Scale 100% has no extra target/resolve. Scaling the world selects its target before
   Clear, then resolves before HUD. Release DEFAULT targets on Reset and when unused.
   No CPU readback is involved. The saved option survives driver/allocation fallback.
@@ -114,8 +131,13 @@ lighting inputs and player choices. Deep performance work is the next task (TZ 3
   or frozen frames. Native anisotropy is capped by the driver. RGSS remains a linear
   approximation. Do not silently rewrite unsupported settings or pretend they work.
 - Keep normal logs quiet: startup identity/capability and actionable warnings only.
-  Periodic renderer diagnostics require `HORIZON_D3D9_LOG_STATS=1`; per-frame
-  profiler spans remain.
+  Dev packages enable periodic renderer diagnostics by default and honor
+  `HORIZON_D3D9_LOG_STATS=0/1`. Distribution packages use the ordinary chat
+  profiler. On software VP they use ordered entity uploads, stream and
+  base-texture state reuse and the Fine solid plan. It refines conservative
+  coarse bounds with smaller groups within the 128-box section budget and
+  splits draws at culled gaps of at least 512 vertices. The
+  [performance journal](legacy-d3d9-perf.md) records the GMA measurements.
 
 ## Supported scope and explicit gaps
 
@@ -125,21 +147,38 @@ lightmap, tint/AO, reverse world Z and forward GUI Z are supported. Sky/End effe
 are simplified. Verify glint on held items, GUI/inventory models, dropped items and
 armour, including alpha masks, occlusion, scrolling, strength zero and custom tint.
 
+The DX9 terrain converter reads the shared vertex's RGB and takes coverage
+from the sprite. The fourth terrain byte encodes emission and fluid flags.
+Basic transparency draws the inset of the standard honey block before its
+shell when their layers share a texture page. Honey assets on separate pages
+use the existing page order. Entity overlays 1 and 8 use the upstream hurt
+texel and its optional PvP override. Their SM2 programs apply it before the
+lightmap and fog and retain the base alpha. A capable three-stage fixed-function
+device can apply the tint with the existing fixed-function fog approximation.
+
 Clouds/star field, glowing outlines, shader packs/core shaders, PBR, LOD/BlueMap,
-GPU culling/skinning, HDR, TAA/FXAA, advanced upscaling, dynamic resolution,
-frame generation, improved transparency, menu blur, custom CIT glint and split-screen
+GPU culling/skinning, HDR, MSAA/TAA/FXAA, advanced upscaling, dynamic resolution,
+frame generation, offscreen video export, improved transparency, custom CIT glint and split-screen
 composition are not implemented. Upstream prepared GPU models fall back to CPU
 geometry; new multi-view and native GPU pipeline interfaces are explicitly
 unavailable. Empty mod pipeline sets remain valid. Leave unavailable controls visible and disabled
 with the API reason, preserving stored values. Do not claim OpenGL/Vulkan parity.
 
-This is currently one DX9-only EXE. A combined executable with optional modern APIs
-is feasible, but requires runtime backend selection and a complete startup-import
-review. Missing modern DLLs must allow DX9 fallback. Source/build-time native bundles
-could carry the backend after an early seam is added; late render hooks cannot fix
-an EXE that the Windows loader already refused. These remain future integration work.
+The Win7 archive contains one `horizon-client.exe`. Hardware wgpu uses the
+ordinary Horizon API order and renderer. An unsuccessful hardware device search
+opens a DX9 HAL device on the same window. Vulkan and DX12 load their runtimes
+dynamically. OpenGL uses Win7's system WGL exports and driver entry points.
+Win7 OpenGL and Vulkan require suitable native drivers. Standard wgpu DX12
+requires a supported newer Windows system. The existing
+`HORIZON_GRAPHICS_API=legacy-d3d9` setting explicitly selects DX9.
+VP and color choices persist across starts. The Direct3D 9 page appears
+while that renderer is active.
 
 ## Profiling and TZ 3 baseline
+
+The bounded P0 submission diagnostic and its hardware handoff are recorded in
+[legacy-d3d9-perf.md](legacy-d3d9-perf.md). Dev packages log by default; an explicit
+`HORIZON_D3D9_LOG_STATS=0` disables them for an overhead comparison.
 
 Use game chat, without --control or a separate binary:
 

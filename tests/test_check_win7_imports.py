@@ -66,6 +66,35 @@ class Win7Imports(unittest.TestCase):
             report = CHECK.audit(fixture("opengl32.dll", "wglCreateContext", delayed=delayed), d3d9=True)
             self.assertIn("DX9 artifact imports a modern graphics/shader dependency: opengl32.dll", report["problems"])
 
+    def test_wgpu_contract_allows_win7_wgl_but_rejects_static_optional_graphics(self):
+        for delayed in (False, True):
+            gl = fixture("opengl32.dll", "wglCreateContext", delayed=delayed)
+            report = CHECK.audit(gl, d3d9=True, with_wgpu=True)
+            self.assertEqual(report["problems"], ["DX9 artifact does not import Direct3DCreate9"])
+            self.assertFalse(CHECK.audit(fixture("opengl32.dll", "glDispatchCompute", delayed=delayed),
+                                         with_wgpu=True)["passed"])
+            self.assertFalse(CHECK.audit(fixture("d3d9.dll", "Direct3DCreate9", delayed=delayed),
+                                         d3d9=True, with_wgpu=True)["passed"])
+            self.assertFalse(CHECK.audit(fixture("vulkan-1.dll", "vkGetInstanceProcAddr", delayed=delayed),
+                                         d3d9=True, with_wgpu=True)["passed"])
+
+    def test_wgpu_audit_allows_win7_dxgi_and_setupapi_exports(self):
+        exports = [("dxgi.dll", "CreateDXGIFactory1")]
+        exports += [("setupapi.dll", symbol) for symbol in (
+            "SetupDiDestroyDeviceInfoList", "SetupDiEnumDeviceInfo", "SetupDiGetClassDevsW",
+            "SetupDiGetDeviceRegistryPropertyW",
+        )]
+        for architecture in ("x64", "x86"):
+            for delayed in (False, True):
+                for dll, symbol in exports:
+                    with self.subTest(architecture=architecture, delayed=delayed, symbol=symbol):
+                        pe = fixture(dll, symbol, x86=architecture == "x86", delayed=delayed)
+                        self.assertEqual(CHECK.audit(pe, architecture, with_wgpu=True)["problems"],
+                                         ["combined client has no Win7 WGL import"])
+                        self.assertFalse(CHECK.audit(pe, architecture)["passed"])
+                newer = fixture("dxgi.dll", "CreateDXGIFactory2", x86=architecture == "x86", delayed=delayed)
+                self.assertIn("post-Win7 API: dxgi.dll!CreateDXGIFactory2",
+                              CHECK.audit(newer, architecture, with_wgpu=True)["problems"])
 
     def test_reads_named_load_and_delay_imports(self):
         for delayed in (False, True):
@@ -91,7 +120,8 @@ class Win7Imports(unittest.TestCase):
         self.assertFalse(CHECK.audit(data)["passed"])
 
     def test_rejects_post_win7_api_in_both_import_tables(self):
-        for symbol in ("WaitOnAddress", "GetCurrentThreadStackLimits"):
+        for symbol in ("WaitOnAddress", "GetCurrentThreadStackLimits", "GetProcessDefaultCpuSets",
+                       "GetSystemCpuSetInformation", "GetThreadSelectedCpuSets", "SetThreadSelectedCpuSets"):
             for delayed in (False, True):
                 with self.subTest(symbol=symbol, delayed=delayed):
                     report = CHECK.audit(fixture(symbol=symbol, delayed=delayed))
@@ -108,7 +138,16 @@ class Win7Imports(unittest.TestCase):
     def test_accepts_reviewed_win7_runtime_exports_on_both_architectures(self):
         exports = [("kernel32.dll", "SetNamedPipeHandleState")]
         exports += [("kernel32.dll", symbol) for symbol in
-                    ("AddVectoredContinueHandler", "RemoveVectoredContinueHandler")]
+                    ("AddVectoredContinueHandler", "RemoveVectoredContinueHandler",
+                     "GetActiveProcessorGroupCount", "GetThreadGroupAffinity", "GetVolumeInformationByHandleW",
+                     "OpenThread", "AssignProcessToJobObject", "CreateJobObjectW", "SetInformationJobObject",
+                     "Thread32First", "Thread32Next")]
+        exports += [("ntdll.dll", "NtQueryDirectoryFile")]
+        exports += [("advapi32.dll", symbol) for symbol in
+                    ("ConvertSidToStringSidW", "EqualSid", "GetAclInformation",
+                     "GetSecurityDescriptorControl", "GetSecurityDescriptorDacl",
+                     "GetSecurityDescriptorOwner", "GetSecurityInfo", "IsValidAcl",
+                     "IsValidSid", "IsWellKnownSid", "SetSecurityInfo")]
         exports += [("msvcrt.dll", symbol) for symbol in
                     ("_close", "_dup", "_dup2", "_get_osfhandle", "_open_osfhandle")]
         for architecture in ("x64", "x86"):

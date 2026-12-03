@@ -1,15 +1,26 @@
 use super::*;
 use dx::{Blend, DrawState};
 pub(super) mod gui_cache;
+pub(super) mod static_entities;
 
 pub(super) struct Batch {
     pub(super) page: usize,
     pub(super) state: DrawState,
     pub(super) vertices: Vec<dx::Vertex>,
+    beam_v: Option<[f32; 2]>,
 }
+struct EntityBatches {
+    pixels: Vec<Batch>,
+    sprites: Vec<Batch>,
+    glints: Vec<Batch>,
+}
+// Wait for a pass with a material run that repeatedly crosses shared-atlas pages.
+// The cost of one extra managed page is unwarranted for a few small draws.
+const ENTITY_PAGE_BREAKS: usize = 16;
 #[derive(Clone)]
 pub(super) enum GuiCommand {
     ClearDepth,
+    Blur(f32),
     Draw {
         page: usize,
         state: DrawState,
@@ -69,6 +80,7 @@ impl GuiBatches {
                 page,
                 state: self.state,
                 vertices: self.pool.pop().unwrap_or_default(),
+                beam_v: None,
             });
             self.open.len() - 1
         };
@@ -104,12 +116,13 @@ fn batch(
 ) {
     if out
         .last()
-        .is_none_or(|b| b.page != page || b.state != state)
+        .is_none_or(|b| b.page != page || b.state != state || b.beam_v.is_some())
     {
         out.push(Batch {
             page,
             state,
             vertices: Vec::new(),
+            beam_v: None,
         });
     }
     if let Some(b) = out.last_mut() {
@@ -122,15 +135,40 @@ fn batch(
 }
 fn draw_pixels(
     device: &mut dx::Device,
-    pixels: &Pixels,
+    pixels: atlas::PixelView<'_>,
     lightmap: &dx::Texture,
     batches: &[Batch],
     triangles: bool,
 ) -> Result<()> {
     pixels.prepare(device)?;
-    let textures = pixels.textures();
+    let mut textures = pixels.draw_textures();
     for b in batches {
-        let Some(texture) = &textures[b.page] else {
+        if let Some([origin, height]) = b.beam_v {
+            drop(textures);
+            let quad = b.vertices.as_slice().try_into()?;
+            let mut strips = Vec::new();
+            let mut bands = 0;
+            beam_bands(quad, 1, |poly, band| {
+                for vertex in poly.iter_mut() {
+                    vertex.uv[1] = origin + (vertex.uv[1] - band) * height;
+                }
+                pixels.polygon(poly, |page, p| batch(&mut strips, page, b.state, p, false));
+                bands += 1;
+                if bands == 16 {
+                    // Bound scratch space, keeping these strips in the original draw order.
+                    draw_pixels(device, pixels, lightmap, &strips, false)?;
+                    strips.clear();
+                    bands = 0;
+                }
+                Ok(())
+            })?;
+            if !strips.is_empty() {
+                draw_pixels(device, pixels, lightmap, &strips, false)?;
+            }
+            textures = pixels.draw_textures();
+            continue;
+        }
+        let Some(texture) = textures.get(b.page) else {
             continue;
         };
         device.state(b.state, texture, Some(lightmap))?;
@@ -204,6 +242,7 @@ impl Renderer {
             return Err(error.into());
         }
         let started = Instant::now();
+        self.device.profile_begin_frame();
         self.profile_laps = crate::spans::laps();
         self.timings.clear();
         let clear = if frame.end_sky {
@@ -219,15 +258,20 @@ impl Renderer {
         {
             Ok(true) => {}
             Ok(false) => {
+                self.device.profile_end_frame(false);
                 self.last_wait = started.elapsed();
                 self.last_encode = Duration::ZERO;
                 return Ok(false);
             }
             Err(error) if dx::is_device_lost(error.as_ref()) => {
+                self.device.profile_end_frame(false);
                 self.device.mark_lost();
                 return Ok(false);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.device.profile_end_frame(false);
+                return Err(error);
+            }
         }
         self.timings
             .push(("begin/reset", started.elapsed().as_secs_f32() * 1000.0));
@@ -235,6 +279,7 @@ impl Renderer {
         self.device.mesh_uploads += std::mem::take(&mut self.pending_mesh_uploads);
         if let Err(error) = self.draw_frame(frame) {
             self.device.cancel_frame();
+            self.device.profile_end_frame(false);
             if dx::is_device_lost(error.as_ref()) {
                 self.device.mark_lost();
                 return Ok(false);
@@ -243,7 +288,10 @@ impl Renderer {
         }
         self.last_encode = started.elapsed();
         let wait = Instant::now();
-        let shown = self.device.finish()?;
+        self.device.profile_pass(dx::SubmitPass::Present);
+        let finished = self.device.finish();
+        self.device.profile_end_frame(matches!(&finished, Ok(true)));
+        let shown = finished?;
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
@@ -273,6 +321,25 @@ impl Renderer {
                 self.worst_stages.clone_from(&self.timings);
             }
             if self.last_log.elapsed() >= Duration::from_secs(5) {
+                if self.entity_staging {
+                    log::info!(
+                        "D3D9 entity quad staging groups_total={} fallback_total={} scratch_bytes={}",
+                        self.entity_stage_stats[0],
+                        self.entity_stage_stats[1],
+                        self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>(),
+                    );
+                    let (tiles, recycled, overflow) = self.hud.atlas.entity_page_stats();
+                    log::info!(
+                        "D3D9 dynamic entity ranges pixels_total={} sprites_total={} foil_total={} page_breaks_total={} compact_passes_total={} compact_tiles={tiles} recycled_tiles_total={recycled} overflow_tiles_total={overflow}",
+                        self.entity_ranges[0],
+                        self.entity_ranges[1],
+                        self.entity_ranges[2],
+                        self.entity_ranges[3],
+                        self.entity_ranges[4],
+                    );
+                }
+                self.static_entities.log();
+                self.device.log_submit_profile();
                 let cpu = dx::thread_cpu_time();
                 let busy = cpu
                     .zip(self.last_thread_cpu)
@@ -355,9 +422,15 @@ impl Renderer {
                     batches[0],
                     batches[1]
                 );
+                if let Some(worker) = &mut self.compactor {
+                    worker.log_material_decode();
+                }
+                #[cfg(feature = "legacy-d3d9-dev")]
+                self.visible_pack.log();
                 log::info!(
-                    "D3D9 solid_plan_reused={} uncached_visible_bytes={} staging_pending={} staging_reserved_bytes={} staged_sections={}",
+                    "D3D9 solid_plan_reused={} solid_culled_buckets={} uncached_visible_bytes={} staging_pending={} staging_reserved_bytes={} staged_sections={}",
                     self.solid_reused,
+                    self.solid_cache.culled_buckets(),
                     self.uncached_mesh_bytes,
                     self.pending_sections.len(),
                     self.compactor
@@ -366,6 +439,7 @@ impl Renderer {
                     self.staged_sections
                 );
                 let mut vertex_bytes = [0u64; 3];
+                let mut packed_arenas = 0;
                 for a in self.arenas.values() {
                     let i = match a.mesh.stride() {
                         20 => 0,
@@ -373,12 +447,14 @@ impl Renderer {
                         _ => 2,
                     };
                     vertex_bytes[i] += a.mesh.bytes();
+                    packed_arenas += usize::from(a.material_packed);
                 }
                 log::info!(
-                    "D3D9 terrain_vertex_bytes compact20={} wide28={} ffp32={}",
+                    "D3D9 terrain_vertex_bytes compact20={} wide28={} ffp32={} solid_material_packed_arenas={}",
                     vertex_bytes[0],
                     vertex_bytes[1],
-                    vertex_bytes[2]
+                    vertex_bytes[2],
+                    packed_arenas
                 );
                 log::info!(
                     "D3D9 animation_cache hits={} misses={} cpu_bytes={}",
@@ -442,6 +518,7 @@ impl Renderer {
             + self.lightmap.bytes
     }
     fn draw_frame(&mut self, frame: &Frame) -> Result<()> {
+        self.device.profile_pass(dx::SubmitPass::Prepare);
         self.translucent_stats = [0; 3];
         let mut clock = Instant::now();
         self.update_lightmap(frame)?;
@@ -451,14 +528,9 @@ impl Renderer {
         }
         self.stamp("sprite animation", &mut clock);
         for patch in &frame.hud.patches {
-            self.hud.atlas.patch(
-                &mut self.device,
-                patch.x,
-                patch.y,
-                patch.width,
-                patch.height,
-                &patch.rgba,
-            )?;
+            self.hud
+                .atlas
+                .patch(patch.x, patch.y, patch.width, patch.height, &patch.rgba)?;
         }
         for (rect, animation, old) in &mut self.hud.sprite_animations {
             let selected = animation.frame(frame.ticks);
@@ -467,19 +539,26 @@ impl Renderer {
             }
             let (x, y) = rect.texels((self.hud.atlas.width, self.hud.atlas.height));
             let pixels = animation.resized_pixels(selected, rect.w, rect.h);
-            self.hud
-                .atlas
-                .patch(&mut self.device, x, y, rect.w, rect.h, &pixels)?;
+            self.hud.atlas.patch(x, y, rect.w, rect.h, &pixels)?;
             *old = (selected, 0, 0);
         }
-        if self.texture_bytes() > self.texture_budget && !self.texture_target_warned {
+        let mut texture_bytes = self.texture_bytes();
+        if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
+            self.hud.atlas.drop_entity_page();
+            texture_bytes = self.texture_bytes();
+            if self.diagnostics {
+                log::info!("D3D9 dynamic entity page released to stay within the texture budget");
+            }
+        }
+        if texture_bytes > self.texture_budget && !self.texture_target_warned {
             log::warn!(
                 "D3D9 textures exceed the advisory residency target: {} / {} MiB; continuing with managed paging",
-                self.texture_bytes() >> 20,
+                texture_bytes >> 20,
                 self.texture_budget >> 20
             );
             self.texture_target_warned = true;
         }
+        self.hud.atlas.begin_entity_frame();
         self.stamp("GUI patches", &mut clock);
         let views = self.views(frame);
         let view = views.primary();
@@ -495,6 +574,7 @@ impl Renderer {
         self.section_draw_calls = 0;
         self.solid_reused = false;
         self.uncached_mesh_bytes = 0;
+        self.device.profile_pass(dx::SubmitPass::Effects);
         if frame.title {
             self.draw_panorama(frame)?;
         } else {
@@ -530,6 +610,7 @@ impl Renderer {
                     }),
             );
             self.stamp("sky", &mut clock);
+            self.device.profile_pass(dx::SubmitPass::Prepare);
             let mut visible = std::mem::take(&mut self.visible);
             visible.clear();
             if frame.cave_culling {
@@ -548,29 +629,50 @@ impl Renderer {
             self.stamp("visibility", &mut clock);
             self.prepare_sections(&visible)?;
             self.stamp("terrain cache", &mut clock);
+            self.device.profile_pass(dx::SubmitPass::Solid);
             self.uncached_mesh_bytes = visible
                 .iter()
                 .map(|v| self.sections.at(v.slot))
                 .filter(|s| s.gpu.is_empty())
                 .map(|s| s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64)
                 .sum();
+            let clip = self
+                .device
+                .caps
+                .software_vertices
+                .then_some(solid_cache::Clip {
+                    frustum: &frustum,
+                    camera: frame.camera,
+                    layout: self.layout,
+                    fine_clusters: self.device.fine_solid_clusters(),
+                });
             self.solid_reused = self.solid_cache.update(
                 &self.sections,
                 &visible,
                 (self.next_arena, self.device.resets),
                 self.sides,
                 fog,
+                clip,
             );
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if self.diagnostics && clip.is_some() {
+                self.device.profile_solid_clipping(
+                    self.solid_cache.culled_buckets(),
+                    self.solid_cache.trimmed_vertices(),
+                );
+            }
             self.drawn_sections = visible.len();
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
             if !self.solid_reused {
+                let min_gap = self.device.solid_gap_min_vertices();
+                let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
                 for batch in self.solid_batches.values_mut() {
-                    batch.next.clear();
+                    batch.start_plan();
                 }
-                for v in &visible {
+                for (visible_index, v) in visible.iter().enumerate() {
                     let key = &v.key;
                     let origin = Vec3::from_array(v.origin);
                     let section = self.sections.at(v.slot);
@@ -602,10 +704,14 @@ impl Renderer {
                     } else {
                         runs.push(0..u32::MAX);
                     }
-                    for packet in &section.solid {
-                        if !runs
-                            .iter()
-                            .any(|r| r.start < packet.source.end && packet.source.start < r.end)
+                    let buckets = self.solid_cache.buckets(visible_index);
+                    let mut trims = self.solid_cache.packet_trims(v.slot).iter().peekable();
+                    for (i, packet) in section.solid.iter().enumerate() {
+                        let trim = trims.next_if(|trim| trim.packet == i);
+                        if buckets & (1 << packet.bucket) == 0
+                            || !runs
+                                .iter()
+                                .any(|r| r.start < packet.source.end && packet.source.start < r.end)
                         {
                             continue;
                         }
@@ -630,35 +736,83 @@ impl Renderer {
                                 &decoded,
                             )?;
                         } else {
-                            for slice in &section.gpu {
-                                let first = packet.first.max(slice.source.start);
-                                let end = (packet.first + packet.count).min(slice.source.end);
+                            let range = packet.first..packet.first + packet.count;
+                            for slice in section.candidate_slices(range.clone()) {
+                                let first = range.start.max(slice.source.start);
+                                let end = range.end.min(slice.source.end);
                                 if first < end {
-                                    self.solid_batches
+                                    let batch = self
+                                        .solid_batches
                                         .entry((
                                             packet.page,
                                             !packet.opaque,
                                             slice.arena,
                                             fog_program,
                                         ))
-                                        .or_default()
-                                        .append(
-                                            slice.first + first - slice.source.start,
-                                            end - first,
+                                        .or_default();
+                                    let gpu_first = slice.first + first - slice.source.start;
+                                    if has_cluster_trims {
+                                        let full = gpu_first..gpu_first + end - first;
+                                        let keep = trim.map_or_else(
+                                            || full.clone(),
+                                            |t| {
+                                                let start = first.max(t.vertices.start);
+                                                let end = end.min(t.vertices.end);
+                                                if start < end {
+                                                    gpu_first + start - first
+                                                        ..gpu_first + end - first
+                                                } else {
+                                                    0..0
+                                                }
+                                            },
                                         );
+                                        batch.append_clipped(full, keep);
+                                    } else {
+                                        batch.append(gpu_first, end - first);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                for batch in self.solid_batches.values_mut() {
+                    batch.finish_plan(min_gap);
+                }
             }
             self.decode_scratch = decoded;
+            #[cfg(feature = "legacy-d3d9-dev")]
+            self.update_visible_pack()?;
             self.stamp("terrain indices/cold draws", &mut clock);
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let dense = self
+                .device
+                .trial_enabled(dx::benchmark::Trial::DenseIndices);
+            #[cfg(not(feature = "legacy-d3d9-dev"))]
+            let dense = false;
+            let index_budget = (self.mesh_budget / 16).min(4 << 20);
+            let mut cached_bytes = if dense {
+                self.solid_batches
+                    .values()
+                    .map(mesh::DrawBatch::cached_bytes)
+                    .sum()
+            } else {
+                0
+            };
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let packed = self.visible_pack.packed();
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if self.diagnostics && clip.is_some() {
+                self.device
+                    .profile_solid_plan(self.solid_reused, packed.is_some());
+            }
             for (&(page, cutout, id, fog_program), batch) in &mut self.solid_batches {
+                if dense {
+                    cached_bytes -= batch.cached_bytes();
+                }
                 if batch.next.is_empty() {
                     // A changed fog class must not retain another copy of the
                     // old visible index plan in each inactive program bucket.
-                    // Keep small CPU vectors reusable; SWVP has no cached IB.
+                    // Keep small CPU vectors reusable.
                     batch.release_indices();
                     continue;
                 }
@@ -685,14 +839,26 @@ impl Renderer {
                     &self.sprites.pages[page],
                     Some(&self.lightmap),
                 )?;
+                #[cfg(feature = "legacy-d3d9-dev")]
+                if let Some(packed) = packed
+                    && packed.draw(&mut self.device, (page, cutout, id, fog_program))?
+                {
+                    batch.profile_gaps(&mut self.device);
+                    continue;
+                }
                 batch.draw(
                     &mut self.device,
                     &arena.mesh,
                     &mut self.index_scratch,
                     self.solid_reused,
+                    dense.then(|| index_budget.saturating_sub(cached_bytes)),
                 )?;
+                if dense {
+                    cached_bytes += batch.cached_bytes();
+                }
             }
             self.section_draws = (self.device.draws - before) as usize;
+            self.device.profile_pass(dx::SubmitPass::DynamicEntities);
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
                 view.view.to_cols_array(),
@@ -701,6 +867,11 @@ impl Renderer {
             self.stamp("terrain solid", &mut clock);
             self.draw_entities(frame, frame.entities, fog, 0)?;
             self.draw_entities(frame, frame.world_primitives.quads, fog, 2)?;
+            self.device.profile_pass(dx::SubmitPass::StaticEntities);
+            if self.static_entities.enabled() {
+                self.static_entities
+                    .begin(frame, self.device.resets, self.hud.atlas.revision());
+            }
             for section in frame.static_block_entities {
                 if !frame
                     .visible_static_block_entity_sections
@@ -715,9 +886,10 @@ impl Renderer {
                     view.view.to_cols_array(),
                     projection.to_cols_array(),
                 )?;
-                self.draw_entities(frame, &section.vertices, fog, 2)?;
+                self.draw_static_entity_section(frame, section, fog)?;
             }
             self.stamp("entities", &mut clock);
+            self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
             for v in visible.iter().rev() {
@@ -783,12 +955,14 @@ impl Renderer {
             self.translucent_stats[1] = self.device.binds - before_translucent_binds;
             self.section_draws += (self.device.draws - before_translucent) as usize;
             self.section_draw_calls = self.section_draws;
+            self.device.profile_pass(dx::SubmitPass::DynamicEntities);
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
                 view.view.to_cols_array(),
                 projection.to_cols_array(),
             )?;
             self.draw_entities(frame, frame.entities, fog, 1)?;
+            self.device.profile_pass(dx::SubmitPass::Effects);
             self.draw_lightning(frame)?;
             self.draw_entities(frame, frame.additive, None, 2)?;
             self.draw_entities(frame, frame.see_through, None, 3)?;
@@ -816,6 +990,7 @@ impl Renderer {
         if self.device.finish_world()? {
             self.stamp("world resolve", &mut clock);
         }
+        self.device.profile_pass(dx::SubmitPass::Gui);
         self.draw_gui(frame)?;
         self.stamp("GUI draw", &mut clock);
         self.save_screenshot();
@@ -826,13 +1001,15 @@ impl Renderer {
         }
         Ok(())
     }
-    fn draw_entities(
+    fn entity_batches(
         &mut self,
         frame: &Frame,
         input: &[Vertex],
         fog: Option<dx::Fog>,
         phase: u8,
-    ) -> Result<()> {
+        compact: bool,
+    ) -> Result<EntityBatches> {
+        let pixels = self.hud.atlas.entity_or_main(compact);
         let mut batches = Vec::new();
         let mut sprite_batches = Vec::new();
         let mut glints = Vec::new();
@@ -861,6 +1038,20 @@ impl Renderer {
                     Blend::Alpha
                 },
                 lightmap: !unlit,
+                hurt_overlay: match overlay {
+                    1 | 8 => Some(match frame.pvp.hurt_texel {
+                        0 => u32::from_le_bytes(crate::overlay::HURT_TEXEL),
+                        texel => texel,
+                    }),
+                    // Primed TNT and TNT minecarts select the last white texel.
+                    5 => Some(u32::from_le_bytes([
+                        255,
+                        255,
+                        255,
+                        crate::overlay::white_alpha(15),
+                    ])),
+                    _ => None,
+                },
                 depth_test: phase != 3,
                 depth_write: !transparent && !matches!(overlay, 2 | 3 | 4 | 11 | 12) && phase != 3,
                 cull: quad[0].normal[3] == 1 || quad[0].normal[3] == crate::mesher::SHADED_CULL_W,
@@ -917,6 +1108,7 @@ impl Renderer {
                     glint: if armor { 2 } else { 1 },
                     blend: Blend::Additive,
                     lightmap: false,
+                    hurt_overlay: None,
                     depth_write: false,
                     equal_depth: state.depth_test,
                     fog: state.fog.map(|f| dx::Fog {
@@ -929,7 +1121,41 @@ impl Renderer {
                     .atlas
                     .polygon(&foil, |page, p| batch(&mut glints, page, state, p, false));
             }
-            if matches!(overlay, 41..=44) {
+            if overlay == 6 && quad[0].normal == crate::mesher::CULL_BACK {
+                let (u0, u1) = uv_extent(&vertices, 0);
+                let rect = [
+                    u0,
+                    (quad[0].light & 0xffff) as f32 / 65535.0,
+                    u1,
+                    (quad[0].light >> 16) as f32 / 65535.0,
+                ];
+                if let Some((page, limit)) = pixels.repeat_v_texture(&mut self.device, rect)? {
+                    beam_bands(&vertices, limit as i32, |poly, band| {
+                        for v in poly.iter_mut() {
+                            v.uv = [(v.uv[0] - u0) / (u1 - u0), v.uv[1] - band];
+                        }
+                        batch(
+                            &mut batches,
+                            page,
+                            DrawState {
+                                wrap_v: true,
+                                ..state
+                            },
+                            poly,
+                            false,
+                        );
+                        Ok(())
+                    })?;
+                } else {
+                    // A fallback quad is expanded in bounded pieces at submission time.
+                    batches.push(Batch {
+                        page: 0,
+                        state,
+                        vertices: vertices.to_vec(),
+                        beam_v: Some([rect[1], rect[3]]),
+                    });
+                }
+            } else if matches!(overlay, 41..=44) {
                 let layer = if overlay == 41 {
                     quad[0].glint_uv[0] as u32
                 } else {
@@ -958,31 +1184,225 @@ impl Renderer {
                 if matches!(overlay, 11 | 12) {
                     let rect = frame.crumbling_sprite;
                     repeat_quad(&vertices, rect, |p| {
-                        self.hud.atlas.polygon(p, |page, poly| {
-                            batch(&mut batches, page, state, poly, false)
-                        })
+                        pixels.polygon(p, |page, poly| {
+                            batch(&mut batches, page, state, poly, false);
+                        });
                     });
                 } else {
-                    self.hud.atlas.polygon(&vertices, |page, p| {
-                        batch(&mut batches, page, state, p, false)
+                    pixels.polygon(&vertices, |page, p| {
+                        batch(&mut batches, page, state, p, false);
                     });
                 }
             }
         }
-        draw_pixels(
-            &mut self.device,
-            &self.hud.atlas,
-            &self.lightmap,
-            &batches,
-            false,
-        )?;
-        for b in sprite_batches {
+        Ok(EntityBatches {
+            pixels: batches,
+            sprites: sprite_batches,
+            glints,
+        })
+    }
+    fn draw_entities(
+        &mut self,
+        frame: &Frame,
+        input: &[Vertex],
+        fog: Option<dx::Fog>,
+        phase: u8,
+    ) -> Result<()> {
+        let dynamic = matches!(phase, 0 | 1);
+        let mut dynamic_laps = dynamic.then(crate::spans::laps);
+        let mut compact = dynamic && self.hud.atlas.entity_view().is_some();
+        let mut batches = self.entity_batches(frame, input, fog, phase, compact)?;
+        if let Some(laps) = &mut dynamic_laps {
+            laps.lap("d3d9_dynamic_entity_convert");
+        }
+        if compact {
+            // Capacity misses already use main UVs. Only an upload failure
+            // needs to remap the pass before any of its draws reach the device.
+            if let Err(error) = self
+                .hud
+                .atlas
+                .entity_or_main(true)
+                .prepare_compact(&mut self.device)
+            {
+                if dx::is_device_lost(error.as_ref()) {
+                    return Err(error);
+                }
+                log::warn!(
+                    "D3D9 dynamic entity page unavailable ({error}); using the shared atlas"
+                );
+                self.hud.atlas.drop_entity_page();
+                compact = false;
+                batches = self.entity_batches(frame, input, fog, phase, false)?;
+            }
+        }
+        let EntityBatches {
+            pixels: batches,
+            sprites: sprite_batches,
+            glints,
+        } = batches;
+        if dynamic && self.entity_staging {
+            let page_breaks = if !compact && (self.entity_page_pending || self.diagnostics) {
+                batches
+                    .windows(2)
+                    .filter(|pair| pair[0].state == pair[1].state && pair[0].page != pair[1].page)
+                    .count()
+            } else {
+                0
+            };
+            if self.diagnostics {
+                self.entity_ranges[0] += batches.len() as u64;
+                self.entity_ranges[1] += sprite_batches.len() as u64;
+                self.entity_ranges[2] += glints.len() as u64;
+                self.entity_ranges[3] += page_breaks as u64;
+                self.entity_ranges[4] += u64::from(
+                    compact && batches.iter().any(|batch| batch.page == atlas::ENTITY_PAGE),
+                );
+            }
+            if self.entity_page_pending && page_breaks >= ENTITY_PAGE_BREAKS {
+                self.entity_page_pending = false;
+                if self.texture_budget.saturating_sub(self.texture_bytes())
+                    >= atlas::ENTITY_PAGE_BYTES
+                {
+                    match self.hud.atlas.enable_entity_page() {
+                        Ok(()) => {
+                            if self.diagnostics {
+                                log::info!(
+                                    "D3D9 dynamic entity page enabled after {page_breaks} adjacent page breaks"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!("D3D9 dynamic entity page metadata unavailable ({error})")
+                        }
+                    }
+                } else if self.diagnostics {
+                    log::info!("D3D9 dynamic entity page skipped for the current texture budget");
+                }
+            }
+        }
+        let staged = self.entity_staging
+            && dynamic
+            && self.try_stage_entity_batches(&batches, &sprite_batches, compact)?;
+        if !staged {
+            draw_pixels(
+                &mut self.device,
+                self.hud.atlas.entity_or_main(compact),
+                &self.lightmap,
+                &batches,
+                false,
+            )?;
+            for b in sprite_batches {
+                self.device
+                    .state(b.state, &self.sprites.pages[b.page], Some(&self.lightmap))?;
+                self.device.draw_transient(&b.vertices)?;
+            }
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let stage_glint = dynamic
+            && self.entity_staging
+            && self
+                .device
+                .trial_enabled(dx::benchmark::Trial::GlintStaging);
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let stage_glint = false;
+        self.draw_glints(&glints, frame.pvp.glint, stage_glint)?;
+        if let Some(laps) = &mut dynamic_laps {
+            laps.lap("d3d9_dynamic_entity_submit");
+        }
+        Ok(())
+    }
+    /// Keep HUD-page batches in front of sprite batches. Both precede foil.
+    fn try_stage_entity_batches(
+        &mut self,
+        batches: &[Batch],
+        sprites: &[Batch],
+        compact: bool,
+    ) -> Result<bool> {
+        if batches.is_empty() && sprites.is_empty() {
+            return Ok(false);
+        }
+        if batches.iter().any(|b| b.beam_v.is_some()) {
+            return Ok(false);
+        }
+        let pixels = self.hud.atlas.entity_or_main(compact);
+        pixels.prepare(&mut self.device)?;
+        let textures = pixels.draw_textures();
+        let drawable = batches.iter().filter(|b| textures.get(b.page).is_some());
+        let count = drawable
+            .clone()
+            .chain(sprites.iter())
+            .try_fold(0usize, |n, b| n.checked_add(b.vertices.len()));
+        let Some(count) = count.filter(|&n| n <= self.device.max_vertices()) else {
+            self.entity_stage_stats[1] += 1;
+            return Ok(false);
+        };
+        if count == 0 {
+            return Ok(false);
+        }
+        let direct = self.device.direct_entity_slices();
+        let upload = if direct {
+            let slices = {
+                #[cfg(feature = "legacy-d3d9-dev")]
+                let _timer = self.device.time_entity_staging();
+                let mut slices = smallvec::SmallVec::<[&[dx::Vertex]; 8]>::new();
+                for b in drawable
+                    .chain(sprites.iter())
+                    .filter(|b| !b.vertices.is_empty())
+                {
+                    if !b.vertices.len().is_multiple_of(4) || slices.try_reserve(1).is_err() {
+                        self.entity_stage_stats[1] += 1;
+                        return Ok(false);
+                    }
+                    slices.push(b.vertices.as_slice());
+                }
+                slices
+            };
+            self.device.stage_quad_slices(&slices)
+        } else {
+            {
+                #[cfg(feature = "legacy-d3d9-dev")]
+                let _timer = self.device.time_entity_staging();
+                self.entity_stage_vertices.clear();
+                for b in drawable.chain(sprites.iter()) {
+                    self.entity_stage_vertices.extend_from_slice(&b.vertices);
+                }
+            }
+            self.device.stage_quads(&self.entity_stage_vertices)
+        };
+        let stream = match upload {
+            Ok(stream) => stream,
+            Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
+            Err(error) => {
+                self.entity_stage_stats[1] += 1;
+                if !self.entity_stage_warned {
+                    log::warn!("D3D9 entity staging failed ({error}); keeping per-batch uploads");
+                    self.entity_stage_warned = true;
+                }
+                return Ok(false);
+            }
+        };
+        let mut first = 0;
+        for b in batches {
+            let Some(texture) = textures.get(b.page) else {
+                continue;
+            };
+            self.device.state(b.state, texture, Some(&self.lightmap))?;
+            let end = first + b.vertices.len() as u32;
+            self.device.draw_staged_quads(&stream, first..end)?;
+            first = end;
+        }
+        for b in sprites {
             self.device
                 .state(b.state, &self.sprites.pages[b.page], Some(&self.lightmap))?;
-            self.device.draw_transient(&b.vertices)?;
+            let end = first + b.vertices.len() as u32;
+            self.device.draw_staged_quads(&stream, first..end)?;
+            first = end;
         }
-        self.draw_glints(&glints, frame.pvp.glint)?;
-        Ok(())
+        debug_assert_eq!(first as usize, count);
+        #[cfg(feature = "legacy-d3d9-dev")]
+        self.device.profile_entity_staging(direct, count);
+        self.entity_stage_stats[0] += 1;
+        Ok(true)
     }
     fn draw_panorama(&mut self, frame: &Frame) -> Result<()> {
         if self.panorama.is_none() {
@@ -1045,7 +1465,13 @@ impl Renderer {
                 )
             });
         }
-        draw_pixels(&mut self.device, panorama, &self.lightmap, &batches, false)
+        draw_pixels(
+            &mut self.device,
+            panorama.view(),
+            &self.lightmap,
+            &batches,
+            false,
+        )
     }
     fn draw_gui(&mut self, frame: &Frame) -> Result<()> {
         let mut phases = crate::spans::laps();
@@ -1088,7 +1514,7 @@ impl Renderer {
         }
         draw_pixels(
             &mut self.device,
-            &self.hud.atlas,
+            self.hud.atlas.view(),
             &self.lightmap,
             &overlays,
             false,
@@ -1135,7 +1561,26 @@ impl Renderer {
         self.gui_commands.clear();
         self.gui_cache.begin();
         self.gui_depth.begin();
-        for (range, blend) in h.runs() {
+        let mut blur = frame.menu_blur.map(|radius| (h.blur_at, radius));
+        let mut runs = h.runs();
+        if let Some((at, _)) = blur {
+            // A run of the same blend can span the backdrop/foreground boundary.
+            if let Some(i) = runs.iter().position(|(r, _)| r.start < at && at < r.end) {
+                let (range, blend) = &mut runs[i];
+                let rest = (at..range.end, *blend);
+                range.end = at;
+                runs.insert(i + 1, rest);
+            }
+        } else {
+            self.device.release_menu_blur();
+        }
+        for (range, blend) in runs {
+            if let Some((at, radius)) = blur
+                && range.start >= at
+            {
+                self.gui_commands.push(GuiCommand::Blur(radius));
+                blur = None;
+            }
             let input = &h.vertices[range.start as usize..range.end as usize];
             let (scissor, depth) = match blend {
                 crate::hud::Blend::Depth(r) | crate::hud::Blend::DepthGlint(r) => (Some(r), true),
@@ -1192,6 +1637,9 @@ impl Renderer {
                 &mut self.gui_commands,
             );
         }
+        if let Some((_, radius)) = blur {
+            self.gui_commands.push(GuiCommand::Blur(radius));
+        }
         self.gui_cache.finish();
         phases.lap("d3d9_gui_prepare");
         self.gui_screen.clear();
@@ -1236,15 +1684,23 @@ impl Renderer {
         };
         phases.lap("d3d9_gui_upload");
         for command in &self.gui_commands {
-            let GuiCommand::Draw {
-                page,
-                state,
-                picture,
-                range,
-            } = command
-            else {
-                self.device.clear_gui_depth()?;
-                continue;
+            let (page, state, picture, range) = match command {
+                GuiCommand::ClearDepth => {
+                    self.device.clear_gui_depth()?;
+                    continue;
+                }
+                GuiCommand::Blur(radius) => {
+                    crate::spans::time("d3d9_menu_blur", || {
+                        self.device.blur_menu_background(*radius)
+                    })?;
+                    continue;
+                }
+                GuiCommand::Draw {
+                    page,
+                    state,
+                    picture,
+                    range,
+                } => (page, state, picture, range),
             };
             let pixels = picture
                 .and_then(|id| self.pictures.get(&id))
@@ -1357,6 +1813,64 @@ impl Renderer {
         );
     }
 }
+fn uv_extent(quad: &[dx::Vertex; 4], axis: usize) -> (f32, f32) {
+    quad.iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v.uv[axis]), hi.max(v.uv[axis]))
+        })
+}
+
+fn beam_bands(
+    vertices: &[dx::Vertex; 4],
+    step: i32,
+    mut emit: impl FnMut(&mut [dx::Vertex], f32) -> Result<()>,
+) -> Result<()> {
+    let (u0, u1) = uv_extent(vertices, 0);
+    let (v_min, v_max) = uv_extent(vertices, 1);
+    let mut band = v_min.floor() as i32;
+    let last = (v_max.ceil() as i32).max(band.saturating_add(1));
+    if band.saturating_add(step) >= last {
+        let mut quad = *vertices;
+        return emit(&mut quad, band as f32);
+    }
+    while band < last {
+        let end = band.saturating_add(step).min(last);
+        let mut poly = atlas::clip_rect(vertices.to_vec(), [u0, band as f32, u1, end as f32]);
+        if poly.len() >= 3 {
+            emit(&mut poly, band as f32)?;
+        }
+        band = end;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn beacon_bands_preserve_winding_and_repeat_across_negative_uvs() {
+    let input = [[1.0, 2.25], [1.0, -0.75], [0.0, -0.75], [0.0, 2.25]].map(|uv| dx::Vertex {
+        pos: [uv[0], uv[1], 0.0],
+        uv,
+        color: 0x20ff_8844,
+        light: [0.0; 2],
+    });
+    let mut intervals = Vec::new();
+    beam_bands(&input, 1, |poly, band| {
+        assert_eq!(poly.len(), 4);
+        for v in poly.iter() {
+            assert_eq!(v.color, input[0].color);
+            assert!((0.0..=1.0).contains(&(v.uv[1] - band)));
+            assert_eq!(v.pos[1], v.uv[1]);
+        }
+        let a = Vec3::from_array(poly[1].pos) - Vec3::from_array(poly[0].pos);
+        let b = Vec3::from_array(poly[2].pos) - Vec3::from_array(poly[0].pos);
+        assert!(a.cross(b).z < 0.0);
+        intervals.push(band);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(intervals, [-1.0, 0.0, 1.0, 2.0]);
+}
+
 fn repeat_quad(input: &[dx::Vertex; 4], rect: [f32; 4], mut emit: impl FnMut(&[dx::Vertex])) {
     let min = std::array::from_fn::<_, 2, _>(|k| {
         input
@@ -1488,7 +2002,7 @@ impl Renderer {
         }
         draw_pixels(
             &mut self.device,
-            &self.hud.atlas,
+            self.hud.atlas.view(),
             &self.lightmap,
             &batches,
             false,
@@ -1707,7 +2221,7 @@ impl Renderer {
         }
         draw_pixels(
             &mut self.device,
-            &self.hud.atlas,
+            self.hud.atlas.view(),
             &self.lightmap,
             &batches,
             false,

@@ -32,6 +32,10 @@ impl Renderer {
                 self.gpu_mesh_bytes,
             ),
             (
+                "D3D9 static block entity VB (system memory)",
+                self.static_entities.vertex_bytes(),
+            ),
+            (
                 "D3D9 cached visibility indices (caps-selected pool)",
                 self.solid_batches
                     .values()
@@ -45,10 +49,10 @@ impl Renderer {
             ("D3D9 GUI pages (managed)", self.hud.atlas.bytes()),
         ]
     }
-    pub fn gpu_memory_by_label(&self) -> Option<(u64, u64, Vec<(String, u64)>)> {
+    pub fn gpu_memory_by_label(&self) -> Option<gfx::GpuMemory> {
         None
     }
-    pub fn cpu_census(&self) -> [(&'static str, usize); 5] {
+    pub fn cpu_census(&self) -> [(&'static str, usize); 7] {
         [
             (
                 "D3D9 section metadata",
@@ -81,6 +85,14 @@ impl Renderer {
                     + self.gui_depth.bytes(),
             ),
             ("D3D9 retained CPU geometry", self.mesh_bytes as usize),
+            (
+                "D3D9 entity staging scratch",
+                self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>(),
+            ),
+            (
+                "D3D9 static block entity buffers and ranges",
+                self.static_entities.cpu_bytes(),
+            ),
             ("D3D9 animation cache/scratch", self.sprites.cpu_bytes()),
             (
                 "D3D9 index/mesh scratch",
@@ -228,7 +240,10 @@ impl Renderer {
     }
     pub fn set_hdr_calibration(&mut self, calibration: Option<gfx::HdrCalibration>) {}
     pub fn output(&self) -> output::EffectiveOutput {
-        output::EffectiveOutput::default()
+        output::EffectiveOutput {
+            d3d9: true,
+            ..Default::default()
+        }
     }
     pub fn display_reading(&self) -> output::DisplayReading {
         Default::default()
@@ -258,7 +273,6 @@ impl Renderer {
     pub fn skinned_models(&self) -> Option<u32> {
         None
     }
-    pub fn invalidate_block_entity_position(&mut self, _pos: [i32; 3]) {} // Dynamic CPU entities have no GPU snapshots.
     pub fn terrain_looks(&self) -> bool {
         false
     } // No shader material-map vertex payload.
@@ -404,7 +418,7 @@ impl Renderer {
             Vec<(String, f64)>,
             Vec<(u32, u32)>,
             Vec<(u32, u32)>,
-            block_light::LightTable,
+            (block_light::LightTable, ray_lights::Sources),
         )>,
     ) -> std::result::Result<Vec<String>, String> {
         if pack.is_some() {
@@ -479,6 +493,71 @@ impl Renderer {
     pub fn device_lost(&self) -> bool {
         false
     }
+    pub fn not_drawn(&self) -> Option<NotDrawn> {
+        if self.suspended {
+            Some(NotDrawn::Suspended)
+        } else {
+            self.device.is_lost().then_some(NotDrawn::Lost)
+        }
+    }
+    pub fn mark_device_lost(&self, marker: &std::path::Path) -> bool {
+        false
+    }
+    pub fn msaa_samples(&self) -> u32 {
+        1
+    }
+    pub fn msaa_requested(&self) -> bool {
+        self.msaa_requested
+    }
+    pub fn set_msaa4x(&mut self, requested: bool) {
+        self.msaa_requested = requested;
+    }
+    pub fn set_msaa_rebuildable(&mut self, rebuildable: bool) {}
+    pub fn take_msaa_rebuild(&mut self) -> bool {
+        false
+    }
+    pub fn ray_queries(&self) -> bool {
+        false
+    }
+    pub fn ray_looks(&self) -> bool {
+        false
+    }
+    pub fn screenshot_in_flight(&self) -> bool {
+        self.screenshot.is_some() || self.screenshot_result.is_some()
+    }
+    pub fn supports_frame_export(&self) -> bool {
+        false
+    }
+    pub fn begin_frame_export(
+        &mut self,
+        size: [u32; 2],
+        out: std::sync::mpsc::SyncSender<gfx::ExportFrame>,
+    ) -> Result<()> {
+        Err("Frame export is unavailable on Direct3D9".into())
+    }
+    pub fn export_adapter_name(&self) -> String {
+        self.info.name.clone()
+    }
+    pub fn try_arm_export_frame(&mut self, index: u32) -> Result<bool> {
+        Err("No frame export".into())
+    }
+    pub fn disarm_export_frame(&mut self) -> bool {
+        false
+    }
+    pub fn frame_export_failed(&self) -> bool {
+        false
+    }
+    pub fn frame_export_recycler(&self) -> Option<std::sync::mpsc::SyncSender<Vec<u8>>> {
+        None
+    }
+    pub fn flush_frame_export_uploads(&mut self) {}
+    pub fn begin_finish_frame_export(&mut self) {}
+    pub fn poll_finish_frame_export(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    pub fn abort_frame_export(&mut self) -> Result<()> {
+        Ok(())
+    }
     pub fn stats_lag(&self) -> u64 {
         0
     }
@@ -492,16 +571,6 @@ fn refused() -> Refused {
     }
 }
 
-#[derive(Debug)]
-pub struct Refused {
-    pub reason: String,
-    pub notes: Vec<String>,
-}
-impl Refused {
-    pub fn is_cancelled(&self) -> bool {
-        false
-    }
-}
 impl Renderer {
     pub fn max_texture_dimension(&self) -> u32 {
         self.device.caps.max_texture

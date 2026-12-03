@@ -17,6 +17,8 @@ use horizon_client::client_perf::{
 };
 use horizon_client::command::{Arg, Dispatcher, PROFILER_GPU, Registries};
 use horizon_client::perf_net::Link;
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+use horizon_client::renderer::dx9_benchmark::{self, RouteArm};
 use horizon_client::server_perf::{self, TickDetail, WorldCounts};
 use horizon_client::spans::{self, Span};
 use horizon_perf_format::{
@@ -116,6 +118,57 @@ enum Job {
     Share,
 }
 
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[derive(Clone, Copy)]
+struct Dx9Benchmark {
+    started: f64,
+    mode: Dx9BenchmarkMode,
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[derive(Clone, Copy)]
+enum Dx9BenchmarkMode {
+    FineStanding,
+    SolidPack,
+    Route(RouteArm),
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+impl Dx9BenchmarkMode {
+    fn command(self) -> &'static str {
+        match self {
+            Self::FineStanding => "fine_standing",
+            Self::SolidPack => "solid_pack",
+            Self::Route(arm) => arm.command(),
+        }
+    }
+
+    fn seconds(self) -> Option<u32> {
+        match self {
+            Self::Route(_) => None,
+            _ => Some(dx9_benchmark::SECONDS),
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
+    if tree.has_horizon_profiler() {
+        let profiler = tree.find("profiler").unwrap();
+        let start = tree.literal(profiler, "start");
+        let client = tree.literal(start, "client");
+        for command in RouteArm::ARMS
+            .map(RouteArm::command)
+            .into_iter()
+            .chain(["solid_pack"])
+        {
+            let node = tree.literal(client, command);
+            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        }
+    }
+    tree
+}
+
 /// The game's capture state: the health history, the running capture and who is waiting on it.
 pub(super) struct Profile {
     /// The server thread's health history and its side of a capture; set on its own Game only.
@@ -140,6 +193,8 @@ pub(super) struct Profile {
     /// `profile stop` waits for the file to be whole.
     reply: Option<Sender<String>>,
     spans_were_on: bool,
+    #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+    dx9_benchmark: Option<Dx9Benchmark>,
     /// The file the running capture was asked to write by `trace` or `HORIZON_TRACE`.
     trace_file: Option<String>,
     hardware_warmed: bool,
@@ -178,6 +233,8 @@ impl Profile {
             progress: None,
             reply: None,
             spans_were_on: false,
+            #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+            dx9_benchmark: None,
             trace_file: None,
             hardware_warmed: false,
             env_tried: false,
@@ -557,6 +614,21 @@ impl Game<'_> {
         if side == Some(ProfileSide::Server) {
             return self.start_server_only(options, trigger);
         }
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        let benchmark_options = (side == Some(ProfileSide::Client)
+            && trigger == Trigger::Command
+            && *options == StartOptions::default()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.supports_benchmark()))
+        .then(|| StartOptions {
+            seconds: Some(dx9_benchmark::SECONDS),
+            samples: false,
+            ..options.clone()
+        });
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        let options = benchmark_options.as_ref().unwrap_or(options);
         let trigger = if trigger == Trigger::Ctl && self.options.benchmark.is_some() {
             Trigger::Benchmark
         } else {
@@ -574,6 +646,18 @@ impl Game<'_> {
             self.profile
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        if benchmark_options.is_some() {
+            self.profile.dx9_benchmark = Some(Dx9Benchmark {
+                started: t,
+                mode: Dx9BenchmarkMode::FineStanding,
+            });
+            log::info!(
+                "D3D9 standing benchmark mode=fine_standing seconds={} samples=false",
+                dx9_benchmark::SECONDS
+            );
+            self.advance_dx9_benchmark(t);
+        }
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
         self.profile.trace_file = options.file.as_ref().map(|f| f.display().to_string());
@@ -679,6 +763,8 @@ impl Game<'_> {
         if !self.profile.perf.stop_with(t, reason, gpu, bench) {
             return Err("no capture is running".into());
         }
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        self.end_dx9_benchmark(t);
         if server && let Some(integrated) = &self.integrated {
             integrated.post(move |g| g.stop_server_capture(reason, None));
         }
@@ -686,6 +772,80 @@ impl Game<'_> {
         self.profile.link = ServerLink::Off;
         self.profile.gpu = GpuSwitch::Off;
         Ok(())
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+    fn advance_dx9_benchmark(&mut self, now: f64) {
+        let Some(benchmark) = self.profile.dx9_benchmark else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            let slot = if renderer.supports_benchmark() {
+                let elapsed = (now - benchmark.started) as u32;
+                match benchmark.mode {
+                    Dx9BenchmarkMode::FineStanding => dx9_benchmark::Slot::fine_at(elapsed),
+                    Dx9BenchmarkMode::SolidPack => dx9_benchmark::Slot::at(elapsed),
+                    Dx9BenchmarkMode::Route(arm) => Some(arm.slot()),
+                }
+            } else {
+                None
+            };
+            if renderer.set_benchmark_slot(slot)
+                && let Some(slot) = slot
+            {
+                self.profile.perf.mark(now, &slot.marker());
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+    fn end_dx9_benchmark(&mut self, now: f64) {
+        if let Some(benchmark) = self.profile.dx9_benchmark.take() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_benchmark_slot(None);
+            }
+            let elapsed = now - benchmark.started;
+            self.profile.stopped_after.get_or_insert(elapsed);
+            log::info!(
+                "D3D9 benchmark finished mode={} elapsed={elapsed:.3}",
+                benchmark.mode.command(),
+            );
+        }
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+    fn start_dx9_trial(&mut self, mode: Dx9BenchmarkMode) {
+        if self.profile_busy() {
+            self.profiler_status();
+            return;
+        }
+        if !self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.supports_benchmark())
+        {
+            self.notify(lines::error(
+                "Direct3D 9 benchmark requires software vertex processing and DX9 stats",
+            ));
+            return;
+        }
+        let options = StartOptions {
+            seconds: mode.seconds(),
+            samples: false,
+            gpu: GpuSwitch::Passes,
+            ..StartOptions::default()
+        };
+        let started = self.profile.perf.now();
+        match self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command) {
+            Ok(_) => {
+                self.profile.dx9_benchmark = Some(Dx9Benchmark { started, mode });
+                log::info!("D3D9 benchmark mode={} samples=false", mode.command());
+                self.advance_dx9_benchmark(started);
+                self.notify(lines::started(Some(ProfileSide::Client)));
+                self.notify(lines::marked(mode.command()));
+            }
+            Err(error) => self.notify(lines::error(&error.to_string())),
+        }
     }
 
     /// The pass timings the running capture asked for, as the renderer shows them now.
@@ -697,6 +857,12 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            with_dx9_route_commands(tree)
+        } else {
+            tree
+        };
         let parse = tree.parse(&line, &Registries::default());
         let (literals, name, id) = match parse.executable() {
             Ok((context, _)) => (
@@ -712,6 +878,18 @@ impl Game<'_> {
             ),
             Err(e) => return self.syntax_failure(&e, &line),
         };
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        if let [_, action, side, mode] = literals.as_slice()
+            && action == "start"
+            && side == "client"
+        {
+            if mode == "solid_pack" {
+                return self.start_dx9_trial(Dx9BenchmarkMode::SolidPack);
+            }
+            if let Some(arm) = RouteArm::ARMS.into_iter().find(|arm| arm.command() == mode) {
+                return self.start_dx9_trial(Dx9BenchmarkMode::Route(arm));
+            }
+        }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
             Some("share") => Some(Job::Share),
@@ -1016,7 +1194,11 @@ impl Game<'_> {
         );
         if !self.profile.perf.capturing() {
             self.profile.gpu = GpuSwitch::Off;
+            #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+            self.end_dx9_benchmark(t);
         }
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        self.advance_dx9_benchmark(t);
         if matches!(self.profile.link, ServerLink::Pending) {
             self.join_server_capture();
         }
@@ -1058,6 +1240,21 @@ impl Game<'_> {
 
     /// Once per loop turn: the captures whose files are whole, told to whoever waits for them.
     pub(super) fn poll_profile(&mut self) {
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        if let Some(benchmark) = self.profile.dx9_benchmark {
+            let now = self.profile.perf.now();
+            if !self.profile.perf.capturing() {
+                self.end_dx9_benchmark(now);
+            } else if benchmark
+                .mode
+                .seconds()
+                .is_some_and(|seconds| now - benchmark.started >= f64::from(seconds))
+                && let Err(error) = self.stop_profile(StopReason::Normal)
+            {
+                self.end_dx9_benchmark(now);
+                log::warn!("D3D9 standing benchmark stop: {error}");
+            }
+        }
         self.poll_server_link();
         self.poll_chat_answer();
         self.poll_progress();

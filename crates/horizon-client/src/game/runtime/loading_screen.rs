@@ -102,6 +102,20 @@ impl Loading {
             .as_ref()
             .map_or(Options::DEFAULT_WINDOW_SIZE, |o| o.window_size)
             .map(f64::from);
+        #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+        let d3d9_size = self
+            .options
+            .as_ref()
+            .map_or([854, 480], Options::d3d9_window_size)
+            .map(f64::from);
+        #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+        let size = if self.settings.horizon.effective_api().with_env()
+            == horizon_client::graphics::GraphicsApi::LegacyD3d9
+        {
+            d3d9_size
+        } else {
+            size
+        };
         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
         let attributes =
             horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
@@ -164,12 +178,32 @@ impl Loading {
             Some(&self.boot),
             None,
             None,
-            self.settings.horizon.api,
+            self.settings.horizon.effective_api(),
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             &self.settings.horizon,
             shader_packs::picked_pack_shape(&self.settings).ray_tracing,
         ) {
-            Ok(r) => self.renderer = Some(r),
+            Ok(r) => {
+                #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+                let r = {
+                    let mut r = r;
+                    self.progress
+                        .d3d9
+                        .store(r.is_d3d9(), std::sync::atomic::Ordering::Relaxed);
+                    if r.is_d3d9()
+                        && !fullscreen
+                        && size != d3d9_size
+                        && let Some(size) = window.request_inner_size(winit::dpi::LogicalSize::new(
+                            d3d9_size[0],
+                            d3d9_size[1],
+                        ))
+                    {
+                        r.resize(size.width, size.height);
+                    }
+                    r
+                };
+                self.renderer = Some(r);
+            }
             Err(e) => {
                 #[cfg(target_os = "windows")]
                 if let Some(stop) = &boot_paint_stop {
@@ -237,7 +271,7 @@ impl Loading {
             Some(&bundle.atlas),
             Some(&bundle.panorama),
             self.renderer.as_ref(),
-            self.settings.horizon.api,
+            self.settings.horizon.effective_api(),
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             &self.settings.horizon,
             shader_packs::picked_pack_shape(&self.settings).ray_tracing,
@@ -286,7 +320,7 @@ impl Loading {
         let Some(size) = self
             .renderer
             .as_ref()
-            .map(|r| [r.config.width, r.config.height])
+            .map(|r| [r.config().width, r.config().height])
         else {
             return;
         };
@@ -331,8 +365,10 @@ impl Loading {
         let mut previous = self.renderer.take();
         if let Some(renderer) = &mut previous {
             renderer.release_surface();
-            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-            if let Some(atlas) = &renderer.hud.atlas_texture {
+            if let Some(atlas) = renderer
+                .as_wgpu()
+                .and_then(|r| r.hud.atlas_texture.as_ref())
+            {
                 atlas.destroy();
             }
         }
@@ -345,7 +381,7 @@ impl Loading {
                 &gui,
                 previous.as_ref(),
                 loaded.renderer_cpu,
-                self.settings.horizon.api,
+                self.settings.horizon.effective_api(),
                 self.settings.horizon.translucent_batching,
                 self.settings.vsync,
                 &self.settings.horizon,

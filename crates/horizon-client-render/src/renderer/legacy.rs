@@ -49,6 +49,7 @@ pub struct Renderer {
     pub info: wgpu::AdapterInfo,
     pub suspended: bool,
     diagnostics: bool,
+    msaa_requested: bool,
     pub paced_elsewhere: bool,
     pub gpu_times: Vec<f32>,
     pub lightmap_pixels: [u8; 1024],
@@ -102,9 +103,18 @@ pub struct Renderer {
     convert_scratch: mesh::convert::Scratch,
     solid_batches: BTreeMap<(usize, bool, u64, dx::FogProgram), mesh::DrawBatch>,
     solid_cache: solid_cache::SolidCache,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    visible_pack: mesh::visible_pack::Cache,
     solid_reused: bool,
     translucent_stats: [u64; 3],
     index_scratch: dx::IndexBatch,
+    entity_staging: bool,
+    entity_stage_vertices: Vec<dx::Vertex>,
+    entity_stage_stats: [u64; 2],
+    entity_stage_warned: bool,
+    entity_page_pending: bool,
+    entity_ranges: [u64; 5],
+    static_entities: frame::static_entities::Cache,
     gui_batches: frame::GuiBatches,
     gui_cache: frame::gui_cache::GuiCache,
     gui_vertices: Vec<dx::Vertex>,
@@ -132,6 +142,37 @@ pub struct Renderer {
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn supports_benchmark(&self) -> bool {
+        self.diagnostics && self.device.caps.software_vertices && !self.suspended
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn set_benchmark_slot(&mut self, slot: Option<dx::benchmark::Slot>) -> bool {
+        use dx::benchmark::Trial::DenseIndices;
+        let was_dense = self.device.trial_enabled(DenseIndices);
+        let previous_gap = self.device.solid_gap_min_vertices();
+        let was_fine = self.device.fine_solid_clusters();
+        let was_packing = self.device.pack_visible_solid();
+        if !self.device.set_benchmark_slot(slot) {
+            return false;
+        }
+        let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
+        let packing = self.device.pack_visible_solid();
+        if gap_changed || was_fine != self.device.fine_solid_clusters() {
+            self.solid_cache.invalidate();
+        }
+        if was_packing != packing || (packing && gap_changed) {
+            self.visible_pack.invalidate();
+        }
+        if was_dense && !self.device.trial_enabled(DenseIndices) {
+            for batch in self.solid_batches.values_mut() {
+                batch.release_indices();
+            }
+        }
+        true
+    }
+
     pub async fn new(
         window: Arc<Window>,
         _offscreen: bool,
@@ -154,6 +195,7 @@ impl Renderer {
         settings: &crate::graphics::Graphics,
         _request: output::FrameRequest,
         _display: output::DisplayReading,
+        sprite_layers: Option<&BTreeMap<String, u32>>,
     ) -> Result<Self> {
         let size = window.inner_size();
         let mut device = match previous {
@@ -224,8 +266,47 @@ impl Renderer {
             ),
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Noop)
         };
-        let compactor = mesh::Compactor::new(sprites.layout.clone(), device.compact_vertices());
+        let honey_layers = sprite_layers.and_then(|layers| sprites.honey_layers(layers));
+        let diagnostics = dx::log_stats_enabled();
+        let cull_solid = device.caps.software_vertices;
+        let compactor = mesh::Compactor::new(
+            sprites.layout.clone(),
+            device.compact_vertices(),
+            honey_layers,
+            cull_solid,
+        );
         let glint = glint::Glint::new(&mut device, glint_pixels, glint_armor)?;
+        let mut entity_staging = device.caps.software_vertices;
+        let mut entity_stage_vertices = Vec::new();
+        if entity_staging
+            && entity_stage_vertices
+                .try_reserve_exact(device.max_vertices())
+                .is_err()
+        {
+            log::warn!("D3D9 entity staging scratch unavailable; keeping per-batch uploads");
+            entity_staging = false;
+        }
+        let static_entity_budget = if entity_staging {
+            (mesh_budget / 8).min(8 << 20) as usize
+        } else {
+            0
+        };
+        let entity_page_pending = entity_staging && atlas.supports_entity_page(&device);
+        if dx::development_build() {
+            log::info!(
+                "D3D9 entity quad staging enabled={entity_staging} software_vertices={} capacity_vertices={}",
+                device.caps.software_vertices,
+                entity_stage_vertices.capacity()
+            );
+            log::info!("D3D9 static entity cache budget_bytes={static_entity_budget}");
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        log::info!(
+            "D3D9 SWVP defaults solid_clusters={} base_texture_reuse={} direct_entity_slices={}",
+            device.trial_enabled(dx::benchmark::Trial::SolidClusters),
+            device.trial_enabled(dx::benchmark::Trial::BaseTextureReuse),
+            entity_staging && device.direct_entity_slices(),
+        );
         Ok(Self {
             device,
             sprites,
@@ -254,7 +335,8 @@ impl Renderer {
             },
             info,
             suspended: false,
-            diagnostics: std::env::var("HORIZON_D3D9_LOG_STATS").as_deref() == Ok("1"),
+            diagnostics,
+            msaa_requested: settings.msaa4x,
             paced_elsewhere: false,
             gpu_times: Vec::new(),
             lightmap_pixels: [0; 1024],
@@ -308,12 +390,21 @@ impl Renderer {
             pending_mesh_uploads: 0,
             seen_resets: 0,
             decode_scratch: Vec::new(),
-            convert_scratch: mesh::convert::Scratch::default(),
+            convert_scratch: mesh::convert::Scratch::new(honey_layers, cull_solid),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),
+            #[cfg(feature = "legacy-d3d9-dev")]
+            visible_pack: mesh::visible_pack::Cache::default(),
             solid_reused: false,
             translucent_stats: [0; 3],
             index_scratch: dx::IndexBatch::default(),
+            entity_staging,
+            entity_stage_vertices,
+            entity_stage_stats: [0; 2],
+            entity_stage_warned: false,
+            entity_page_pending,
+            entity_ranges: [0; 5],
+            static_entities: frame::static_entities::Cache::new(static_entity_budget),
             gui_batches: frame::GuiBatches::new(dx::DrawState::default()),
             gui_cache: frame::gui_cache::GuiCache::default(),
             gui_vertices: Vec::new(),

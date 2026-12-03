@@ -193,8 +193,15 @@ SAFE_IMPORTS = {
 # Minimum-client contracts: learn.microsoft.com/windows/win32/api/ (individual API
 # reference pages, especially RegisterTouchWindow, QueryDisplayConfig,
 # SetWindowDisplayAffinity, GetQueuedCompletionStatusEx and K32GetProcessMemoryInfo).
+# The export-directory confinement pulls in the SID/ACL functions from
+# Windows XP's Advapi32. GetVolumeInformationByHandleW is Vista's Kernel32
+# export. GetThreadGroupAffinity and GetActiveProcessorGroupCount are Win7
+# Kernel32 exports. NtQueryDirectoryFile is listed for both Win7 SP1 NTDLLs
+# in https://github.com/j00ru/windows-syscalls (nt.csv for x64 and x86).
 CLIENT_IMPORTS = {'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA ImpersonateAnonymousToken '
-                 'RevertToSelf',
+                 'RevertToSelf ConvertSidToStringSidW EqualSid GetAclInformation '
+                 'GetSecurityDescriptorControl GetSecurityDescriptorDacl GetSecurityDescriptorOwner '
+                 'GetSecurityInfo IsValidAcl IsValidSid IsWellKnownSid SetSecurityInfo',
  'dwmapi.dll': 'DwmEnableBlurBehindWindow DwmSetWindowAttribute',
  'gdi32.dll': 'AddFontMemResourceEx CreateBitmap CreateRectRgn SetBitmapBits ChoosePixelFormat '
               'CreateDIBitmap DescribePixelFormat GetDIBits GetPixelFormat SetPixelFormat '
@@ -205,11 +212,12 @@ CLIENT_IMPORTS = {'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA I
                  'GetThreadPriority SuspendThread GetCurrentProcessorNumber GetDiskFreeSpaceW '
                  'GetQueuedCompletionStatusEx GlobalSize K32GetProcessMemoryInfo '
                  'QueryThreadCycleTime SetFileCompletionNotificationModes SetNamedPipeHandleState '
-                 'AddVectoredContinueHandler RemoveVectoredContinueHandler',
+                 'AddVectoredContinueHandler RemoveVectoredContinueHandler '
+                 'GetActiveProcessorGroupCount GetThreadGroupAffinity GetVolumeInformationByHandleW',
  'msvcrt.dll': '_beginthreadex _endthreadex _hypot _setjmp _vscprintf _vsnprintf _wgetenv fputs '
                'getenv log10 longjmp printf strerror _strdup _close _dup _dup2 '
                '_get_osfhandle _open_osfhandle',
- 'ntdll.dll': 'NtCancelIoFileEx NtDeviceIoControlFile',
+ 'ntdll.dll': 'NtCancelIoFileEx NtDeviceIoControlFile NtQueryDirectoryFile',
  'ole32.dll': 'PropVariantClear PropVariantCopy OleInitialize RegisterDragDrop RevokeDragDrop',
  'oleaut32.dll': 'VariantClear VariantCopy',
  'propsys.dll': 'PropVariantCompareEx PropVariantToBSTR PropVariantToBoolean PropVariantToDouble '
@@ -233,6 +241,14 @@ CLIENT_IMPORTS = {'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA I
 for _dll, _names in CLIENT_IMPORTS.items():
     SAFE_IMPORTS[_dll] = SAFE_IMPORTS.get(_dll, "") + " " + _names
 
+# Windows XP Kernel32 exports for the video export worker's process and thread handles.
+# https://learn.microsoft.com/windows/win32/api/jobapi2/nf-jobapi2-createjobobjectw
+# https://learn.microsoft.com/windows/win32/api/tlhelp32/nf-tlhelp32-thread32first
+SAFE_IMPORTS["kernel32.dll"] += """
+    OpenThread AssignProcessToJobObject CreateJobObjectW SetInformationJobObject
+    Thread32First Thread32Next
+"""
+
 # Upstream's new wasm host uses the five classic CRT descriptor/handle functions
 # above: their exact exports are in https://win7dll.nirsoft.net/msvcrt_dll.html.
 # SetNamedPipeHandleState is a Kernel32 export since Windows 2000:
@@ -244,6 +260,22 @@ for _dll, _names in CLIENT_IMPORTS.items():
 # Standard COM IErrorInfo, available since Windows 2000 (not WinRT error origination).
 SAFE_IMPORTS["ole32.dll"] += " GetErrorInfo SetErrorInfo"
 SAFE_IMPORTS = {dll: frozenset(names.split()) for dll, names in SAFE_IMPORTS.items()}
+
+# WGL uses Win7's system OpenGL loader. DXGI 1.1 enumerates displays for HDR
+# detection. SetupAPI enumerates display devices via Windows 2000 exports.
+# https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-createdxgifactory1
+# https://learn.microsoft.com/windows/win32/api/setupapi/nf-setupapi-setupdigetclassdevsw
+WGPU_IMPORTS = {
+    "dxgi.dll": {"CreateDXGIFactory1"},
+    "opengl32.dll": {
+        "wglCreateContext", "wglDeleteContext", "wglGetCurrentContext", "wglGetProcAddress", "wglMakeCurrent",
+    },
+    "setupapi.dll": {
+        "SetupDiDestroyDeviceInfoList", "SetupDiEnumDeviceInfo", "SetupDiGetClassDevsW",
+        "SetupDiGetDeviceRegistryPropertyW",
+    },
+}
+
 # i686 MinGW uses legacy MSVCRT mode accessors, the FILE array and setjmp.
 # These exact x86 exports are present in the Win7 MSVCRT export inventory:
 # https://win7dll.nirsoft.net/msvcrt_dll.html
@@ -258,6 +290,8 @@ X64_IMPORTS = {"kernel32.dll": frozenset(("RtlAddFunctionTable", "RtlDeleteFunct
 # GetCurrentThreadStackLimits requires Windows 8; the Win7 stack helper must be
 # used instead, not an import-policy exception.
 # https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthreadstacklimits
+# CPU-set functions require Windows 10. The legacy client resolves that API at run time.
+# https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemcpusetinformation
 FORBIDDEN_APIS = frozenset("""
     CreateDXGIFactory2 GetDpiForWindow GetDpiForMonitor GetSystemTimePreciseAsFileTime
     GetTempPath2W IsWow64Process2 ProcessPrng SetProcessDpiAwareness
@@ -265,6 +299,7 @@ FORBIDDEN_APIS = frozenset("""
     SetThreadDpiAwarenessContext GetCurrentThreadStackLimits WaitOnAddress WakeByAddressAll WakeByAddressSingle
     GetOverlappedResultEx GetSystemTimePreciseAsFileTime DiscardVirtualMemory
     OfferVirtualMemory ReclaimVirtualMemory VirtualAlloc2 MapViewOfFile3
+    GetProcessDefaultCpuSets GetSystemCpuSetInformation GetThreadSelectedCpuSets SetThreadSelectedCpuSets
 """.split())
 MACHINES = {"x64": (0x8664, 0x20B), "x86": (0x14C, 0x10B)}
 
@@ -417,33 +452,39 @@ class PE:
         return imports
 
 
-def audit(data, architecture="x64", d3d9=False):
+def audit(data, architecture="x64", d3d9=False, with_wgpu=False):
     pe = PE(data)
     imports = pe.imports()
     problems = []
+    names = {item["dll"] for item in imports}
     if d3d9:
-        names = {item["dll"] for item in imports}
         if not any(item["dll"] == "d3d9.dll" and "Direct3DCreate9" in item["symbols"] for item in imports):
             problems.append("DX9 artifact does not import Direct3DCreate9")
-        for dll in sorted(names & {"vulkan-1.dll", "opengl32.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll",
-                                   "d3dcompiler_43.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll"}):
+        optional = {"vulkan-1.dll", "d3d11.dll", "d3d12.dll",
+                    "d3dcompiler_43.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll"}
+        if not with_wgpu:
+            optional.update(("dxgi.dll", "opengl32.dll"))
+        for dll in sorted(names & optional):
             problems.append(f"DX9 artifact imports a modern graphics/shader dependency: {dll}")
+    if with_wgpu and "opengl32.dll" not in names:
+        problems.append("combined client has no Win7 WGL import")
     if (pe.machine, pe.magic) != MACHINES[architecture]:
         problems.append(f"wrong architecture: machine {pe.machine:#x}, magic {pe.magic:#x}; expected {architecture}")
     if pe.os_version > (6, 1) or pe.subsystem_version > (6, 1):
         problems.append(f"PE requires newer Windows: OS {pe.os_version}, subsystem {pe.subsystem_version}")
     if pe.subsystem not in (2, 3):
         problems.append(f"unsupported subsystem {pe.subsystem}; expected Windows GUI or console")
+    allowed = (SAFE_IMPORTS | WGPU_IMPORTS) if with_wgpu else SAFE_IMPORTS
     for imported in imports:
         dll = imported["dll"]
-        if dll not in SAFE_IMPORTS:
-            problems.append(f"DLL is outside the Win7 native-launcher baseline: {dll}")
+        if dll not in allowed:
+            problems.append(f"DLL is outside the Win7 import baseline: {dll}")
         for symbol in imported["symbols"]:
             if symbol in FORBIDDEN_APIS:
                 problems.append(f"post-Win7 API: {dll}!{symbol}")
             elif symbol.startswith("#"):
                 problems.append(f"ordinal import cannot be verified: {dll}!{symbol}")
-            elif (dll in SAFE_IMPORTS and symbol not in SAFE_IMPORTS[dll]
+            elif (dll in allowed and symbol not in allowed[dll]
                   and symbol not in (X86_IMPORTS if architecture == "x86" else X64_IMPORTS).get(dll, ())):
                 problems.append(f"API needs a Win7 export audit: {dll}!{symbol}")
     return {"architecture": architecture, "machine": pe.machine,
@@ -456,13 +497,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binaries", nargs="+")
     parser.add_argument("--architecture", choices=MACHINES, default="x64")
-    parser.add_argument("--d3d9", action="store_true", help="require Direct3D9 and reject other graphics/shader DLLs")
+    parser.add_argument("--d3d9", action="store_true", help="require Direct3D9 and reject optional graphics/shader DLLs")
+    parser.add_argument("--with-wgpu", action="store_true", help="require and allow Win7 WGL imports")
     parser.add_argument("--json", action="store_true", help="print machine-readable audit results")
     args = parser.parse_args()
     reports = []
     for binary in args.binaries:
         try:
-            report = audit(Path(binary).read_bytes(), args.architecture, args.d3d9)
+            report = audit(Path(binary).read_bytes(), args.architecture, args.d3d9, args.with_wgpu)
         except (OSError, PEError) as error:
             report = {"passed": False, "problems": [str(error)]}
         report["file"] = binary

@@ -23,7 +23,7 @@ impl Game<'_> {
         let Some(size) = self
             .renderer
             .as_ref()
-            .map(|r| [r.config.width, r.config.height])
+            .map(|r| [r.config().width, r.config().height])
         else {
             return false;
         };
@@ -51,7 +51,7 @@ impl Game<'_> {
         let Some(size) = self
             .renderer
             .as_ref()
-            .map(|r| [r.config.width, r.config.height])
+            .map(|r| [r.config().width, r.config().height])
         else {
             return false;
         };
@@ -90,7 +90,7 @@ impl Game<'_> {
         let Some(size) = self
             .renderer
             .as_ref()
-            .map(|r| [r.config.width, r.config.height])
+            .map(|r| [r.config().width, r.config().height])
         else {
             return;
         };
@@ -273,7 +273,7 @@ impl Game<'_> {
             return;
         };
         let batch = HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         );
         if let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1)
@@ -304,7 +304,7 @@ impl Game<'_> {
             return (None, false);
         };
         let batch = HudBatch::new(
-            [r.config.width, r.config.height],
+            [r.config().width, r.config().height],
             self.settings.gui_scale_inputs(),
         );
         (

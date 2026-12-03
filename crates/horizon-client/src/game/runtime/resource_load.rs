@@ -25,6 +25,8 @@ pub(super) const STAGE_LINES: [&str; 10] = [
 pub(super) struct Progress {
     pub(super) value: Arc<AtomicU32>,
     pub(super) lines: &'static [&'static str],
+    #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+    pub(super) d3d9: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Progress {
     pub(super) fn new() -> Self {
@@ -34,6 +36,8 @@ impl Progress {
         Self {
             value: Arc::new(AtomicU32::new(0)),
             lines,
+            #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+            d3d9: Default::default(),
         }
     }
     pub(super) fn set(&self, stage: u32) {
@@ -63,6 +67,13 @@ pub(super) fn synchronous_startup(options: &Options) -> bool {
         || std::env::var_os("HORIZON_HOT_PATHS").is_some()
         || std::env::var_os("HORIZON_COMMAND_SCRIPT").is_some()
         || std::env::var_os("HORIZON_NET_REPORT").is_some()
+}
+
+/// Whether this run owns the player's device-loss marker (`gfx::safe_start`): a visible client
+/// window an ordinary launch started. Scripted, offscreen, server and split-screen guest runs
+/// sharing the folder neither write it nor take it.
+pub(super) fn owns_device_loss_marker(options: &Options) -> bool {
+    !options.offscreen && !options.split_guest && !synchronous_startup(options)
 }
 
 /// The local world a client's launch opens at once (`--world`,
@@ -258,8 +269,14 @@ pub(super) fn load_core(
             });
             let biomes = Step::spawn(scope, parallel, "biomes", || {
                 let biomes = Arc::new(
-                    startup::time("core.biomes", || Biomes::load(resources))
-                        .map_err(|e| e.to_string())?,
+                    startup::time("core.biomes", || {
+                        if headless {
+                            Biomes::load_for_server(resources)
+                        } else {
+                            Biomes::load(resources)
+                        }
+                    })
+                    .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than
@@ -558,6 +575,10 @@ pub(super) fn load_resources(
     };
     resolved = client_reload::stage_runtime_sprites(resolved, &runtime_sprites);
     resolved = client_reload::stage_texture_atlases(resolved, &texture_atlases);
+    // Battery Mode is a client's: a dedicated server keeps its pools whole. Fixed
+    // here, before any pool size is read or a pool starts; a later change waits
+    // for the next launch.
+    horizon_threads::sizing::set_battery(settings.horizon.battery && !headless);
     let threads = settings.horizon.worker_threads();
     // One pool of workers for every level's streaming, the client's and the
     // server thread's (horizon_threads::jobs), sized before any world opens.
@@ -827,9 +848,13 @@ pub(super) fn load_resources(
     let (game_cpu, renderer_cpu) = if menu {
         let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
             let textures = Step::spawn(scope, parallel, "textures", || {
-                startup::time("handoff.renderer_textures", || {
+                #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+                if progress.d3d9.load(Ordering::Relaxed) {
+                    return None;
+                }
+                Some(startup::time("handoff.renderer_textures", || {
                     prepare_renderer_textures(&pack)
-                })
+                }))
             });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
@@ -849,7 +874,7 @@ pub(super) fn load_resources(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), Some(renderer_cpu))
+        (Some(game_cpu), renderer_cpu)
     } else {
         (None, None)
     };

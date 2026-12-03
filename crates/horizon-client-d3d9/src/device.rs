@@ -26,12 +26,42 @@ const D3DERR_DEVICENOTRESET: HRESULT = HRESULT(0x88760869u32 as i32);
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
 const MAX_QUADS: u32 = 16_383;
+#[cfg(feature = "dev-diagnostics")]
+use crate::submit_profile::EntityStep;
+#[cfg(feature = "dev-diagnostics")]
+pub use crate::submit_profile::EntityTimer;
 use crate::{EncodedVertices, Fog, IndexBatch, Ring, Vertex, VertexEncoding};
+// Evaluate the original COM expression exactly once, with unchanged error flow.
+// The normal build expands to just that expression, without a counter branch.
+macro_rules! profile_call {
+    ($inner:expr, $api:ident, $call:expr) => {{
+        #[cfg(feature = "submit-profile")]
+        $inner
+            .profile
+            .count(|c| c.calls[crate::submit_profile::Api::$api as usize] += 1);
+        let result = $call;
+        #[cfg(feature = "submit-profile")]
+        if result.is_err() {
+            $inner
+                .profile
+                .count(|c| c.failures[crate::submit_profile::Api::$api as usize] += 1);
+        }
+        result
+    }};
+}
+macro_rules! profile_count {
+    ($inner:expr, $update:expr) => {
+        #[cfg(feature = "submit-profile")]
+        $inner.profile.count($update);
+    };
+}
 #[path = "terrain_device.rs"]
 mod terrain_device;
 use terrain_device::TerrainPipeline;
 #[path = "gui_device.rs"]
 mod gui_device;
+#[path = "menu_blur.rs"]
+mod menu_blur;
 #[path = "presentation_formats.rs"]
 mod presentation_formats;
 #[path = "texture_levels.rs"]
@@ -61,6 +91,8 @@ pub struct DrawState {
     pub lightmap: bool,
     /// 0 ordinary, 1 item foil, 2 armour foil; slot one is the repeating glint.
     pub glint: u8,
+    /// Entity overlay texel in RGBA byte order. Alpha is the retained base colour.
+    pub hurt_overlay: Option<u32>,
     pub equal_depth: bool,
     pub fog: Option<Fog>,
     pub fog_program: crate::FogProgram,
@@ -68,6 +100,7 @@ pub struct DrawState {
     pub linear: bool,
     pub mipmaps: bool,
     pub wrap: bool,
+    pub wrap_v: bool,
 }
 impl Default for DrawState {
     fn default() -> Self {
@@ -81,6 +114,7 @@ impl Default for DrawState {
             cull: true,
             lightmap: true,
             glint: 0,
+            hurt_overlay: None,
             equal_depth: false,
             fog: None,
             fog_program: crate::FogProgram::Dual,
@@ -88,6 +122,7 @@ impl Default for DrawState {
             linear: false,
             mipmaps: true,
             wrap: false,
+            wrap_v: false,
         }
     }
 }
@@ -105,10 +140,13 @@ pub struct Caps {
 }
 type MeshHandle = RefCell<Option<IDirect3DVertexBuffer9>>;
 struct Inner {
+    #[cfg(feature = "submit-profile")]
+    profile: crate::submit_profile::Profile,
     stream_sequence: Cell<u64>,
     default_meshes: RefCell<Vec<Weak<MeshHandle>>>,
     presentation: RefCell<Option<Presentation>>,
     world: RefCell<world_target::State>,
+    menu_blur: RefCell<menu_blur::State>,
     device: IDirect3DDevice9,
     _d3d: IDirect3D9,
     _window: Arc<Window>,
@@ -149,6 +187,9 @@ impl Indices {
     pub fn bytes(&self) -> u64 {
         u64::from(self.count) * 2
     }
+    pub fn cpu_bytes(&self) -> usize {
+        self.windows.capacity() * size_of::<crate::geometry::IndexWindow>()
+    }
 }
 impl Mesh {
     /// Reset invalidates DEFAULT buffers; their owner can lazily upload its CPU data again.
@@ -168,31 +209,64 @@ impl Mesh {
 struct StateCache {
     render: [Option<u32>; 256],
     stage: [[Option<u32>; 33]; 3],
-    sampler: [[Option<u32>; 14]; 2],
-    textures: [usize; 2],
+    sampler: [[Option<u32>; 14]; 3],
+    textures: [usize; 3],
+    stream: crate::stream_cache::StreamCache,
 }
 impl Default for StateCache {
     fn default() -> Self {
         Self {
             render: [None; 256],
             stage: [[None; 33]; 3],
-            sampler: [[None; 14]; 2],
-            textures: [usize::MAX; 2],
+            sampler: [[None; 14]; 3],
+            textures: [usize::MAX; 3],
+            stream: crate::stream_cache::StreamCache::default(),
         }
     }
 }
 impl StateCache {
+    #[inline(always)]
+    fn bind_stream(
+        &mut self,
+        inner: &Inner,
+        buffer: &IDirect3DVertexBuffer9,
+        stride: u32,
+        enabled: bool,
+    ) -> windows::core::Result<()> {
+        profile_count!(inner, |c| c.stream_requests += 1);
+        let binding = crate::stream_cache::Binding {
+            buffer: buffer.as_raw() as usize,
+            offset: 0,
+            stride,
+        };
+        // SetStreamSource retains the bound VB in D3D9. Its non-owning identity
+        // cannot be recycled while still bound. All stream-0 setters use this
+        // path except Reset's null bind, which explicitly invalidates it.
+        self.stream.bind(binding, enabled, || {
+            // SAFETY: the caller validated the owned live VB and its layout;
+            // this method only omits a setter for an identical native binding.
+            unsafe {
+                profile_call!(
+                    inner,
+                    SetStreamSource,
+                    inner.device.SetStreamSource(0, buffer, 0, stride)
+                )
+            }
+        })
+    }
     fn render(
         &mut self,
-        device: &IDirect3DDevice9,
+        inner: &Inner,
         state: D3DRENDERSTATETYPE,
         value: u32,
     ) -> windows::core::Result<()> {
+        let device = &inner.device;
+        profile_count!(inner, |c| c.cache_requests[0] += 1);
         let slot = &mut self.render[state.0 as usize];
         if *slot != Some(value) {
             // SAFETY: a live owned device, with a documented render-state value.
             unsafe {
-                device.SetRenderState(state, value)?;
+                profile_call!(inner, SetRenderState, device.SetRenderState(state, value))?;
             }
             *slot = Some(value);
         }
@@ -200,16 +274,22 @@ impl StateCache {
     }
     fn stage(
         &mut self,
-        device: &IDirect3DDevice9,
+        inner: &Inner,
         index: u32,
         state: D3DTEXTURESTAGESTATETYPE,
         value: u32,
     ) -> windows::core::Result<()> {
+        let device = &inner.device;
+        profile_count!(inner, |c| c.cache_requests[2] += 1);
         let slot = &mut self.stage[index as usize][state.0 as usize];
         if *slot != Some(value) {
             // SAFETY: stages 0/1 were checked in caps; device and constants are live.
             unsafe {
-                device.SetTextureStageState(index, state, value)?;
+                profile_call!(
+                    inner,
+                    SetTextureStageState,
+                    device.SetTextureStageState(index, state, value)
+                )?;
             }
             *slot = Some(value);
         }
@@ -217,16 +297,22 @@ impl StateCache {
     }
     fn sampler(
         &mut self,
-        device: &IDirect3DDevice9,
+        inner: &Inner,
         index: u32,
         state: D3DSAMPLERSTATETYPE,
         value: u32,
     ) -> windows::core::Result<()> {
+        let device = &inner.device;
+        profile_count!(inner, |c| c.cache_requests[1] += 1);
         let slot = &mut self.sampler[index as usize][state.0 as usize];
         if *slot != Some(value) {
             // SAFETY: samplers 0/1 and their D3D9 values were checked in caps.
             unsafe {
-                device.SetSamplerState(index, state, value)?;
+                profile_call!(
+                    inner,
+                    SetSamplerState,
+                    device.SetSamplerState(index, state, value)
+                )?;
             }
             *slot = Some(value);
         }
@@ -241,6 +327,29 @@ pub struct StagedTriangles {
     first: u32,
     count: u32,
 }
+/// A token only: it retains no DEFAULT buffer and cannot obstruct Reset.
+pub struct StagedQuads {
+    owner: Rc<Inner>,
+    serial: u64,
+    first: u32,
+    count: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PixelProgram {
+    Fog(crate::FogProgram),
+    Hurt { fog: bool },
+}
+
+impl PixelProgram {
+    fn fog(self) -> Option<crate::FogProgram> {
+        match self {
+            Self::Fog(mode) => Some(mode),
+            Self::Hurt { fog: true } => Some(crate::FogProgram::Dual),
+            Self::Hurt { fog: false } => None,
+        }
+    }
+}
+
 pub struct Device {
     inner: Rc<Inner>,
     pub caps: Caps,
@@ -260,12 +369,19 @@ pub struct Device {
     lost: bool,
     scene: bool,
     anisotropy: u32,
+    #[cfg(feature = "dev-diagnostics")]
+    benchmark_slot: Option<crate::benchmark::Slot>,
+    #[cfg(feature = "dev-diagnostics")]
+    gpu_probe: Option<crate::gpu_profile::Probe>,
+    #[cfg(feature = "dev-diagnostics")]
+    sampler_history_valid: bool,
     cached_state: Option<(DrawState, usize, usize)>,
     state_cache: StateCache,
     cached_transform: Option<[[f32; 16]; 3]>,
     fog_shader: Option<IDirect3DPixelShader9>,
     fog_variants: [Option<IDirect3DPixelShader9>; 4],
-    shader_active: Option<crate::FogProgram>,
+    hurt_shaders: [Option<IDirect3DPixelShader9>; 2],
+    shader_active: Option<PixelProgram>,
     fog_constants: Option<Fog>,
     terrain: Option<TerrainPipeline>,
     terrain_encoding: Option<VertexEncoding>,
@@ -282,12 +398,144 @@ pub struct Device {
     pub index_uploads: u64,
 }
 impl Device {
+    #[inline(always)]
+    pub fn profile_begin_frame(&self) {
+        #[cfg(feature = "dev-diagnostics")]
+        let entity_benchmark =
+            self.caps.software_vertices && self.benchmark_slot.is_some_and(|slot| slot.measuring);
+        #[cfg(all(feature = "submit-profile", not(feature = "dev-diagnostics")))]
+        let entity_benchmark = false;
+        #[cfg(feature = "submit-profile")]
+        self.inner.profile.begin(entity_benchmark);
+    }
+    #[inline(always)]
+    pub fn profile_pass(&mut self, _pass: crate::SubmitPass) {
+        #[cfg(feature = "submit-profile")]
+        self.inner.profile.pass(_pass);
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.pass(_pass);
+        }
+    }
+    #[inline(always)]
+    pub fn profile_end_frame(&mut self, _presented: bool) {
+        #[cfg(feature = "submit-profile")]
+        self.inner.profile.end(_presented);
+        #[cfg(feature = "dev-diagnostics")]
+        if !_presented && let Some(probe) = &mut self.gpu_probe {
+            probe.abort();
+        }
+    }
+    #[inline(always)]
+    pub fn log_submit_profile(&self) {
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(slot) = self.benchmark_slot {
+            log::info!("{}", slot.marker());
+        }
+        #[cfg(feature = "submit-profile")]
+        self.inner.profile.log();
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn trial_enabled(&self, trial: crate::benchmark::Trial) -> bool {
+        trial.enabled(self.caps.software_vertices)
+    }
+    pub fn solid_gap_min_vertices(&self) -> Option<u32> {
+        #[cfg(feature = "dev-diagnostics")]
+        {
+            crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
+        }
+        #[cfg(not(feature = "dev-diagnostics"))]
+        {
+            self.caps
+                .software_vertices
+                .then_some(crate::SOLID_GAP_VERTICES)
+        }
+    }
+    pub fn fine_solid_clusters(&self) -> bool {
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(slot) = self.benchmark_slot {
+            return self.caps.software_vertices && slot.fine_clusters();
+        }
+        self.caps.software_vertices
+    }
+    pub fn direct_entity_slices(&self) -> bool {
+        self.caps.software_vertices
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn pack_visible_solid(&self) -> bool {
+        self.caps.software_vertices
+            && self
+                .benchmark_slot
+                .is_some_and(crate::benchmark::Slot::pack_visible_solid)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    fn entity_timer(&self, step: EntityStep) -> Option<EntityTimer<'_>> {
+        self.benchmark_slot?;
+        self.inner.profile.entity_timer(step)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn time_entity_staging(&self) -> Option<EntityTimer<'_>> {
+        self.entity_timer(EntityStep::Prepare)
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_entity_staging(&self, direct: bool, vertices: usize) {
+        if self.benchmark_slot.is_some() {
+            self.inner
+                .profile
+                .staged_entities(direct, vertices * size_of::<Vertex>());
+        }
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn set_benchmark_slot(&mut self, slot: Option<crate::benchmark::Slot>) -> bool {
+        if self.benchmark_slot == slot {
+            return false;
+        }
+        // Close the preceding counter window before changing its label.
+        self.log_submit_profile();
+        self.benchmark_slot = slot;
+        if !self.trial_enabled(crate::benchmark::Trial::SamplerReuse) {
+            self.sampler_history_valid = false;
+        }
+        true
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_clipping(&self, faces: u32, vertices: u64) {
+        profile_count!(self.inner, |c| {
+            c.solid_face_groups_culled += u64::from(faces);
+            c.solid_cluster_vertices_outside += vertices;
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_gaps(&self, added_draws: u32, removed_vertices: u32) {
+        profile_count!(self.inner, |c| {
+            c.solid_gap_draws_added += u64::from(added_draws);
+            c.solid_gap_vertices_removed += u64::from(removed_vertices);
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_pack(&self, saved_draws: u32, vertices: u32) {
+        profile_count!(self.inner, |c| {
+            c.solid_draws_saved += u64::from(saved_draws);
+            c.solid_packed_vertices += u64::from(vertices);
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_solid_plan(&self, reused: bool, packed: bool) {
+        profile_count!(self.inner, |c| {
+            c.solid_plan_reused_frames += u64::from(reused);
+            c.solid_pack_frames += u64::from(packed);
+        });
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn profile_glint_locks_saved(&self, count: usize) {
+        profile_count!(self.inner, |c| c.glint_locks_saved += count as u64);
+    }
     pub fn fog_parameters(&self) -> Option<Fog> {
         self.fog_constants
     }
     fn record_draw(&mut self) {
         self.draws += 1;
-        if let Some(mode) = self.shader_active {
+        if let Some(mode) = self.shader_active.and_then(PixelProgram::fog) {
             self.fog_draws[mode as usize] += 1;
         }
     }
@@ -468,10 +716,13 @@ impl Device {
         );
         let mut result = Self {
             inner: Rc::new(Inner {
+                #[cfg(feature = "submit-profile")]
+                profile: crate::submit_profile::Profile::default(),
                 stream_sequence: Cell::new(0),
                 default_meshes: RefCell::new(Vec::new()),
                 presentation: RefCell::new(None),
                 world: RefCell::new(world_target::State::default()),
+                menu_blur: RefCell::default(),
                 device,
                 _d3d: d3d,
                 _window: window,
@@ -493,11 +744,18 @@ impl Device {
             lost: false,
             scene: false,
             anisotropy: 1,
+            #[cfg(feature = "dev-diagnostics")]
+            benchmark_slot: None,
+            #[cfg(feature = "dev-diagnostics")]
+            gpu_probe: crate::log_stats_enabled().then(crate::gpu_profile::Probe::default),
+            #[cfg(feature = "dev-diagnostics")]
+            sampler_history_valid: false,
             cached_state: None,
             state_cache: StateCache::default(),
             cached_transform: None,
             fog_shader: None,
             fog_variants: [None, None, None, None],
+            hurt_shaders: [None, None],
             shader_active: None,
             fog_constants: None,
             terrain: None,
@@ -514,6 +772,12 @@ impl Device {
             stream_locks: 0,
             index_uploads: 0,
         };
+        if crate::development_build() {
+            log::info!(
+                "D3D9 stream0_cache enabled={} lifetime=frame invalidate_on_discard=true",
+                software_vertices
+            );
+        }
         result.create_indices()?;
         if raw.PixelShaderVersion >= 0xffff_0200
             && raw.MaxTextureBlendStages >= 3
@@ -563,6 +827,23 @@ impl Device {
         } else {
             log::warn!("D3D9 dual fog unavailable in caps; fixed-function fog approximation");
         }
+        if raw.PixelShaderVersion >= 0xffff_0200 {
+            for fog in [false, true] {
+                if fog && result.fog_shader.is_none() {
+                    continue;
+                }
+                // SAFETY: SDK-compiled ps_2_0 bytecode with an END token.
+                match unsafe {
+                    result
+                        .inner
+                        .device
+                        .CreatePixelShader(crate::fog::hurt_program(fog).as_ptr())
+                } {
+                    Ok(shader) => result.hurt_shaders[usize::from(fog)] = Some(shader),
+                    Err(error) => log::warn!("D3D9 entity hurt shader unavailable ({error})"),
+                }
+            }
+        }
         if !software_vertices
             && raw.VertexShaderVersion >= 0xfffe_0200
             && raw.MaxVertexShaderConst >= 9
@@ -582,6 +863,32 @@ impl Device {
         }
         if result.terrain.is_none() {
             log::info!("D3D9 terrain: fixed-function 32-byte vertices; no vertex shader required");
+        }
+        #[cfg(feature = "submit-profile")]
+        if crate::log_stats_enabled() {
+            log::info!(
+                "D3D9 submit_profile v=1 source_sha={} source_dirty={} compiler={} toolkit={} software_vertices={} terrain_ffp={} ps2={} hw_compact={} color_format={} depth_format={} index_bits=16 static_vb_pool={} transient_vb_pool=DEFAULT available_texture_bytes_advisory={}",
+                option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
+                option_env!("HORIZON_D3D9_BUILD_DIRTY").unwrap_or("unknown"),
+                option_env!("HORIZON_D3D9_BUILD_RUSTC").unwrap_or("unknown"),
+                option_env!("HORIZON_D3D9_BUILD_CC").unwrap_or("unknown"),
+                software_vertices,
+                result.terrain.is_none(),
+                result.fog_shader.is_some(),
+                result.terrain.is_some(),
+                present.BackBufferFormat.0,
+                present.AutoDepthStencilFormat.0,
+                if software_vertices {
+                    "SYSTEMMEM"
+                } else {
+                    "DEFAULT"
+                },
+                result.caps.available_texture_bytes
+            );
+            log::info!(
+                "D3D9 submit_schema com_order={} cache_requests_order=render,sampler,tss upload_bytes_order=immutable_vb,transient_vb,ib,texture_patch dip_quantiles=power_of_two_upper_bounds gpu_timing=not_instrumented",
+                crate::submit_profile::API_NAMES
+            );
         }
         // Test a real texture, VB and lightmap allocation before accepting the adapter.
         let _texture = result.texture(16, 16, 1, &[255; 1024])?;
@@ -609,11 +916,18 @@ impl Device {
             lost: self.lost,
             scene: false,
             anisotropy: self.anisotropy,
+            #[cfg(feature = "dev-diagnostics")]
+            benchmark_slot: None,
+            #[cfg(feature = "dev-diagnostics")]
+            gpu_probe: self.gpu_probe.as_ref().map(|_| Default::default()),
+            #[cfg(feature = "dev-diagnostics")]
+            sampler_history_valid: false,
             cached_state: None,
             state_cache: StateCache::default(),
             cached_transform: None,
             fog_shader: self.fog_shader.clone(),
             fog_variants: self.fog_variants.clone(),
+            hurt_shaders: self.hurt_shaders.clone(),
             shader_active: None,
             fog_constants: None,
             terrain: self.terrain.clone(),
@@ -653,7 +967,11 @@ impl Device {
             if self.terrain_encoding.take().is_some() || self.screen_active {
                 // SAFETY: the canonical FVF matches every transient/full vertex.
                 unsafe {
-                    self.inner.device.SetVertexShader(None)?;
+                    profile_call!(
+                        self.inner,
+                        SetVertexShader,
+                        self.inner.device.SetVertexShader(None)
+                    )?;
                     self.inner.device.SetFVF(FVF)?;
                 }
                 self.screen_active = false;
@@ -667,7 +985,11 @@ impl Device {
         if self.terrain_encoding != Some(encoding) {
             // SAFETY: encoding is private in Mesh/EncodedVertices and declarations match its stride.
             unsafe {
-                self.inner.device.SetVertexShader(&pipeline.shader)?;
+                profile_call!(
+                    self.inner,
+                    SetVertexShader,
+                    self.inner.device.SetVertexShader(&pipeline.shader)
+                )?;
                 self.inner.device.SetVertexDeclaration(match encoding {
                     VertexEncoding::Compact => &pipeline.compact,
                     _ => &pipeline.wide,
@@ -707,24 +1029,34 @@ impl Device {
         let mut buffer = None;
         // SAFETY: length matches the input bytes; the lock is copied into and unlocked here.
         unsafe {
-            self.inner.device.CreateIndexBuffer(
-                (indices.len() * 2) as u32,
-                D3DUSAGE_WRITEONLY as u32,
-                D3DFMT_INDEX16,
-                D3DPOOL_MANAGED,
-                &mut buffer,
-                ptr::null_mut(),
+            profile_call!(
+                self.inner,
+                CreateIndexBuffer,
+                self.inner.device.CreateIndexBuffer(
+                    (indices.len() * 2) as u32,
+                    D3DUSAGE_WRITEONLY as u32,
+                    D3DFMT_INDEX16,
+                    D3DPOOL_MANAGED,
+                    &mut buffer,
+                    ptr::null_mut(),
+                )
             )?;
             let buffer = buffer.ok_or("D3D9 index buffer missing")?;
             let mut memory = ptr::null_mut();
-            buffer.Lock(0, (indices.len() * 2) as u32, &mut memory, 0)?;
+            profile_call!(
+                self.inner,
+                LockIndex,
+                buffer.Lock(0, (indices.len() * 2) as u32, &mut memory, 0)
+            )?;
             ptr::copy_nonoverlapping(
                 indices.as_ptr().cast::<u8>(),
                 memory.cast::<u8>(),
                 indices.len() * 2,
             );
-            buffer.Unlock()?;
+            profile_call!(self.inner, UnlockIndex, buffer.Unlock())?;
             self.indices = Some(buffer);
+            profile_count!(self.inner, |c| c.upload_bytes[2] +=
+                (indices.len() * 2) as u64);
         }
         Ok(())
     }
@@ -768,6 +1100,7 @@ impl Device {
         }
         self.inner.presentation.borrow_mut().take();
         *self.inner.world.borrow_mut() = world_target::State::default();
+        self.release_menu_blur();
     }
     fn create_presentation(&mut self) -> Result<()> {
         self.detach_presentation();
@@ -815,6 +1148,8 @@ impl Device {
         self.begin_scaled(color, 1.0)
     }
     pub fn begin_scaled(&mut self, color: [f32; 3], scale: f32) -> Result<bool> {
+        #[cfg(feature = "dev-diagnostics")]
+        let sampler_history_valid = std::mem::take(&mut self.sampler_history_valid);
         if self.present.BackBufferWidth == 0 || self.present.BackBufferHeight == 0 {
             return Ok(false);
         }
@@ -829,7 +1164,14 @@ impl Device {
             Err(e) => return Err(e.into()),
             Ok(()) => {}
         }
+        #[cfg(feature = "dev-diagnostics")]
+        let sampler_history_valid = sampler_history_valid && !self.lost && !self.reset_pending;
         if self.reset_pending {
+            #[cfg(feature = "dev-diagnostics")]
+            if let Some(probe) = &mut self.gpu_probe {
+                *probe = Default::default();
+            }
+            self.state_cache.stream.invalidate();
             self.detach_presentation();
             // Textures/indices are MANAGED. Terrain buffers have a CPU cache in the
             // caller; invalidate all DEFAULT handles, including reused-device owners.
@@ -847,10 +1189,22 @@ impl Device {
             self.index_ring.reset();
             // SAFETY: no outstanding lock, scene, stateblock or backbuffer reference exists.
             unsafe {
-                self.inner.device.SetStreamSource(0, None, 0, 0)?;
-                self.inner.device.SetIndices(None)?;
-                self.inner.device.SetTexture(0, None)?;
-                self.inner.device.SetTexture(1, None)?;
+                profile_call!(
+                    self.inner,
+                    SetStreamSource,
+                    self.inner.device.SetStreamSource(0, None, 0, 0)
+                )?;
+                profile_call!(self.inner, SetIndices, self.inner.device.SetIndices(None))?;
+                profile_call!(
+                    self.inner,
+                    SetTexture,
+                    self.inner.device.SetTexture(0, None)
+                )?;
+                profile_call!(
+                    self.inner,
+                    SetTexture,
+                    self.inner.device.SetTexture(1, None)
+                )?;
                 let mut primary = self.present;
                 primary.BackBufferWidth = 1;
                 primary.BackBufferHeight = 1;
@@ -879,9 +1233,8 @@ impl Device {
                 && p.height == self.present.BackBufferHeight
                 && p.interval == self.present.PresentationInterval
         });
-        if (self.surface_pending || !matches)
-            && let Err(error) = self.create_presentation()
-        {
+        let recreate_presentation = self.surface_pending || !matches;
+        if recreate_presentation && let Err(error) = self.create_presentation() {
             if is_device_lost(error.as_ref()) {
                 self.lost = true;
                 return Ok(false);
@@ -902,38 +1255,101 @@ impl Device {
         self.terrain_encoding = None;
         self.vertex_constants_dirty = true;
         self.cached_state = None;
-        self.state_cache = StateCache::default();
+        if self.state_cache.textures[2] != usize::MAX {
+            // SAFETY: clear the optional fixed-function lightmap binding on this device.
+            unsafe {
+                profile_call!(
+                    self.inner,
+                    SetTexture,
+                    self.inner.device.SetTexture(2, None)
+                )?;
+            }
+        }
+        #[cfg(feature = "dev-diagnostics")]
+        let keep_samplers = sampler_history_valid && !recreate_presentation;
+        #[cfg(not(feature = "dev-diagnostics"))]
+        let keep_samplers = false;
+        if keep_samplers {
+            self.state_cache.render.fill(None);
+            self.state_cache.textures.fill(usize::MAX);
+            self.state_cache.stream.invalidate();
+            profile_count!(self.inner, |c| c.sampler_history_frames += 1);
+        } else {
+            self.state_cache = StateCache::default();
+        }
         self.cached_transform = None;
         self.shader_active = None;
         self.fog_constants = None;
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.begin(&self.inner.device);
+        }
         // Select the world target before Clear, so scaling does not also clear a full-size window.
         self.select_world_target(scale)?;
         // SAFETY: state values are D3D9 constants; begin/finish pair on this thread.
         unsafe {
-            self.inner.device.SetVertexShader(None)?;
-            self.inner.device.SetPixelShader(None)?;
+            profile_call!(
+                self.inner,
+                SetVertexShader,
+                self.inner.device.SetVertexShader(None)
+            )?;
+            profile_call!(
+                self.inner,
+                SetPixelShader,
+                self.inner.device.SetPixelShader(None)
+            )?;
             self.inner.device.SetFVF(FVF)?;
-            self.inner.device.SetIndices(self.indices.as_ref())?;
-            self.inner.device.SetRenderState(D3DRS_LIGHTING, 0)?;
-            self.inner
-                .device
-                .SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATEREQUAL.0 as u32)?;
-            self.inner
-                .device
-                .SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER.0 as u32)?;
-            self.inner.device.SetRenderState(D3DRS_ALPHAREF, 25)?;
-            self.inner.device.SetRenderState(D3DRS_DITHERENABLE, 1)?;
+            profile_call!(
+                self.inner,
+                SetIndices,
+                self.inner.device.SetIndices(self.indices.as_ref())
+            )?;
+            profile_call!(
+                self.inner,
+                SetRenderState,
+                self.inner.device.SetRenderState(D3DRS_LIGHTING, 0)
+            )?;
+            profile_call!(
+                self.inner,
+                SetRenderState,
+                self.inner
+                    .device
+                    .SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATEREQUAL.0 as u32)
+            )?;
+            profile_call!(
+                self.inner,
+                SetRenderState,
+                self.inner
+                    .device
+                    .SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER.0 as u32)
+            )?;
+            profile_call!(
+                self.inner,
+                SetRenderState,
+                self.inner.device.SetRenderState(D3DRS_ALPHAREF, 25)
+            )?;
+            profile_call!(
+                self.inner,
+                SetRenderState,
+                self.inner.device.SetRenderState(D3DRS_DITHERENABLE, 1)
+            )?;
             // Clear obeys the previous frame's scissor too, including GUI item clips.
-            self.inner
-                .device
-                .SetRenderState(D3DRS_SCISSORTESTENABLE, 0)?;
-            self.inner.device.Clear(
-                0,
-                ptr::null(),
-                D3DCLEAR_TARGET as u32 | D3DCLEAR_ZBUFFER as u32,
-                argb([color[0], color[1], color[2], 1.0]),
-                0.0,
-                0,
+            profile_call!(
+                self.inner,
+                SetRenderState,
+                self.inner.device.SetRenderState(D3DRS_SCISSORTESTENABLE, 0)
+            )?;
+            profile_call!(
+                self.inner,
+                Clear,
+                self.inner.device.Clear(
+                    0,
+                    ptr::null(),
+                    D3DCLEAR_TARGET as u32 | D3DCLEAR_ZBUFFER as u32,
+                    argb([color[0], color[1], color[2], 1.0]),
+                    0.0,
+                    0,
+                )
             )?;
             self.inner.device.BeginScene()?;
         }
@@ -949,17 +1365,24 @@ impl Device {
     fn clear_z(&mut self, far: f32) -> Result<()> {
         // Match a depth attachment clear, independently of the preceding draw's clip.
         self.state_cache
-            .render(&self.inner.device, D3DRS_SCISSORTESTENABLE, 0)?;
+            .render(&self.inner, D3DRS_SCISSORTESTENABLE, 0)?;
         self.cached_state = None;
         // SAFETY: live depth surface; clear to the caller's depth convention's far value.
         unsafe {
-            self.inner
-                .device
-                .Clear(0, ptr::null(), D3DCLEAR_ZBUFFER as u32, 0, far, 0)?;
+            profile_call!(
+                self.inner,
+                Clear,
+                self.inner
+                    .device
+                    .Clear(0, ptr::null(), D3DCLEAR_ZBUFFER as u32, 0, far, 0)
+            )?;
         }
         Ok(())
     }
     pub fn finish(&mut self) -> Result<bool> {
+        #[cfg(feature = "dev-diagnostics")]
+        let remember_samplers =
+            self.scene && self.trial_enabled(crate::benchmark::Trial::SamplerReuse);
         if self.scene {
             // SAFETY: closes the matching BeginScene, including after a drawing error.
             let ended = unsafe { self.inner.device.EndScene() };
@@ -972,6 +1395,10 @@ impl Device {
                 Err(e) => return Err(e.into()),
                 Ok(()) => {}
             }
+        }
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.end(self.benchmark_slot);
         }
         // SAFETY: null rectangles present the complete windowed swapchain.
         match unsafe {
@@ -988,10 +1415,23 @@ impl Device {
                 Ok(false)
             }
             Err(e) => Err(e.into()),
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(feature = "dev-diagnostics")]
+                {
+                    self.sampler_history_valid = remember_samplers;
+                    if let Some(probe) = &mut self.gpu_probe {
+                        probe.after_present();
+                    }
+                }
+                Ok(true)
+            }
         }
     }
     pub fn cancel_frame(&mut self) {
+        #[cfg(feature = "dev-diagnostics")]
+        {
+            self.sampler_history_valid = false;
+        }
         if self.scene {
             // SAFETY: best-effort matching EndScene on an error path; never called twice.
             let _ = unsafe { self.inner.device.EndScene() };
@@ -1003,7 +1443,14 @@ impl Device {
         }
     }
     pub fn mark_lost(&mut self) {
+        #[cfg(feature = "dev-diagnostics")]
+        {
+            self.sampler_history_valid = false;
+        }
         self.lost = true;
+    }
+    pub fn is_lost(&self) -> bool {
+        self.lost
     }
     pub fn lost(&self) -> bool {
         self.lost
@@ -1014,6 +1461,7 @@ impl Device {
         mut view: [f32; 16],
         mut projection: [f32; 16],
     ) -> Result<()> {
+        profile_count!(self.inner, |c| c.transform_requests += 1);
         let original_view = view;
         let original_projection = projection;
         // A pair of Z reflections preserves every clip-space coordinate while
@@ -1034,28 +1482,44 @@ impl Device {
         // column storage supplies the transpose for D3D's row-vector convention.
         unsafe {
             if previous.is_none_or(|p| p[0] != world) {
-                self.inner.device.SetTransform(
-                    D3DTS_WORLD,
-                    &std::mem::transmute::<[f32; 16], Matrix4x4>(world),
+                profile_call!(
+                    self.inner,
+                    SetTransform,
+                    self.inner.device.SetTransform(
+                        D3DTS_WORLD,
+                        &std::mem::transmute::<[f32; 16], Matrix4x4>(world),
+                    )
                 )?;
             }
             if previous.is_none_or(|p| p[1] != view) {
-                self.inner.device.SetTransform(
-                    D3DTS_VIEW,
-                    &std::mem::transmute::<[f32; 16], Matrix4x4>(view),
+                profile_call!(
+                    self.inner,
+                    SetTransform,
+                    self.inner.device.SetTransform(
+                        D3DTS_VIEW,
+                        &std::mem::transmute::<[f32; 16], Matrix4x4>(view),
+                    )
                 )?;
                 if self.fog_shader.is_some() {
                     let inverse = glam::Mat4::from_cols_array(&view).inverse().to_cols_array();
-                    self.inner.device.SetTransform(
-                        D3DTS_TEXTURE2,
-                        &std::mem::transmute::<[f32; 16], Matrix4x4>(inverse),
+                    profile_call!(
+                        self.inner,
+                        SetTransform,
+                        self.inner.device.SetTransform(
+                            D3DTS_TEXTURE2,
+                            &std::mem::transmute::<[f32; 16], Matrix4x4>(inverse),
+                        )
                     )?;
                 }
             }
             if previous.is_none_or(|p| p[2] != projection) {
-                self.inner.device.SetTransform(
-                    D3DTS_PROJECTION,
-                    &std::mem::transmute::<[f32; 16], Matrix4x4>(projection),
+                profile_call!(
+                    self.inner,
+                    SetTransform,
+                    self.inner.device.SetTransform(
+                        D3DTS_PROJECTION,
+                        &std::mem::transmute::<[f32; 16], Matrix4x4>(projection),
+                    )
                 )?;
             }
         }
@@ -1069,17 +1533,50 @@ impl Device {
         levels: u32,
         rgba: &[u8],
     ) -> Result<Texture> {
+        self.texture_with_pixels(width, height, levels, Some(rgba))
+    }
+
+    pub fn repeat_v_limit(&self, width: u32, height: u32) -> Option<u32> {
+        let caps = &self.caps.raw;
+        let pow2 = caps.TextureCaps & D3DPTEXTURECAPS_POW2 as u32 != 0;
+        let square = caps.TextureCaps & D3DPTEXTURECAPS_SQUAREONLY as u32 != 0;
+        let scaled_repeat = caps.TextureCaps & D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE as u32 == 0;
+        let limit = if caps.MaxTextureRepeat == 0 {
+            i32::MAX as u32
+        } else {
+            caps.MaxTextureRepeat / if scaled_repeat { height.max(1) } else { 1 }
+        };
+        (caps.TextureAddressCaps & D3DPTADDRESSCAPS_INDEPENDENTUV as u32 != 0
+            && caps.TextureAddressCaps & D3DPTADDRESSCAPS_WRAP as u32 != 0
+            && (!pow2 || (width.is_power_of_two() && height.is_power_of_two()))
+            && (!square || width == height)
+            && limit > 0)
+            .then_some(limit.min(i32::MAX as u32))
+    }
+
+    /// Allocate a single-level managed texture filled with transparent black.
+    pub fn zeroed_texture(&mut self, width: u32, height: u32) -> Result<Texture> {
+        self.texture_with_pixels(width, height, 1, None)
+    }
+
+    fn texture_with_pixels(
+        &mut self,
+        width: u32,
+        height: u32,
+        levels: u32,
+        rgba: Option<&[u8]>,
+    ) -> Result<Texture> {
         if width == 0
             || height == 0
             || width > self.caps.max_texture
             || height > self.caps.max_texture
-            || rgba.len() != width as usize * height as usize * 4
+            || rgba.is_some_and(|pixels| pixels.len() != width as usize * height as usize * 4)
         {
             return Err(format!(
                 "D3D9 texture: invalid {}x{}, {} bytes (caps {})",
                 width,
                 height,
-                rgba.len(),
+                rgba.map_or(0, <[u8]>::len),
                 self.caps.max_texture
             )
             .into());
@@ -1112,9 +1609,10 @@ impl Device {
                 .map(|l| u64::from((width >> l).max(1)) * u64::from((height >> l).max(1)) * 4)
                 .sum(),
         };
-        self.patch(&texture, 0, 0, 0, width, height, rgba)?;
+        self.write_texture(&texture, 0, 0, 0, width, height, rgba)?;
         Ok(texture)
     }
+
     pub fn patch(
         &mut self,
         texture: &Texture,
@@ -1125,6 +1623,19 @@ impl Device {
         height: u32,
         rgba: &[u8],
     ) -> Result<()> {
+        self.write_texture(texture, level, x, y, width, height, Some(rgba))
+    }
+
+    fn write_texture(
+        &mut self,
+        texture: &Texture,
+        level: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: Option<&[u8]>,
+    ) -> Result<()> {
         if !Rc::ptr_eq(&texture.owner, &self.inner)
             || level >= texture.levels
             || width == 0
@@ -1133,7 +1644,7 @@ impl Device {
                 .is_none_or(|v| v > (texture.width >> level).max(1))
             || y.checked_add(height)
                 .is_none_or(|v| v > (texture.height >> level).max(1))
-            || rgba.len() != width as usize * height as usize * 4
+            || rgba.is_some_and(|pixels| pixels.len() != width as usize * height as usize * 4)
         {
             return Err("D3D9 texture patch bounds/device mismatch".into());
         }
@@ -1143,32 +1654,38 @@ impl Device {
             right: (x + width) as i32,
             bottom: (y + height) as i32,
         };
+        let row_bytes = width as usize * 4;
         let mut locked = D3DLOCKED_RECT::default();
-        // SAFETY: validated input length and rect. Copy rows using the runtime's pitch, converting RGBA to BGRA.
+        // SAFETY: validated input length and rect. Each write stays within
+        // the texel bytes of the locked rows, using the runtime's pitch.
         unsafe {
-            texture.raw.LockRect(level, &mut locked, &rect, 0)?;
-            if locked.pBits.is_null() || locked.Pitch < (width * 4) as i32 {
-                texture.raw.UnlockRect(level)?;
+            profile_call!(
+                self.inner,
+                LockTexture,
+                texture.raw.LockRect(level, &mut locked, &rect, 0)
+            )?;
+            if locked.pBits.is_null() || locked.Pitch < row_bytes as i32 {
+                profile_call!(self.inner, UnlockTexture, texture.raw.UnlockRect(level))?;
                 return Err("D3D9 invalid texture lock pitch".into());
             }
-            for row in 0..height as usize {
-                let dest = std::slice::from_raw_parts_mut(
-                    locked.pBits.cast::<u8>().add(row * locked.Pitch as usize),
-                    width as usize * 4,
-                );
-                let source = &rgba[row * width as usize * 4..(row + 1) * width as usize * 4];
-                for (d, s) in dest
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(source.as_chunks::<4>().0)
-                {
-                    d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            let dest = locked.pBits.cast::<u8>();
+            let pitch = locked.Pitch as usize;
+            if let Some(rgba) = rgba {
+                let copy_row = crate::texture_upload::row_copy(row_bytes);
+                for row in 0..height as usize {
+                    let dest = std::slice::from_raw_parts_mut(dest.add(row * pitch), row_bytes);
+                    let source = &rgba[row * row_bytes..(row + 1) * row_bytes];
+                    // The row copier checks CPU support before selecting the SIMD function.
+                    copy_row(dest, source);
                 }
+            } else {
+                zero_texture_rows(dest, row_bytes, pitch, height as usize);
             }
-            texture.raw.UnlockRect(level)?;
+            profile_call!(self.inner, UnlockTexture, texture.raw.UnlockRect(level))?;
         }
-        self.uploads += rgba.len() as u64;
+        let bytes = row_bytes as u64 * u64::from(height);
+        self.uploads += bytes;
+        profile_count!(self.inner, |c| c.upload_bytes[3] += bytes);
         Ok(())
     }
     pub fn mesh(&mut self, vertices: &[Vertex]) -> Result<Mesh> {
@@ -1216,34 +1733,43 @@ impl Device {
         let mut raw = None;
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
         unsafe {
-            self.inner.device.CreateVertexBuffer(
-                bytes.len() as u32,
-                D3DUSAGE_WRITEONLY as u32
-                    | if self.caps.software_vertices {
-                        D3DUSAGE_SOFTWAREPROCESSING as u32
+            profile_call!(
+                self.inner,
+                CreateVertexBuffer,
+                self.inner.device.CreateVertexBuffer(
+                    bytes.len() as u32,
+                    D3DUSAGE_WRITEONLY as u32
+                        | if self.caps.software_vertices {
+                            D3DUSAGE_SOFTWAREPROCESSING as u32
+                        } else {
+                            0
+                        },
+                    if encoding == VertexEncoding::Full {
+                        FVF
                     } else {
                         0
                     },
-                if encoding == VertexEncoding::Full {
-                    FVF
-                } else {
-                    0
-                },
-                if self.caps.software_vertices {
-                    D3DPOOL_SYSTEMMEM
-                } else {
-                    D3DPOOL_DEFAULT
-                },
-                &mut raw,
-                ptr::null_mut(),
+                    if self.caps.software_vertices {
+                        D3DPOOL_SYSTEMMEM
+                    } else {
+                        D3DPOOL_DEFAULT
+                    },
+                    &mut raw,
+                    ptr::null_mut(),
+                )
             )?;
             let raw = raw.ok_or("D3D9 vertex buffer missing")?;
             let mut memory = ptr::null_mut();
-            raw.Lock(0, bytes.len() as u32, &mut memory, 0)?;
+            profile_call!(
+                self.inner,
+                LockVertex,
+                raw.Lock(0, bytes.len() as u32, &mut memory, 0)
+            )?;
             ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            raw.Unlock()?;
+            profile_call!(self.inner, UnlockVertex, raw.Unlock())?;
             self.uploads += bytes.len() as u64;
             self.mesh_uploads += bytes.len() as u64;
+            profile_count!(self.inner, |c| c.upload_bytes[0] += bytes.len() as u64);
             let raw = Rc::new(RefCell::new(Some(raw)));
             let mut handles = self.inner.default_meshes.borrow_mut();
             if handles.len() >= 4096 && handles.len().is_power_of_two() {
@@ -1263,7 +1789,11 @@ impl Device {
         if self.using_dynamic_indices {
             // SAFETY: index buffer is owned by this device and survives Reset.
             unsafe {
-                self.inner.device.SetIndices(self.indices.as_ref())?;
+                profile_call!(
+                    self.inner,
+                    SetIndices,
+                    self.inner.device.SetIndices(self.indices.as_ref())
+                )?;
             }
             self.using_dynamic_indices = false;
         }
@@ -1287,18 +1817,22 @@ impl Device {
             let mut raw = None;
             // SAFETY: bounded DEFAULT index ring, released/unbound before Reset.
             unsafe {
-                self.inner.device.CreateIndexBuffer(
-                    CAPACITY as u32,
-                    (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32
-                        | if self.caps.software_vertices {
-                            D3DUSAGE_SOFTWAREPROCESSING as u32
-                        } else {
-                            0
-                        },
-                    D3DFMT_INDEX16,
-                    D3DPOOL_DEFAULT,
-                    &mut raw,
-                    ptr::null_mut(),
+                profile_call!(
+                    self.inner,
+                    CreateIndexBuffer,
+                    self.inner.device.CreateIndexBuffer(
+                        CAPACITY as u32,
+                        (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32
+                            | if self.caps.software_vertices {
+                                D3DUSAGE_SOFTWAREPROCESSING as u32
+                            } else {
+                                0
+                            },
+                        D3DFMT_INDEX16,
+                        D3DPOOL_DEFAULT,
+                        &mut raw,
+                        ptr::null_mut(),
+                    )
                 )?;
             }
             self.dynamic_indices = raw;
@@ -1318,38 +1852,63 @@ impl Device {
         // vertices above; NOOVERWRITE only appends to storage not used since DISCARD.
         unsafe {
             let mut memory = ptr::null_mut();
-            indices.Lock(
-                offset as u32,
-                bytes.len() as u32,
-                &mut memory,
-                if discard {
-                    D3DLOCK_DISCARD
-                } else {
-                    D3DLOCK_NOOVERWRITE
-                } as u32,
+            profile_call!(
+                self.inner,
+                LockIndex,
+                indices.Lock(
+                    offset as u32,
+                    bytes.len() as u32,
+                    &mut memory,
+                    if discard {
+                        D3DLOCK_DISCARD
+                    } else {
+                        D3DLOCK_NOOVERWRITE
+                    } as u32,
+                )
             )?;
             if memory.is_null() {
-                indices.Unlock()?;
+                profile_call!(self.inner, UnlockIndex, indices.Unlock())?;
                 return Err("D3D9 empty index lock".into());
             }
             ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            indices.Unlock()?;
-            self.inner.device.SetIndices(indices)?;
+            profile_call!(self.inner, UnlockIndex, indices.Unlock())?;
+            profile_count!(self.inner, |c| c.upload_bytes[2] += bytes.len() as u64);
+            profile_call!(
+                self.inner,
+                SetIndices,
+                self.inner.device.SetIndices(indices)
+            )?;
             self.using_dynamic_indices = true;
-            self.inner
-                .device
-                .SetStreamSource(0, raw, 0, mesh.stride() as u32)?;
-            self.inner.device.DrawIndexedPrimitive(
-                D3DPT_TRIANGLELIST,
-                0,
-                batch.start_vertex(),
-                batch.end_vertex() - batch.start_vertex(),
-                offset as u32 / 2,
-                batch.indices().len() as u32 / 3,
+            self.state_cache.bind_stream(
+                &self.inner,
+                raw,
+                mesh.stride() as u32,
+                self.caps.software_vertices,
+            )?;
+            profile_call!(
+                self.inner,
+                DrawIndexedPrimitive,
+                self.inner.device.DrawIndexedPrimitive(
+                    D3DPT_TRIANGLELIST,
+                    0,
+                    batch.start_vertex(),
+                    batch.end_vertex() - batch.start_vertex(),
+                    offset as u32 / 2,
+                    batch.indices().len() as u32 / 3,
+                )
             )?;
         }
         self.uploads += bytes.len() as u64;
         self.index_uploads += bytes.len() as u64;
+        profile_count!(self.inner, |c| {
+            c.draw(
+                true,
+                batch.end_vertex() - batch.start_vertex(),
+                batch.indices().len() as u32 / 3,
+                0,
+                false,
+            );
+        });
         self.record_draw();
         Ok(())
     }
@@ -1380,30 +1939,39 @@ impl Device {
         let mut raw = None;
         // SAFETY: complete validated quad indices and exact lock/copy sizes.
         unsafe {
-            self.inner.device.CreateIndexBuffer(
-                bytes.len() as u32,
-                D3DUSAGE_WRITEONLY as u32
-                    | if self.caps.software_vertices {
-                        D3DUSAGE_SOFTWAREPROCESSING as u32
+            profile_call!(
+                self.inner,
+                CreateIndexBuffer,
+                self.inner.device.CreateIndexBuffer(
+                    bytes.len() as u32,
+                    D3DUSAGE_WRITEONLY as u32
+                        | if self.caps.software_vertices {
+                            D3DUSAGE_SOFTWAREPROCESSING as u32
+                        } else {
+                            0
+                        },
+                    D3DFMT_INDEX16,
+                    if self.caps.software_vertices {
+                        D3DPOOL_SYSTEMMEM
                     } else {
-                        0
+                        D3DPOOL_MANAGED
                     },
-                D3DFMT_INDEX16,
-                if self.caps.software_vertices {
-                    D3DPOOL_SYSTEMMEM
-                } else {
-                    D3DPOOL_MANAGED
-                },
-                &mut raw,
-                ptr::null_mut(),
+                    &mut raw,
+                    ptr::null_mut(),
+                )
             )?;
             let raw = raw.ok_or("D3D9 cached index buffer missing")?;
             let mut memory = ptr::null_mut();
-            raw.Lock(0, bytes.len() as u32, &mut memory, 0)?;
+            profile_call!(
+                self.inner,
+                LockIndex,
+                raw.Lock(0, bytes.len() as u32, &mut memory, 0)
+            )?;
             ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            raw.Unlock()?;
+            profile_call!(self.inner, UnlockIndex, raw.Unlock())?;
             self.uploads += bytes.len() as u64;
             self.index_uploads += bytes.len() as u64;
+            profile_count!(self.inner, |c| c.upload_bytes[2] += bytes.len() as u64);
             Ok(Indices {
                 raw,
                 owner: self.inner.clone(),
@@ -1423,9 +1991,30 @@ impl Device {
             .windows
             .get(group as usize)
             .ok_or("D3D9 missing cached index group")?;
+        self.draw_index_windows(mesh, indices, std::slice::from_ref(window))
+    }
+    pub fn draw_dense_solid(
+        &mut self,
+        mesh: &Mesh,
+        indices: &Indices,
+        _savings: crate::IndexSavings,
+    ) -> Result<()> {
+        self.draw_index_windows(mesh, indices, &indices.windows)?;
+        profile_count!(self.inner, |c| {
+            c.solid_draws_saved += u64::from(_savings.draws);
+            c.solid_extra_vertices += u64::from(_savings.extra_vertices);
+        });
+        Ok(())
+    }
+    fn draw_index_windows(
+        &mut self,
+        mesh: &Mesh,
+        indices: &Indices,
+        windows: &[crate::geometry::IndexWindow],
+    ) -> Result<()> {
         if !Rc::ptr_eq(&mesh.owner, &self.inner)
             || !Rc::ptr_eq(&indices.owner, &self.inner)
-            || window.end > mesh.filled
+            || windows.iter().any(|window| window.end > mesh.filled)
         {
             return Err("D3D9 cached draw bounds/device mismatch".into());
         }
@@ -1434,21 +2023,40 @@ impl Device {
         let raw = raw.as_ref().ok_or("D3D9 arena requires re-upload")?;
         // SAFETY: index/vertex ranges were validated against this device and mesh.
         unsafe {
-            self.inner.device.SetIndices(&indices.raw)?;
-            self.inner
-                .device
-                .SetStreamSource(0, raw, 0, mesh.stride() as u32)?;
-            self.inner.device.DrawIndexedPrimitive(
-                D3DPT_TRIANGLELIST,
-                0,
-                window.start,
-                window.end - window.start,
-                window.first,
-                window.count / 3,
+            profile_call!(
+                self.inner,
+                SetIndices,
+                self.inner.device.SetIndices(&indices.raw)
+            )?;
+            self.using_dynamic_indices = true;
+            self.state_cache.bind_stream(
+                &self.inner,
+                raw,
+                mesh.stride() as u32,
+                self.caps.software_vertices,
             )?;
         }
-        self.using_dynamic_indices = true;
-        self.record_draw();
+        for window in windows {
+            let vertices = window.end - window.start;
+            let triangles = window.count / 3;
+            // SAFETY: the validated windows refer to the bound mesh and indices.
+            unsafe {
+                profile_call!(
+                    self.inner,
+                    DrawIndexedPrimitive,
+                    self.inner.device.DrawIndexedPrimitive(
+                        D3DPT_TRIANGLELIST,
+                        0,
+                        window.start,
+                        vertices,
+                        window.first,
+                        triangles,
+                    )
+                )?;
+            }
+            profile_count!(self.inner, |c| c.draw(true, vertices, triangles, 0, false));
+            self.record_draw();
+        }
         Ok(())
     }
     pub fn state(
@@ -1457,6 +2065,7 @@ impl Device {
         texture: &Texture,
         lightmap: Option<&Texture>,
     ) -> Result<()> {
+        profile_count!(self.inner, |c| c.state_requests += 1);
         if !Rc::ptr_eq(&texture.owner, &self.inner)
             || lightmap.is_some_and(|t| !Rc::ptr_eq(&t.owner, &self.inner))
         {
@@ -1470,18 +2079,49 @@ impl Device {
         if self.cached_state == Some(key) {
             return Ok(());
         }
-        self.cached_state = Some(key);
+        let previous = self.cached_state;
+        // Publish the whole key only after the native calls have succeeded.
+        self.cached_state = None;
+        if self.state_cache.textures[0] != key.1 {
+            // SAFETY: the base texture was checked against the native owner above.
+            unsafe {
+                profile_call!(
+                    self.inner,
+                    SetTexture,
+                    self.inner.device.SetTexture(0, &texture.base)
+                )?;
+            }
+            self.state_cache.textures[0] = key.1;
+            self.binds += 1;
+        }
+        // All remaining settings for an ordinary unclipped draw depend on
+        // DrawState, the auxiliary texture, and the current device settings.
+        if self.caps.software_vertices
+            && state.scissor.is_none()
+            && state.hurt_overlay.is_none()
+            && state.glint == 0
+            && previous.is_some_and(|(old, _, auxiliary)| old == state && auxiliary == key.2)
+        {
+            self.cached_state = Some(key);
+            profile_count!(self.inner, |c| c.base_texture_only += 1);
+            return Ok(());
+        }
+        let hurt = state
+            .hurt_overlay
+            .filter(|_| state.lightmap && state.glint == 0);
+        let hurt_fog = state.fog.is_some();
+        let shader_hurt = hurt.is_some() && self.hurt_shaders[usize::from(hurt_fog)].is_some();
+        let ffp_hurt = hurt.filter(|_| {
+            !shader_hurt
+                && self.caps.raw.MaxTextureBlendStages >= 3
+                && self.caps.raw.TextureOpCaps & D3DTEXOPCAPS_BLENDFACTORALPHA as u32 != 0
+        });
         // SAFETY: validated resource ownership and documented D3D9 state constants.
         unsafe {
             let d = &self.inner.device;
             let cache = &mut self.state_cache;
-            if cache.textures[0] != texture.raw.as_raw() as usize {
-                d.SetTexture(0, &texture.base)?;
-                cache.textures[0] = texture.raw.as_raw() as usize;
-                self.binds += 1;
-            }
             cache.stage(
-                d,
+                &self.inner,
                 0,
                 D3DTSS_COLOROP,
                 if state.glint != 0 {
@@ -1491,51 +2131,64 @@ impl Device {
                 }
                 .0 as u32,
             )?;
-            cache.stage(d, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE)?;
-            cache.stage(d, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)?;
-            cache.stage(d, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)?;
-            cache.stage(d, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE)?;
-            cache.stage(d, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE)?;
-            cache.stage(d, 0, D3DTSS_TEXCOORDINDEX, 0)?;
+            cache.stage(&self.inner, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE)?;
+            cache.stage(&self.inner, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)?;
+            cache.stage(&self.inner, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)?;
+            cache.stage(&self.inner, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE)?;
+            cache.stage(&self.inner, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE)?;
+            cache.stage(&self.inner, 0, D3DTSS_TEXCOORDINDEX, 0)?;
             let glint_square = state.glint != 0 && self.caps.raw.MaxTextureBlendStages >= 3;
             let lm = if state.lightmap || state.glint != 0 {
                 lightmap
             } else {
                 None
             };
-            let light_texture = lm.map(|t| &t.base);
+            let light_texture = lm.filter(|_| ffp_hurt.is_none()).map(|t| &t.base);
             let light_id = light_texture.map_or(0, |t| t.as_raw() as usize);
             if cache.textures[1] != light_id {
-                d.SetTexture(1, light_texture)?;
+                profile_call!(self.inner, SetTexture, d.SetTexture(1, light_texture))?;
                 cache.textures[1] = light_id;
                 self.binds += 1;
             }
             cache.stage(
-                d,
+                &self.inner,
                 1,
                 D3DTSS_COLOROP,
-                if lm.is_some() {
+                if ffp_hurt.is_some() {
+                    D3DTOP_BLENDFACTORALPHA.0
+                } else if lm.is_some() {
                     D3DTOP_MODULATE.0
                 } else {
                     D3DTOP_DISABLE.0
                 } as u32,
             )?;
-            cache.stage(d, 1, D3DTSS_COLORARG1, D3DTA_TEXTURE)?;
             cache.stage(
-                d,
+                &self.inner,
+                1,
+                D3DTSS_COLORARG1,
+                if ffp_hurt.is_some() {
+                    D3DTA_CURRENT
+                } else {
+                    D3DTA_TEXTURE
+                },
+            )?;
+            cache.stage(
+                &self.inner,
                 1,
                 D3DTSS_COLORARG2,
-                if glint_square {
+                if ffp_hurt.is_some() {
+                    D3DTA_TFACTOR
+                } else if glint_square {
                     D3DTA_TEXTURE
                 } else {
                     D3DTA_CURRENT
                 },
             )?;
             cache.stage(
-                d,
+                &self.inner,
                 2,
                 D3DTSS_COLOROP,
-                if glint_square {
+                if glint_square || ffp_hurt.is_some() {
                     D3DTOP_MODULATE
                 } else {
                     D3DTOP_DISABLE
@@ -1543,14 +2196,43 @@ impl Device {
                 .0 as u32,
             )?;
             if glint_square {
-                cache.stage(d, 2, D3DTSS_COLORARG1, D3DTA_CURRENT)?;
-                cache.stage(d, 2, D3DTSS_COLORARG2, D3DTA_DIFFUSE)?;
-                cache.stage(d, 2, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)?;
-                cache.stage(d, 2, D3DTSS_ALPHAARG1, D3DTA_CURRENT)?;
+                cache.stage(&self.inner, 2, D3DTSS_COLORARG1, D3DTA_CURRENT)?;
+                cache.stage(&self.inner, 2, D3DTSS_COLORARG2, D3DTA_DIFFUSE)?;
+                cache.stage(&self.inner, 2, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)?;
+                cache.stage(&self.inner, 2, D3DTSS_ALPHAARG1, D3DTA_CURRENT)?;
             }
-            cache.stage(d, 1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2.0 as u32)?;
-            cache.stage(d, 1, D3DTSS_ALPHAARG2, D3DTA_CURRENT)?;
-            cache.stage(d, 1, D3DTSS_TEXCOORDINDEX, 1)?;
+            if let Some(hurt) = ffp_hurt {
+                cache.render(&self.inner, D3DRS_TEXTUREFACTOR, rgba_to_argb(hurt))?;
+                let texture = lm.map(|t| &t.base);
+                let id = texture.map_or(0, |t| t.as_raw() as usize);
+                if cache.textures[2] != id {
+                    profile_call!(self.inner, SetTexture, d.SetTexture(2, texture))?;
+                    cache.textures[2] = id;
+                    self.binds += 1;
+                }
+                cache.stage(&self.inner, 2, D3DTSS_COLORARG1, D3DTA_CURRENT)?;
+                cache.stage(&self.inner, 2, D3DTSS_COLORARG2, D3DTA_TEXTURE)?;
+                cache.stage(&self.inner, 2, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)?;
+                cache.stage(&self.inner, 2, D3DTSS_ALPHAARG1, D3DTA_CURRENT)?;
+                cache.stage(&self.inner, 2, D3DTSS_TEXCOORDINDEX, 1)?;
+                cache.stage(
+                    &self.inner,
+                    2,
+                    D3DTSS_TEXTURETRANSFORMFLAGS,
+                    D3DTTFF_DISABLE.0 as u32,
+                )?;
+                cache.sampler(&self.inner, 2, D3DSAMP_MINFILTER, D3DTEXF_LINEAR.0 as u32)?;
+                cache.sampler(&self.inner, 2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR.0 as u32)?;
+                cache.sampler(&self.inner, 2, D3DSAMP_MIPFILTER, D3DTEXF_NONE.0 as u32)?;
+                cache.sampler(&self.inner, 2, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP.0 as u32)?;
+                cache.sampler(&self.inner, 2, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP.0 as u32)?;
+            } else if cache.textures[2] != usize::MAX {
+                profile_call!(self.inner, SetTexture, d.SetTexture(2, None))?;
+                cache.textures[2] = usize::MAX;
+            }
+            cache.stage(&self.inner, 1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2.0 as u32)?;
+            cache.stage(&self.inner, 1, D3DTSS_ALPHAARG2, D3DTA_CURRENT)?;
+            cache.stage(&self.inner, 1, D3DTSS_TEXCOORDINDEX, 1)?;
             let (src, dst) = match state.blend {
                 Blend::Opaque | Blend::Alpha => (D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA),
                 Blend::Additive => (D3DBLEND_SRCALPHA, D3DBLEND_ONE),
@@ -1559,16 +2241,20 @@ impl Device {
                 Blend::Cracks => (D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR),
             };
             cache.render(
-                d,
+                &self.inner,
                 D3DRS_ALPHABLENDENABLE,
                 u32::from(state.blend != Blend::Opaque),
             )?;
-            cache.render(d, D3DRS_SRCBLEND, src.0 as u32)?;
-            cache.render(d, D3DRS_DESTBLEND, dst.0 as u32)?;
-            cache.render(d, D3DRS_ZENABLE, u32::from(state.depth_test))?;
-            cache.render(d, D3DRS_ZWRITEENABLE, u32::from(state.depth_write))?;
+            cache.render(&self.inner, D3DRS_SRCBLEND, src.0 as u32)?;
+            cache.render(&self.inner, D3DRS_DESTBLEND, dst.0 as u32)?;
+            cache.render(&self.inner, D3DRS_ZENABLE, u32::from(state.depth_test))?;
             cache.render(
-                d,
+                &self.inner,
+                D3DRS_ZWRITEENABLE,
+                u32::from(state.depth_write),
+            )?;
+            cache.render(
+                &self.inner,
                 D3DRS_ZFUNC,
                 if state.equal_depth {
                     D3DCMP_EQUAL
@@ -1579,10 +2265,14 @@ impl Device {
                 }
                 .0 as u32,
             )?;
-            cache.render(d, D3DRS_ALPHATESTENABLE, u32::from(state.alpha_test))?;
-            cache.render(d, D3DRS_ALPHAREF, u32::from(state.alpha_ref))?;
             cache.render(
-                d,
+                &self.inner,
+                D3DRS_ALPHATESTENABLE,
+                u32::from(state.alpha_test),
+            )?;
+            cache.render(&self.inner, D3DRS_ALPHAREF, u32::from(state.alpha_ref))?;
+            cache.render(
+                &self.inner,
                 D3DRS_CULLMODE,
                 if state.cull {
                     D3DCULL_CW.0
@@ -1591,7 +2281,7 @@ impl Device {
                 } as u32,
             )?;
             cache.render(
-                d,
+                &self.inner,
                 D3DRS_SCISSORTESTENABLE,
                 u32::from(state.scissor.is_some()),
             )?;
@@ -1603,42 +2293,75 @@ impl Device {
                     bottom: (y + h) as i32,
                 })?;
             }
-            let shader_fog = state.fog.is_some() && state.lightmap && self.fog_shader.is_some();
-            let mode = shader_fog.then(|| {
+            let mode = if shader_hurt {
+                Some(PixelProgram::Hurt { fog: hurt_fog })
+            } else if hurt_fog && state.lightmap && self.fog_shader.is_some() && ffp_hurt.is_none()
+            {
                 let at = state.fog_program as usize;
-                if at > 0 && self.fog_variants[at - 1].is_some() {
-                    state.fog_program
-                } else {
-                    crate::FogProgram::Dual
-                }
-            });
+                Some(PixelProgram::Fog(
+                    if at > 0 && self.fog_variants[at - 1].is_some() {
+                        state.fog_program
+                    } else {
+                        crate::FogProgram::Dual
+                    },
+                ))
+            } else {
+                None
+            };
             if mode != self.shader_active {
-                d.SetPixelShader(match mode {
-                    Some(crate::FogProgram::Dual) => self.fog_shader.as_ref(),
-                    Some(mode) => self.fog_variants[mode as usize - 1].as_ref(),
-                    None => None,
-                })?;
+                profile_call!(
+                    self.inner,
+                    SetPixelShader,
+                    d.SetPixelShader(match mode {
+                        Some(PixelProgram::Fog(crate::FogProgram::Dual)) =>
+                            self.fog_shader.as_ref(),
+                        Some(PixelProgram::Fog(mode)) =>
+                            self.fog_variants[mode as usize - 1].as_ref(),
+                        Some(PixelProgram::Hurt { fog }) =>
+                            self.hurt_shaders[usize::from(fog)].as_ref(),
+                        None => None,
+                    })
+                )?;
                 self.shader_active = mode;
             }
-            if mode.is_some_and(crate::FogProgram::position) {
+            let fog_mode = mode.and_then(PixelProgram::fog);
+            if fog_mode.is_some_and(crate::FogProgram::position) {
                 cache.stage(
-                    d,
+                    &self.inner,
                     2,
                     D3DTSS_TEXCOORDINDEX,
                     D3DTSS_TCI_CAMERASPACEPOSITION | 2,
                 )?;
-                cache.stage(d, 2, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT3.0 as u32)?;
-            } else if self.fog_shader.is_some() {
-                cache.stage(d, 2, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE.0 as u32)?;
-                cache.stage(d, 2, D3DTSS_TEXCOORDINDEX, 2)?;
+                cache.stage(
+                    &self.inner,
+                    2,
+                    D3DTSS_TEXTURETRANSFORMFLAGS,
+                    D3DTTFF_COUNT3.0 as u32,
+                )?;
+            } else if self.fog_shader.is_some() && ffp_hurt.is_none() {
+                cache.stage(
+                    &self.inner,
+                    2,
+                    D3DTSS_TEXTURETRANSFORMFLAGS,
+                    D3DTTFF_DISABLE.0 as u32,
+                )?;
+                cache.stage(&self.inner, 2, D3DTSS_TEXCOORDINDEX, 2)?;
             }
+            let shader_fog = fog_mode.is_some();
             if shader_fog && self.fog_constants != state.fog {
                 let constants = state.fog.unwrap().constants();
                 d.SetPixelShaderConstantF(0, constants.as_ptr().cast(), 3)?;
                 self.fog_constants = state.fog;
             }
+            if shader_hurt {
+                let texel = hurt
+                    .unwrap()
+                    .to_le_bytes()
+                    .map(|value| f32::from(value) / 255.0);
+                d.SetPixelShaderConstantF(3, texel.as_ptr(), 1)?;
+            }
             cache.render(
-                d,
+                &self.inner,
                 D3DRS_FOGENABLE,
                 u32::from(state.fog.is_some() && !shader_fog),
             )?;
@@ -1650,16 +2373,20 @@ impl Device {
                     (fog.environment[0], fog.environment[1]),
                     (fog.distance[0], fog.distance[1]),
                 );
-                cache.render(d, D3DRS_FOGCOLOR, argb([color[0], color[1], color[2], 1.0]))?;
-                cache.render(d, D3DRS_FOGTABLEMODE, D3DFOG_NONE.0 as u32)?;
-                cache.render(d, D3DRS_FOGVERTEXMODE, D3DFOG_LINEAR.0 as u32)?;
                 cache.render(
-                    d,
+                    &self.inner,
+                    D3DRS_FOGCOLOR,
+                    argb([color[0], color[1], color[2], 1.0]),
+                )?;
+                cache.render(&self.inner, D3DRS_FOGTABLEMODE, D3DFOG_NONE.0 as u32)?;
+                cache.render(&self.inner, D3DRS_FOGVERTEXMODE, D3DFOG_LINEAR.0 as u32)?;
+                cache.render(
+                    &self.inner,
                     D3DRS_RANGEFOGENABLE,
                     u32::from(self.caps.raw.RasterCaps & D3DPRASTERCAPS_FOGRANGE as u32 != 0),
                 )?;
-                cache.render(d, D3DRS_FOGSTART, start.to_bits())?;
-                cache.render(d, D3DRS_FOGEND, end.max(start + 0.01).to_bits())?;
+                cache.render(&self.inner, D3DRS_FOGSTART, start.to_bits())?;
+                cache.render(&self.inner, D3DRS_FOGEND, end.max(start + 0.01).to_bits())?;
             }
             for sampler in 0..2 {
                 let filter = if state.linear || sampler == 1 {
@@ -1669,7 +2396,7 @@ impl Device {
                 };
                 let anisotropic = sampler == 0 && state.linear && self.anisotropy > 1;
                 cache.sampler(
-                    d,
+                    &self.inner,
                     sampler,
                     D3DSAMP_MINFILTER,
                     if anisotropic {
@@ -1679,14 +2406,14 @@ impl Device {
                     },
                 )?;
                 cache.sampler(
-                    d,
+                    &self.inner,
                     sampler,
                     D3DSAMP_MAXANISOTROPY,
                     if anisotropic { self.anisotropy } else { 1 },
                 )?;
-                cache.sampler(d, sampler, D3DSAMP_MAGFILTER, filter.0 as u32)?;
+                cache.sampler(&self.inner, sampler, D3DSAMP_MAGFILTER, filter.0 as u32)?;
                 cache.sampler(
-                    d,
+                    &self.inner,
                     sampler,
                     D3DSAMP_MIPFILTER,
                     if state.mipmaps && sampler == 0 {
@@ -1707,10 +2434,16 @@ impl Device {
                 } else {
                     D3DTADDRESS_CLAMP
                 };
-                cache.sampler(d, sampler, D3DSAMP_ADDRESSU, address.0 as u32)?;
-                cache.sampler(d, sampler, D3DSAMP_ADDRESSV, address.0 as u32)?;
+                cache.sampler(&self.inner, sampler, D3DSAMP_ADDRESSU, address.0 as u32)?;
+                let address_v = if sampler == 0 && state.wrap_v {
+                    D3DTADDRESS_WRAP
+                } else {
+                    address
+                };
+                cache.sampler(&self.inner, sampler, D3DSAMP_ADDRESSV, address_v.0 as u32)?;
             }
         }
+        self.cached_state = Some(key);
         Ok(())
     }
     pub fn draw(&mut self, mesh: &Mesh, first: u32, count: u32) -> Result<()> {
@@ -1732,18 +2465,26 @@ impl Device {
             .ok_or("D3D9 terrain buffer needs re-upload after Reset")?;
         // SAFETY: range checked above; shared indices start at zero relative to the base vertex.
         unsafe {
-            self.inner
-                .device
-                .SetStreamSource(0, raw, 0, mesh.stride() as u32)?;
-            self.inner.device.DrawIndexedPrimitive(
-                D3DPT_TRIANGLELIST,
-                first as i32,
-                0,
-                count,
-                0,
-                count / 2,
+            self.state_cache.bind_stream(
+                &self.inner,
+                raw,
+                mesh.stride() as u32,
+                self.caps.software_vertices,
+            )?;
+            profile_call!(
+                self.inner,
+                DrawIndexedPrimitive,
+                self.inner.device.DrawIndexedPrimitive(
+                    D3DPT_TRIANGLELIST,
+                    first as i32,
+                    0,
+                    count,
+                    0,
+                    count / 2,
+                )
             )?;
         }
+        profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
         self.record_draw();
         Ok(())
     }
@@ -1781,34 +2522,123 @@ impl Device {
                 .ok_or("D3D9 dynamic vertex buffer missing")?;
             // SAFETY: the staged range fits the live buffer and is a complete primitive.
             unsafe {
-                self.inner
-                    .device
-                    .SetStreamSource(0, buffer, 0, size_of::<Vertex>() as u32)?;
+                self.state_cache.bind_stream(
+                    &self.inner,
+                    buffer,
+                    size_of::<Vertex>() as u32,
+                    self.caps.software_vertices,
+                )?;
                 if kind == 2 {
-                    self.inner.device.DrawPrimitive(
-                        D3DPT_LINELIST,
-                        base,
-                        chunk.len() as u32 / 2,
+                    profile_call!(
+                        self.inner,
+                        DrawPrimitive,
+                        self.inner.device.DrawPrimitive(
+                            D3DPT_LINELIST,
+                            base,
+                            chunk.len() as u32 / 2,
+                        )
                     )?;
                 } else if kind == 1 {
-                    self.inner.device.DrawPrimitive(
-                        D3DPT_TRIANGLELIST,
-                        base,
-                        chunk.len() as u32 / 3,
+                    profile_call!(
+                        self.inner,
+                        DrawPrimitive,
+                        self.inner.device.DrawPrimitive(
+                            D3DPT_TRIANGLELIST,
+                            base,
+                            chunk.len() as u32 / 3,
+                        )
                     )?;
                 } else {
-                    self.inner.device.DrawIndexedPrimitive(
-                        D3DPT_TRIANGLELIST,
-                        base as i32,
-                        0,
-                        chunk.len() as u32,
-                        0,
-                        chunk.len() as u32 / 2,
-                    )?;
+                    self.submit_transient_quads(base as i32, chunk.len() as u32)?;
                 }
             }
+            profile_count!(self.inner, |c| c.draw(
+                kind == 0,
+                chunk.len() as u32,
+                if kind == 2 {
+                    0
+                } else if kind == 1 {
+                    chunk.len() as u32 / 3
+                } else {
+                    chunk.len() as u32 / 2
+                },
+                if kind == 2 { chunk.len() as u32 / 2 } else { 0 },
+                false
+            ));
             self.record_draw();
         }
+        Ok(())
+    }
+    #[inline]
+    fn submit_transient_quads(&self, base: i32, count: u32) -> windows::core::Result<()> {
+        #[cfg(feature = "dev-diagnostics")]
+        let _timer = self.entity_timer(EntityStep::FirstDraw);
+        // SAFETY: both transient callers bind a checked complete quad range
+        // of the active ring reservation and the shared INDEX16 buffer.
+        unsafe {
+            profile_call!(
+                self.inner,
+                DrawIndexedPrimitive,
+                self.inner.device.DrawIndexedPrimitive(
+                    D3DPT_TRIANGLELIST,
+                    base,
+                    0,
+                    count,
+                    0,
+                    count / 2
+                )
+            )
+        }
+    }
+    /// Upload ordered entity quad batches once without expanding them to triangles.
+    pub fn stage_quads(&mut self, vertices: &[Vertex]) -> Result<StagedQuads> {
+        self.stage_quad_slices(&[vertices])
+    }
+    /// Write the input slices in order into one ring reservation and one lock.
+    pub fn stage_quad_slices(&mut self, slices: &[&[Vertex]]) -> Result<StagedQuads> {
+        let count = crate::geometry::staged_quad_count(slices, self.max_vertices())
+            .ok_or("D3D9 staged quad slices outside alignment or buffer capacity")?;
+        let first = self.stage_vertex_slices(slices, count)?;
+        Ok(StagedQuads {
+            owner: self.inner.clone(),
+            serial: self.transient_serial,
+            first,
+            count: count as u32,
+        })
+    }
+    pub fn draw_staged_quads(
+        &mut self,
+        vertices: &StagedQuads,
+        range: std::ops::Range<u32>,
+    ) -> Result<()> {
+        if !Rc::ptr_eq(&vertices.owner, &self.inner) || vertices.serial != self.transient_serial {
+            return Err("D3D9 stale staged quad stream".into());
+        }
+        let (base, count) =
+            crate::geometry::staged_quad_range(vertices.first, vertices.count, range)
+                .ok_or("D3D9 invalid staged quad range")?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.vertex_pipeline(VertexEncoding::Full)?;
+        self.shared_indices()?;
+        let buffer = self
+            .transient
+            .as_ref()
+            .ok_or("D3D9 missing staged quad buffer")?;
+        // SAFETY: checked device/generation/range; stage_vertices bounds the
+        // stream to shared INDEX16 capacity. NumVertices stays tight per draw.
+        unsafe {
+            self.state_cache.bind_stream(
+                &self.inner,
+                buffer,
+                size_of::<Vertex>() as u32,
+                self.caps.software_vertices,
+            )?;
+            self.submit_transient_quads(base, count)?;
+        }
+        profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
+        self.record_draw();
         Ok(())
     }
     /// Upload a complete HUD once, then draw its ordered state/texture ranges.
@@ -1849,40 +2679,64 @@ impl Device {
             .ok_or("D3D9 missing staged buffer")?;
         // SAFETY: owner, upload generation and bounds were checked; no raw resources escape.
         unsafe {
-            self.inner
-                .device
-                .SetStreamSource(0, buffer, 0, size_of::<Vertex>() as u32)?;
-            self.inner.device.DrawPrimitive(
-                D3DPT_TRIANGLELIST,
-                vertices.first + range.start,
-                range.len() as u32 / 3,
+            self.state_cache.bind_stream(
+                &self.inner,
+                buffer,
+                size_of::<Vertex>() as u32,
+                self.caps.software_vertices,
+            )?;
+            profile_call!(
+                self.inner,
+                DrawPrimitive,
+                self.inner.device.DrawPrimitive(
+                    D3DPT_TRIANGLELIST,
+                    vertices.first + range.start,
+                    range.len() as u32 / 3,
+                )
             )?;
         }
+        profile_count!(self.inner, |c| c.draw(
+            false,
+            range.len() as u32,
+            range.len() as u32 / 3,
+            0,
+            false
+        ));
         self.record_draw();
         Ok(())
     }
     fn stage_vertices(&mut self, vertices: &[Vertex]) -> Result<u32> {
-        if vertices.is_empty() || vertices.len() > self.max_vertices() {
+        self.stage_vertex_slices(&[vertices], vertices.len())
+    }
+    // Count is the sum of the lengths of these immutable slices, either from
+    // the single-slice caller or the checked quad count.
+    fn stage_vertex_slices(&mut self, slices: &[&[Vertex]], count: usize) -> Result<u32> {
+        if count == 0 || count > self.max_vertices() {
             return Err("D3D9 transient upload outside buffer capacity".into());
         }
+        debug_assert_eq!(count, slices.iter().map(|s| s.len()).sum::<usize>());
         if self.transient.is_none() {
             let mut buffer = None;
             self.transient_capacity = self.max_vertices() * size_of::<Vertex>();
             self.transient_ring.reset();
             // SAFETY: bounded capacity, creator thread; released before Reset.
             unsafe {
-                self.inner.device.CreateVertexBuffer(
-                    self.transient_capacity as u32,
-                    (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32
-                        | if self.caps.software_vertices {
-                            D3DUSAGE_SOFTWAREPROCESSING as u32
-                        } else {
-                            0
-                        },
-                    FVF,
-                    D3DPOOL_DEFAULT,
-                    &mut buffer,
-                    ptr::null_mut(),
+                profile_call!(
+                    self.inner,
+                    CreateVertexBuffer,
+                    self.inner.device.CreateVertexBuffer(
+                        self.transient_capacity as u32,
+                        (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32
+                            | if self.caps.software_vertices {
+                                D3DUSAGE_SOFTWAREPROCESSING as u32
+                            } else {
+                                0
+                            },
+                        FVF,
+                        D3DPOOL_DEFAULT,
+                        &mut buffer,
+                        ptr::null_mut(),
+                    )
                 )?;
             }
             self.transient = buffer;
@@ -1895,39 +2749,66 @@ impl Device {
             .ok_or("D3D9 upload sequence exhausted")?;
         self.inner.stream_sequence.set(serial);
         self.transient_serial = serial;
-        let bytes = bytemuck::cast_slice::<_, u8>(vertices);
+        let bytes = count * size_of::<Vertex>();
         let (offset, discard) = self
             .transient_ring
-            .reserve(bytes.len(), self.transient_capacity)
+            .reserve(bytes, self.transient_capacity)
             .ok_or("D3D9 transient ring overflow")?;
+        if discard {
+            self.state_cache.stream.invalidate();
+        }
         let buffer = self
             .transient
             .as_ref()
             .ok_or("D3D9 dynamic vertex buffer missing")?;
-        // SAFETY: lock size matches the copy. NOOVERWRITE appends to untouched storage;
-        // DISCARD lets the driver rename it when the bounded ring wraps.
+        // SAFETY: the immutable slices' total size matches the checked lock.
+        // NOOVERWRITE appends to untouched storage. DISCARD permits renaming.
         unsafe {
             let mut memory = ptr::null_mut();
-            buffer.Lock(
-                offset as u32,
-                bytes.len() as u32,
-                &mut memory,
-                if discard {
-                    D3DLOCK_DISCARD
+            {
+                #[cfg(feature = "dev-diagnostics")]
+                let _timer = self.entity_timer(if discard {
+                    EntityStep::LockDiscard
                 } else {
-                    D3DLOCK_NOOVERWRITE
-                } as u32,
-            )?;
+                    EntityStep::LockNoOverwrite
+                });
+                profile_call!(
+                    self.inner,
+                    LockVertex,
+                    buffer.Lock(
+                        offset as u32,
+                        bytes as u32,
+                        &mut memory,
+                        if discard {
+                            D3DLOCK_DISCARD
+                        } else {
+                            D3DLOCK_NOOVERWRITE
+                        } as u32,
+                    )
+                )?;
+            }
             if memory.is_null() {
-                buffer.Unlock()?;
+                profile_call!(self.inner, UnlockVertex, buffer.Unlock())?;
                 return Err("D3D9 empty transient lock".into());
             }
-            ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            buffer.Unlock()?;
+            {
+                #[cfg(feature = "dev-diagnostics")]
+                let _timer = self.entity_timer(EntityStep::Copy);
+                let mut dest = memory.cast::<u8>();
+                for vertices in slices {
+                    let source = bytemuck::cast_slice::<_, u8>(vertices);
+                    ptr::copy_nonoverlapping(source.as_ptr(), dest, source.len());
+                    dest = dest.add(source.len());
+                }
+            }
+            #[cfg(feature = "dev-diagnostics")]
+            let _timer = self.entity_timer(EntityStep::Unlock);
+            profile_call!(self.inner, UnlockVertex, buffer.Unlock())?;
         }
-        self.uploads += bytes.len() as u64;
-        self.stream_uploads += bytes.len() as u64;
+        self.uploads += bytes as u64;
+        self.stream_uploads += bytes as u64;
         self.stream_locks += 1;
+        profile_count!(self.inner, |c| c.upload_bytes[1] += bytes as u64);
         Ok((offset / size_of::<Vertex>()) as u32)
     }
     /// Capture only on request. Readback is deliberately absent from the normal frame path.
@@ -1986,6 +2867,46 @@ impl Vertex {
         }
     }
 }
+
+/// Clear texels without reading or writing row padding.
+///
+/// # Safety
+/// `dest` must name writable locked texture rows. `pitch` must be at least
+/// `row_bytes`, and each row's texel bytes must be within the same allocation.
+unsafe fn zero_texture_rows(dest: *mut u8, row_bytes: usize, pitch: usize, height: usize) {
+    // SAFETY: the caller guarantees every row is writable. Merge contiguous
+    // rows into one clear when the driver has not added row padding.
+    unsafe {
+        if pitch == row_bytes {
+            ptr::write_bytes(dest, 0, row_bytes * height);
+        } else {
+            for row in 0..height {
+                ptr::write_bytes(dest.add(row * pitch), 0, row_bytes);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zero_texture_rows;
+
+    #[test]
+    fn transparent_clear_keeps_pitch_padding_and_surrounding_bytes() {
+        for pitch in [8, 12] {
+            let mut bytes = [123u8; 40];
+            let mut expected = bytes;
+            for row in 0..3 {
+                let start = 4 + row * pitch;
+                expected[start..start + 8].fill(0);
+            }
+            // SAFETY: all three rows fit inside `bytes` and are disjoint.
+            unsafe { zero_texture_rows(bytes.as_mut_ptr().add(4), 8, pitch, 3) };
+            assert_eq!(bytes, expected);
+        }
+    }
+}
+
 pub fn rgba_to_argb(rgba: u32) -> u32 {
     (rgba & 0xff00ff00) | (rgba & 0xff) << 16 | (rgba >> 16 & 0xff)
 }

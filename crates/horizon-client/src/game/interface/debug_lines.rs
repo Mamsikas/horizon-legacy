@@ -173,13 +173,10 @@ impl Game<'_> {
                     // Horizon's own passes, in a group of their own.
                     let own_lines = self.renderer.as_ref().map_or_else(Vec::new, |r| {
                         #[cfg(all(windows, feature = "legacy-d3d9"))]
-                        {
-                            overlay::labelled_pass_lines("D3D9 CPU", &r.cpu_pass_times())
+                        if r.is_d3d9() {
+                            return overlay::labelled_pass_lines("D3D9 CPU", &r.cpu_pass_times());
                         }
-                        #[cfg(not(all(windows, feature = "legacy-d3d9")))]
-                        {
-                            overlay::labelled_pass_lines("Horizon GPU", &r.own_pass_times())
-                        }
+                        overlay::labelled_pass_lines("Horizon GPU", &r.own_pass_times())
                     });
                     if self.debug && !own_lines.is_empty() {
                         d.group("Horizon passes", own_lines);
@@ -289,7 +286,7 @@ impl Game<'_> {
         let total = side * side * (self.world.layout().height() / 16) as usize;
         d.line(format!(
             "C: {}/{total} (s) D: {distance}, pC: {:03}, aB: {:02}",
-            r.drawn_sections,
+            r.drawn_sections(),
             self.streaming.pending(),
             0
         ));

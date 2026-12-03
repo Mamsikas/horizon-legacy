@@ -37,7 +37,7 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
         },
         screen: NoResources::new(looked_in, horizon_hooks::engine::get_the_game()),
         pointer: (0.0, 0.0),
-        api: settings.horizon.api,
+        api: settings.horizon.effective_api(),
         settings: settings.clone(),
         error: None,
     };
@@ -50,7 +50,7 @@ impl Missing {
     fn size(&self) -> [u32; 2] {
         self.renderer
             .as_ref()
-            .map_or([1280, 720], |r| [r.config.width, r.config.height])
+            .map_or([1280, 720], |r| [r.config().width, r.config().height])
     }
 
     /// `f` over a Ui of the window's size, the cursor where the pointer is.

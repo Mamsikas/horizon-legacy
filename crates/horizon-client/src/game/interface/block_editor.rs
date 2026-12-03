@@ -442,7 +442,7 @@ impl Game<'_> {
         let size = self
             .renderer
             .as_ref()
-            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+            .map_or([1, 1], |r| [r.config().width, r.config().height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let cursor = self.cursor;
         let shift = self.has_shift_down();
@@ -544,7 +544,7 @@ impl Game<'_> {
         let size = self
             .renderer
             .as_ref()
-            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+            .map_or([1, 1], |r| [r.config().width, r.config().height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         match key {
             KeyCode::Escape => {

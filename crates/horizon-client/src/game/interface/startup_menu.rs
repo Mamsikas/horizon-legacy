@@ -87,6 +87,7 @@ impl StartupMenu {
                     seed: Some(options.seed),
                     creative: options.creative,
                     create: None,
+                    existing_only: false,
                 })
         };
         let mut menu = Self {
@@ -247,6 +248,7 @@ impl StartupMenu {
                 seed: None,
                 creative: false,
                 create: None,
+                existing_only: true,
             },
             Action::Create {
                 folder,
@@ -260,6 +262,7 @@ impl StartupMenu {
                 seed,
                 creative,
                 create: Some(Box::new(options)),
+                existing_only: false,
             },
             Action::Connect {
                 address,
@@ -497,7 +500,7 @@ impl Loading {
     }
     pub(super) fn apply_menu_settings(&mut self) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.gamma = self.settings.gamma;
+            renderer.set_gamma(self.settings.gamma);
             renderer.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
         }
 
@@ -544,7 +547,7 @@ impl Loading {
     fn menu_size(&self) -> [u32; 2] {
         self.renderer
             .as_ref()
-            .map_or([1280, 720], |r| [r.config.width, r.config.height])
+            .map_or([1280, 720], |r| [r.config().width, r.config().height])
     }
 
     fn save_menu_address(&mut self) {
@@ -1212,7 +1215,7 @@ impl Loading {
                     let size = self
                         .renderer
                         .as_ref()
-                        .map_or([1280, 720], |r| [r.config.width, r.config.height]);
+                        .map_or([1280, 720], |r| [r.config().width, r.config().height]);
                     let b = HudBatch::new(size, self.settings.gui_scale_inputs());
                     title.drag(self.menu.cursor, (b.width, b.height));
                     title.drag_field(&self.gui.as_ref().unwrap().atlas, self.menu.cursor.0);
@@ -1469,6 +1472,11 @@ impl Loading {
             })?;
         }
         self.progress = Progress::new();
+        #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+        self.progress.d3d9.store(
+            self.renderer.as_ref().is_some_and(|r| r.is_d3d9()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let options = self.options.as_ref().ok_or("loading already finished")?;
         let (receiver, handle) = spawn_loader(
             options,
@@ -1608,6 +1616,7 @@ mod tests {
                         seed: Some(1),
                         creative: true,
                         create: Some(Box::new(options)),
+                        existing_only: false,
                     }),
                     ..Default::default()
                 };

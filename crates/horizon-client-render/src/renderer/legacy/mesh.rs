@@ -4,6 +4,8 @@ mod compact;
 pub(super) mod convert;
 mod shadows;
 mod upload;
+#[cfg(feature = "legacy-d3d9-dev")]
+pub(super) mod visible_pack;
 pub(super) use compact::Compactor;
 pub(super) struct Packet {
     pub page: usize,
@@ -11,9 +13,28 @@ pub(super) struct Packet {
     pub first: u32,
     pub count: u32,
     pub source: Range<u32>,
+    pub bucket: u8,
+    pub clusters: Range<u16>,
+    pub fine_clusters: Range<u16>,
 }
+pub(super) type Bounds = [Vec3; 2];
+pub(super) type SolidBounds = [Bounds; 7];
+pub(super) const MAX_SOLID_CLUSTERS: usize = 128;
+
+pub(super) fn cluster_vertices(count: u32) -> u32 {
+    // At most eight clusters in one packet, each ending on a quad boundary.
+    (count / 4).div_ceil(8).max(64) * 4
+}
+
+pub(super) fn fine_cluster_vertices(count: u32) -> u32 {
+    // Half the coarse width, rounded down to a full quad.
+    cluster_vertices(count) / 8 * 4
+}
+
 pub(super) struct Section {
     pub solid: Vec<Packet>,
+    pub solid_bounds: Option<Box<SolidBounds>>,
+    pub solid_clusters: Box<[Bounds]>,
     pub translucent: Vec<dx::TextureRange>,
     pub translucent_order: std::cell::RefCell<dx::PageOrder>,
     pub vertices: Arc<dx::MeshData>,
@@ -22,7 +43,25 @@ pub(super) struct Section {
     pub sides: crate::mesher::Sides,
     pub blocks: Vec<([i32; 3], u32)>,
     pub revision: u64,
+    block_entity_revision: u64,
     pub bytes: u64,
+}
+impl Section {
+    fn invalidate_block_entity(&mut self, pos: [i32; 3], revision: u64) {
+        self.blocks.retain(|(at, _)| *at != pos);
+        self.block_entity_revision = revision;
+    }
+
+    pub(super) fn candidate_slices(&self, vertices: Range<u32>) -> &[GpuSlice] {
+        if self.gpu.len() <= 2 {
+            return &self.gpu;
+        }
+        // Arrival, demand upload and compaction all keep the source slices sorted.
+        let start = self.gpu.partition_point(|s| s.source.end <= vertices.start);
+        let slices = &self.gpu[start..];
+        let end = slices.partition_point(|s| s.source.start < vertices.end);
+        &slices[..end]
+    }
 }
 pub(super) type RegionKey = (i32, i32, i32);
 pub(super) struct GpuSlice {
@@ -36,6 +75,7 @@ pub(super) struct Arena {
     pub live: u32,
     pub last_used: u64,
     pub sections: Vec<SectionKey>,
+    pub material_packed: bool,
 }
 pub(super) fn region_key(key: SectionKey) -> RegionKey {
     (
@@ -61,10 +101,32 @@ struct PendingArena {
 #[derive(Default)]
 pub(super) struct DrawBatch {
     pub next: Vec<(u32, u32)>,
+    clipped: Vec<ClippedRange>,
     ranges: Vec<(u32, u32)>,
     indices: Option<dx::Indices>,
+    dense_attempted: bool,
+    dense_savings: dx::IndexSavings,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    gap_draws_added: u32,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    gap_vertices_removed: u32,
 }
+struct ClippedRange {
+    full: Range<u32>,
+    kept: Range<u32>,
+}
+
 impl DrawBatch {
+    pub fn start_plan(&mut self) {
+        self.next.clear();
+        self.clipped.clear();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        {
+            self.gap_draws_added = 0;
+            self.gap_vertices_removed = 0;
+        }
+    }
+
     pub fn append(&mut self, first: u32, count: u32) {
         if let Some(last) = self.next.last_mut()
             && last.0 + last.1 == first
@@ -74,15 +136,118 @@ impl DrawBatch {
             self.next.push((first, count));
         }
     }
+    pub fn append_clipped(&mut self, full: Range<u32>, keep: Range<u32>) {
+        let kept = full.start.max(keep.start)..full.end.min(keep.end);
+        self.clipped.push(ClippedRange { full, kept });
+    }
+    pub fn finish_plan(&mut self, min_gap: Option<u32>) {
+        if !self.clipped.is_empty() {
+            // Visible sections arrive in camera order. Find the contiguous
+            // draws in arena order before trimming either end of each draw.
+            self.clipped.sort_unstable_by_key(|part| part.full.start);
+            let mut kept = 0..0;
+            let mut end = 0;
+            for part in self.clipped.drain(..) {
+                let adjacent = part.full.start == end;
+                // This interval is in an originally contiguous draw. Every
+                // vertex in it came from the omitted ends or fully clipped
+                // packets. Keep the surviving quads in their arena order.
+                let split = adjacent
+                    && !kept.is_empty()
+                    && !part.kept.is_empty()
+                    && min_gap.is_some_and(|min| part.kept.start.saturating_sub(kept.end) >= min);
+                if !adjacent || split {
+                    if !kept.is_empty() {
+                        self.next.push((kept.start, kept.end - kept.start));
+                    }
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    if split {
+                        self.gap_draws_added += 1;
+                        self.gap_vertices_removed += part.kept.start - kept.end;
+                    }
+                    kept = 0..0;
+                }
+                end = part.full.end;
+                if !part.kept.is_empty() {
+                    if kept.is_empty() {
+                        kept.start = part.kept.start;
+                    }
+                    kept.end = part.kept.end;
+                }
+            }
+            if !kept.is_empty() {
+                self.next.push((kept.start, kept.end - kept.start));
+            }
+            return;
+        }
+        // Canonical ranges keep camera motion from rewriting the IB.
+        self.next.sort_unstable();
+        let mut used = 0;
+        for i in 0..self.next.len() {
+            let (first, count) = self.next[i];
+            if used > 0 && self.next[used - 1].0 + self.next[used - 1].1 == first {
+                self.next[used - 1].1 += count;
+            } else {
+                self.next[used] = (first, count);
+                used += 1;
+            }
+        }
+        self.next.truncate(used);
+    }
     pub fn bytes(&self) -> usize {
         (self.next.capacity() + self.ranges.capacity()) * size_of::<(u32, u32)>()
+            + self.clipped.capacity() * size_of::<ClippedRange>()
+            + self.indices.as_ref().map_or(0, dx::Indices::cpu_bytes)
     }
     pub fn gpu_bytes(&self) -> u64 {
         self.indices.as_ref().map_or(0, dx::Indices::bytes)
     }
+    pub fn cached_bytes(&self) -> u64 {
+        self.indices
+            .as_ref()
+            .map_or(0, |indices| indices.bytes() + indices.cpu_bytes() as u64)
+    }
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn profile_gaps(&self, device: &mut dx::Device) {
+        if self.gap_draws_added != 0 {
+            device.profile_solid_gaps(self.gap_draws_added, self.gap_vertices_removed);
+        }
+    }
     pub fn release_indices(&mut self) {
         self.indices = None;
         self.ranges.clear();
+        self.dense_attempted = false;
+    }
+    fn prepare_dense_indices(
+        &mut self,
+        device: &mut dx::Device,
+        scratch: &mut dx::IndexBatch,
+        byte_limit: u64,
+    ) -> Result<()> {
+        if self.ranges != self.next {
+            self.release_indices();
+            // Observe the same canonical ranges again before uploading an IB.
+            if self.next.len() >= 4 {
+                self.ranges.clone_from(&self.next);
+            }
+        } else if !self.dense_attempted {
+            self.dense_attempted = true;
+            if let Some(savings) =
+                scratch.dense_solid(&self.ranges, device.caps.max_primitive_count, byte_limit)?
+            {
+                match device.cache_indices(scratch) {
+                    Ok(indices) => {
+                        self.indices = Some(indices);
+                        self.dense_savings = savings;
+                    }
+                    Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
+                    Err(error) => {
+                        log::debug!("D3D9 dense solid indices: {error}; using shared quad indices")
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     pub fn draw(
         &mut self,
@@ -90,6 +255,7 @@ impl DrawBatch {
         mesh: &dx::Mesh,
         scratch: &mut dx::IndexBatch,
         unchanged: bool,
+        dense_byte_limit: Option<u64>,
     ) -> Result<()> {
         if self.next.is_empty() {
             return Ok(());
@@ -102,29 +268,19 @@ impl DrawBatch {
                 return device.draw_cached(mesh, indices);
             }
         }
-        // Visibility membership matters; near-first ordering of opaque sections
-        // does not. Canonical ranges keep camera motion from rewriting the IB.
-        if !unchanged {
-            self.next.sort_unstable();
-            let mut used = 0;
-            for i in 0..self.next.len() {
-                let (first, count) = self.next[i];
-                if used > 0 && self.next[used - 1].0 + self.next[used - 1].1 == first {
-                    self.next[used - 1].1 += count;
-                } else {
-                    self.next[used] = (first, count);
-                    used += 1;
+        if device.caps.software_vertices {
+            if let Some(limit) = dense_byte_limit {
+                self.prepare_dense_indices(device, scratch, limit)?;
+                if let Some(indices) = &self.indices {
+                    return device.draw_dense_solid(mesh, indices, self.dense_savings);
                 }
             }
-            self.next.truncate(used);
-        }
-        if device.caps.software_vertices {
-            // Reuse the same visibility plan and group texture/state changes on
-            // FFP too. Keep every draw's transformed range tight: a sparse IB
-            // spanning a whole page would transform hidden vertices on the CPU.
+            // Keep the transformed range tight when the gaps would cost more VP.
             for &(first, count) in &self.next {
                 device.draw(mesh, first, count)?;
             }
+            #[cfg(feature = "legacy-d3d9-dev")]
+            self.profile_gaps(device);
             return Ok(());
         }
         if self.next.len() == 1 {
@@ -278,6 +434,8 @@ impl Renderer {
         }
         let convert::Converted {
             solid,
+            solid_bounds,
+            solid_clusters,
             translucent,
             shadow,
             sides,
@@ -286,7 +444,9 @@ impl Renderer {
             visibility,
             gpu,
         } = ready;
-        let bytes = shadow.bytes();
+        let bytes = shadow.bytes()
+            + u64::from(solid_bounds.is_some()) * size_of::<SolidBounds>() as u64
+            + size_of_val(solid_clusters.as_ref()) as u64;
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;
         self.release_gpu_section(key);
         if let Some(old) = self.sections.remove(&key) {
@@ -299,6 +459,8 @@ impl Renderer {
             Section {
                 translucent_order: Default::default(),
                 solid,
+                solid_bounds,
+                solid_clusters,
                 translucent,
                 vertices: shadow,
                 gpu: Vec::new(),
@@ -306,6 +468,7 @@ impl Renderer {
                 sides,
                 blocks,
                 revision: self.revision,
+                block_entity_revision: self.revision,
                 bytes,
             },
             bounds,
@@ -461,6 +624,8 @@ impl Renderer {
         if self.seen_resets != self.device.resets
             || self.arenas.values().any(|a| !a.mesh.resident())
         {
+            #[cfg(feature = "legacy-d3d9-dev")]
+            self.visible_pack.invalidate();
             self.seen_resets = self.device.resets;
             self.arenas.clear();
             self.gpu_mesh_bytes = 0;
@@ -476,8 +641,8 @@ impl Renderer {
             missing |= section.gpu.is_empty()
                 && !section.vertices.is_empty()
                 && self.frames >= section.retry_after;
-            for slice in &section.gpu {
-                self.arenas.get_mut(&slice.arena).unwrap().last_used = self.frames + 1;
+            for group in section.gpu.chunk_by(|a, b| a.arena == b.arena) {
+                self.arenas.get_mut(&group[0].arena).unwrap().last_used = self.frames + 1;
             }
         }
         if !missing {
@@ -550,6 +715,7 @@ impl Renderer {
                             live,
                             last_used: self.frames + 1,
                             sections: page.sections,
+                            material_packed: false,
                         },
                     );
                 }
@@ -579,6 +745,9 @@ impl Renderer {
         Ok(())
     }
     pub fn clear_sections(&mut self, layout: ColumnLayout) {
+        #[cfg(feature = "legacy-d3d9-dev")]
+        self.visible_pack.invalidate();
+        self.static_entities.clear();
         self.pending_sections.clear();
         if let Some(worker) = &mut self.compactor {
             worker.cancel_uploads();
@@ -613,12 +782,18 @@ impl Renderer {
             .keys()
             .filter(|k| columns.contains(&(k.0, k.2)))
             .collect();
+        let mut removed_block_entities = false;
         for key in keys {
             self.release_gpu_section(key);
             if let Some(s) = self.sections.remove(&key) {
+                removed_block_entities |= !s.blocks.is_empty();
                 self.mesh_bytes -= s.bytes;
                 self.decoded_mesh_bytes -= s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;
             }
+        }
+        if removed_block_entities {
+            // The shared snapshot catalog prunes unloaded sections on membership changes.
+            self.revision = self.revision.wrapping_add(1);
         }
     }
     pub fn has_section(&self, key: SectionKey) -> bool {
@@ -632,6 +807,11 @@ impl Renderer {
     }
     pub fn block_entities(&self) -> impl Iterator<Item = &([i32; 3], u32)> {
         self.sections.values().flat_map(|s| &s.blocks)
+    }
+    /// Use the same near-column mask as the legacy terrain walk.
+    pub fn block_model_columns(camera: DVec3, radius: i32) -> impl Fn(i32, i32) -> bool + Copy {
+        let center = gfx::resident::camera_column(camera);
+        move |x, z| crate::streaming::in_view_distance(center, radius, x, z)
     }
     pub fn visible_block_entities(
         &self,
@@ -686,6 +866,17 @@ impl Renderer {
     pub fn block_entity_revision(&self) -> u64 {
         self.revision
     }
+    /// A piston can move a block entity before an updated terrain mesh arrives.
+    pub fn invalidate_block_entity_position(&mut self, pos: [i32; 3]) {
+        let Some(y) = self.layout.section_index(pos[1]) else {
+            return;
+        };
+        let key = (pos[0] >> 4, y as i32, pos[2] >> 4);
+        if let Some(section) = self.sections.get_mut(&key) {
+            self.revision = self.revision.wrapping_add(1);
+            section.invalidate_block_entity(pos, self.revision);
+        }
+    }
     pub fn block_entity_section_revision(
         &self,
         section: [i32; 3],
@@ -694,7 +885,7 @@ impl Renderer {
             .get(&(section[0], section[1], section[2]))
             .map(|s| StaticSectionRevision {
                 mesh: s.revision,
-                block_entities: s.revision,
+                block_entities: s.block_entity_revision,
             })
     }
 }
@@ -702,7 +893,9 @@ fn terrain_quad(input: &[TerrainVertex]) -> [dx::Vertex; 4] {
     std::array::from_fn(|i| dx::Vertex {
         pos: input[i].pos,
         uv: input[i].uv(),
-        color: dx::rgba_to_argb(input[i].color),
+        // Terrain stores emission and fluid flags in this byte. The sprite
+        // alone supplies coverage for both cutout and blended terrain.
+        color: dx::rgba_to_argb(input[i].color | 0xff00_0000),
         light: light_uv(u32::from(input[i].light)),
     })
 }
@@ -740,4 +933,97 @@ pub(super) fn draw_range(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_surface_metadata_does_not_become_vertex_alpha() {
+        let rgb = 0xff56_3412;
+        let fire = crate::mesher::giving_off(crate::mesher::emitting(rgb, 2), 15);
+        let lava = crate::mesher::as_fluid(fire);
+        for color in [rgb, fire, lava] {
+            let vertex = TerrainVertex::new([1.0; 3], [0.5; 2], 1, color, 0x00f0);
+            let dx = terrain_quad(&[vertex; 4]);
+            assert_eq!(dx[0].color, 0xff12_3456);
+            assert_eq!(dx[0].pos, vertex.pos);
+            assert_eq!(dx[0].uv, vertex.uv());
+            assert_eq!(dx[0].light, light_uv(0x00f0));
+        }
+    }
+
+    #[test]
+    fn clipped_solid_draws_keep_contiguous_runs_without_adding_calls() {
+        let mut batch = DrawBatch::default();
+        batch.append_clipped(16..24, 16..20);
+        batch.append_clipped(40..48, 44..48);
+        batch.append_clipped(0..8, 4..8);
+        batch.append_clipped(24..32, 0..0);
+        batch.append_clipped(8..16, 0..0);
+        batch.finish_plan(None);
+        assert_eq!(batch.next, [(4, 16), (44, 4)]);
+        batch.start_plan();
+        batch.append_clipped(48..56, 52..56);
+        batch.finish_plan(None);
+        assert_eq!(batch.next, [(52, 4)]);
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    #[test]
+    fn split_only_large_gaps_within_contiguous_solid_draws() {
+        let mut batch = DrawBatch::default();
+        for (threshold, expected, splits, removed) in [
+            (None, &[(0, 1032), (1040, 4)][..], 0, 0),
+            (Some(1024), &[(0, 1032), (1040, 4)][..], 0, 0),
+            (Some(512), &[(0, 264), (776, 256), (1040, 4)][..], 1, 512),
+            (
+                Some(256),
+                &[(0, 4), (260, 4), (776, 256), (1040, 4)][..],
+                2,
+                768,
+            ),
+        ] {
+            batch.start_plan();
+            batch.append_clipped(512..1032, 776..1032);
+            batch.append_clipped(1040..1048, 1040..1044);
+            batch.append_clipped(4..260, 0..0);
+            batch.append_clipped(260..512, 260..264);
+            batch.append_clipped(0..4, 0..4);
+            batch.finish_plan(threshold);
+            assert_eq!(batch.next, expected);
+            assert_eq!(
+                (batch.gap_draws_added, batch.gap_vertices_removed),
+                (splits, removed)
+            );
+        }
+    }
+
+    #[test]
+    fn moving_a_block_entity_invalidates_its_snapshot_without_invalidating_the_mesh() {
+        let moved = [-2, 5, 3];
+        let neighbour = ([-1, 5, 3], 20);
+        let mut section = Section {
+            solid: Vec::new(),
+            solid_bounds: None,
+            solid_clusters: Box::default(),
+            translucent: Vec::new(),
+            translucent_order: Default::default(),
+            vertices: Arc::new(dx::MeshData::new(&[])),
+            gpu: Vec::new(),
+            retry_after: 0,
+            sides: Default::default(),
+            blocks: vec![(moved, 20), neighbour],
+            revision: 41,
+            block_entity_revision: 41,
+            bytes: 0,
+        };
+
+        section.invalidate_block_entity(moved, 42);
+
+        assert_eq!(section.blocks, [neighbour]);
+        assert_eq!(section.block_entity_revision, 42);
+        assert_eq!(section.revision, 41);
+    }
 }

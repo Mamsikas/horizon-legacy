@@ -4,23 +4,38 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+mod materials;
+
 type Snapshot = (SectionKey, u64, Arc<dx::MeshData>);
 pub(super) struct Job {
     region: RegionKey,
     sections: Vec<Snapshot>,
     resident: bool,
+    material_runs: Option<Vec<materials::Run>>,
+    profile_decode: bool,
 }
 struct Prepared {
     region: RegionKey,
     sections: Vec<(SectionKey, u64, Range<u32>)>,
     resident: bool,
     encoded: dx::EncodedVertices,
+    material_parts: Option<Vec<dx::UploadPart<usize>>>,
+    material_decode: Option<Duration>,
+}
+#[derive(Default)]
+struct DecodeStats {
+    jobs: u64,
+    bytes: u64,
+    wall: Duration,
+    max: Duration,
 }
 pub(super) enum Work {
     Compact(Job),
     Upload(upload::Job),
     Shadow(shadows::Job),
     ReleaseShadow(Arc<dx::MeshData>),
+    #[cfg(feature = "legacy-d3d9-dev")]
+    PackVisible(visible_pack::Job),
 }
 pub(in super::super) struct Compactor {
     pub(super) jobs: SyncSender<Work>,
@@ -36,14 +51,26 @@ pub(in super::super) struct Compactor {
     pub(super) shadow_busy: bool,
     pub(super) shadow_stats: [u64; 3],
     busy: bool,
+    material_decode: DecodeStats,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) visible_packs: Receiver<visible_pack::Finished>,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) visible_pack_busy: bool,
 }
 impl Compactor {
-    pub(in super::super) fn new(layout: Arc<dx::AtlasSet>, hardware: bool) -> Option<Self> {
+    pub(in super::super) fn new(
+        layout: Arc<dx::AtlasSet>,
+        hardware: bool,
+        honey_layers: Option<[u16; 3]>,
+        cull_solid: bool,
+    ) -> Option<Self> {
         // One slot each for compaction, deferred shadow compression and its release.
         let (jobs, input) = mpsc::sync_channel::<Work>(upload::MAX_JOBS + 3);
         let (output, done) = mpsc::sync_channel(1);
         let (uploads, upload_done) = mpsc::sync_channel(2);
         let (shadows, shadow_done) = mpsc::sync_channel(1);
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let (visible_output, visible_packs) = mpsc::sync_channel(1);
         let upload_quota = Arc::new(AtomicUsize::new(0));
         let upload_count = Arc::new(AtomicUsize::new(0));
         let upload_epoch = Arc::new(AtomicUsize::new(0));
@@ -51,7 +78,7 @@ impl Compactor {
         std::thread::Builder::new()
             .name("d3d9 section staging".into())
             .spawn(move || {
-                let mut scratch = convert::Scratch::default();
+                let mut scratch = convert::Scratch::new(honey_layers, cull_solid);
                 let mut next = None;
                 while let Some(work) = next.take().or_else(|| input.recv().ok()) {
                     let job = match work {
@@ -63,6 +90,15 @@ impl Compactor {
                         }
                         Work::ReleaseShadow(source) => {
                             drop(source);
+                            continue;
+                        }
+                        #[cfg(feature = "legacy-d3d9-dev")]
+                        Work::PackVisible(job) => {
+                            let ready = job.prepare();
+                            let _ = crate::spans::take_raw();
+                            if visible_output.send(ready).is_err() {
+                                break;
+                            }
                             continue;
                         }
                         Work::Upload(job) => {
@@ -90,16 +126,33 @@ impl Compactor {
                             .first()
                             .map_or(dx::VertexEncoding::Full, |s| s.2.encoding());
                         let mut combined = dx::EncodedVertices::empty(encoding);
+                        let material_compaction = job.material_runs.is_some();
+                        let decode_start =
+                            (material_compaction && job.profile_decode).then(Instant::now);
                         for (key, revision, data) in job.sections {
                             let first = combined.len() as u32;
-                            combined.append_mesh(&data)?;
+                            if material_compaction {
+                                combined.append_mesh_for_material_compaction(&data)?;
+                            } else {
+                                combined.append_mesh(&data)?;
+                            }
                             sections.push((key, revision, first..combined.len() as u32));
                         }
+                        let material_decode = decode_start.map(|start| start.elapsed());
+                        let (encoded, material_parts) = match job
+                            .material_runs
+                            .and_then(|runs| materials::pack(&combined, runs))
+                        {
+                            Some((encoded, parts)) => (encoded, Some(parts)),
+                            None => (combined, None),
+                        };
                         Ok(Prepared {
                             region: job.region,
                             sections,
                             resident: job.resident,
-                            encoded: combined,
+                            encoded,
+                            material_parts,
+                            material_decode,
                         })
                     };
                     let prepared = prepare();
@@ -124,7 +177,33 @@ impl Compactor {
             shadow_busy: false,
             shadow_stats: [0; 3],
             busy: false,
+            material_decode: DecodeStats::default(),
+            #[cfg(feature = "legacy-d3d9-dev")]
+            visible_packs,
+            #[cfg(feature = "legacy-d3d9-dev")]
+            visible_pack_busy: false,
         })
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) fn can_pack_visible(&self) -> bool {
+        !self.busy
+            && !self.shadow_busy
+            && !self.visible_pack_busy
+            && self.upload_count.load(Ordering::Relaxed) == 0
+    }
+
+    pub(in super::super) fn log_material_decode(&mut self) {
+        let stats = std::mem::take(&mut self.material_decode);
+        if stats.jobs != 0 {
+            log::info!(
+                "D3D9 material_compaction_decode jobs={} bytes={} wall_ms={:.3} max_ms={:.3}",
+                stats.jobs,
+                stats.bytes,
+                stats.wall.as_secs_f64() * 1e3,
+                stats.max.as_secs_f64() * 1e3,
+            );
+        }
     }
 }
 impl Renderer {
@@ -143,6 +222,13 @@ impl Renderer {
                 return Ok(());
             }
         };
+        if let Some(wall) = prepared.material_decode {
+            let stats = &mut worker.material_decode;
+            stats.jobs += 1;
+            stats.bytes += prepared.encoded.bytes().len() as u64;
+            stats.wall += wall;
+            stats.max = stats.max.max(wall);
+        }
         if prepared.sections.iter().any(|(key, revision, _)| {
             self.sections
                 .get(key)
@@ -174,13 +260,28 @@ impl Renderer {
         self.next_arena += 1;
         let id = self.next_arena;
         let mut keys = Vec::new();
-        for (key, _, source) in prepared.sections {
+        let mut parts = prepared
+            .material_parts
+            .map(|parts| parts.into_iter().peekable());
+        let material_packed = parts.is_some();
+        for (slot, (key, _, source)) in prepared.sections.into_iter().enumerate() {
             self.release_gpu_section(key);
-            self.sections.get_mut(&key).unwrap().gpu.push(GpuSlice {
-                arena: id,
-                first: source.start,
-                source: 0..source.end - source.start,
-            });
+            let gpu = &mut self.sections.get_mut(&key).unwrap().gpu;
+            if let Some(parts) = &mut parts {
+                while let Some(part) = parts.next_if(|p| p.key == slot) {
+                    gpu.push(GpuSlice {
+                        arena: id,
+                        first: part.first,
+                        source: part.source,
+                    });
+                }
+            } else {
+                gpu.push(GpuSlice {
+                    arena: id,
+                    first: source.start,
+                    source: 0..source.len() as u32,
+                });
+            }
             keys.push(key);
         }
         self.gpu_mesh_bytes += mesh.bytes();
@@ -192,6 +293,7 @@ impl Renderer {
                 live: prepared.encoded.len() as u32,
                 last_used: self.frames + 1,
                 sections: keys,
+                material_packed,
             },
         );
         if prepared.resident {
@@ -269,13 +371,22 @@ impl Renderer {
         if covered < 3 || vertices == 0 {
             return;
         }
-        let sections = chosen
+        let sections: Vec<_> = chosen
             .into_iter()
             .map(|key| {
                 let section = &self.sections[&key];
                 (key, section.revision, section.vertices.clone())
             })
             .collect();
+        let material_runs = if self.device.caps.software_vertices {
+            materials::plan(
+                sections
+                    .iter()
+                    .map(|(key, _, data)| (data.len(), self.sections[key].solid.as_slice())),
+            )
+        } else {
+            None
+        };
         let worker = self.compactor.as_mut().unwrap();
         worker.busy = worker
             .jobs
@@ -283,6 +394,8 @@ impl Renderer {
                 region,
                 sections,
                 resident: true,
+                material_runs,
+                profile_decode: self.diagnostics,
             }))
             .is_ok();
     }
@@ -331,6 +444,8 @@ impl Renderer {
                 region,
                 sections,
                 resident: false,
+                material_runs: None,
+                profile_decode: false,
             }))
             .is_ok();
         self.prefetch_scan = self.frames + 1;
