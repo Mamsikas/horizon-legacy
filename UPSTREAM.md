@@ -34,6 +34,11 @@ Restore the reverted content from the earlier sync before merging newer
 upstream history. An ordinary merge starts at the reachable checkpoint and
 would otherwise omit the changes removed by the source rollback.
 
+The `dx9-dev` client candidate reaches `077db1f3e07c3df24c3e29ecb957d1e1d5e49b4d`.
+The launcher subtree stays on the fork's version. The last validated integration
+in `upstream.lock` remains the reference for the status tool during validation.
+[Draft PR #10](https://github.com/Mamsikas/horizon-legacy/pull/10) · [Win7 x64 compiler investigation](docs/win7-x64-codegen.md)
+
 ## Check for updates
 
 On Windows, run this in Git Bash. It also works with Bash on Linux and macOS.
