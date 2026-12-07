@@ -1,8 +1,10 @@
 """Save compiler progress while the manual Win7 x64 package is building."""
 
 from collections import deque
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -17,7 +19,14 @@ ISEL_MARKER = "Executing Pass 'X86 DAG->DAG Instruction Selection' on Function '
 def write_atomic(path, contents):
     staging = path.with_suffix(".tmp")
     staging.write_text(contents, encoding="utf-8")
-    staging.replace(path)
+    try:
+        staging.replace(path)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        # A checkpoint upload can briefly open the previous copy on Windows.
+        time.sleep(0.05)
+        staging.replace(path)
 
 
 def memory_mib(path, fields):
@@ -30,6 +39,8 @@ def memory_mib(path, fields):
 
 
 def host_snapshot():
+    if os.name == "nt":
+        return windows_host_snapshot(), None
     memory = memory_mib(Path("/proc/meminfo"), {"MemAvailable", "SwapFree", "SwapTotal"})
     available = (
         f"RAM available {memory['MemAvailable']} MiB, "
@@ -67,6 +78,37 @@ def host_snapshot():
         f"RSS {rss_mib} MiB{swap}, {available}",
         final_compiler,
     )
+
+
+def windows_host_snapshot():
+    rows = subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            """Get-CimInstance Win32_Process -Filter "Name = 'rustc.exe'" |
+            Sort-Object WorkingSetSize -Descending | Select-Object -First 1 |
+            Select-Object ProcessId, WorkingSetSize, PrivatePageCount, UserModeTime, KernelModeTime, CommandLine |
+            ConvertTo-Json -Compress""",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=8,
+        check=False,
+    )
+    if rows.returncode:
+        return f"Windows process sample exited with status {rows.returncode}"
+    if not rows.stdout.strip():
+        return "No active rustc"
+    process = json.loads(rows.stdout)
+    args = process["CommandLine"] or ""
+    crate = re.search(r"(?:^|\s)--crate-name\s+([a-zA-Z0-9_]+)", args)
+    kind = re.search(r"(?:^|\s)--crate-type\s+([a-z-]+)", args)
+    phase = f"{crate[1]}/{kind[1]}" if crate and kind else "rustc"
+    rss = int(process["WorkingSetSize"] or 0) // (1024 * 1024)
+    private = int(process["PrivatePageCount"] or 0) // (1024 * 1024)
+    cpu = (int(process["UserModeTime"] or 0) + int(process["KernelModeTime"] or 0)) / 10_000_000
+    return f"{phase} pid {process['ProcessId']}, CPU time {cpu:.1f}s, RSS {rss} MiB, private {private} MiB"
 
 
 def cgroup_snapshot(group):
@@ -108,6 +150,7 @@ def capture_compiler_stack(pid, group):
 
 
 def monitor(directory, command):
+    label = "Windows MSVC" if os.name == "nt" else "Win7 x64"
     cgroup_path = os.environ.get("WIN7_BUILD_CGROUP")
     cgroup = Path(cgroup_path) if cgroup_path else None
     recent = deque(maxlen=24)
@@ -154,13 +197,13 @@ def monitor(directory, command):
             snapshot, pid = host_snapshot()
             if cgroup:
                 snapshot += cgroup_snapshot(cgroup)
-        except (OSError, KeyError, ValueError) as error:
+        except (OSError, KeyError, ValueError, subprocess.TimeoutExpired) as error:
             snapshot = f"Runner sample unavailable: {error}"
         elapsed = int(time.monotonic() - started)
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         message = f"{timestamp}, elapsed {elapsed // 60}m {elapsed % 60:02d}s: {snapshot}"
         samples.append(message)
-        print(f"Win7 x64 ({detail}): {message}", flush=True)
+        print(f"{label} ({detail}): {message}", flush=True)
         if saved_isel:
             print(f"LLVM X86 instruction selection #{saved_count}: {saved_isel}", flush=True)
         if not native_stack and cgroup and pid:

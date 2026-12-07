@@ -3,12 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       architecture:
-        description: Client architecture (auto uses branch defaults, x64 adds runner diagnostics)
+        description: Build mode (upstream-msvc runs the official Horizon Windows build)
         type: choice
         default: auto
-        options: [auto, x64, x86]
+        options: [auto, x64, x86, upstream-msvc]
       upstream_sha:
-        description: Optional GitLab commit in this fork's history for an x64 compiler comparison
+        description: GitLab commit in this fork's history for an upstream compiler comparison
         type: string
       compiler_trace:
         description: Record the current x86 instruction-selection function and save post-ThinLTO IR
@@ -50,14 +50,14 @@ on:
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
 concurrency:
-  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}-${{ inputs.diagnostic_toolchain || 'default' }}-${{ inputs.compiler_trace && 'trace' || 'normal' }}-${{ inputs.llvm_scheduler_backport && 'patched' || 'stock' }}
+  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'upstream-msvc' && '-manual-upstream-msvc' || inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}-${{ inputs.diagnostic_toolchain || 'default' }}-${{ inputs.compiler_trace && 'trace' || 'normal' }}-${{ inputs.llvm_scheduler_backport && 'patched' || 'stock' }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   package-x64:
     name: Package x64
-    if: inputs.architecture != 'x86' && inputs.architecture != 'x64'
+    if: ${{ !inputs.architecture || inputs.architecture == 'auto' }}
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x64
@@ -296,13 +296,120 @@ jobs:
       - *import_tests
       - *d3d9_tests
       - *client_artifact
+  upstream-msvc:
+    name: Official Horizon Windows x64 compile
+    if: github.event_name == 'workflow_dispatch' && inputs.architecture == 'upstream-msvc'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      RUSTC_WRAPPER: ''
+      RUSTC_WORKSPACE_WRAPPER: ''
+      HORIZON_COMPILE_LOCK_ROLE: build
+    steps:
+      - *checkout
+      - name: Validate the upstream commit input
+        env:
+          WIN7_UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+        shell: bash
+        run: '[[ $WIN7_UPSTREAM_SHA =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out the GitLab source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.upstream_sha }}
+          path: work/upstream-msvc
+          persist-credentials: false
+          clean: true
+      - id: rust
+        shell: bash
+        working-directory: work/upstream-msvc
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: work/upstream-msvc
+          shared-key: nightly-windows
+          save-if: false
+      - name: Start the official Cargo command and observe it separately
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE 'work/upstream-msvc'
+          $revision = git -C $source rev-parse HEAD
+          $date = git -C $source show -s --format=%cs HEAD
+          $rust = rustc -vV
+          if ($rust -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Expected the native x64 MSVC host' }
+          $rust | Write-Output
+          Write-Output "Horizon source $revision"
+          $env:HORIZON_VERSION = "nightly-$date"
+          $env:HORIZON_NIGHTLY = "$date $($revision.Substring(0, 7))"
+          $dir = Join-Path $env:RUNNER_TEMP 'win7-client/diagnostics'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $monitor = Join-Path $env:GITHUB_WORKSPACE 'tools/monitor_win7_build.py'
+          $arguments = @(
+            '-u', ('"{0}"' -f $monitor), ('"{0}"' -f $dir), 'cargo', 'build', '--release', '--locked',
+            '-p', 'horizon-official', '--bin', 'horizon-official', '-p', 'horizon-client-lib', '--bin', 'horizon-ctl',
+            '-p', 'horizon-prepare', '--bin', 'horizon-prepare', '-p', 'horizon-server', '--bin', 'horizon-server'
+          )
+          $observer = Start-Process -FilePath (Get-Command python).Source -ArgumentList $arguments -WorkingDirectory $source -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'build.log') -RedirectStandardError (Join-Path $dir 'monitor.err')
+          Set-Content -LiteralPath (Join-Path $dir 'monitor.pid') -Value $observer.Id
+      # Windows waits up to four minutes per checkpoint within the official 90-minute job limit.
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - name: Upload the official compiler log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-msvc-build-log-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/win7-client/diagnostics/build.log
+            ${{ runner.temp }}/win7-client/diagnostics/monitor.err
+      - name: Report the official Windows build result
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'win7-client/diagnostics'
+          foreach ($name in @('build.log', 'monitor.err')) {
+            $log = Join-Path $dir $name
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 50 }
+          }
+          $result = Join-Path $dir 'exit-status'
+          if (!(Test-Path -LiteralPath $result)) { throw 'The Windows observer did not record the Cargo result' }
+          exit ([int](Get-Content -LiteralPath $result))
+      - name: Verify the four Windows x64 executables
+        shell: pwsh
+        working-directory: work/upstream-msvc
+        run: python tools/check_pe_arch.py x64 target/release/horizon-official.exe target/release/horizon-ctl.exe target/release/horizon-prepare.exe target/release/horizon-server.exe
   package-x86:
     name: Package x86
     needs: package-x64
     # Also run after an x64 failure or when an x86-only dispatch skips x64.
     if: >-
       ${{ !cancelled() && (inputs.architecture == 'x86' ||
-        (inputs.architecture != 'x64' && (github.ref == 'refs/heads/main' || github.base_ref == 'main'))) }}
+        ((!inputs.architecture || inputs.architecture == 'auto') && (github.ref == 'refs/heads/main' || github.base_ref == 'main'))) }}
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x86

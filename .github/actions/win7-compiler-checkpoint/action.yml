@@ -1,9 +1,30 @@
 name: Save Win7 compiler checkpoint
-description: Upload the latest compiler log excerpt and runner samples during a manual x64 build
+description: Upload the latest compiler log excerpt and runner samples during an x64 build
 runs:
   using: composite
   steps:
+    - id: windows_snapshot
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $dir = Join-Path $env:RUNNER_TEMP 'win7-client/diagnostics'
+        $monitorFile = Join-Path $dir 'monitor.pid'
+        if ((Test-Path -LiteralPath $monitorFile) -and !(Test-Path -LiteralPath (Join-Path $dir 'exit-status'))) {
+          $monitorId = [int](Get-Content -LiteralPath $monitorFile)
+          Get-Process -Id $monitorId -ErrorAction SilentlyContinue | Wait-Process -Timeout 240 -ErrorAction SilentlyContinue
+        }
+        $source = Join-Path $dir 'checkpoint.txt'
+        if (!(Test-Path -LiteralPath $source)) { return }
+        $snapshot = Join-Path $dir 'upload/checkpoint.txt'
+        $latest = Get-Content -LiteralPath $source -Raw -Encoding utf8
+        if ((Test-Path -LiteralPath $snapshot) -and $latest -ceq (Get-Content -LiteralPath $snapshot -Raw -Encoding utf8)) { return }
+        New-Item -ItemType Directory -Force -Path (Split-Path $snapshot) | Out-Null
+        [IO.File]::WriteAllText($snapshot, $latest)
+        Write-Output $latest
+        $date = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmssfffffff'Z'")
+        [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "artifact=upstream-msvc-compiler-$env:GITHUB_RUN_ATTEMPT-$date" + [Environment]::NewLine)
     - id: snapshot
+      if: runner.os != 'Windows'
       shell: bash
       run: |
         set -euo pipefail
@@ -17,10 +38,10 @@ runs:
         cp "$source" "$snapshot"
         cat "$snapshot"
         printf 'artifact=win7-x64-compiler-%s-%s\n' "$GITHUB_RUN_ATTEMPT" "$(date -u +%Y%m%dT%H%M%S%NZ)" >> "$GITHUB_OUTPUT"
-    - if: steps.snapshot.outputs.artifact != ''
+    - if: steps.snapshot.outputs.artifact || steps.windows_snapshot.outputs.artifact
       uses: actions/upload-artifact@v4
       with:
-        name: ${{ steps.snapshot.outputs.artifact }}
+        name: ${{ steps.snapshot.outputs.artifact || steps.windows_snapshot.outputs.artifact }}
         path: ${{ runner.temp }}/win7-client/diagnostics/upload/checkpoint.txt
         retention-days: 3
         if-no-files-found: error
