@@ -21,6 +21,19 @@ branches. The later selective port of the mesh job queue change
 `f849475d793e9715ce4b4250311e9683860106f8` here) leaves the full integration
 point at `10b9f347`. [Win7 investigation](docs/legacy-d3d9-perf.md#rolled-back-upstream-sync-and-cold-mesh-comparison)
 
+## GitLab migration
+
+GitLab preserved the old checkpoint's SHA and ancestry. Its first-parent chain
+places `02c0be68d7680b50f656a95751aa145375e2fc05` directly after
+`8c402229c92778294e2a729623355f8427372a3c`. On 2026-12-07, official `main` at
+`03ce1483e9f7fd56db24827e2dd3457ebd4e93ee` had 660 commits beyond that
+checkpoint and 1,449 beyond `10b9f347`, the integration recorded at the time.
+[Migration boundary](https://gitlab.com/horizon-rust/horizon/-/commit/02c0be68d7680b50f656a95751aa145375e2fc05)
+
+Restore the reverted content from the earlier sync before merging newer
+upstream history. An ordinary merge starts at the reachable checkpoint and
+would otherwise omit the changes removed by the source rollback.
+
 ## Check for updates
 
 On Windows, run this in Git Bash. It also works with Bash on Linux and macOS.
