@@ -17,6 +17,10 @@ on:
       diagnostic_toolchain:
         description: Optional dated Rust nightly for the manual x64 comparison
         type: string
+      llvm_scheduler_backport:
+        description: Test LLVM PR 233506 on the pinned x64 nightly with the default scheduler
+        type: boolean
+        default: false
   push:
     branches: [main, dx9-dev]
     paths:
@@ -46,7 +50,7 @@ on:
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
 concurrency:
-  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}-${{ inputs.diagnostic_toolchain || 'default' }}-${{ inputs.compiler_trace && 'trace' || 'normal' }}
+  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}-${{ inputs.diagnostic_toolchain || 'default' }}-${{ inputs.compiler_trace && 'trace' || 'normal' }}-${{ inputs.llvm_scheduler_backport && 'patched' || 'stock' }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -108,6 +112,7 @@ jobs:
     name: Package x64 with compiler diagnostics
     if: github.event_name == 'workflow_dispatch' && inputs.architecture == 'x64'
     runs-on: ubuntu-24.04
+    timeout-minutes: 240
     env:
       WIN7_ARCH: x64
       WIN7_TOOLCHAIN: ${{ inputs.diagnostic_toolchain || 'nightly-2026-11-11' }}
@@ -116,6 +121,9 @@ jobs:
       - *checkout
       - name: Validate the diagnostic toolchain
         run: '[[ $WIN7_TOOLCHAIN =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]'
+      - name: Validate the LLVM backport toolchain
+        if: inputs.llvm_scheduler_backport
+        run: '[[ $WIN7_TOOLCHAIN == nightly-2026-11-11 ]]'
       - name: Validate the upstream commit input
         if: inputs.upstream_sha != ''
         env:
@@ -131,6 +139,19 @@ jobs:
       - *host_libraries
       - *cache
       - *cross_compiler
+      - name: Restore the backported LLVM library
+        if: inputs.llvm_scheduler_backport
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/win7-llvm/lib
+          key: win7-llvm-233506-ubuntu-24.04-${{ hashFiles('tools/build_win7_llvm.sh') }}
+      - name: Build and verify the LLVM scheduler backport
+        if: inputs.llvm_scheduler_backport
+        run: |
+          set -euo pipefail
+          llvm_work="$RUNNER_TEMP/win7-llvm"
+          bash tools/build_win7_llvm.sh "$llvm_work"
+          printf 'WIN7_LLVM_LIBRARY_PATH=%s/lib\n' "$llvm_work" >> "$GITHUB_ENV"
       - name: Verify compiler memory isolation
         run: |
           set -euo pipefail
@@ -148,6 +169,7 @@ jobs:
           [[ $result == oom-kill ]]
           sudo systemctl reset-failed "$unit"
       - name: Reserve swap for the manual x64 build
+        if: '!inputs.llvm_scheduler_backport'
         run: |
           set -euo pipefail
           gib=$((1024 * 1024 * 1024))
@@ -195,6 +217,11 @@ jobs:
           if [[ -d "$PWD/work/win7-upstream/.git" ]]; then
               build_env+=(--setenv="WIN7_DIAGNOSTIC_SOURCE=$PWD/work/win7-upstream")
           fi
+          swap_limit=24G
+          if [[ -n ${WIN7_LLVM_LIBRARY_PATH:-} ]]; then
+              build_env+=(--setenv="WIN7_LLVM_LIBRARY_PATH=$WIN7_LLVM_LIBRARY_PATH")
+              swap_limit=0
+          fi
           unit=horizon-win7-x64-build.service
           # The monitor inherits the lock, so the checkpoint can wait for completion.
           exec 9>"$dir/build.lock"
@@ -204,7 +231,7 @@ jobs:
           nohup python3 -u tools/monitor_win7_build.py "$dir" \
             sudo --non-interactive systemd-run --wait --pipe --collect --unit="$unit" \
             --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
-            --property=MemoryMax=12G --property=MemorySwapMax=24G --property=OOMPolicy=kill \
+            --property=MemoryMax=12G --property="MemorySwapMax=$swap_limit" --property=OOMPolicy=kill \
             "${build_env[@]}" \
             /usr/bin/timeout --kill-after=15s 65m /usr/bin/time -v "$PWD/tools/build_win7_client.sh" \
             </dev/null >"$dir/build.log" 2>&1 &

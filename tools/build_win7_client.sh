@@ -61,6 +61,10 @@ cc=${WIN7_CC:-"$cross/usr/bin/$prefix-gcc-posix"}
 command -v rustup >/dev/null || { echo 'Install rustup first (use the work-local CARGO_HOME and RUSTUP_HOME).' >&2; exit 1; }
 [[ -x "$cc" ]] || { echo "Run tools/bootstrap_win7_cross.sh '$cross' '$architecture' first (or set WIN7_CC)." >&2; exit 1; }
 rustup toolchain install "$toolchain" --profile minimal --component rust-src
+if [[ -n ${WIN7_LLVM_LIBRARY_PATH:-} ]]; then
+    export LD_LIBRARY_PATH="$WIN7_LLVM_LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    printf 'LLVM scheduler backport: https://github.com/llvm/llvm-project/pull/233506\n'
+fi
 target_key=${target//-/_}
 export "CARGO_TARGET_${target_key^^}_LINKER=$cc"
 export "CC_$target_key=$cc"
@@ -128,6 +132,9 @@ mkdir -p "$stage"
 # Retire the previous package's external diagnostics files on an incremental build.
 rm -f "$stage/horizon-ctl.exe" "$stage"/imports-control-win7-*.json
 rustc "+$toolchain" -Vv > "$stage/build-info.txt"
+if [[ -n ${WIN7_LLVM_LIBRARY_PATH:-} ]]; then
+    printf '%s\n' 'llvm_scheduler_backport=36528dd7124d3be94c874b5cff2590718a141015' >> "$stage/build-info.txt"
+fi
 printf '%s\n' 'profile=legacy opt-level=3 lto=thin codegen-units=1' >> "$stage/build-info.txt"
 printf '%s\n' "dev_diagnostics=$dev_build" "source_dirty=$HORIZON_D3D9_BUILD_DIRTY" >> "$stage/build-info.txt"
 printf '%s\n' 'renderer_selection=wgpu-d3d9' >> "$stage/build-info.txt"
