@@ -136,7 +136,8 @@ class Win7Imports(unittest.TestCase):
                     self.assertTrue(report["passed"], report["problems"])
 
     def test_accepts_reviewed_win7_runtime_exports_on_both_architectures(self):
-        exports = [("kernel32.dll", "SetNamedPipeHandleState")]
+        exports = [("kernel32.dll", "SetNamedPipeHandleState"),
+                   ("kernel32.dll", "GetSystemPowerStatus")]
         exports += [("kernel32.dll", symbol) for symbol in
                     ("AddVectoredContinueHandler", "RemoveVectoredContinueHandler",
                      "GetActiveProcessorGroupCount", "GetThreadGroupAffinity", "GetVolumeInformationByHandleW",
