@@ -7,6 +7,9 @@ on:
         type: choice
         default: auto
         options: [auto, x64, x86]
+      upstream_sha:
+        description: Optional GitLab commit in this fork's history for an x64 compiler comparison
+        type: string
   push:
     branches: [main, dx9-dev]
     paths:
@@ -36,7 +39,7 @@ on:
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
 concurrency:
-  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && '-manual-x64' || '' }}
+  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -75,13 +78,16 @@ jobs:
         run: tools/build_win7_client.sh
       - &import_tests
         name: Check Win7 import policy
+        if: inputs.architecture != 'x64' || !inputs.upstream_sha
         run: python3 -m unittest discover -s tests -p test_check_win7_imports.py
       - &d3d9_tests
         name: Check CPU resource plans and embedded SM2 fog
+        if: inputs.architecture != 'x64' || !inputs.upstream_sha
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
         run: cargo +nightly-2026-11-11 test --locked -p horizon-client-d3d9 --lib
       - &client_artifact
+        if: inputs.architecture != 'x64' || !inputs.upstream_sha
         uses: actions/upload-artifact@v4
         with:
           name: horizon-client-win7-${{ env.WIN7_ARCH }}
@@ -99,6 +105,18 @@ jobs:
       WIN7_ARCH: x64
     steps:
       - *checkout
+      - name: Validate the upstream commit input
+        if: inputs.upstream_sha != ''
+        env:
+          WIN7_UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+        run: '[[ $WIN7_UPSTREAM_SHA =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out the matching GitLab commit
+        if: inputs.upstream_sha != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.upstream_sha }}
+          path: work/win7-upstream
+          persist-credentials: false
       - *host_libraries
       - *cache
       - *cross_compiler
@@ -146,7 +164,7 @@ jobs:
               echo '::warning::Could not enable x64 build swap'
           fi
           free -h
-      - name: Start DX9 build in the background
+      - name: Start client build in the background
         env: *build_env
         run: |
           set -euo pipefail
@@ -161,6 +179,9 @@ jobs:
           for key in CARGO_TARGET_DIR WIN7_BUILD_ROOT WIN7_CROSS_ROOT CARGO_HOME RUSTUP_HOME WIN7_ARCH GITHUB_REF_NAME; do
               build_env+=(--setenv="$key=${!key}")
           done
+          if [[ -d "$PWD/work/win7-upstream/.git" ]]; then
+              build_env+=(--setenv="WIN7_DIAGNOSTIC_SOURCE=$PWD/work/win7-upstream")
+          fi
           unit=horizon-win7-x64-build.service
           # The monitor inherits the lock, so the checkpoint can wait for completion.
           exec 9>"$dir/build.lock"
