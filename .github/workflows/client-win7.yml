@@ -102,6 +102,22 @@ jobs:
       - *host_libraries
       - *cache
       - *cross_compiler
+      - name: Verify compiler memory isolation
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y gdb
+          unit=horizon-win7-memory-probe.service
+          if sudo --non-interactive systemd-run --wait --pipe --unit="$unit" \
+              --uid="$(id -u)" --gid="$(id -g)" \
+              --property=MemoryMax=64M --property=MemorySwapMax=0 --property=OOMPolicy=kill \
+              /usr/bin/python3 -c 'bytearray(128 * 1024 * 1024)'; then
+              echo '::error::The memory-limit probe survived'
+              exit 1
+          fi
+          result=$(systemctl show --property=Result --value "$unit")
+          printf 'Memory-limit probe result: %s\n' "$result"
+          [[ $result == oom-kill ]]
+          sudo systemctl reset-failed "$unit"
       - name: Reserve swap for the manual x64 build
         run: |
           set -euo pipefail
@@ -136,19 +152,34 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/win7-client/diagnostics"
           mkdir -p "$dir"
+          build_env=(
+              --setenv=WIN7_RUNNER_DIAGNOSTICS=1
+              --setenv=CARGO_BUILD_JOBS=1
+              --setenv=CARGO_TERM_COLOR=never
+              --setenv=RUSTC_LOG=rustc_codegen_llvm::back::lto=info
+          )
+          for key in CARGO_TARGET_DIR WIN7_BUILD_ROOT WIN7_CROSS_ROOT CARGO_HOME RUSTUP_HOME WIN7_ARCH GITHUB_REF_NAME; do
+              build_env+=(--setenv="$key=${!key}")
+          done
+          unit=horizon-win7-x64-build.service
           # The monitor inherits the lock, so the checkpoint can wait for completion.
           exec 9>"$dir/build.lock"
           flock 9
-          nohup env WIN7_RUNNER_DIAGNOSTICS=1 CARGO_BUILD_JOBS=1 CARGO_TERM_COLOR=never \
-            RUSTC_LOG=rustc_codegen_llvm::back::lto=info \
-            python3 -u tools/monitor_win7_build.py "$dir" \
-            timeout --kill-after=15s 65m /usr/bin/time -v tools/build_win7_client.sh \
+          # Keep the monitor and the Actions worker outside the compiler's memory limit.
+          WIN7_BUILD_CGROUP="/sys/fs/cgroup/system.slice/$unit" \
+          nohup python3 -u tools/monitor_win7_build.py "$dir" \
+            sudo --non-interactive systemd-run --wait --pipe --collect --unit="$unit" \
+            --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
+            --property=MemoryMax=12G --property=MemorySwapMax=24G --property=OOMPolicy=kill \
+            "${build_env[@]}" \
+            /usr/bin/timeout --kill-after=15s 65m /usr/bin/time -v "$PWD/tools/build_win7_client.sh" \
             </dev/null >"$dir/build.log" 2>&1 &
       # Each checkpoint waits up to three minutes. The 22 windows cover the 65-minute build limit.
       - &checkpoint
         name: Save compiler checkpoint
         uses: ./.github/actions/win7-compiler-checkpoint
         continue-on-error: true
+        timeout-minutes: 5
       - *checkpoint
       - *checkpoint
       - *checkpoint

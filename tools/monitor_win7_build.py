@@ -1,6 +1,7 @@
 """Save compiler progress while the manual Win7 x64 package is building."""
 
 from collections import deque
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,7 +9,8 @@ import threading
 import time
 
 
-SAMPLE_SECONDS = 30
+SAMPLE_SECONDS = 10
+STACK_THRESHOLD_MIB = 6144
 
 
 def write_atomic(path, contents):
@@ -39,16 +41,20 @@ def host_snapshot():
         check=False,
     ).stdout.splitlines()
     if not rows:
-        return f"No active rustc, {available}"
+        return f"No active rustc, {available}", None
     pid, rss, age, cpu, state = rows[0].split()
+    rss_mib = int(rss) // 1024
     phase = f"rustc pid {pid}"
     swap = ""
+    final_compiler = None
     try:
         proc = Path("/proc") / pid
         args = (proc / "cmdline").read_bytes().decode(errors="replace").split("\0")
         crate = args[args.index("--crate-name") + 1]
         crate_type = args[args.index("--crate-type") + 1]
         phase = f"{crate}/{crate_type} pid {pid}"
+        if crate == "horizon_client" and crate_type == "bin" and rss_mib >= STACK_THRESHOLD_MIB:
+            final_compiler = pid
         swapped = memory_mib(proc / "status", {"VmSwap"})
         if "VmSwap" in swapped:
             swap = f", swapped {swapped['VmSwap']} MiB"
@@ -57,15 +63,57 @@ def host_snapshot():
         pass
     return (
         f"{phase}, active {age}, CPU time {cpu}, state {state}, "
-        f"RSS {int(rss) // 1024} MiB{swap}, {available}"
+        f"RSS {rss_mib} MiB{swap}, {available}",
+        final_compiler,
     )
 
 
+def cgroup_snapshot(group):
+    try:
+        resident = int((group / "memory.current").read_text()) // (1024 * 1024)
+        swap = int((group / "memory.swap.current").read_text()) // (1024 * 1024)
+        events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+    except FileNotFoundError:
+        return ""
+    return (
+        f", build cgroup RAM {resident} MiB, swap {swap} MiB, "
+        f"memory-limit hits {events['max']}, OOM kills {events['oom_kill']}"
+    )
+
+
+def capture_compiler_stack(pid, group):
+    try:
+        expected = f"0::/{group.relative_to('/sys/fs/cgroup').as_posix()}"
+        recorded = (Path("/proc") / pid / "cgroup").read_text().splitlines()
+        if expected not in recorded:
+            return ""
+    except (OSError, ValueError):
+        return ""
+    process = subprocess.run(
+        [
+            "sudo", "--non-interactive", "/usr/bin/timeout", "--kill-after=3s", "12s",
+            "/usr/bin/gdb", "-nx", "-batch", "-iex", "set auto-load off",
+            "-ex", "set debuginfod enabled off", "-ex", "set print frame-arguments none",
+            "-ex", "thread apply all bt 12", "-ex", "detach", "-p", pid,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return f"GDB exit status {process.returncode}\n{process.stdout.rstrip()}"
+
+
 def monitor(directory, command):
+    cgroup_path = os.environ.get("WIN7_BUILD_CGROUP")
+    cgroup = Path(cgroup_path) if cgroup_path else None
     recent = deque(maxlen=24)
-    samples = deque(maxlen=12)
+    samples = deque(maxlen=18)
     latest_lto = ""
     latest_timing = ""
+    native_stack = ""
     history_lock = threading.Lock()
     started = time.monotonic()
 
@@ -83,8 +131,12 @@ def monitor(directory, command):
                     latest_timing = entry
 
     def report(detail):
+        nonlocal native_stack
+        pid = None
         try:
-            snapshot = host_snapshot()
+            snapshot, pid = host_snapshot()
+            if cgroup:
+                snapshot += cgroup_snapshot(cgroup)
         except (OSError, KeyError, ValueError) as error:
             snapshot = f"Runner sample unavailable: {error}"
         elapsed = int(time.monotonic() - started)
@@ -92,12 +144,21 @@ def monitor(directory, command):
         message = f"{timestamp}, elapsed {elapsed // 60}m {elapsed % 60:02d}s: {snapshot}"
         samples.append(message)
         print(f"Win7 x64 ({detail}): {message}", flush=True)
+        if not native_stack and cgroup and pid:
+            try:
+                native_stack = capture_compiler_stack(pid, cgroup)
+            except OSError as error:
+                native_stack = f"Compiler stack unavailable: {error}"
+            if native_stack:
+                print(f"Native stack at {message}\n{native_stack}", flush=True)
         with history_lock:
             lines = [f"Build {detail}", "", "Runner samples:", *samples]
             if latest_lto:
                 lines.extend(("", "Latest LLVM ThinLTO log:", latest_lto))
             if latest_timing:
                 lines.extend(("", "Latest rustc pass timing:", latest_timing))
+            if native_stack:
+                lines.extend(("", "Compiler stack at the memory threshold:", native_stack))
             lines.extend(("", "Compiler log tail (seconds since start):", *recent, ""))
         write_atomic(directory / "checkpoint.txt", "\n".join(lines))
 
