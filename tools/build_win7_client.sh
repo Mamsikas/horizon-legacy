@@ -85,9 +85,13 @@ cargo "+$toolchain" rustc --locked --profile legacy -p horizon-guest-stack --exa
     --target "$target" -Z build-std=std,panic_abort -- "${link_args[@]}"
 python3 tools/check_win7_imports.py --architecture "$architecture" \
     "$CARGO_TARGET_DIR/$target/legacy/examples/win7_com_imports.exe"
+rustc_diagnostics=()
+if [[ ${WIN7_RUNNER_DIAGNOSTICS:-0} == 1 ]]; then
+    rustc_diagnostics=(-Ztime-passes)
+fi
 cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
-    --no-default-features --features "$game_features" -- "${link_args[@]}"
+    --no-default-features --features "$game_features" -- "${link_args[@]}" "${rustc_diagnostics[@]}"
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
 if ! python3 tools/check_win7_imports.py --architecture "$architecture" --d3d9 --with-wgpu --json "$binary" > "$work/imports-client-win7-$architecture.json"; then
     cat "$work/imports-client-win7-$architecture.json" >&2

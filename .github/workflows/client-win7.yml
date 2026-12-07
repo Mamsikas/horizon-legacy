@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       architecture:
-        description: Client architecture (auto uses the branch defaults)
+        description: Client architecture (auto uses branch defaults, x64 adds runner diagnostics)
         type: choice
         default: auto
         options: [auto, x64, x86]
@@ -18,6 +18,7 @@ on:
       - 'tools/*win7*'
       - 'packaging/win7-client/**'
       - '.github/workflows/client-win7.yml'
+      - '.github/actions/win7-compiler-checkpoint/**'
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
   pull_request:
@@ -31,48 +32,57 @@ on:
       - 'tools/*win7*'
       - 'packaging/win7-client/**'
       - '.github/workflows/client-win7.yml'
+      - '.github/actions/win7-compiler-checkpoint/**'
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
 concurrency:
-  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || '' }}
+  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && '-manual-x64' || '' }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   package-x64:
     name: Package x64
-    if: inputs.architecture != 'x86'
+    if: inputs.architecture != 'x86' && inputs.architecture != 'x64'
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x64
     steps: &package_steps
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Cross compiler host libraries
+          persist-credentials: false
+      - &host_libraries
+        name: Cross compiler host libraries
         run: sudo apt-get update && sudo apt-get install -y libmpc3 libisl23
-      - uses: Swatinem/rust-cache@v2
+      - &cache
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> work/win7-client/target"
           shared-key: win7-d3d9-nov11-${{ env.WIN7_ARCH }}
           cache-on-failure: true
-      - name: Install pinned cross compiler
+      - &cross_compiler
+        name: Install pinned cross compiler
         run: tools/bootstrap_win7_cross.sh "$RUNNER_TEMP/win7-client/cross" "$WIN7_ARCH"
       - name: Build DX9 client and audit Win7 imports
-        env:
+        env: &build_env
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
           WIN7_BUILD_ROOT: ${{ runner.temp }}/win7-client
           WIN7_CROSS_ROOT: ${{ runner.temp }}/win7-client/cross
           CARGO_HOME: /home/runner/.cargo
           RUSTUP_HOME: /home/runner/.rustup
         run: tools/build_win7_client.sh
-      - name: Check Win7 import policy
+      - &import_tests
+        name: Check Win7 import policy
         run: python3 -m unittest discover -s tests -p test_check_win7_imports.py
-      - name: Check CPU resource plans and embedded SM2 fog
+      - &d3d9_tests
+        name: Check CPU resource plans and embedded SM2 fog
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
         run: cargo +nightly-2026-11-11 test --locked -p horizon-client-d3d9 --lib
-      - uses: actions/upload-artifact@v4
+      - &client_artifact
+        uses: actions/upload-artifact@v4
         with:
           name: horizon-client-win7-${{ env.WIN7_ARCH }}
           retention-days: 30
@@ -81,6 +91,111 @@ jobs:
           # Build provenance and import reports are still produced and checked
           # in the build workspace, but are not shipped beside the executable.
           path: ${{ runner.temp }}/win7-client/artifacts/package/horizon-client.exe
+  package-x64-diagnostics:
+    name: Package x64 with compiler diagnostics
+    if: github.event_name == 'workflow_dispatch' && inputs.architecture == 'x64'
+    runs-on: ubuntu-24.04
+    env:
+      WIN7_ARCH: x64
+    steps:
+      - *checkout
+      - *host_libraries
+      - *cache
+      - *cross_compiler
+      - name: Reserve swap for the manual x64 build
+        run: |
+          set -euo pipefail
+          gib=$((1024 * 1024 * 1024))
+          swap_dir=$RUNNER_TEMP
+          available=$(df -B1 --output=avail "$swap_dir" | tail -n 1)
+          swap_gib=$((available / gib - 12))
+          if mountpoint -q /mnt && [[ "$(stat -c %d /mnt)" != "$(stat -c %d "$swap_dir")" ]]; then
+              available=$(df -B1 --output=avail /mnt | tail -n 1)
+              scratch_gib=$((available / gib - 2))
+              if (( scratch_gib > swap_gib )); then
+                  swap_dir=/mnt
+                  swap_gib=$scratch_gib
+              fi
+          fi
+          if (( swap_gib > 32 )); then swap_gib=32; fi
+          if (( swap_gib <= 0 )); then
+              echo '::warning::Insufficient scratch space for x64 swap'
+              exit 0
+          fi
+          swap_file=$(sudo mktemp "$swap_dir/horizon-win7-x64.swap.XXXXXX")
+          if sudo fallocate -l "${swap_gib}G" "$swap_file" && sudo mkswap "$swap_file" && sudo swapon "$swap_file"; then
+              printf 'Reserved %s GiB of x64 build swap in %s\n' "$swap_gib" "$swap_dir"
+          else
+              sudo rm -f -- "$swap_file"
+              echo '::warning::Could not enable x64 build swap'
+          fi
+          free -h
+      - name: Start DX9 build in the background
+        env: *build_env
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/win7-client/diagnostics"
+          mkdir -p "$dir"
+          # The monitor inherits the lock, so the checkpoint can wait for completion.
+          exec 9>"$dir/build.lock"
+          flock 9
+          nohup env WIN7_RUNNER_DIAGNOSTICS=1 CARGO_BUILD_JOBS=1 CARGO_TERM_COLOR=never \
+            RUSTC_LOG=rustc_codegen_llvm::back::lto=info \
+            python3 -u tools/monitor_win7_build.py "$dir" \
+            timeout --kill-after=15s 65m /usr/bin/time -v tools/build_win7_client.sh \
+            </dev/null >"$dir/build.log" 2>&1 &
+      # Each checkpoint waits up to three minutes. The 22 windows cover the 65-minute build limit.
+      - &checkpoint
+        name: Save compiler checkpoint
+        uses: ./.github/actions/win7-compiler-checkpoint
+        continue-on-error: true
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - *checkpoint
+      - name: Upload full compiler log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: win7-x64-build-log-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/win7-client/diagnostics/build.log
+      - name: Report x64 build result
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/win7-client/diagnostics"
+          if [[ -f "$dir/build.log" ]]; then tail -n 100 "$dir/build.log"; fi
+          if [[ ! -f "$dir/exit-status" ]]; then
+              echo '::error::The build monitor exited without recording the build result'
+              exit 1
+          fi
+          status=$(cat "$dir/exit-status")
+          if [[ $status == 124 ]]; then
+              echo '::error::The diagnostic build reached its 65-minute limit'
+          fi
+          exit "$status"
+      - *import_tests
+      - *d3d9_tests
+      - *client_artifact
   package-x86:
     name: Package x86
     needs: package-x64
