@@ -332,7 +332,7 @@ jobs:
           workspaces: work/upstream-msvc
           shared-key: nightly-windows
           save-if: false
-      - name: Start the official Cargo command and observe it separately
+      - name: Configure the official Cargo build
         shell: pwsh
         run: |
           $source = Join-Path $env:GITHUB_WORKSPACE 'work/upstream-msvc'
@@ -342,41 +342,69 @@ jobs:
           if ($rust -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Expected the native x64 MSVC host' }
           $rust | Write-Output
           Write-Output "Horizon source $revision"
-          $env:HORIZON_VERSION = "nightly-$date"
-          $env:HORIZON_NIGHTLY = "$date $($revision.Substring(0, 7))"
-          $dir = Join-Path $env:RUNNER_TEMP 'win7-client/diagnostics'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $monitor = Join-Path $env:GITHUB_WORKSPACE 'tools/monitor_win7_build.py'
-          $arguments = @(
-            '-u', ('"{0}"' -f $monitor), ('"{0}"' -f $dir), 'cargo', 'build', '--release', '--locked',
-            '-p', 'horizon-official', '--bin', 'horizon-official', '-p', 'horizon-client-lib', '--bin', 'horizon-ctl',
-            '-p', 'horizon-prepare', '--bin', 'horizon-prepare', '-p', 'horizon-server', '--bin', 'horizon-server'
-          )
-          $observer = Start-Process -FilePath (Get-Command python).Source -ArgumentList $arguments -WorkingDirectory $source -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'build.log') -RedirectStandardError (Join-Path $dir 'monitor.err')
-          Set-Content -LiteralPath (Join-Path $dir 'monitor.pid') -Value $observer.Id
-      # Windows waits up to four minutes per checkpoint within the official 90-minute job limit.
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
-      - *checkpoint
+          "HORIZON_VERSION=nightly-$date" >> $env:GITHUB_ENV
+          "HORIZON_NIGHTLY=$date $($revision.Substring(0, 7))" >> $env:GITHUB_ENV
+      - name: Install the GitHub artifact client for live snapshots
+        continue-on-error: true
+        shell: pwsh
+        run: npm install --prefix "$env:RUNNER_TEMP/horizon-artifact-sdk" --ignore-scripts --no-package-lock --no-audit --no-fund '@actions/artifact@2.2.2'
+      - name: Run the official Cargo command and publish progress
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { spawn } = require('node:child_process');
+            const fs = require('node:fs/promises');
+            const { join } = require('node:path');
+            const { GITHUB_WORKSPACE: workspace, RUNNER_TEMP: temp, GITHUB_RUN_ATTEMPT: attempt } = process.env;
+            const dir = join(temp, 'win7-client', 'diagnostics');
+            const upload = join(dir, 'upload');
+            await fs.mkdir(upload, { recursive: true });
+            let artifact;
+            try {
+              const { DefaultArtifactClient } = require(join(temp, 'horizon-artifact-sdk', 'node_modules', '@actions', 'artifact'));
+              artifact = new DefaultArtifactClient();
+            } catch (error) {
+              core.warning("Live checkpoint client unavailable: " + error.message);
+            }
+            const output = await fs.open(join(dir, 'build.log'), 'w');
+            const errors = await fs.open(join(dir, 'monitor.err'), 'w');
+            let previous, inFlight;
+            let sequence = 0;
+            async function publish() {
+              const data = await fs.readFile(join(dir, 'checkpoint.txt'));
+              if (previous && data.equals(previous)) return;
+              const file = join(upload, 'checkpoint.txt');
+              await fs.writeFile(file, data);
+              if (artifact) {
+                await artifact.uploadArtifact('upstream-msvc-compiler-' + attempt + '-' + (++sequence), [file], upload, { retentionDays: 3 });
+              }
+              core.info(data.toString('utf8'));
+              previous = data;
+            }
+            function checkpoint() {
+              if (!inFlight) inFlight = publish()
+                .catch(error => core.warning("Could not save the compiler checkpoint: " + error.message))
+                .finally(() => { inFlight = undefined; });
+              return inFlight;
+            }
+            const compiler = spawn('python', [
+              '-X', 'utf8', '-u', join(workspace, 'tools', 'monitor_win7_build.py'), dir,
+              'cargo', 'build', '--release', '--locked',
+              '-p', 'horizon-official', '--bin', 'horizon-official', '-p', 'horizon-client-lib', '--bin', 'horizon-ctl',
+              '-p', 'horizon-prepare', '--bin', 'horizon-prepare', '-p', 'horizon-server', '--bin', 'horizon-server',
+            ], { cwd: join(workspace, 'work', 'upstream-msvc'), stdio: ['ignore', output.fd, errors.fd], windowsHide: true });
+            const timer = setInterval(checkpoint, 4 * 60 * 1000);
+            try {
+              await new Promise((resolve, reject) => {
+                compiler.once('error', reject);
+                compiler.once('close', resolve);
+              });
+            } finally {
+              clearInterval(timer);
+              await Promise.all([output.close(), errors.close()]);
+            }
+            if (inFlight) await inFlight;
+            await checkpoint();
       - name: Upload the official compiler log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
