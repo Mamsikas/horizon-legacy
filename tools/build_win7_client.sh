@@ -79,6 +79,8 @@ export HORIZON_D3D9_BUILD_CC=$("$cc" --version | head -1)
 if [[ ${WIN7_RUNNER_DIAGNOSTICS:-0} == 1 ]]; then
     printf 'Win7 codegen source %s, target %s, game features %s\n' \
         "$HORIZON_D3D9_BUILD_SHA" "$target" "$game_features"
+    rustc "+$toolchain" -Vv
+    printf 'Target flags: %s\n' "$RUSTFLAGS"
 fi
 # Older windows-targets build scripts do not recognize the win7 vendor. Supply their
 # checksum-verified import libraries without patching the registry or the modern build.
@@ -104,6 +106,10 @@ fi
 rustc_diagnostics=()
 if [[ ${WIN7_RUNNER_DIAGNOSTICS:-0} == 1 ]]; then
     rustc_diagnostics=(-Ztime-passes)
+fi
+if [[ ${WIN7_COMPILER_TRACE:-0} == 1 ]]; then
+    # Apply to the final rustc only. Its ThinLTO backend emits dependency CGUs too.
+    rustc_diagnostics+=(-Csave-temps -Cllvm-args=-debug-pass=Executions)
 fi
 cargo "+$toolchain" "${cargo_profile[@]}" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \

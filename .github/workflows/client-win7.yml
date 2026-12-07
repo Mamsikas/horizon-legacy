@@ -10,6 +10,13 @@ on:
       upstream_sha:
         description: Optional GitLab commit in this fork's history for an x64 compiler comparison
         type: string
+      compiler_trace:
+        description: Record the current x86 instruction-selection function and save post-ThinLTO IR
+        type: boolean
+        default: false
+      diagnostic_toolchain:
+        description: Optional dated Rust nightly for the manual x64 comparison
+        type: string
   push:
     branches: [main, dx9-dev]
     paths:
@@ -39,7 +46,7 @@ on:
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
 concurrency:
-  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}
+  group: win7-d3d9-client-${{ github.head_ref || github.ref_name }}${{ inputs.architecture == 'x86' && '-manual-x86' || inputs.architecture == 'x64' && inputs.upstream_sha && '-manual-upstream-x64' || inputs.architecture == 'x64' && '-manual-x64' || '' }}-${{ inputs.diagnostic_toolchain || 'default' }}-${{ inputs.compiler_trace && 'trace' || 'normal' }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -103,8 +110,12 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x64
+      WIN7_TOOLCHAIN: ${{ inputs.diagnostic_toolchain || 'nightly-2026-11-11' }}
+      WIN7_COMPILER_TRACE: ${{ inputs.compiler_trace && '1' || '0' }}
     steps:
       - *checkout
+      - name: Validate the diagnostic toolchain
+        run: '[[ $WIN7_TOOLCHAIN =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]'
       - name: Validate the upstream commit input
         if: inputs.upstream_sha != ''
         env:
@@ -172,6 +183,8 @@ jobs:
           mkdir -p "$dir"
           build_env=(
               --setenv=WIN7_RUNNER_DIAGNOSTICS=1
+              --setenv="WIN7_TOOLCHAIN=$WIN7_TOOLCHAIN"
+              --setenv="WIN7_COMPILER_TRACE=$WIN7_COMPILER_TRACE"
               --setenv=CARGO_BUILD_JOBS=1
               --setenv=CARGO_TERM_COLOR=never
               --setenv=RUSTC_LOG=rustc_codegen_llvm::back::lto=info
@@ -230,6 +243,14 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
           path: ${{ runner.temp }}/win7-client/diagnostics/build.log
+      - name: Upload client bitcode after ThinLTO optimization
+        if: ${{ !cancelled() && inputs.compiler_trace }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: win7-x64-post-thinlto-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: ${{ github.workspace }}/work/win7-client/target/x86_64-win7-windows-gnu/legacy/**/*horizon_client*thin-lto-after-pm.bc
       - name: Report x64 build result
         if: ${{ !cancelled() }}
         run: |

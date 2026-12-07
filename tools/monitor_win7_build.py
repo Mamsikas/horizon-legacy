@@ -11,6 +11,7 @@ import time
 
 SAMPLE_SECONDS = 10
 STACK_THRESHOLD_MIB = 6144
+ISEL_MARKER = "Executing Pass 'X86 DAG->DAG Instruction Selection' on Function '"
 
 
 def write_atomic(path, contents):
@@ -113,13 +114,24 @@ def monitor(directory, command):
     samples = deque(maxlen=18)
     latest_lto = ""
     latest_timing = ""
+    latest_isel = ""
+    isel_count = 0
     native_stack = ""
     history_lock = threading.Lock()
     started = time.monotonic()
 
     def capture(log):
-        nonlocal latest_lto, latest_timing
+        nonlocal latest_lto, latest_timing, latest_isel, isel_count
         for line in log:
+            # LLVM prints many passes per function. Keep only the instruction
+            # selection entries, and report those through the sampled checkpoints.
+            if ISEL_MARKER in line:
+                with history_lock:
+                    latest_isel = line.split(ISEL_MARKER, 1)[1].removesuffix("'...\n")
+                    isel_count += 1
+                continue
+            if any(marker in line for marker in ("Executing Pass '", "Made Modification '", "Freeing Pass '")):
+                continue
             print(line, end="", flush=True)
             line = line.rstrip()
             entry = f"{time.monotonic() - started:7.1f}s  {line}"
@@ -127,11 +139,16 @@ def monitor(directory, command):
                 recent.append(entry)
                 if "rustc_codegen_llvm::back::lto" in line:
                     latest_lto = entry
+                    latest_isel = ""
                 if line.lstrip().startswith("time:"):
                     latest_timing = entry
 
     def report(detail):
         nonlocal native_stack
+        with history_lock:
+            saved_isel = latest_isel
+            saved_lto = latest_lto
+            saved_count = isel_count
         pid = None
         try:
             snapshot, pid = host_snapshot()
@@ -144,6 +161,8 @@ def monitor(directory, command):
         message = f"{timestamp}, elapsed {elapsed // 60}m {elapsed % 60:02d}s: {snapshot}"
         samples.append(message)
         print(f"Win7 x64 ({detail}): {message}", flush=True)
+        if saved_isel:
+            print(f"LLVM X86 instruction selection #{saved_count}: {saved_isel}", flush=True)
         if not native_stack and cgroup and pid:
             try:
                 native_stack = capture_compiler_stack(pid, cgroup)
@@ -153,8 +172,10 @@ def monitor(directory, command):
                 print(f"Native stack at {message}\n{native_stack}", flush=True)
         with history_lock:
             lines = [f"Build {detail}", "", "Runner samples:", *samples]
-            if latest_lto:
-                lines.extend(("", "Latest LLVM ThinLTO log:", latest_lto))
+            if saved_lto:
+                lines.extend(("", "Latest LLVM ThinLTO log:", saved_lto))
+            if saved_isel:
+                lines.extend(("", f"Latest LLVM X86 instruction selection (#{saved_count}):", saved_isel))
             if latest_timing:
                 lines.extend(("", "Latest rustc pass timing:", latest_timing))
             if native_stack:
