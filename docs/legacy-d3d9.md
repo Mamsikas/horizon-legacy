@@ -9,11 +9,9 @@ The DX9 performance work is tracked in TZ 3.
 
 - `main` is the DX9 distribution branch. Develop on `dx9-dev` or a focused branch,
   then open PRs against this repository's `main`, not the official Horizon repository.
-- Upstream is `https://github.com/horizon-rust/horizon`. The November 22
-  `dx9-dev` integration pins `10b9f3472770ed9307e3d92a509d753f94a03a42`,
-  564 commits after the November 18 baseline `df50a07e73`.
-  Record the exact upstream revision whenever updating; do not chase a moving head
-  during validation. Merge history, never replace it with a force-push.
+- Fetch the official upstream from GitLab. The integration point, rollback
+  history and status command are in [UPSTREAM.md](../UPSTREAM.md).
+  Pin the exact upstream revision throughout validation and preserve the merge history.
 - The last pre-integration source is `42f0b42d47` in the `dx9-dev` history.
   The old measurements and binaries refer to that revision.
 - After an upstream merge, resolve moved code in its new home. Remove redundant

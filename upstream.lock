@@ -1,0 +1,3 @@
+# The last fully integrated upstream commit and known exceptions. See UPSTREAM.md.
+commit 10b9f3472770ed9307e3d92a509d753f94a03a42
+exception 8c402229c92778294e2a729623355f8427372a3c reverted The sync was rolled back in 3df635fa4acc79af335ee2ac91d8e76f4fd865a0.
