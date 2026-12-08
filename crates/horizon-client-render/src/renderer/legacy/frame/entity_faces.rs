@@ -97,9 +97,9 @@ impl Face {
 
 /// Record per-pass deltas once, outside the face loop. The standard client
 /// capture samples these totals alongside process/system CPU and frame times.
-pub(super) fn record(counts: [u64; 8]) {
+pub(super) fn record(counts: [u64; 11]) {
     use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 8]> = std::sync::OnceLock::new();
+    static COUNTERS: std::sync::OnceLock<[Counter; 11]> = std::sync::OnceLock::new();
     let counters = COUNTERS.get_or_init(|| {
         [
             "dx9.entity.input_quads",
@@ -110,6 +110,9 @@ pub(super) fn record(counts: [u64; 8]) {
             "dx9.entity.stream_locks",
             "dx9.entity.foil_ranges",
             "dx9.entity.foil_vertices",
+            "dx9.entity.uv_plan_lookups",
+            "dx9.entity.uv_plan_hits",
+            "dx9.entity.uv_split_hits",
         ]
         .map(|name| counter(name, &[]))
     });

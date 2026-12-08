@@ -38,17 +38,17 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 /// Add each real implementation here to include it in the same capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityArm {
-    FaceCache,
     CompactGlint,
+    UvPlans,
 }
 
 impl EntityArm {
-    const ARMS: &[Self] = &[Self::FaceCache, Self::CompactGlint];
+    const ARMS: &[Self] = &[Self::CompactGlint, Self::UvPlans];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::FaceCache => "face_cache",
             Self::CompactGlint => "compact_glint",
+            Self::UvPlans => "uv_plans",
         }
     }
 }

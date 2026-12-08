@@ -4213,3 +4213,51 @@ capture gives 300 measured seconds per arm. Send the three files from
 `%APPDATA%\horizon\reports` and the corresponding `latest.log`.
 Watch the moving glint, mask edges and transparent parts when the variant
 changes. Record the capture and approximate time of any visual difference.
+
+### EEE0–EEE3 on GMA3150: retain compact glint masks
+
+All four x64 captures from `67e4918c1a` completed 12 paired rounds in
+720 seconds with zero dropped samples. In EEE0 the client saved the capture
+at 21:31:32. The connection reset at 21:34:46, 194 seconds later. Every
+capture therefore contributes 300 measured seconds per arm.
+
+| Run | FPS A → B | Dynamic submit ms/frame A → B | Foil submit ms/frame A → B | B faster on FPS |
+| --- | ---: | ---: | ---: | ---: |
+| EEE0 | 16.474 → 16.931 | 7.126 → 5.925 | 1.663 → 0.476 | 12/12 |
+| EEE1 | 16.401 → 16.737 | 7.328 → 6.164 | 1.683 → 0.495 | 11/12 |
+| EEE2 | 16.577 → 16.992 | 6.882 → 5.665 | 1.676 → 0.470 | 10/12 |
+| EEE3 | 16.512 → 17.015 | 6.888 → 5.643 | 1.686 → 0.484 | 12/12 |
+
+Combined throughput rose from 16.491 to 16.919 FPS (+2.59%). Foil submission
+fell from 1.677 to 0.481 ms/frame. Measured counter deltas from within slots
+showed 30 → 1 foil ranges, 32 → 3 dynamic draws, 31 → 2 vertex buffer locks
+and 32 → 2 texture binds per frame. Both arms submitted 520 foil vertices,
+about 2,922 input quads and about 409 kB of dynamic vertex data per frame.
+B won on FPS in all four runs even after excluding the first paired minute.
+The frame p99 improved in three runs and was nearly level in EEE1
+(69.48 → 69.61 ms). Frame tails still vary with system activity.
+
+### Third entity experiment: reuse virtual atlas mapping
+
+A (`compact_glint`) uses the measured face cache and compact enchantment
+masks. Ordinary SWVP play uses this baseline. Dynamic conversion on A
+still averages 5.058 ms/frame. The full-face cache reused about 885 faces
+per frame in this scene. A quad can have the same texture coordinates even
+when current positions, color or lighting differ.
+
+B (`uv_plans`) also caches the virtual mapping of ordinary quads that miss
+the full-face cache. The bounded table compares all four UV pairs by bits.
+For a whole tile it stores local texel positions. For a quad crossing up to
+four tiles it records the original clipping intersections in order and their
+edge fractions. Replay interpolates the current corner attributes, checks
+tile presence and resolves physical pages through the current atlas.
+Larger footprints use the existing polygon path. The experiment records
+`dx9.entity.uv_plan_lookups`, `dx9.entity.uv_plan_hits` and the subset
+`dx9.entity.uv_split_hits`. Compare conversion, total frame time, input
+quads, draws and uploaded bytes alongside hits.
+
+Use the x64 dev build, the EEE scene, the same position, camera and options.
+Enter `/profiler start client experiment`, close chat and keep the view fixed
+until the save message. Repeat twice (three 12-minute captures). Return the
+three new `.hzperf` files and `latest.log`. Record the run and approximate
+time if a moving or lit model shows a texture seam or a change in shading.

@@ -1,6 +1,8 @@
 use super::*;
 use std::cell::{Ref, RefCell};
 mod beam;
+mod entity_uv;
+pub(super) use entity_uv::UvCache;
 
 pub(super) struct Sprites {
     pub layout: Arc<dx::AtlasSet>,
@@ -311,6 +313,7 @@ pub(super) struct Pixels {
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
     beams: RefCell<beam::Sprites>,
+    pub(super) entity_uv: RefCell<UvCache>,
     pub(in crate::renderer::legacy) entity_faces: RefCell<frame::entity_faces::FaceCache>,
 }
 struct PixelPages {
@@ -543,6 +546,7 @@ impl Pixels {
             entities: None,
             beams: Default::default(),
             entity_faces: Default::default(),
+            entity_uv: Default::default(),
         })
     }
 
@@ -618,6 +622,7 @@ impl Pixels {
     pub fn cpu_bytes(&self) -> usize {
         self.image.bytes()
             + self.entity_faces.borrow().bytes()
+            + self.entity_uv.borrow().bytes()
             + self.main.borrow().cpu_bytes()
             + self
                 .entities
@@ -796,93 +801,109 @@ impl<'a> PixelView<'a> {
         let mut main = self.layout.borrow_mut();
         let mut compact = self.compact.map(RefCell::borrow_mut);
         let image = self.image;
-        let tile = image.tile;
-        debug_assert!(tile.is_power_of_two());
-        let tile_shift = tile.trailing_zeros();
-        let min = std::array::from_fn::<_, 2, _>(|k| {
-            input
-                .iter()
-                .map(|v| v.uv[k])
-                .fold(f32::INFINITY, f32::min)
-                .clamp(0.0, 1.0)
-        });
-        let max = std::array::from_fn::<_, 2, _>(|k| {
-            input
-                .iter()
-                .map(|v| v.uv[k])
-                .fold(f32::NEG_INFINITY, f32::max)
-                .clamp(0.0, 1.0)
-        });
-        let axis = [image.width, image.height];
-        let tile_counts = [image.columns, image.rows];
-        let tile_at =
-            |texel: u32, axis_index: usize| (texel >> tile_shift).min(tile_counts[axis_index] - 1);
-        let start =
-            std::array::from_fn::<_, 2, _>(|k| tile_at((min[k] * axis[k] as f32) as u32, k));
-        let end = std::array::from_fn::<_, 2, _>(|k| {
-            tile_at((max[k] * axis[k] as f32).ceil().max(1.0) as u32 - 1, k).max(start[k])
-        });
+        let (start, end) = tile_bounds(image, input);
         for y in start[1]..=end[1] {
             for x in start[0]..=end[0] {
                 let id = (y * image.columns + x) as usize;
                 if !image.present(id) {
                     continue;
                 }
-                let (page, ox, oy, inverse_side) = compact
-                    .as_mut()
-                    .and_then(|s| {
-                        s.place(image, id)
-                            .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.inverse_side))
-                    })
-                    .unwrap_or_else(|| {
-                        let (page, x, y) = main.place(image, id).unwrap();
-                        (page, x, y, main.inverse_side)
-                    });
+                let (placement, inverse_side) =
+                    place_tile(image, id, &mut main, compact.as_deref_mut());
                 let mut polygon: smallvec::SmallVec<[dx::Vertex; 8]> = if start == end {
                     smallvec::SmallVec::from_slice(input)
                 } else {
-                    clip_rect(
-                        input.to_vec(),
-                        [
-                            x as f32 * tile as f32 / image.width as f32,
-                            y as f32 * tile as f32 / image.height as f32,
-                            ((x + 1) * tile) as f32 / image.width as f32,
-                            ((y + 1) * tile) as f32 / image.height as f32,
-                        ],
-                    )
-                    .into_iter()
-                    .collect()
+                    clip_rect(input.to_vec(), tile_rect(image, x, y))
+                        .into_iter()
+                        .collect()
                 };
                 if polygon.len() < 3 {
                     continue;
                 }
-                let normalize = |texel: f32| texel * inverse_side;
                 for v in &mut polygon {
-                    v.uv = [
-                        normalize(
-                            v.uv[0] * image.width as f32 - x as f32 * tile as f32
-                                + ox as f32
-                                + image.padding as f32,
-                        ),
-                        normalize(
-                            v.uv[1] * image.height as f32 - y as f32 * tile as f32
-                                + oy as f32
-                                + image.padding as f32,
-                        ),
-                    ];
+                    v.uv =
+                        placement.map_uv(local_uv(image, x, y, v.uv), image.padding, inverse_side);
                 }
                 emit(
-                    page,
+                    placement.page,
                     &polygon,
-                    (start == end).then_some(FaceTile {
-                        id,
-                        page,
-                        x: ox,
-                        y: oy,
-                    }),
+                    (start == end).then_some(placement),
                 );
             }
         }
+    }
+}
+
+fn tile_bounds(image: &dx::TileImage, input: &[dx::Vertex]) -> ([u32; 2], [u32; 2]) {
+    let tile = image.tile;
+    debug_assert!(tile.is_power_of_two());
+    let tile_shift = tile.trailing_zeros();
+    let min = std::array::from_fn::<_, 2, _>(|k| {
+        input
+            .iter()
+            .map(|v| v.uv[k])
+            .fold(f32::INFINITY, f32::min)
+            .clamp(0.0, 1.0)
+    });
+    let max = std::array::from_fn::<_, 2, _>(|k| {
+        input
+            .iter()
+            .map(|v| v.uv[k])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .clamp(0.0, 1.0)
+    });
+    let axis = [image.width, image.height];
+    let tile_counts = [image.columns, image.rows];
+    let tile_at =
+        |texel: u32, axis_index: usize| (texel >> tile_shift).min(tile_counts[axis_index] - 1);
+    let start = std::array::from_fn::<_, 2, _>(|k| tile_at((min[k] * axis[k] as f32) as u32, k));
+    let end = std::array::from_fn::<_, 2, _>(|k| {
+        tile_at((max[k] * axis[k] as f32).ceil().max(1.0) as u32 - 1, k).max(start[k])
+    });
+    (start, end)
+}
+
+fn tile_rect(image: &dx::TileImage, x: u32, y: u32) -> [f32; 4] {
+    let tile = image.tile as f32;
+    [
+        x as f32 * tile / image.width as f32,
+        y as f32 * tile / image.height as f32,
+        (x + 1) as f32 * tile / image.width as f32,
+        (y + 1) as f32 * tile / image.height as f32,
+    ]
+}
+
+fn local_uv(image: &dx::TileImage, x: u32, y: u32, uv: [f32; 2]) -> [f32; 2] {
+    [
+        uv[0] * image.width as f32 - x as f32 * image.tile as f32,
+        uv[1] * image.height as f32 - y as f32 * image.tile as f32,
+    ]
+}
+
+fn place_tile(
+    image: &dx::TileImage,
+    id: usize,
+    main: &mut PixelPages,
+    compact: Option<&mut PixelPages>,
+) -> (FaceTile, f32) {
+    let (page, x, y, inverse_side) = compact
+        .and_then(|s| {
+            s.place(image, id)
+                .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.inverse_side))
+        })
+        .unwrap_or_else(|| {
+            let (page, x, y) = main.place(image, id).unwrap();
+            (page, x, y, main.inverse_side)
+        });
+    (FaceTile { id, page, x, y }, inverse_side)
+}
+
+impl FaceTile {
+    fn map_uv(self, local: [f32; 2], padding: u32, inverse_side: f32) -> [f32; 2] {
+        [
+            (local[0] + self.x as f32 + padding as f32) * inverse_side,
+            (local[1] + self.y as f32 + padding as f32) * inverse_side,
+        ]
     }
 }
 
@@ -901,6 +922,7 @@ mod tests {
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
             beams: Default::default(),
             entity_faces: Default::default(),
+            entity_uv: Default::default(),
             image,
         };
         let sources = [[0.0, 0.0], [0.25, 0.0], [0.25, 1.0], [0.0, 1.0]].map(|uv| Vertex {
@@ -998,6 +1020,7 @@ mod tests {
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
             beams: Default::default(),
             entity_faces: Default::default(),
+            entity_uv: Default::default(),
             image,
         };
         let view = pixels.entity_view().unwrap();
@@ -1047,6 +1070,7 @@ mod tests {
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
             beams: Default::default(),
             entity_faces: Default::default(),
+            entity_uv: Default::default(),
             image,
         };
         let quad = |left, right| {
@@ -1099,6 +1123,7 @@ mod tests {
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
             beams: Default::default(),
             entity_faces: Default::default(),
+            entity_uv: Default::default(),
             image,
         };
         let quad = [[6.0, 2.0], [10.0, 2.0], [10.0, 6.0], [6.0, 6.0]].map(|[x, y]| dx::Vertex {
@@ -1195,46 +1220,58 @@ fn blit(dest: &mut [u8], stride: u32, x: u32, y: u32, width: u32, height: u32, s
         );
     }
 }
-pub(super) fn clip_rect(mut poly: Vec<dx::Vertex>, rect: [f32; 4]) -> Vec<dx::Vertex> {
+pub(super) fn clip_rect(poly: Vec<dx::Vertex>, rect: [f32; 4]) -> Vec<dx::Vertex> {
+    clip_polygon(poly, rect, |v| v.uv, interpolate)
+}
+
+fn interpolate(a: dx::Vertex, b: dx::Vertex, t: f32) -> dx::Vertex {
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let color = (0..4)
+        .map(|c| {
+            let shift = c * 8;
+            let x = (a.color >> shift & 255) as f32;
+            let y = (b.color >> shift & 255) as f32;
+            (lerp(x, y).clamp(0.0, 255.0) as u32) << shift
+        })
+        .fold(0, |a, b| a | b);
+    dx::Vertex {
+        pos: std::array::from_fn(|i| lerp(a.pos[i], b.pos[i])),
+        uv: std::array::from_fn(|i| lerp(a.uv[i], b.uv[i])),
+        light: std::array::from_fn(|i| lerp(a.light[i], b.light[i])),
+        color,
+    }
+}
+fn clip_polygon<T: Copy>(
+    mut poly: Vec<T>,
+    rect: [f32; 4],
+    uv: impl Fn(T) -> [f32; 2],
+    mut split: impl FnMut(T, T, f32) -> T,
+) -> Vec<T> {
     for (axis, limit, below) in [
         (0, rect[0], false),
         (0, rect[2], true),
         (1, rect[1], false),
         (1, rect[3], true),
     ] {
-        let inside = |v: &dx::Vertex| {
+        let inside = |v: T| {
             if below {
-                v.uv[axis] <= limit
+                uv(v)[axis] <= limit
             } else {
-                v.uv[axis] >= limit
+                uv(v)[axis] >= limit
             }
         };
         let mut out = Vec::new();
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
-            let ia = inside(&a);
-            let ib = inside(&b);
+            let ia = inside(a);
+            let ib = inside(b);
             if ia {
                 out.push(a);
             }
             if ia != ib {
-                let t = (limit - a.uv[axis]) / (b.uv[axis] - a.uv[axis]);
-                let lerp = |x: f32, y: f32| x + (y - x) * t;
-                let color = (0..4)
-                    .map(|c| {
-                        let shift = c * 8;
-                        let x = (a.color >> shift & 255) as f32;
-                        let y = (b.color >> shift & 255) as f32;
-                        (lerp(x, y).clamp(0.0, 255.0) as u32) << shift
-                    })
-                    .fold(0, |a, b| a | b);
-                out.push(dx::Vertex {
-                    pos: std::array::from_fn(|i| lerp(a.pos[i], b.pos[i])),
-                    uv: std::array::from_fn(|i| lerp(a.uv[i], b.uv[i])),
-                    light: std::array::from_fn(|i| lerp(a.light[i], b.light[i])),
-                    color,
-                });
+                let t = (limit - uv(a)[axis]) / (uv(b)[axis] - uv(a)[axis]);
+                out.push(split(a, b, t));
             }
         }
         poly = out;
