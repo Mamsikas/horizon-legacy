@@ -227,9 +227,12 @@ impl Renderer {
         self.as_d3d9()
             .is_some_and(legacy::Renderer::ts_uploads_ready)
     }
-    pub fn set_ts_reference(&mut self, legacy: bool) -> bool {
+    pub fn ts_workload(&self) -> [u64; 4] {
+        self.as_d3d9().map_or([0; 4], legacy::Renderer::ts_workload)
+    }
+    pub fn set_ts_mode(&mut self, mode: super::TsMode) -> bool {
         if let Self::D3d9(r) = self {
-            r.set_ts_reference(legacy)
+            r.set_ts_mode(mode)
         } else {
             false
         }

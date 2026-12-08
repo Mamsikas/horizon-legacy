@@ -63,7 +63,7 @@ impl Compactor {
         hardware: bool,
         honey_layers: Option<[u16; 3]>,
         cull_solid: bool,
-        legacy_alpha: Arc<std::sync::atomic::AtomicBool>,
+        ts_mode: Arc<std::sync::atomic::AtomicU8>,
     ) -> Option<Self> {
         // One slot each for compaction, deferred shadow compression and its release.
         let (jobs, input) = mpsc::sync_channel::<Work>(upload::MAX_JOBS + 3);
@@ -79,7 +79,7 @@ impl Compactor {
         std::thread::Builder::new()
             .name("d3d9 section staging".into())
             .spawn(move || {
-                let mut scratch = convert::Scratch::new(honey_layers, cull_solid, legacy_alpha);
+                let mut scratch = convert::Scratch::new(honey_layers, cull_solid, ts_mode);
                 let mut next = None;
                 while let Some(work) = next.take().or_else(|| input.recv().ok()) {
                     let job = match work {

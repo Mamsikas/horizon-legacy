@@ -62,6 +62,13 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let mut by_arm: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut totals: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
+    let experiment = marks[0]
+        .name
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("trial="))
+        .unwrap_or("ts_ab");
+    println!("experiment {experiment}");
     for (i, mark) in marks.iter().enumerate() {
         let fields: HashMap<_, _> = mark
             .name
@@ -113,14 +120,49 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             "slot {slot} {arm}  {seconds:.0} s  {frames} frames  {:.2} FPS  TS {alpha:.3} ms/frame  Solid {solid:.3} ms/frame",
             frames as f64 / seconds
         );
+        let mut work = [0u64; 4];
+        let mut samples = 0u64;
+        for sample in capture.marks.iter().filter(|m| {
+            m.side() == Side::Client
+                && m.t >= mark.t
+                && m.t < end
+                && m.name.starts_with("DX9 TS work ")
+        }) {
+            let field = |key: &str| {
+                sample
+                    .name
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix(key))?
+                    .parse::<u64>()
+                    .ok()
+            };
+            if let [Some(d), Some(b), Some(r), Some(v)] =
+                ["draws=", "binds=", "ranges=", "vertices="].map(field)
+            {
+                for (sum, value) in work.iter_mut().zip([d, b, r, v]) {
+                    *sum += value;
+                }
+                samples += 1;
+            }
+        }
+        if samples > 0 {
+            let [d, b, r, v] = work.map(|x| x as f64 / samples as f64);
+            println!(
+                "  {samples} sampled frames: {d:.1} draws, {b:.1} binds, {r:.1} ranges, {v:.0} vertices"
+            );
+        }
         by_arm.entry(arm).or_default().push(alpha);
+        let total = totals.entry(arm).or_default();
+        total.0 += frames;
+        total.1 += seconds;
     }
     for (arm, mut values) in by_arm {
         values.sort_by(f64::total_cmp);
         let median = (values[values.len() / 2] + values[(values.len() - 1) / 2]) * 0.5;
         println!(
-            "{arm}  measured slots {}  median TS {median:.3} ms/frame",
-            values.len()
+            "{arm}  measured slots {}  median TS {median:.3} ms/frame  {:.2} FPS",
+            values.len(),
+            totals[arm].0 as f64 / totals[arm].1
         );
     }
     Ok(())

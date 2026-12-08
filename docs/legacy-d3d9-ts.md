@@ -1,35 +1,71 @@
 # DX9 translucent terrain trial
 
-The default client draws the **spatial** implementation (B). Use the usual DX9
-graphics setting, game folder and prepared resources. In the screenshot world,
-use F2 from both ends of the honey/slime row, above the ice at grazing and steep
-angles, and along the ice–honey–slime stack. Keep position, yaw, pitch, FOV and
-resolution with the screenshots so the views can be repeated.
+## TS1 results on the GMA3150
 
-## Standing comparison on the Atom
+TS1 is the reference for the next experiment. All four client captures have six
+marked slots, three per implementation. Each slot supplied 70 seconds of complete
+render-thread blocks after warmup. TS below is the median of the three slot means
+in ms/frame. FPS is total frames divided by measured seconds.
 
-1. Load the test save, allow streaming to settle, and stand where both water and
-   transparent blocks fill the view. Keep the settings used for the 0.1 capture.
-2. In chat run `/profiler start client ts_ab`. Keep the camera fixed for
-   ten minutes. The client runs A B, B A, A B. Each implementation gets three
-   100-second windows. A uses 0.1 page order and B uses the spatial plan. At
-   each boundary the client rebuilds resident sections; only one layout occupies
-   the device. Each measurement starts after at least 25 seconds of warmup,
-   when the mesh and upload queues have drained.
-3. The profiler saves one local `.hzperf` in the normal reports directory.
-   Stopping early with `/profiler stop client` saves the partial capture.
-   Both completion paths restore B. A normal `/profiler start client` in
-   the distribution build records B alone. A second fixed view can be tested
-   in a separate capture.
+| Capture | 0.1 TS | TS1 TS | 0.1 FPS | TS1 FPS |
+| --- | ---: | ---: | ---: | ---: |
+| TS1_1 | 6.781 | 5.321 | 44.31 | 47.40 |
+| TS1_2 | 6.916 | 5.353 | 44.01 | 47.12 |
+| TS1_3 | 6.679 | 5.402 | 44.68 | 47.18 |
+| TS1_server (client on the control server) | 1.255 | 1.261 | 15.72 | 15.67 |
 
-For analysis run `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf`.
-The report prints each measured slot with its frame count, FPS, TS and Solid
-wall ms/frame, then the median of the slot means per arm. It includes only
-whole five-second render-thread blocks within a marked measurement. Missing
-windows are visible in the report. Use all three measured slots per arm before
-comparing medians. The schedule iterates the implemented arms; the reader
-groups by the arm labels stored in each capture. Keep the original capture and
-latest.log with the settings and view. DX9 pass wall time includes driver waits.
+Across the nine test-world slots per arm, median TS fell from 6.828 to 5.353
+ms/frame and throughput rose from 44.34 to 47.23 FPS. The control scene spent
+about 21 ms/frame in Solid and 16.5 ms/frame drawing entities. The player
+reported improved water and ice ordering and some remaining honey/slime artifacts.
+
+## TS2 standing test
+
+The experimental build uses TS2 on software VP during normal play. Use the same
+DX9 settings, resolution, FOV, game folder and test world as TS1.
+
+1. Stand at the saved TS1 view and allow the world to settle.
+2. Run `/profiler start client ts2_ab` and hold the camera fixed for ten
+   minutes. A uses the accepted TS1 spatial plan. B trims its offscreen draw
+   ranges. The sequence is A B, B A, A B. Each 100-second slot reloads resident
+   meshes and has a warmup of at least 25 seconds, extended until mesh and upload
+   queues drain. Run three captures at the original view and one at the control
+   server view for a repeat of the TS1 comparison.
+3. The client saves a local `.hzperf` in `reports/`. Both automatic completion
+   and `/profiler stop client` restore the experimental default. While measuring,
+   one frame every five seconds is sampled for TS draws, texture binds, nonempty
+   ranges and submitted vertices. These samples and the slot boundaries are
+   recorded in both the capture and the normal client log. The full DX9 device
+   diagnostics remain available in developer builds.
+4. Outside the standing capture, pan past both screen edges over the water and
+   the row of blocks. Check that surfaces stay visible as they enter the view.
+   Use F2 for a repeatable discrepancy.
+
+Run `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf` to print
+the measured slots, TS and Solid wall time, pooled FPS and sampled workload.
+Only complete five-second render-thread blocks within the measured windows
+contribute to timing. The sampled counters describe individual measured frames.
+DX9 pass wall time includes driver waits.
+
+The original `/profiler start client ts_ab` still compares 0.1 to TS1. The
+experiment name is embedded in new captures. An unmarked profile is an ordinary
+baseline. On hardware VP, TS2 uses TS1 geometry and submission.
+
+## TS2 range trimming
+
+On software VP, mesh conversion indexes the exact TS1 output in up to 64
+bounding boxes per section, with at least 16 quads per full group. Small sections
+keep the TS1 path. On view changes, the renderer tests the ends of each existing
+draw against the padded camera frustum. It shortens or omits a range only when
+the entire corresponding group is outside. An invisible hole inside a draw stays
+in the range. This preserves the order of every onscreen triangle and bounds the
+number of draws by TS1. Moving or rotating the camera or changing its projection
+invalidates cached results. Edits create a new plan with its own empty cache.
+The tradeoff is extra CPU mesh metadata and bounds tests for changing views.
+
+In the CPU test of a 16×16 double-sided sheet, a view covering four strips
+submits 256 vertices in one draw versus 1,024 in one draw for TS1. This
+measures the input to software vertex processing. The TS2 hardware timing is pending.
 
 ## Mesh and draw plan
 
@@ -55,7 +91,7 @@ The vertex attributes, shared index buffer, reverse depth test, alpha blend
 and section storage/eviction paths are preserved. Some mixed sections need
 more draw calls. The A/B measures this tradeoff on the actual driver.
 
-## Evidence before hardware retest
+## TS1 evidence before hardware testing
 
 The supplied **0.1ts.hzperf** is an ordinary client capture on an Atom N455.
 It recorded 26,690 frames in 600.004 seconds (44.48 FPS). Render-thread
@@ -75,5 +111,4 @@ counts rays with at least one reversed pair of differently labelled surfaces.
 
 For a 16×16 flat double-sided water sheet, A submits 2,048 vertices and B
 submits 1,024 from either side, each in one draw when resident in one VB.
-These are geometry and ordering checks. Hardware frame times and the four
-original in-game views require the new capture and screenshots.
+These are geometry and ordering checks. The TS1 hardware run is reported above.

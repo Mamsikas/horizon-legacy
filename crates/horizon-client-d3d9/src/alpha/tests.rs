@@ -264,3 +264,178 @@ fn folded_and_mixed_winding_quads_remain_drawable_from_both_sides() {
         bytemuck::cast_slice::<_, u8>(&pages[0])
     );
 }
+
+#[test]
+fn view_trim_keeps_water_at_the_boundary_and_reuses_only_the_same_view() {
+    let mut pages = vec![vec![]];
+    for x in 0..16 {
+        for z in 0..16 {
+            let (x, z) = (x as f32, z as f32);
+            let points = [
+                [x, 0.875, z],
+                [x, 0.875, z + 1.],
+                [x + 1., 0.875, z + 1.],
+                [x + 1., 0.875, z],
+            ];
+            quad(&mut pages, 0, points, 1);
+            quad(
+                &mut pages,
+                0,
+                [points[3], points[2], points[1], points[0]],
+                2,
+            );
+        }
+    }
+    let mut packed = vec![pages[0][0]; 20];
+    let plan = AlphaPlan::build_for_view(&pages, &mut packed).unwrap();
+    // The padded interval intersects four of the sixteen water strips.
+    for (view, eye_y, x0, material) in [(1, 2., 4., 1), (2, 2., 9., 1), (3, -2., 9., 2)] {
+        let eye = [8., eye_y, 8.];
+        let reference = plan.draws(eye)[0];
+        let result =
+            plan.draws_for_view(eye, view, |[lo, hi]| hi.x < x0 - 0.01 || lo.x > x0 + 2.01);
+        assert_eq!(result.len(), 1);
+        let draw = result[0];
+        assert_eq!(reference.count, 1024);
+        assert_eq!(draw.count, 256);
+        assert_eq!(draw.first, reference.first + (x0 as u32 - 1) * 64);
+        assert!(
+            packed[draw.first as usize..(draw.first + draw.count) as usize]
+                .iter()
+                .all(|v| v.color == material)
+        );
+        drop(result);
+        assert_eq!(
+            plan.draws_for_view(eye, view, |_| panic!("retested frozen view"))[0].first,
+            draw.first
+        );
+    }
+    assert!(plan.draws_for_view([8., -2., 8.], 4, |_| true).is_empty());
+}
+
+#[test]
+fn view_trim_never_splits_or_reorders_and_keeps_partial_edge_groups() {
+    let mut seq = vec![];
+    // 64 groups, including bit 63 and a partial last group. The source draw
+    // may also start/end inside a group or straddle an invisible interior hole.
+    for i in 0..(4096 - 12) {
+        seq.push(Vertex {
+            pos: [(i / 64) as f32, 0., 0.],
+            color: 0,
+            uv: [0.; 2],
+            light: [0.; 2],
+        });
+    }
+    let base = 28;
+    let clip = clip::ViewClip::new(base, &seq).unwrap();
+    let source = RefCell::new(vec![
+        AlphaDraw {
+            page: 2,
+            first: base + 2480,
+            count: 1604,
+        },
+        AlphaDraw {
+            page: 0,
+            first: base + 12,
+            count: 28,
+        },
+        AlphaDraw {
+            page: 1,
+            first: base + 32,
+            count: 1912,
+        },
+    ]);
+    for (view, active) in [
+        (0, 1u64 << 63),
+        (1, (1u64 << 3) | (1 << 25)),
+        (2, u64::MAX),
+        (3, 0),
+    ] {
+        let draws = clip.draws(
+            view,
+            || Ref::map(source.borrow(), |s| s.as_slice()),
+            |[lo, _]| active & (1u64 << lo.x as u32) == 0,
+        );
+        let mut expected = vec![];
+        for draw in source.borrow().iter() {
+            let mut seen = (draw.first..draw.first + draw.count)
+                .filter(|&v| active & (1u64 << ((v - base) / 64)) != 0);
+            if let Some(first) = seen.next() {
+                expected.push((
+                    draw.page,
+                    first,
+                    seen.next_back().unwrap_or(first) - first + 1,
+                ));
+            }
+        }
+        assert_eq!(
+            draws
+                .iter()
+                .map(|r| (r.page, r.first, r.count))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn clipped_mixed_blocks_match_the_spatial_fragment_sequence_inside_the_view() {
+    let mut pages = vec![vec![], vec![]];
+    for x in 0..16 {
+        let x = x as f32;
+        cube(&mut pages, 0, [x, 0., 0.], [x + 1., 1., 1.], 1);
+        cube(
+            &mut pages,
+            1,
+            [x + 0.125, 0.125, 0.125],
+            [x + 0.875, 0.875, 0.875],
+            2,
+        );
+    }
+    let mut old = vec![];
+    let mut new = vec![];
+    let a = AlphaPlan::build(&pages, &mut old).unwrap();
+    let b = AlphaPlan::build_for_view(&pages, &mut new).unwrap();
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&old),
+        bytemuck::cast_slice::<_, u8>(&new)
+    );
+    let as_ranges = |draws: &[AlphaDraw]| {
+        draws
+            .iter()
+            .map(|r| (r.page, r.first, r.count))
+            .collect::<Vec<_>>()
+    };
+    let mut removed = 0;
+    let mut rays_with_hits = 0;
+    for i in 0..32 {
+        let angle = i as f32 * std::f32::consts::TAU / 32.;
+        let eye = Vec3::new(8. + angle.cos() * 2., 1.6, 0.5 + angle.sin() * 2.);
+        let forward = Vec3::new(angle.cos(), -0.22, angle.sin()).normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        let planes = [
+            forward * 0.65 + right,
+            forward * 0.65 - right,
+            forward * 0.45 + up,
+            forward * 0.45 - up,
+        ];
+        let da = as_ranges(&a.draws(eye.to_array()));
+        let db = as_ranges(&b.draws_for_view(eye.to_array(), i, |[lo, hi]| {
+            planes
+                .iter()
+                .any(|n| n.dot(Vec3::select(n.cmpge(Vec3::ZERO), hi, lo) - eye) < -0.02)
+        }));
+        assert!(db.len() <= da.len());
+        removed += da.iter().map(|r| r.2).sum::<u32>() - db.iter().map(|r| r.2).sum::<u32>();
+        for x in -5..=5 {
+            for y in -4..=4 {
+                let ray = (forward + right * x as f32 * 0.13 + up * y as f32 * 0.1125).normalize();
+                let before = fragments(&old, &da, eye, ray);
+                rays_with_hits += usize::from(!before.is_empty());
+                assert_eq!(before, fragments(&new, &db, eye, ray));
+            }
+        }
+    }
+    assert!(rays_with_hits > 100 && removed > 0);
+}

@@ -160,8 +160,10 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        let node = tree.literal(client, "ts_ab");
-        tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        for command in ["ts_ab", "ts2_ab"] {
+            let node = tree.literal(client, command);
+            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        }
         #[cfg(feature = "legacy-d3d9-dev")]
         for command in RouteArm::ARMS
             .map(RouteArm::command)
@@ -903,8 +905,12 @@ impl Game<'_> {
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if literals == ["profiler", "start", "client", "ts_ab"] {
-            return self.start_ts_trial();
+        if let [_, action, side, experiment] = literals.as_slice()
+            && action == "start"
+            && side == "client"
+            && let Some(experiment) = ts_trial::Experiment::parse(experiment)
+        {
+            return self.start_ts_trial(experiment);
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),

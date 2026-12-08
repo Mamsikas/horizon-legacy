@@ -7,6 +7,16 @@ use std::{
     ops::Range,
 };
 
+mod clip;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TsMode {
+    ViewTrim = 0,
+    Spatial,
+    Pages,
+}
+
 const OTHER: u8 = 6;
 const MAX_DEPTH: u8 = 3;
 // Allow for rounding when the section's vertices are stored relative to its 128-block region.
@@ -227,6 +237,7 @@ pub struct AlphaDraw {
 
 #[derive(Default)]
 pub struct AlphaPlan {
+    view_clip: Option<Box<clip::ViewClip>>,
     nodes: Vec<Node>,
     runs: Vec<Run>,
     levels: Vec<Level>,
@@ -466,8 +477,32 @@ impl AlphaPlan {
         self.build_node(quads, 0, pages, vertices)
     }
 
+    /// Index the exact TS1 output, before translation into the shared region VB.
+    pub fn build_for_view(
+        pages: &[Vec<Vertex>],
+        vertices: &mut Vec<Vertex>,
+    ) -> Result<Self, String> {
+        let first = vertices.len();
+        let mut plan = Self::build(pages, vertices)?;
+        plan.view_clip = clip::ViewClip::new(first as u32, &vertices[first..]);
+        Ok(plan)
+    }
+
+    pub fn draws_for_view(
+        &self,
+        eye: [f32; 3],
+        generation: u64,
+        outside: impl FnMut([glam::Vec3; 2]) -> bool,
+    ) -> Ref<'_, [AlphaDraw]> {
+        match &self.view_clip {
+            Some(clip) => clip.draws(generation, || self.draws(eye), outside),
+            None => self.draws(eye),
+        }
+    }
+
     pub fn bytes(&self) -> usize {
-        self.nodes.capacity() * size_of::<Node>()
+        self.view_clip.as_ref().map_or(0, |clip| clip.bytes())
+            + self.nodes.capacity() * size_of::<Node>()
             + self.runs.capacity() * size_of::<Run>()
             + self.levels.capacity() * size_of::<Level>()
             + self.cache.borrow().draws.capacity() * size_of::<AlphaDraw>()

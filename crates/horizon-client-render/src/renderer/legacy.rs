@@ -106,7 +106,9 @@ pub struct Renderer {
     #[cfg(feature = "legacy-d3d9-dev")]
     visible_pack: mesh::visible_pack::Cache,
     solid_reused: bool,
-    translucent_stats: [u64; 3],
+    translucent_stats: [u64; 4],
+    ts_view: Option<(DVec3, Mat4)>,
+    ts_view_generation: u64,
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
@@ -269,13 +271,13 @@ impl Renderer {
         let honey_layers = sprite_layers.and_then(|layers| sprites.honey_layers(layers));
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
-        let legacy_alpha = Arc::default();
+        let ts_mode = Arc::new(std::sync::atomic::AtomicU8::new(dx::TsMode::ViewTrim as u8));
         let compactor = mesh::Compactor::new(
             sprites.layout.clone(),
             device.compact_vertices(),
             honey_layers,
             cull_solid,
-            Arc::clone(&legacy_alpha),
+            Arc::clone(&ts_mode),
         );
         let glint = glint::Glint::new(&mut device, glint_pixels, glint_armor)?;
         let mut entity_staging = device.caps.software_vertices;
@@ -392,13 +394,15 @@ impl Renderer {
             pending_mesh_uploads: 0,
             seen_resets: 0,
             decode_scratch: Vec::new(),
-            convert_scratch: mesh::convert::Scratch::new(honey_layers, cull_solid, legacy_alpha),
+            convert_scratch: mesh::convert::Scratch::new(honey_layers, cull_solid, ts_mode),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),
             #[cfg(feature = "legacy-d3d9-dev")]
             visible_pack: mesh::visible_pack::Cache::default(),
             solid_reused: false,
-            translucent_stats: [0; 3],
+            translucent_stats: [0; 4],
+            ts_view: None,
+            ts_view_generation: 0,
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,

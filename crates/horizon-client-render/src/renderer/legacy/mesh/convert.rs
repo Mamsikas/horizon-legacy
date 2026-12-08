@@ -30,9 +30,9 @@ pub(in super::super) struct Scratch {
     vertices: Vec<dx::Vertex>,
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
-    pub(super) legacy_alpha: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
     honey: Option<honey::Layers>,
-    cull_solid: bool,
+    software_vertices: bool,
 }
 pub(in super::super) struct Converted {
     pub solid: Vec<Packet>,
@@ -49,13 +49,13 @@ pub(in super::super) struct Converted {
 impl Scratch {
     pub(in super::super) fn new(
         honey: Option<[u16; 3]>,
-        cull_solid: bool,
-        legacy_alpha: Arc<std::sync::atomic::AtomicBool>,
+        software_vertices: bool,
+        ts_mode: Arc<std::sync::atomic::AtomicU8>,
     ) -> Self {
         Self {
-            legacy_alpha,
+            ts_mode,
             honey: honey.map(honey::Layers),
-            cull_solid,
+            software_vertices,
             ..Self::default()
         }
     }
@@ -139,7 +139,7 @@ impl Scratch {
             (key.2.rem_euclid(8) * 16) as f32,
         );
         let mut solid_bounds =
-            (self.cull_solid && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
+            (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
         for (i, part) in self
@@ -182,7 +182,7 @@ impl Scratch {
             });
             vertices.extend_from_slice(part);
         }
-        if self.cull_solid {
+        if self.software_vertices {
             // Fine boxes use the remaining section budget and follow vertex order.
             for packet in &mut solid {
                 let width = fine_cluster_vertices(packet.count) as usize;
@@ -232,8 +232,9 @@ impl Scratch {
             Ok::<_, String>(())
         };
         let quads = mesh.translucent.as_chunks::<4>().0;
-        let legacy_alpha = self.legacy_alpha.load(std::sync::atomic::Ordering::Relaxed);
-        if legacy_alpha && let Some(honey) = self.honey {
+        let ts_mode = self.ts_mode.load(std::sync::atomic::Ordering::Relaxed);
+        let pages_only = ts_mode == dx::TsMode::Pages as u8;
+        if pages_only && let Some(honey) = self.honey {
             honey.in_draw_order(quads, append_translucent)?;
         } else {
             for input in quads {
@@ -242,16 +243,18 @@ impl Scratch {
         }
         let translucent = if quads.is_empty() {
             Alpha::Empty
-        } else if legacy_alpha {
+        } else if pages_only {
             Alpha::Pages(Box::new((
                 dx::append_texture_pages(&self.groups[..pages], vertices)?,
                 Default::default(),
             )))
         } else {
-            Alpha::Spatial(Box::new(dx::AlphaPlan::build(
-                &self.groups[..pages],
-                vertices,
-            )?))
+            let plan = if ts_mode == dx::TsMode::ViewTrim as u8 && self.software_vertices {
+                dx::AlphaPlan::build_for_view(&self.groups[..pages], vertices)?
+            } else {
+                dx::AlphaPlan::build(&self.groups[..pages], vertices)?
+            };
+            Alpha::Spatial(Box::new(plan))
         };
         for v in vertices.iter_mut() {
             for axis in 0..3 {

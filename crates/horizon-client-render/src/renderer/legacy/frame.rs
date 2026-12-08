@@ -519,7 +519,7 @@ impl Renderer {
     }
     fn draw_frame(&mut self, frame: &Frame) -> Result<()> {
         self.device.profile_pass(dx::SubmitPass::Prepare);
-        self.translucent_stats = [0; 3];
+        self.translucent_stats = [0; 4];
         let mut clock = Instant::now();
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
@@ -563,7 +563,8 @@ impl Renderer {
         let views = self.views(frame);
         let view = views.primary();
         let projection = view.projection * frame.bob * frame.spin;
-        let frustum = Frustum::from_view_projection(projection * view.view);
+        let view_projection = projection * view.view;
+        let frustum = Frustum::from_view_projection(view_projection);
         self.device.transform(
             Mat4::IDENTITY.to_cols_array(),
             view.view.to_cols_array(),
@@ -892,6 +893,11 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
+            let view_key = (frame.camera, view_projection);
+            if self.ts_view != Some(view_key) {
+                self.ts_view = Some(view_key);
+                self.ts_view_generation = self.ts_view_generation.wrapping_add(1);
+            }
             let mut last_region = None;
             let mut last_material = None;
             for v in visible.iter().rev() {
@@ -899,7 +905,21 @@ impl Renderer {
                 let draws = match &section.translucent {
                     mesh::Alpha::Empty => continue,
                     mesh::Alpha::Spatial(plan) => {
-                        let draws = plan.draws(v.origin.map(|p| -p));
+                        let mut clipper = None;
+                        let draws = plan.draws_for_view(
+                            v.origin.map(|p| -p),
+                            self.ts_view_generation,
+                            |bounds| {
+                                clipper
+                                    .get_or_insert_with(|| {
+                                        solid_cache::Clipper::new(
+                                            &frustum,
+                                            Vec3::from_array(v.origin),
+                                        )
+                                    })
+                                    .outside(bounds)
+                            },
+                        );
                         if draws.is_empty() {
                             continue;
                         }
@@ -946,6 +966,7 @@ impl Renderer {
                         [key.0 * 16, self.layout.min_y() + key.1 * 16, key.2 * 16],
                     ) {
                         let r = &p.0[i];
+                        self.translucent_stats[3] += u64::from(r.count);
                         self.device.state(
                             state,
                             &self.sprites.pages[r.page],
@@ -964,6 +985,7 @@ impl Renderer {
                 } else if let Some(draws) = draws {
                     self.translucent_stats[2] += draws.len() as u64;
                     for r in draws.iter() {
+                        self.translucent_stats[3] += u64::from(r.count);
                         let material = (r.page, state.fog_program);
                         if last_material != Some(material) {
                             self.device.state(

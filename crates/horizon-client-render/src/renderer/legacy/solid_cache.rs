@@ -196,14 +196,14 @@ impl SolidCache {
     }
 }
 
-struct Clipper<'a> {
+pub(super) struct Clipper<'a> {
     frustum: &'a Frustum,
     min_offset: Vec3,
     max_offset: Vec3,
 }
 
 impl<'a> Clipper<'a> {
-    fn new(frustum: &'a Frustum, origin: Vec3) -> Self {
+    pub(super) fn new(frustum: &'a Frustum, origin: Vec3) -> Self {
         // Round away from the clip planes to cover the f32 region transform
         // and driver matrix arithmetic.
         let pad =
@@ -214,7 +214,7 @@ impl<'a> Clipper<'a> {
             max_offset: origin + pad,
         }
     }
-    fn outside(&self, [lo, hi]: mesh::Bounds) -> bool {
+    pub(super) fn outside(&self, [lo, hi]: mesh::Bounds) -> bool {
         lo.is_finite()
             && hi.is_finite()
             && lo.cmple(hi).all()

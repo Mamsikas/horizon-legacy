@@ -69,11 +69,15 @@ impl Renderer {
     pub fn ts_uploads_ready(&self) -> bool {
         self.pending_sections.is_empty()
     }
-    pub fn set_ts_reference(&mut self, legacy: bool) -> bool {
+    pub fn ts_workload(&self) -> [u64; 4] {
+        self.translucent_stats
+    }
+
+    pub fn set_ts_mode(&mut self, mode: dx::TsMode) -> bool {
         self.convert_scratch
-            .legacy_alpha
-            .swap(legacy, std::sync::atomic::Ordering::Relaxed)
-            != legacy
+            .ts_mode
+            .swap(mode as u8, std::sync::atomic::Ordering::Relaxed)
+            != mode as u8
     }
 }
 impl Section {
