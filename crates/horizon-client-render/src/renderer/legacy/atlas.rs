@@ -1006,6 +1006,85 @@ mod tests {
     }
 
     #[test]
+    fn face_history_reuses_evicted_attributes_with_live_positions() {
+        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        let image = dx::TileImage::new(&[255; 8 * 8 * 4], 8, 8, 8, 1).unwrap();
+        let pixels = Pixels {
+            width: 8,
+            height: 8,
+            main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
+            entities: None,
+            beams: Default::default(),
+            entity_faces: Default::default(),
+            entity_uv: Default::default(),
+            image,
+        };
+        let view = pixels.view();
+        let quad = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|uv| Vertex {
+            uv,
+            pos: [1.; 3],
+            color: 0x12345678,
+            normal: [0; 4],
+            light: 1234,
+            layer: 0,
+            glint_uv: [0.; 2],
+        });
+        let mut other = quad;
+        other[0].color ^= 0xff;
+        let mut cache = FaceCache::default();
+        let len = cache.prepare_history(2);
+        let mut stats = HistoryStats::default();
+        for (i, source) in [&quad, &other].into_iter().enumerate() {
+            view.polygon_tiles(&source.each_ref().map(vertex), |_, poly, tile| {
+                cache.slots(source, i, len).store(Face::new(
+                    source,
+                    false,
+                    tile.unwrap(),
+                    poly.try_into().unwrap(),
+                ));
+            });
+        }
+        let mut moved = quad;
+        moved[2].pos = [12.5, -0.0, -37.0];
+        assert!(
+            cache
+                .slots(&moved, 0, 0)
+                .replay(&moved, false, view, &mut stats)
+                .is_none()
+        );
+        assert!(
+            cache
+                .slots(&moved, 1, len)
+                .replay(&moved, false, view, &mut stats)
+                .is_none()
+        );
+        assert!(
+            cache
+                .slots(&moved, 2, len)
+                .replay(&moved, false, view, &mut stats)
+                .is_none()
+        );
+        assert!(
+            cache
+                .slots(&moved, 0, len)
+                .replay(&moved, true, view, &mut stats)
+                .is_none()
+        );
+        let (page, cached) = cache
+            .slots(&moved, 0, len)
+            .replay(&moved, false, view, &mut stats)
+            .unwrap();
+        view.polygon(&moved.each_ref().map(vertex), |live_page, poly| {
+            assert_eq!(page, live_page);
+            assert_eq!(
+                bytemuck::bytes_of(&cached),
+                bytemuck::cast_slice::<_, u8>(poly)
+            );
+        });
+        assert_eq!((stats.probes, stats.hits), (3, 1));
+    }
+
+    #[test]
     fn shared_foil_masks_match_separate_passes_even_across_layouts_and_seams() {
         let mut rgba = [0; 32 * 8 * 4];
         for row in rgba.chunks_exact_mut(32 * 4) {

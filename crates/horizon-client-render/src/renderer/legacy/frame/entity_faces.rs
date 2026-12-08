@@ -5,10 +5,13 @@ use super::*;
 use atlas::FaceTile;
 
 const ENTRIES: usize = 512;
+#[cfg(any(feature = "legacy-d3d9-dev", test))]
+const MAX_HISTORY: usize = 4096;
 
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct FaceCache {
     entries: Vec<Option<Face>>,
+    history: Vec<Option<Face>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,7 @@ impl From<&Vertex> for Corner {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::renderer::legacy) struct Face {
     corners: [Corner; 4],
     nether: bool,
@@ -39,10 +43,33 @@ pub(in crate::renderer::legacy) struct Face {
 
 impl FaceCache {
     pub fn bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<Option<Face>>()
+        (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
     }
 
-    pub(in crate::renderer::legacy) fn slot(&mut self, quad: &[Vertex; 4]) -> &mut Option<Face> {
+    /// Called once per pass. Limit optional storage even for unusually large crowds.
+    /// The shared table still handles every quad beyond the retained prefix.
+    #[cfg(any(feature = "legacy-d3d9-dev", test))]
+    pub(in crate::renderer::legacy) fn prepare_history(&mut self, count: usize) -> usize {
+        let count = count.min(MAX_HISTORY);
+        if count > self.history.len() {
+            let capacity = count.next_power_of_two();
+            if self
+                .history
+                .try_reserve_exact(capacity - self.history.len())
+                .is_ok()
+            {
+                self.history.resize(capacity, None);
+            }
+        }
+        count.min(self.history.len())
+    }
+
+    pub(in crate::renderer::legacy) fn slots(
+        &mut self,
+        quad: &[Vertex; 4],
+        ordinal: usize,
+        history_len: usize,
+    ) -> FaceSlots<'_> {
         if self.entries.is_empty() {
             self.entries.resize_with(ENTRIES, || None);
         }
@@ -52,7 +79,53 @@ impl FaceCache {
         let [s, t] = quad[2].uv.map(f32::to_bits);
         let key = u ^ v.rotate_left(7) ^ s.rotate_left(13) ^ t.rotate_left(19);
         let index = key.wrapping_mul(0x9e37_79b9) >> (32 - ENTRIES.ilog2());
-        &mut self.entries[index as usize]
+        FaceSlots {
+            shared: &mut self.entries[index as usize],
+            previous: self.history[..history_len].get_mut(ordinal),
+        }
+    }
+}
+
+pub(in crate::renderer::legacy) struct FaceSlots<'a> {
+    shared: &'a mut Option<Face>,
+    previous: Option<&'a mut Option<Face>>,
+}
+
+#[derive(Default)]
+pub(in crate::renderer::legacy) struct HistoryStats {
+    pub probes: u64,
+    pub hits: u64,
+}
+
+impl FaceSlots<'_> {
+    pub(in crate::renderer::legacy) fn replay(
+        &self,
+        quad: &[Vertex; 4],
+        nether: bool,
+        pixels: atlas::PixelView<'_>,
+        stats: &mut HistoryStats,
+    ) -> Option<(usize, [dx::Vertex; 4])> {
+        if let Some(hit) = self
+            .shared
+            .as_ref()
+            .and_then(|f| f.replay(quad, nether, pixels))
+        {
+            return Some(hit);
+        }
+        let previous = self.previous.as_deref()?;
+        stats.probes += 1;
+        // The ordinal is only a lookup hint. Reordering entities, changing a pose,
+        // or recycling an atlas slot must pass the same checks as a shared hit.
+        let hit = previous.as_ref()?.replay(quad, nether, pixels)?;
+        stats.hits += 1;
+        Some(hit)
+    }
+
+    pub(in crate::renderer::legacy) fn store(&mut self, face: Face) {
+        if let Some(slot) = self.previous.as_deref_mut() {
+            *slot = Some(face);
+        }
+        *self.shared = Some(face);
     }
 }
 
@@ -97,9 +170,9 @@ impl Face {
 
 /// Record per-pass deltas once, outside the face loop. The standard client
 /// capture samples these totals alongside process/system CPU and frame times.
-pub(super) fn record(counts: [u64; 11]) {
+pub(super) fn record(counts: [u64; 13]) {
     use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 11]> = std::sync::OnceLock::new();
+    static COUNTERS: std::sync::OnceLock<[Counter; 13]> = std::sync::OnceLock::new();
     let counters = COUNTERS.get_or_init(|| {
         [
             "dx9.entity.input_quads",
@@ -113,6 +186,8 @@ pub(super) fn record(counts: [u64; 11]) {
             "dx9.entity.uv_plan_lookups",
             "dx9.entity.uv_plan_hits",
             "dx9.entity.uv_split_hits",
+            "dx9.entity.history_probes",
+            "dx9.entity.history_hits",
         ]
         .map(|name| counter(name, &[]))
     });

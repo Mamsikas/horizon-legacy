@@ -4261,3 +4261,57 @@ Enter `/profiler start client experiment`, close chat and keep the view fixed
 until the save message. Repeat twice (three 12-minute captures). Return the
 three new `.hzperf` files and `latest.log`. Record the run and approximate
 time if a moving or lit model shows a texture seam or a change in shading.
+
+### ee2_1–ee2_3 on Atom N455: retain shared UV plans
+
+All three x64 captures completed the 24 scheduled slots in 720 seconds with
+zero samples dropped. The supplied log starts after midnight during the first
+capture. Its six result lines match the result marks in the three files.
+
+| Run | Measured FPS A → B | Dynamic conversion ms/frame A → B | Frame p99 ms A → B | B wins, FPS / conversion (out of 12 pairs) |
+| --- | ---: | ---: | ---: | ---: |
+| ee2_1 | 15.851 → 16.092 | 5.756 → 4.888 | 71.80 → 70.24 | 10 / 12 |
+| ee2_2 | 15.915 → 16.127 | 5.643 → 4.750 | 70.07 → 70.05 | 11 / 12 |
+| ee2_3 | 16.120 → 16.345 | 5.675 → 4.775 | 68.83 → 70.59 | 11 / 12 |
+
+Combining measured frames gives 15.962 → 16.188 FPS (+1.42%) and
+5.691 → 4.804 ms/frame in dynamic conversion (−15.58%). Both results
+favor B in every run after excluding the first paired minute as well.
+Dynamic submission averaged 5.925 → 5.941 ms/frame. Both variants processed
+about 2,922 input quads with three dynamic draws and two stream locks.
+The shared full-face cache served about 893 faces/frame. Of roughly 1,903
+remaining UV plan lookups on B, 775 hit, including 117 split-plan hits.
+Non-hits include live fallbacks for footprints beyond the plan bound.
+
+In measured slots, frames exceeding 90 ms numbered 15 → 4 in ee2_1,
+0 → 17 in ee2_2 and 0 → 17 in ee2_3. The worst B frame in ee2_2 was
+109 ms with 45 ms in the renderer and 14 ms in entities. In ee2_3 a
+cluster around 162–164 s included 32–35 ms of solid terrain and 20–21 ms
+of entities. The captures establish the conversion win. The outliers
+have mixed attribution and warrant tracking in the next experiment.
+
+### Fourth entity experiment: look up a face by its input position
+
+A (`uv_plans`) is the measured winner and the ordinary SWVP build path.
+B (`face_history`) also retains a previously converted single-tile face at
+its quad's position in the dynamic input stream, up to 4,096 positions.
+Different entities with the same texture rectangle can evict one another
+from the shared face cache when their lighting or colors differ. On a shared
+miss B first checks the retained face at the current ordinal. The same four
+UV pairs, colors, lights, normals, lighting mode and live tile placement
+checks govern both caches. Hits supply current vertex positions. The current
+material state and primitive order come from the live pass. A moved, reordered
+or newly visible entity follows the same matching rules. Unmatched quads and
+quads beyond the storage bound continue through A. Both variants use the
+same compact glint masks and shared UV plans.
+
+The capture adds `dx9.entity.history_probes` and `dx9.entity.history_hits`.
+The existing `dx9.entity.face_cache_hits` includes hits from either table.
+Compare per-frame history hits, remaining UV lookups, conversion, frame
+tails, and draws/stream bytes within the measured intervals.
+
+Use the same Win7 x64 scene, settings and camera as ee2. Enter
+`/profiler start client experiment`, close chat and wait for `Saved`.
+Run it three times (12 minutes each) and return the three local `.hzperf`
+files and `latest.log`. If a moving character shows a texture or lighting
+change when A/B switches, record the run number and approximate time.

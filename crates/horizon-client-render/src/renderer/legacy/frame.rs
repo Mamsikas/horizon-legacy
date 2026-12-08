@@ -16,6 +16,7 @@ struct EntityBatches {
     glints: Vec<Batch>,
     cache_hits: u64,
     uv_stats: [u64; 3],
+    history_stats: entity_faces::HistoryStats,
 }
 // Wait for a pass with a material run that repeatedly crosses shared-atlas pages.
 // The cost of one extra managed page is unwarranted for a few small draws.
@@ -1018,17 +1019,28 @@ impl Renderer {
         let mut glints = Vec::new();
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
+        let compact_glint = compact && use_faces;
+        let mut caches = use_faces.then(|| {
+            (
+                self.hud.atlas.entity_faces.borrow_mut(),
+                self.hud.atlas.entity_uv.borrow_mut(),
+            )
+        });
         #[cfg(feature = "legacy-d3d9-dev")]
-        let use_uv =
-            use_faces && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::UvPlans);
+        let history_len =
+            if self.device.entity_experiment() == Some(dx::benchmark::EntityArm::FaceHistory) {
+                caches
+                    .as_mut()
+                    .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4))
+            } else {
+                0
+            };
         #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let use_uv = false;
-        let compact_glint = compact && self.device.cache_entity_faces();
-        let mut faces = use_faces.then(|| self.hud.atlas.entity_faces.borrow_mut());
-        let mut uv = use_uv.then(|| self.hud.atlas.entity_uv.borrow_mut());
+        let history_len = 0;
+        let mut history_stats = entity_faces::HistoryStats::default();
         let mut uv_stats = [0; 3];
         let mut cache_hits = 0;
-        for quad in input.as_chunks::<4>().0 {
+        for (ordinal, quad) in input.as_chunks::<4>().0.iter().enumerate() {
             let overlay = quad[0].layer & 0xffff;
             if overlay == 13 {
                 continue;
@@ -1079,13 +1091,13 @@ impl Renderer {
             // These overlays use ordinary polygon mapping and standard normals.
             // Keep foil, beams, portals, cracks and sprite/native models on their
             // specialized paths, even when they happen to emit just one quad.
-            let face_slot = faces
+            let face_slot = caches
                 .as_mut()
                 .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
-                .map(|cache| cache.slot(quad));
-            if let Some(face) = face_slot.as_deref().and_then(Option::as_ref)
-                && let Some((page, vertices)) = face.replay(quad, frame.nether_lighting, pixels)
-            {
+                .map(|(shared, uv)| (shared.slots(quad, ordinal, history_len), uv));
+            if let Some((page, vertices)) = face_slot.as_ref().and_then(|(slot, _)| {
+                slot.replay(quad, frame.nether_lighting, pixels, &mut history_stats)
+            }) {
                 batch(&mut batches, page, state, &vertices, false);
                 cache_hits += 1;
                 continue;
@@ -1225,13 +1237,13 @@ impl Renderer {
                             batch(&mut batches, page, state, poly, false);
                         });
                     });
-                } else if let Some(slot) = face_slot {
+                } else if let Some((mut slot, uv)) = face_slot {
                     let emit = |page, p: &[dx::Vertex], tile| {
                         batch(&mut batches, page, state, p, false);
                         if let Some(tile) = tile
                             && let Ok(mapped) = p.try_into()
                         {
-                            *slot = Some(entity_faces::Face::new(
+                            slot.store(entity_faces::Face::new(
                                 quad,
                                 frame.nether_lighting,
                                 tile,
@@ -1239,11 +1251,7 @@ impl Renderer {
                             ));
                         }
                     };
-                    if let Some(uv) = &mut uv {
-                        uv.polygon(pixels, &vertices, emit, &mut uv_stats);
-                    } else {
-                        pixels.polygon_tiles(&vertices, emit);
-                    }
+                    uv.polygon(pixels, &vertices, emit, &mut uv_stats);
                 } else {
                     pixels.polygon(&vertices, |page, p| {
                         batch(&mut batches, page, state, p, false);
@@ -1257,6 +1265,7 @@ impl Renderer {
             glints,
             cache_hits,
             uv_stats,
+            history_stats,
         })
     }
     fn draw_entities(
@@ -1299,6 +1308,7 @@ impl Renderer {
             glints,
             cache_hits,
             uv_stats,
+            history_stats,
         } = batches;
         #[cfg(feature = "legacy-d3d9-dev")]
         let profile = dynamic && self.device.entity_experiment().is_some();
@@ -1400,6 +1410,8 @@ impl Renderer {
                 uv_stats[0],
                 uv_stats[1],
                 uv_stats[2],
+                history_stats.probes,
+                history_stats.hits,
             ]);
         }
         Ok(())
