@@ -223,6 +223,17 @@ impl Renderer {
             .into_iter()
             .flat_map(|r| r.lod_detail_columns())
     }
+    pub fn ts_uploads_ready(&self) -> bool {
+        self.as_d3d9()
+            .is_some_and(legacy::Renderer::ts_uploads_ready)
+    }
+    pub fn set_ts_reference(&mut self, legacy: bool) -> bool {
+        if let Self::D3d9(r) = self {
+            r.set_ts_reference(legacy)
+        } else {
+            false
+        }
+    }
     pub fn urgent_upload(&self, key: SectionKey) -> bool {
         self.as_d3d9().is_some_and(|r| r.urgent_upload(key))
     }

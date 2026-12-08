@@ -64,9 +64,8 @@ impl Renderer {
                             size_of::<dx::MeshData>()
                                 + 2 * size_of::<usize>()
                                 + s.solid.capacity() * size_of::<mesh::Packet>()
-                                + s.translucent.capacity() * size_of::<dx::TextureRange>()
+                                + s.translucent.bytes()
                                 + s.gpu.capacity() * size_of::<mesh::GpuSlice>()
-                                + s.translucent_order.borrow().bytes()
                         })
                         .sum::<usize>(),
             ),

@@ -892,34 +892,37 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
+            let mut last_region = None;
+            let mut last_material = None;
             for v in visible.iter().rev() {
-                let key = &v.key;
-                if self.sections.at(v.slot).translucent.is_empty() {
-                    continue;
-                }
-                self.device.transform(
-                    Mat4::from_translation(mesh::region_origin(
-                        mesh::region_key(*key),
-                        self.layout,
-                        frame.camera,
-                    ))
-                    .to_cols_array(),
-                    view.view.to_cols_array(),
-                    projection.to_cols_array(),
-                )?;
                 let section = self.sections.at(v.slot);
-                self.translucent_stats[2] += section.translucent.len() as u64;
-                let mut order = section.translucent_order.borrow_mut();
-                let order = order.update(
-                    &section.translucent,
-                    frame.camera.to_array(),
-                    [key.0 * 16, self.layout.min_y() + key.1 * 16, key.2 * 16],
-                );
+                let draws = match &section.translucent {
+                    mesh::Alpha::Empty => continue,
+                    mesh::Alpha::Spatial(plan) => {
+                        let draws = plan.draws(v.origin.map(|p| -p));
+                        if draws.is_empty() {
+                            continue;
+                        }
+                        Some(draws)
+                    }
+                    mesh::Alpha::Pages(_) => None,
+                };
+                let region = mesh::region_key(v.key);
+                if draws.is_none() || last_region != Some(region) {
+                    self.device.transform(
+                        Mat4::from_translation(mesh::region_origin(
+                            region,
+                            self.layout,
+                            frame.camera,
+                        ))
+                        .to_cols_array(),
+                        view.view.to_cols_array(),
+                        projection.to_cols_array(),
+                    )?;
+                    last_region = Some(region);
+                }
                 let state = DrawState {
                     blend: Blend::Alpha,
-                    // Basic transparency: far sections/pages first, no depth
-                    // writes between approximate alpha batches. Cull back faces
-                    // to avoid double-blending ice without per-quad draw calls.
                     depth_write: false,
                     cull: true,
                     alpha_test: false,
@@ -932,21 +935,53 @@ impl Renderer {
                 if section.gpu.is_empty() {
                     section.vertices.decode(&mut self.decode_scratch)?;
                 }
-                for &at in order {
-                    let packet = &section.translucent[at];
-                    self.device.state(
-                        state,
-                        &self.sprites.pages[packet.page],
-                        Some(&self.lightmap),
-                    )?;
-                    mesh::draw_range(
-                        &mut self.device,
-                        &self.arenas,
-                        section,
-                        packet.first,
-                        packet.count,
-                        &self.decode_scratch,
-                    )?;
+                if let mesh::Alpha::Pages(p) = &section.translucent {
+                    // Reference arm: original page order, state requests and submission.
+                    self.translucent_stats[2] += p.0.len() as u64;
+                    let key = v.key;
+                    let mut order = p.1.borrow_mut();
+                    for &i in order.update(
+                        &p.0,
+                        frame.camera.to_array(),
+                        [key.0 * 16, self.layout.min_y() + key.1 * 16, key.2 * 16],
+                    ) {
+                        let r = &p.0[i];
+                        self.device.state(
+                            state,
+                            &self.sprites.pages[r.page],
+                            Some(&self.lightmap),
+                        )?;
+                        mesh::draw_range(
+                            &mut self.device,
+                            &self.arenas,
+                            section,
+                            r.first,
+                            r.count,
+                            &self.decode_scratch,
+                        )?;
+                    }
+                    last_material = None;
+                } else if let Some(draws) = draws {
+                    self.translucent_stats[2] += draws.len() as u64;
+                    for r in draws.iter() {
+                        let material = (r.page, state.fog_program);
+                        if last_material != Some(material) {
+                            self.device.state(
+                                state,
+                                &self.sprites.pages[r.page],
+                                Some(&self.lightmap),
+                            )?;
+                            last_material = Some(material);
+                        }
+                        mesh::draw_range(
+                            &mut self.device,
+                            &self.arenas,
+                            section,
+                            r.first,
+                            r.count,
+                            &self.decode_scratch,
+                        )?;
+                    }
                 }
             }
             self.visible = visible;

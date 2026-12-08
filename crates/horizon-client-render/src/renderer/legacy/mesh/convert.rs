@@ -30,6 +30,7 @@ pub(in super::super) struct Scratch {
     vertices: Vec<dx::Vertex>,
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
+    pub(super) legacy_alpha: Arc<std::sync::atomic::AtomicBool>,
     honey: Option<honey::Layers>,
     cull_solid: bool,
 }
@@ -37,7 +38,7 @@ pub(in super::super) struct Converted {
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
     pub solid_clusters: Box<[Bounds]>,
-    pub translucent: Vec<dx::TextureRange>,
+    pub translucent: Alpha,
     pub shadow: Arc<dx::MeshData>,
     pub sides: crate::mesher::Sides,
     pub blocks: Vec<([i32; 3], u32)>,
@@ -46,8 +47,13 @@ pub(in super::super) struct Converted {
     pub gpu: dx::EncodedVertices,
 }
 impl Scratch {
-    pub(in super::super) fn new(honey: Option<[u16; 3]>, cull_solid: bool) -> Self {
+    pub(in super::super) fn new(
+        honey: Option<[u16; 3]>,
+        cull_solid: bool,
+        legacy_alpha: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
+            legacy_alpha,
             honey: honey.map(honey::Layers),
             cull_solid,
             ..Self::default()
@@ -226,14 +232,27 @@ impl Scratch {
             Ok::<_, String>(())
         };
         let quads = mesh.translucent.as_chunks::<4>().0;
-        if let Some(honey) = self.honey {
+        let legacy_alpha = self.legacy_alpha.load(std::sync::atomic::Ordering::Relaxed);
+        if legacy_alpha && let Some(honey) = self.honey {
             honey.in_draw_order(quads, append_translucent)?;
         } else {
             for input in quads {
                 append_translucent(input)?;
             }
         }
-        let translucent = dx::append_texture_pages(&self.groups[..pages], vertices)?;
+        let translucent = if quads.is_empty() {
+            Alpha::Empty
+        } else if legacy_alpha {
+            Alpha::Pages(Box::new((
+                dx::append_texture_pages(&self.groups[..pages], vertices)?,
+                Default::default(),
+            )))
+        } else {
+            Alpha::Spatial(Box::new(dx::AlphaPlan::build(
+                &self.groups[..pages],
+                vertices,
+            )?))
+        };
         for v in vertices.iter_mut() {
             for axis in 0..3 {
                 v.pos[axis] += offset[axis];

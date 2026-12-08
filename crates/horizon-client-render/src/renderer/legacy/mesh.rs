@@ -31,12 +31,31 @@ pub(super) fn fine_cluster_vertices(count: u32) -> u32 {
     cluster_vertices(count) / 8 * 4
 }
 
+#[derive(Default)]
+pub(super) enum Alpha {
+    #[default]
+    Empty,
+    Pages(Box<(Vec<dx::TextureRange>, std::cell::RefCell<dx::PageOrder>)>),
+    Spatial(Box<dx::AlphaPlan>),
+}
+impl Alpha {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Pages(p) => {
+                size_of_val(p.as_ref())
+                    + p.0.capacity() * size_of::<dx::TextureRange>()
+                    + p.1.borrow().bytes()
+            }
+            Self::Spatial(plan) => size_of_val(plan.as_ref()) + plan.bytes(),
+        }
+    }
+}
 pub(super) struct Section {
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
     pub solid_clusters: Box<[Bounds]>,
-    pub translucent: Vec<dx::TextureRange>,
-    pub translucent_order: std::cell::RefCell<dx::PageOrder>,
+    pub translucent: Alpha,
     pub vertices: Arc<dx::MeshData>,
     pub gpu: Vec<GpuSlice>,
     pub retry_after: u64,
@@ -45,6 +64,17 @@ pub(super) struct Section {
     pub revision: u64,
     block_entity_revision: u64,
     pub bytes: u64,
+}
+impl Renderer {
+    pub fn ts_uploads_ready(&self) -> bool {
+        self.pending_sections.is_empty()
+    }
+    pub fn set_ts_reference(&mut self, legacy: bool) -> bool {
+        self.convert_scratch
+            .legacy_alpha
+            .swap(legacy, std::sync::atomic::Ordering::Relaxed)
+            != legacy
+    }
 }
 impl Section {
     fn invalidate_block_entity(&mut self, pos: [i32; 3], revision: u64) {
@@ -457,7 +487,6 @@ impl Renderer {
         self.sections.insert(
             key,
             Section {
-                translucent_order: Default::default(),
                 solid,
                 solid_bounds,
                 solid_clusters,
@@ -1008,8 +1037,7 @@ mod tests {
             solid: Vec::new(),
             solid_bounds: None,
             solid_clusters: Box::default(),
-            translucent: Vec::new(),
-            translucent_order: Default::default(),
+            translucent: Alpha::Empty,
             vertices: Arc::new(dx::MeshData::new(&[])),
             gpu: Vec::new(),
             retry_after: 0,

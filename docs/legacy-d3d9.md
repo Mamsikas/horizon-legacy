@@ -149,9 +149,9 @@ armour, including alpha masks, occlusion, scrolling, strength zero and custom ti
 
 The DX9 terrain converter reads the shared vertex's RGB and takes coverage
 from the sprite. The fourth terrain byte encodes emission and fluid flags.
-Basic transparency draws the inset of the standard honey block before its
-shell when their layers share a texture page. Honey assets on separate pages
-use the existing page order. Entity overlays 1 and 8 use the upstream hurt
+DX9 translucent terrain uses the section-local spatial plan described in
+[the TS test notes](legacy-d3d9-ts.md). The reference arm retains the 0.1
+page batches and honey inset handling. Both use the shared quad index buffer. Entity overlays 1 and 8 use the upstream hurt
 texel and its optional PvP override. Their SM2 programs apply it before the
 lightmap and fog and retain the base alpha. A capable three-stage fixed-function
 device can apply the tint with the existing fixed-function fog approximation.
