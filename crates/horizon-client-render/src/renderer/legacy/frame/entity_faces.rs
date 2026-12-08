@@ -1,0 +1,117 @@
+//! Reuse ordinary entity face attributes across instances and animation frames.
+//! Positions and draw state belong to the live quad. Only an uncut four-corner
+//! polygon has a one-to-one correspondence with those live positions.
+use super::*;
+use atlas::FaceTile;
+
+const ENTRIES: usize = 512;
+
+#[derive(Default)]
+pub(in crate::renderer::legacy) struct FaceCache {
+    entries: Vec<Option<Face>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Corner {
+    uv: [u32; 2],
+    color: u32,
+    normal: [i8; 4],
+    light: u32,
+}
+
+impl From<&Vertex> for Corner {
+    fn from(v: &Vertex) -> Self {
+        Self {
+            uv: v.uv.map(f32::to_bits),
+            color: v.color,
+            normal: v.normal,
+            light: v.light,
+        }
+    }
+}
+
+pub(in crate::renderer::legacy) struct Face {
+    corners: [Corner; 4],
+    nether: bool,
+    tile: FaceTile,
+    vertices: [dx::Vertex; 4],
+}
+
+impl FaceCache {
+    pub fn bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Option<Face>>()
+    }
+
+    pub(in crate::renderer::legacy) fn slot(&mut self, quad: &[Vertex; 4]) -> &mut Option<Face> {
+        if self.entries.is_empty() {
+            self.entries.resize_with(ENTRIES, || None);
+        }
+        // Texture rectangles repeat in many orientations. Fold both end points
+        // before mixing; all four corners are checked on a candidate hit.
+        let [u, v] = quad[0].uv.map(f32::to_bits);
+        let [s, t] = quad[2].uv.map(f32::to_bits);
+        let key = u ^ v.rotate_left(7) ^ s.rotate_left(13) ^ t.rotate_left(19);
+        let index = key.wrapping_mul(0x9e37_79b9) >> (32 - ENTRIES.ilog2());
+        &mut self.entries[index as usize]
+    }
+}
+
+impl Face {
+    pub(in crate::renderer::legacy) fn new(
+        quad: &[Vertex; 4],
+        nether: bool,
+        tile: FaceTile,
+        vertices: &[dx::Vertex; 4],
+    ) -> Self {
+        Self {
+            corners: quad.each_ref().map(Corner::from),
+            nether,
+            tile,
+            vertices: *vertices,
+        }
+    }
+
+    pub(in crate::renderer::legacy) fn replay(
+        &self,
+        quad: &[Vertex; 4],
+        nether: bool,
+        pixels: atlas::PixelView<'_>,
+    ) -> Option<(usize, [dx::Vertex; 4])> {
+        if self.nether != nether
+            || !self
+                .corners
+                .iter()
+                .zip(quad)
+                .all(|(a, b)| *a == Corner::from(b))
+            || !pixels.touch_face_tile(self.tile)
+        {
+            return None;
+        }
+        let mut vertices = self.vertices;
+        for (dst, src) in vertices.iter_mut().zip(quad) {
+            dst.pos = src.pos;
+        }
+        Some((self.tile.page, vertices))
+    }
+}
+
+/// Record per-pass deltas once, outside the face loop. The standard client
+/// capture samples these totals alongside process/system CPU and frame times.
+pub(super) fn record(counts: [u64; 6]) {
+    use horizon_perf_format::{Counter, counter};
+    static COUNTERS: std::sync::OnceLock<[Counter; 6]> = std::sync::OnceLock::new();
+    let counters = COUNTERS.get_or_init(|| {
+        [
+            "dx9.entity.input_quads",
+            "dx9.entity.face_cache_hits",
+            "dx9.entity.draws",
+            "dx9.entity.texture_binds",
+            "dx9.entity.stream_bytes",
+            "dx9.entity.stream_locks",
+        ]
+        .map(|name| counter(name, &[]))
+    });
+    for (counter, n) in counters.iter().zip(counts) {
+        counter.add(n);
+    }
+}

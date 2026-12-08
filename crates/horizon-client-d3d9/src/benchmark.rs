@@ -35,6 +35,60 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
     slot.map_or(Some(SOLID_GAP_VERTICES), Slot::solid_gap_min_vertices)
 }
 
+/// Add each real implementation here to include it in the same capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityArm {
+    Control,
+    FaceCache,
+}
+
+impl EntityArm {
+    const ARMS: &[Self] = &[Self::Control, Self::FaceCache];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::FaceCache => "face_cache",
+        }
+    }
+}
+
+// Each round visits every implementation. Reverse alternate rounds to balance
+// early/late exposure; rotate pairs of rounds for suites with more than two arms.
+// For larger suites extend the run to keep enough complete 5 s span blocks.
+const ENTITY_ROUNDS: u32 = 12;
+const ENTITY_WARMUP: u32 = 5;
+const fn entity_slot_seconds(arms: u32) -> u32 {
+    let blocks = SECONDS.div_ceil(ENTITY_ROUNDS * arms * 5);
+    let measured = if blocks < 2 { 10 } else { blocks * 5 };
+    measured + ENTITY_WARMUP
+}
+
+pub const ENTITY_SECONDS: u32 = ENTITY_ROUNDS
+    * EntityArm::ARMS.len() as u32
+    * entity_slot_seconds(EntityArm::ARMS.len() as u32);
+
+fn entity_interval(second: u32, arms: u32) -> Option<(u32, u32, bool)> {
+    let width = entity_slot_seconds(arms);
+    let slot = second / width;
+    let round = slot / arms;
+    if round >= ENTITY_ROUNDS {
+        return None;
+    }
+    let position = slot % arms;
+    let position = if round % 2 == 0 {
+        position
+    } else {
+        arms - 1 - position
+    };
+    let rotation = if arms > 2 { round / 2 } else { 0 };
+    Some((
+        slot,
+        (position + rotation) % arms,
+        second % width >= ENTITY_WARMUP,
+    ))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteArm {
     A,
@@ -70,13 +124,14 @@ impl RouteArm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub number: u32,
-    arm: u8,
+    arm: u32,
     pub measuring: bool,
     trial: TrialKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrialKind {
+    Entity(EntityArm),
     SolidPack,
     FineStanding,
     Route,
@@ -85,6 +140,24 @@ enum TrialKind {
 impl Slot {
     pub fn at(elapsed_seconds: u32) -> Option<Self> {
         Self::scheduled(elapsed_seconds, &ORDER, TrialKind::SolidPack)
+    }
+
+    pub fn entity_at(second: u32) -> Option<Self> {
+        let (number, index, measuring) = entity_interval(second, EntityArm::ARMS.len() as u32)?;
+        Some(Self {
+            number,
+            arm: index,
+            measuring,
+            trial: TrialKind::Entity(EntityArm::ARMS[index as usize]),
+        })
+    }
+
+    pub fn entity_arm(self) -> Option<EntityArm> {
+        if let TrialKind::Entity(arm) = self.trial {
+            Some(arm)
+        } else {
+            None
+        }
     }
 
     pub fn fine_at(elapsed_seconds: u32) -> Option<Self> {
@@ -99,7 +172,7 @@ impl Slot {
         let start = if position == 0 { 0 } else { ENDS[position - 1] };
         Some(Self {
             number: block * 4 + position as u32,
-            arm: order[position],
+            arm: u32::from(order[position]),
             measuring: within - start >= WARMUP_SECONDS,
             trial,
         })
@@ -110,22 +183,37 @@ impl Slot {
     }
 
     pub(super) fn fine_clusters(self) -> bool {
-        self.trial != TrialKind::SolidPack && self.arm == 2
+        matches!(self.trial, TrialKind::Entity(_))
+            || (self.trial != TrialKind::SolidPack && self.arm == 2)
     }
 
     pub(super) fn pack_visible_solid(self) -> bool {
         self.trial == TrialKind::SolidPack && self.arm & 2 != 0
     }
 
-    pub(super) fn arm(self) -> char {
-        char::from(b'A' + self.arm)
+    pub(super) fn arm(self) -> String {
+        if self.arm < 26 {
+            char::from(b'A' + self.arm as u8).to_string()
+        } else {
+            (self.arm + 1).to_string()
+        }
     }
 
     pub fn marker(self) -> String {
+        if let TrialKind::Entity(variant) = self.trial {
+            return format!(
+                "DX9 benchmark slot={} trial=Entity arm={} variant={} measuring={}",
+                self.number,
+                self.arm(),
+                variant.name(),
+                self.measuring
+            );
+        }
         format!(
             "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
             match self.trial {
+                TrialKind::Entity(_) => unreachable!(),
                 TrialKind::SolidPack => "SolidPack",
                 TrialKind::FineStanding => "SolidFineClusters",
                 TrialKind::Route if self.fine_clusters() => "SolidFineClustersRoute",
@@ -144,13 +232,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entity_suite_balances_exposure_and_keeps_distribution_terrain() {
+        for arms in [1, 2, 3, 4, 7, 30] {
+            let width = entity_slot_seconds(arms);
+            let duration = ENTITY_ROUNDS * arms * width;
+            assert!(duration - ENTITY_ROUNDS * arms * ENTITY_WARMUP >= 600);
+            let mut totals = vec![0; arms as usize];
+            for round in 0..ENTITY_ROUNDS {
+                let mut visited = vec![false; arms as usize];
+                for second in round * arms * width..(round + 1) * arms * width {
+                    let (_, arm, measuring) = entity_interval(second, arms).unwrap();
+                    visited[arm as usize] = true;
+                    totals[arm as usize] += u32::from(measuring);
+                }
+                assert!(visited.iter().all(|v| *v));
+            }
+            assert!(
+                totals
+                    .iter()
+                    .all(|&total| total == ENTITY_ROUNDS * (width - 5))
+            );
+            assert_eq!(entity_interval(duration, arms), None);
+        }
+        for second in 0..ENTITY_SECONDS {
+            let slot = Slot::entity_at(second).unwrap();
+            assert!(slot.fine_clusters());
+            assert_eq!(slot.solid_gap_min_vertices(), Some(SOLID_GAP_VERTICES));
+            assert!(!slot.pack_visible_solid());
+        }
+        assert_eq!(ENTITY_SECONDS, 720);
+    }
+
+    #[test]
     fn equal_measurement_time_and_balanced_order_for_the_four_arms() {
         assert_eq!(SECONDS, 600);
         let mut measured = [0; 4];
         for second in 0..SECONDS {
             let slot = Slot::at(second).unwrap();
             if slot.measuring {
-                measured[usize::from(slot.arm)] += 1;
+                measured[slot.arm as usize] += 1;
             }
         }
         assert_eq!(measured, [142; 4]);
@@ -176,15 +296,15 @@ mod tests {
             let slot = Slot::fine_at(second).unwrap();
             assert_eq!(slot.solid_gap_min_vertices(), Some(512));
             assert!(!slot.pack_visible_solid());
-            assert_eq!(slot.fine_clusters(), slot.arm() == 'C');
+            assert_eq!(slot.fine_clusters(), slot.arm() == "C");
             if !slot.measuring && order.len() == slot.number as usize {
                 order.push(slot.arm());
             }
             if slot.measuring {
-                seconds[usize::from(slot.arm)] += 1;
+                seconds[slot.arm as usize] += 1;
             }
         }
-        assert_eq!(order.into_iter().collect::<String>(), "BCCBCBBCBCCBCBBC");
+        assert_eq!(order.concat(), "BCCBCBBCBCCBCBBC");
         assert_eq!(seconds, [0, 284, 284, 0]);
         assert!(Slot::fine_at(SECONDS).is_none());
     }

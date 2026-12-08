@@ -8,7 +8,7 @@ on:
         default: auto
         options: [auto, x64, x86]
   push:
-    branches: [main, dx9-dev]
+    branches: [main, dx9-dev, dx9-optimize-entity]
     paths:
       - 'crates/**'
       - 'third_party/**'
@@ -71,7 +71,7 @@ jobs:
       - name: Check CPU resource plans and embedded SM2 fog
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
-        run: cargo +nightly-2026-11-11 test --locked -p horizon-client-d3d9 --lib
+        run: cargo +nightly-2026-11-11 test --locked -p horizon-client-d3d9 --features dev-diagnostics --lib
       - uses: actions/upload-artifact@v4
         with:
           name: horizon-client-win7-${{ env.WIN7_ARCH }}
@@ -87,7 +87,7 @@ jobs:
     # Also run after an x64 failure or when an x86-only dispatch skips x64.
     if: >-
       ${{ !cancelled() && (inputs.architecture == 'x86' ||
-        (inputs.architecture != 'x64' && (github.ref == 'refs/heads/main' || github.base_ref == 'main'))) }}
+        (inputs.architecture != 'x64' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dx9-optimize-entity' || github.base_ref == 'main'))) }}
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x86

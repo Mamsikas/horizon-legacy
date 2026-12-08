@@ -442,7 +442,10 @@ impl Device {
     pub fn solid_gap_min_vertices(&self) -> Option<u32> {
         #[cfg(feature = "dev-diagnostics")]
         {
-            crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
+            crate::benchmark::solid_gap_min_vertices(
+                self.caps.software_vertices,
+                self.benchmark_slot,
+            )
         }
         #[cfg(not(feature = "dev-diagnostics"))]
         {
@@ -457,6 +460,11 @@ impl Device {
             return self.caps.software_vertices && slot.fine_clusters();
         }
         self.caps.software_vertices
+    }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn entity_experiment(&self) -> Option<crate::benchmark::EntityArm> {
+        self.benchmark_slot
+            .and_then(crate::benchmark::Slot::entity_arm)
     }
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices

@@ -4077,3 +4077,76 @@ was verified on the recovered dev build. The distribution candidate's
 startup, visual checks and movement performance require a native run.
 These captures quantify steady rendering. They contain little mesh arrival
 work for evaluating the port of upstream `96d758bf25`.
+
+## TZ4 dynamic entity faces on the 0.1 server scene
+
+Baseline supplied on December 8, 2026. All three client captures report an
+Atom N455. The log identifies the GMA3150 HAL with software VP, RGB565 and
+1024×600. Each capture contains a slow event for every recorded frame.
+Percentiles below use nearest rank on those frame times. FPS is frames divided
+by the capture duration. Stage times are wall milliseconds per recorded frame.
+
+| 0.1 run | Frames / seconds | FPS | Frame p95 / p99 | Early entities | Dynamic convert | Dynamic submit | Static submit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4229 / 301.978 | 14.00 | 99.12 / 109.47 | 17.41 | 5.98 | 7.68 | 3.64 |
+| 2 | 4782 / 300.929 | 15.89 | 67.84 / 92.19 | 15.75 | 5.46 | 7.06 | 3.14 |
+| 3 | 4823 / 300.447 | 16.05 | 67.30 / 74.90 | 15.37 | 5.30 | 6.88 | 3.10 |
+
+The three submit/convert columns are children of the early entities stage.
+The separate late dynamic pass contributes another 0.19–0.20 ms/frame.
+Upstream entity geometry preparation takes 6.38, 5.88 and 5.86 ms/frame.
+The fork's conversion and submission of live geometry are substantial even
+on the two stable runs. Existing ordered uploads, compact entity pages and
+retained block-entity buffers are already present in the control.
+
+In run 1 the 40–205 s interval averages 15.78 FPS, 1.31 logical CPUs busy
+system-wide and 1.18 in Horizon. At 215–255 s these figures are 10.38 FPS,
+2.00 and 0.99. The client reports 81 chunks in both intervals and averages
+66.8 and 66.3 entities. Early entity time rises from 15.62 to 23.21 ms, solid
+terrain from 21.80 to 34.25 ms, and tick from 4.04 to 7.94 ms. The worst frame
+at 257.28 s is 229.94 ms, including roughly 120 ms in solid terrain. The
+one-second sample near 256 s reaches 5 FPS. At 296–301 s FPS recovers to 16.
+The loss of CPU share across several independent stages suggests competing
+system activity. The capture contains neither per-process attribution for
+other programs nor CPU clock telemetry. The seven-hour jump in the log's
+wall clock does not appear in the monotonic duration of the capture.
+
+### First entity experiment
+
+On the SWVP dev package from the entity branch, enter the same loaded server
+scene with the same camera and options, close chat and keep the view fixed.
+Run this command three times, letting each capture finish before the next.
+
+```text
+/profiler start client experiment
+```
+
+One capture lasts **720 s**. Twelve paired rounds give each implementation
+300 s of measured time and 60 s of warmup. Every 30 s slot starts with 5 s
+of warmup. Adjacent rounds reverse the arm order. The scheduler uses the
+registered implementations to allocate equal time when adding a third or
+fourth arm. Both arms keep the distribution Fine solid plan, ordered uploads
+and the same native instrumentation. The development package enables DX9
+statistics by default.
+
+- **A, control** uses the 0.1 dynamic entity conversion path.
+- **B, face_cache** shares the converted UVs, color and light of ordinary
+  single-tile faces across entities and frames. Each hit checks all four
+  input corners and lighting mode, uses the four current positions, and
+  pins a compact tile only after checking its live physical placement.
+  Atlas texel updates still use the normal patch queue. Clipped geometry,
+  foil and special material paths retain their live conversion. The table
+  holds at most 512 faces and belongs to the atlas. Different draw states
+  retain their original ordered batches.
+
+The local `.hzperf` contains slot, variant and warmup marks. Look for
+`DX9 entity result` in its marks or in `latest.log` for per-variant measured
+FPS, slowest 1% mean and conversion/submission ms per frame (both dynamic
+phases). The `dx9.entity.*` counters give input quads, reused faces, native
+draws, texture binds, uploaded stream bytes and locks. They are cumulative.
+Use differences inside measured intervals. The `d3d9_entity_stream_upload`
+and `d3d9_entity_staged_draws` spans split successful staged submissions.
+Compare like workloads, individual adjacent pairs, frame tails and system
+CPU across all three local files. Check movement, changed lighting, player
+skins and enchanted equipment visually. GMA throughput and visual acceptance
+of B require recordings from the new binary.

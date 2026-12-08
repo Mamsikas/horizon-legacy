@@ -311,6 +311,7 @@ pub(super) struct Pixels {
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
     beams: RefCell<beam::Sprites>,
+    pub(in crate::renderer::legacy) entity_faces: RefCell<frame::entity_faces::FaceCache>,
 }
 struct PixelPages {
     side: u32,
@@ -541,6 +542,7 @@ impl Pixels {
             main,
             entities: None,
             beams: Default::default(),
+            entity_faces: Default::default(),
         })
     }
 
@@ -615,6 +617,7 @@ impl Pixels {
 
     pub fn cpu_bytes(&self) -> usize {
         self.image.bytes()
+            + self.entity_faces.borrow().bytes()
             + self.main.borrow().cpu_bytes()
             + self
                 .entities
@@ -648,6 +651,14 @@ impl Pixels {
     pub fn polygon(&self, input: &[dx::Vertex], emit: impl FnMut(usize, &[dx::Vertex])) {
         self.view().polygon(input, emit);
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FaceTile {
+    id: usize,
+    pub(super) page: usize,
+    x: u32,
+    y: u32,
 }
 
 impl<'a> PixelView<'a> {
@@ -726,6 +737,33 @@ impl<'a> PixelView<'a> {
     /// Route every tile through its assigned layout in polygon order. A miss
     /// on the compact page can always use the corresponding main-atlas tile.
     pub fn polygon(self, input: &[dx::Vertex], mut emit: impl FnMut(usize, &[dx::Vertex])) {
+        self.polygon_tiles(input, |page, vertices, _| emit(page, vertices));
+    }
+
+    /// The main layout never relocates tiles. Compact slots may be recycled;
+    /// a hit must pin the tile just like place() on the ordinary mapping path.
+    pub(super) fn touch_face_tile(self, tile: FaceTile) -> bool {
+        match self.compact {
+            None => tile.page != ENTITY_PAGE,
+            Some(layout) if tile.page == ENTITY_PAGE => {
+                let mut pages = layout.borrow_mut();
+                if pages.locations[tile.id] != Some((0, tile.x, tile.y)) {
+                    return false;
+                }
+                let slots = pages.compact.as_mut().unwrap();
+                slots.last_seen[tile.id] = slots.frame;
+                true
+            }
+            // A main-page fallback can become compact as soon as a slot opens.
+            Some(_) => false,
+        }
+    }
+
+    pub(super) fn polygon_tiles(
+        self,
+        input: &[dx::Vertex],
+        mut emit: impl FnMut(usize, &[dx::Vertex], Option<FaceTile>),
+    ) {
         if input.is_empty() {
             return;
         }
@@ -807,7 +845,16 @@ impl<'a> PixelView<'a> {
                         ),
                     ];
                 }
-                emit(page, &polygon);
+                emit(
+                    page,
+                    &polygon,
+                    (start == end).then_some(FaceTile {
+                        id,
+                        page,
+                        x: ox,
+                        y: oy,
+                    }),
+                );
             }
         }
     }
@@ -818,6 +865,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entity_face_replay_matches_live_vertices_and_rejects_recycled_tiles() {
+        use frame::entity_faces::Face;
+        let image = dx::TileImage::new(&[255; 32 * 8 * 4], 32, 8, 8, 1).unwrap();
+        let mut pixels = Pixels {
+            width: 32,
+            height: 8,
+            main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
+            entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
+            beams: Default::default(),
+            entity_faces: Default::default(),
+            image,
+        };
+        let sources = [[0.0, 0.0], [0.25, 0.0], [0.25, 1.0], [0.0, 1.0]].map(|uv| Vertex {
+            uv,
+            pos: [1.0; 3],
+            color: 0x12345678,
+            normal: [0; 4],
+            light: 1234,
+            layer: 0,
+            glint_uv: [0.0; 2],
+        });
+        let make_face = |view: PixelView<'_>| {
+            let mut result = None;
+            view.polygon_tiles(&sources.each_ref().map(vertex), |_, poly, tile| {
+                result = Some(Face::new(
+                    &sources,
+                    false,
+                    tile.unwrap(),
+                    poly.try_into().unwrap(),
+                ));
+            });
+            result.unwrap()
+        };
+        let face = make_face(pixels.entity_view().unwrap());
+        let main = make_face(pixels.view());
+        let mut moved = sources;
+        for (i, v) in moved.iter_mut().enumerate() {
+            v.pos = [i as f32, -0.0, 7.5];
+        }
+        pixels.begin_entity_frame();
+        let view = pixels.entity_view().unwrap();
+        let (page, cached) = face.replay(&moved, false, view).unwrap();
+        view.polygon(&moved.each_ref().map(vertex), |live_page, live| {
+            assert_eq!(page, live_page);
+            assert_eq!(
+                bytemuck::bytes_of(&cached),
+                bytemuck::cast_slice::<_, u8>(live)
+            );
+        });
+        assert!(main.replay(&moved, false, view).is_none());
+        assert!(face.replay(&moved, false, pixels.view()).is_none());
+        assert!(face.replay(&moved, true, view).is_none());
+        let mut changed = moved;
+        changed[2].color ^= 1;
+        assert!(face.replay(&changed, false, view).is_none());
+        changed = moved;
+        changed[1].normal[1] = 127;
+        assert!(face.replay(&changed, false, view).is_none());
+        changed = moved;
+        changed[3].light ^= 1;
+        assert!(face.replay(&changed, false, view).is_none());
+        changed = moved;
+        changed[0].uv[0] = -0.0;
+        assert!(face.replay(&changed, false, view).is_none());
+        for _ in 0..2 {
+            pixels.begin_entity_frame();
+        }
+        let view = pixels.entity_view().unwrap();
+        // One compact slot. Replaying the face protects its tile in this frame.
+        assert!(face.replay(&moved, false, view).is_some());
+        let other = moved.map(|mut v| {
+            v.uv[0] += 0.25;
+            vertex(&v)
+        });
+        view.polygon(&other, |page, _| assert_ne!(page, ENTITY_PAGE));
+        for _ in 0..2 {
+            pixels.begin_entity_frame();
+        }
+        let view = pixels.entity_view().unwrap();
+        view.polygon(&other, |page, _| assert_eq!(page, ENTITY_PAGE));
+        assert!(face.replay(&moved, false, view).is_none());
+        assert!(main.replay(&moved, false, pixels.view()).is_some());
+        let mut seam = moved.each_ref().map(vertex);
+        seam[2].uv[0] = 0.5;
+        let mut pieces = 0;
+        view.polygon_tiles(&seam, |_, _, tile| {
+            assert!(tile.is_none());
+            pieces += 1;
+        });
+        assert!(pieces > 1);
+    }
+
+    #[test]
     fn physical_uvs_match_division_for_fractional_texel_positions() {
         let image = dx::TileImage::new(&[255; 17 * 13 * 4], 17, 13, 8, 1).unwrap();
         let pixels = Pixels {
@@ -826,6 +966,7 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
             beams: Default::default(),
+            entity_faces: Default::default(),
             image,
         };
         let quad = |left, right| {
@@ -877,6 +1018,7 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
             beams: Default::default(),
+            entity_faces: Default::default(),
             image,
         };
         let quad = [[6.0, 2.0], [10.0, 2.0], [10.0, 6.0], [6.0, 6.0]].map(|[x, y]| dx::Vertex {

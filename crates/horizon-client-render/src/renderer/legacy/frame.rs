@@ -1,5 +1,6 @@
 use super::*;
 use dx::{Blend, DrawState};
+pub(super) mod entity_faces;
 pub(super) mod gui_cache;
 pub(super) mod static_entities;
 
@@ -13,6 +14,7 @@ struct EntityBatches {
     pixels: Vec<Batch>,
     sprites: Vec<Batch>,
     glints: Vec<Batch>,
+    cache_hits: u64,
 }
 // Wait for a pass with a material run that repeatedly crosses shared-atlas pages.
 // The cost of one extra managed page is unwarranted for a few small draws.
@@ -1014,7 +1016,14 @@ impl Renderer {
         let mut sprite_batches = Vec::new();
         let mut glints = Vec::new();
         let mut armor_glint = None;
-        for quad in input.chunks_exact(4) {
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let use_faces = matches!(phase, 0 | 1)
+            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::FaceCache);
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let use_faces = false;
+        let mut faces = use_faces.then(|| self.hud.atlas.entity_faces.borrow_mut());
+        let mut cache_hits = 0;
+        for quad in input.as_chunks::<4>().0 {
             let overlay = quad[0].layer & 0xffff;
             if overlay == 13 {
                 continue;
@@ -1062,6 +1071,20 @@ impl Renderer {
                 mipmaps: false,
                 ..Default::default()
             };
+            // These overlays use ordinary polygon mapping and standard normals.
+            // Keep foil, beams, portals, cracks and sprite/native models on their
+            // specialized paths, even when they happen to emit just one quad.
+            let face_slot = faces
+                .as_mut()
+                .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
+                .map(|cache| cache.slot(quad));
+            if let Some(face) = face_slot.as_deref().and_then(Option::as_ref)
+                && let Some((page, vertices)) = face.replay(quad, frame.nether_lighting, pixels)
+            {
+                batch(&mut batches, page, state, &vertices, false);
+                cache_hits += 1;
+                continue;
+            }
             let mut vertices: [dx::Vertex; 4] = std::array::from_fn(|i| {
                 let mut v = vertex(&quad[i]);
                 let native_model = matches!(overlay, 42..=44);
@@ -1188,6 +1211,20 @@ impl Renderer {
                             batch(&mut batches, page, state, poly, false);
                         });
                     });
+                } else if let Some(slot) = face_slot {
+                    pixels.polygon_tiles(&vertices, |page, p, tile| {
+                        batch(&mut batches, page, state, p, false);
+                        if let Some(tile) = tile
+                            && let Ok(mapped) = p.try_into()
+                        {
+                            *slot = Some(entity_faces::Face::new(
+                                quad,
+                                frame.nether_lighting,
+                                tile,
+                                mapped,
+                            ));
+                        }
+                    });
                 } else {
                     pixels.polygon(&vertices, |page, p| {
                         batch(&mut batches, page, state, p, false);
@@ -1199,6 +1236,7 @@ impl Renderer {
             pixels: batches,
             sprites: sprite_batches,
             glints,
+            cache_hits,
         })
     }
     fn draw_entities(
@@ -1239,7 +1277,18 @@ impl Renderer {
             pixels: batches,
             sprites: sprite_batches,
             glints,
+            cache_hits,
         } = batches;
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let profile = dynamic && self.device.entity_experiment().is_some();
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let profile = false;
+        let before = (
+            self.device.draws,
+            self.device.binds,
+            self.device.stream_uploads,
+            self.device.stream_locks,
+        );
         if dynamic && self.entity_staging {
             let page_breaks = if !compact && (self.entity_page_pending || self.diagnostics) {
                 batches
@@ -1309,6 +1358,20 @@ impl Renderer {
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_submit");
         }
+        if profile {
+            entity_faces::record([
+                if phase == 0 {
+                    (input.len() / 4) as u64
+                } else {
+                    0
+                },
+                cache_hits,
+                self.device.draws - before.0,
+                self.device.binds - before.1,
+                self.device.stream_uploads - before.2,
+                self.device.stream_locks - before.3,
+            ]);
+        }
         Ok(())
     }
     /// Keep HUD-page batches in front of sprite batches. Both precede foil.
@@ -1339,6 +1402,11 @@ impl Renderer {
         if count == 0 {
             return Ok(false);
         }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let mut stage_laps = self
+            .device
+            .entity_experiment()
+            .map(|_| crate::spans::laps());
         let direct = self.device.direct_entity_slices();
         let upload = if direct {
             let slices = {
@@ -1381,6 +1449,10 @@ impl Renderer {
                 return Ok(false);
             }
         };
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if let Some(laps) = &mut stage_laps {
+            laps.lap("d3d9_entity_stream_upload");
+        }
         let mut first = 0;
         for b in batches {
             let Some(texture) = textures.get(b.page) else {
@@ -1397,6 +1469,10 @@ impl Renderer {
             let end = first + b.vertices.len() as u32;
             self.device.draw_staged_quads(&stream, first..end)?;
             first = end;
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if let Some(laps) = &mut stage_laps {
+            laps.lap("d3d9_entity_staged_draws");
         }
         debug_assert_eq!(first as usize, count);
         #[cfg(feature = "legacy-d3d9-dev")]

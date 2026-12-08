@@ -128,6 +128,7 @@ struct Dx9Benchmark {
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 #[derive(Clone, Copy)]
 enum Dx9BenchmarkMode {
+    Entity,
     FineStanding,
     SolidPack,
     Route(RouteArm),
@@ -137,6 +138,7 @@ enum Dx9BenchmarkMode {
 impl Dx9BenchmarkMode {
     fn command(self) -> &'static str {
         match self {
+            Self::Entity => "experiment",
             Self::FineStanding => "fine_standing",
             Self::SolidPack => "solid_pack",
             Self::Route(arm) => arm.command(),
@@ -145,6 +147,7 @@ impl Dx9BenchmarkMode {
 
     fn seconds(self) -> Option<u32> {
         match self {
+            Self::Entity => Some(dx9_benchmark::ENTITY_SECONDS),
             Self::Route(_) => None,
             _ => Some(dx9_benchmark::SECONDS),
         }
@@ -160,13 +163,68 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         for command in RouteArm::ARMS
             .map(RouteArm::command)
             .into_iter()
-            .chain(["solid_pack"])
+            .chain(["solid_pack", "experiment"])
         {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
     }
     tree
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[derive(Default)]
+struct EntityReport {
+    measuring: Option<dx9_benchmark::EntityArm>,
+    variants: std::collections::BTreeMap<&'static str, EntityTotals>,
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[derive(Default)]
+struct EntityTotals {
+    frames: u64,
+    frame_ms: f64,
+    convert_ms: f64,
+    submit_ms: f64,
+    timings: horizon_perf_format::TimingRecorder,
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+impl EntityReport {
+    fn frame(&mut self, wall_ms: f32, spans: &[Span]) {
+        let Some(arm) = self.measuring else { return };
+        let totals = self.variants.entry(arm.name()).or_default();
+        totals.frames += 1;
+        totals.frame_ms += f64::from(wall_ms);
+        totals.timings.record(wall_ms);
+        for span in spans {
+            match span.name {
+                "d3d9_dynamic_entity_convert" => totals.convert_ms += f64::from(span.ms),
+                "d3d9_dynamic_entity_submit" => totals.submit_ms += f64::from(span.ms),
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(self, now: f64, perf: &mut ClientPerf) {
+        for (variant, totals) in self.variants {
+            let frames = totals.frames as f64;
+            let mut result = format!(
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4}",
+                totals.frames,
+                totals.frame_ms / 1000.0,
+                frames * 1000.0 / totals.frame_ms,
+                totals.convert_ms / frames,
+                totals.submit_ms / frames,
+            );
+            if let Some(timing) = totals.timings.finish() {
+                use std::fmt::Write;
+                let _ = write!(result, " slowest_1pct_ms={:.3}", timing.slowest_1pct_ms);
+            }
+            perf.mark(now, &result);
+            log::info!("{result}");
+        }
+    }
 }
 
 /// The game's capture state: the health history, the running capture and who is waiting on it.
@@ -195,6 +253,8 @@ pub(super) struct Profile {
     spans_were_on: bool,
     #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
     dx9_benchmark: Option<Dx9Benchmark>,
+    #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+    entity_report: Option<EntityReport>,
     /// The file the running capture was asked to write by `trace` or `HORIZON_TRACE`.
     trace_file: Option<String>,
     hardware_warmed: bool,
@@ -235,6 +295,8 @@ impl Profile {
             spans_were_on: false,
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
             dx9_benchmark: None,
+            #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+            entity_report: None,
             trace_file: None,
             hardware_warmed: false,
             env_tried: false,
@@ -758,6 +820,10 @@ impl Game<'_> {
         if self.profile.stopped_after.is_none() {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
         }
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        if let Some(report) = self.profile.entity_report.take() {
+            report.finish(t, &mut self.profile.perf);
+        }
         let gpu = self.gpu_readout();
         let server = self.profile.server_live();
         if !self.profile.perf.stop_with(t, reason, gpu, bench) {
@@ -783,6 +849,7 @@ impl Game<'_> {
             let slot = if renderer.supports_benchmark() {
                 let elapsed = (now - benchmark.started) as u32;
                 match benchmark.mode {
+                    Dx9BenchmarkMode::Entity => dx9_benchmark::Slot::entity_at(elapsed),
                     Dx9BenchmarkMode::FineStanding => dx9_benchmark::Slot::fine_at(elapsed),
                     Dx9BenchmarkMode::SolidPack => dx9_benchmark::Slot::at(elapsed),
                     Dx9BenchmarkMode::Route(arm) => Some(arm.slot()),
@@ -790,6 +857,9 @@ impl Game<'_> {
             } else {
                 None
             };
+            if let Some(report) = &mut self.profile.entity_report {
+                report.measuring = slot.filter(|s| s.measuring).and_then(|s| s.entity_arm());
+            }
             if renderer.set_benchmark_slot(slot)
                 && let Some(slot) = slot
             {
@@ -800,6 +870,7 @@ impl Game<'_> {
 
     #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
     fn end_dx9_benchmark(&mut self, now: f64) {
+        self.profile.entity_report = None;
         if let Some(benchmark) = self.profile.dx9_benchmark.take() {
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_benchmark_slot(None);
@@ -835,12 +906,16 @@ impl Game<'_> {
             gpu: GpuSwitch::Passes,
             ..StartOptions::default()
         };
-        let started = self.profile.perf.now();
         match self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command) {
             Ok(_) => {
+                let now = self.profile.perf.now();
+                let started = now - self.profile.perf.status(now).unwrap().elapsed_s;
+                if matches!(mode, Dx9BenchmarkMode::Entity) {
+                    self.profile.entity_report = Some(EntityReport::default());
+                }
                 self.profile.dx9_benchmark = Some(Dx9Benchmark { started, mode });
                 log::info!("D3D9 benchmark mode={} samples=false", mode.command());
-                self.advance_dx9_benchmark(started);
+                self.advance_dx9_benchmark(now);
                 self.notify(lines::started(Some(ProfileSide::Client)));
                 self.notify(lines::marked(mode.command()));
             }
@@ -883,6 +958,9 @@ impl Game<'_> {
             && action == "start"
             && side == "client"
         {
+            if mode == "experiment" {
+                return self.start_dx9_trial(Dx9BenchmarkMode::Entity);
+            }
             if mode == "solid_pack" {
                 return self.start_dx9_trial(Dx9BenchmarkMode::SolidPack);
             }
@@ -1171,6 +1249,20 @@ impl Game<'_> {
             .as_ref()
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.profile.perf.set_connection(connection);
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        if let Some(report) = &mut self.profile.entity_report {
+            report.frame(wall_ms, frame_spans);
+            // frame_with_gpu closes its writer at the deadline. Append the
+            // final measured frame and results before that automatic stop.
+            if self
+                .profile
+                .dx9_benchmark
+                .is_some_and(|b| t - b.started >= f64::from(dx9_benchmark::ENTITY_SECONDS))
+                && let Some(report) = self.profile.entity_report.take()
+            {
+                report.finish(t, &mut self.profile.perf);
+            }
+        }
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
         self.profile.perf.frame_with_gpu(
