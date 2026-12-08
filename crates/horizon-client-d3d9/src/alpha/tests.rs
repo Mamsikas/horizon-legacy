@@ -58,13 +58,21 @@ fn hit(q: &[Vertex], eye: Vec3, direction: Vec3) -> Option<f32> {
     }
     None
 }
-fn fragments(vertices: &[Vertex], draws: &[(u32, u32)], eye: Vec3, ray: Vec3) -> Vec<(f32, u32)> {
+fn fragments(
+    vertices: &[Vertex],
+    draws: &[(usize, u32, u32)],
+    eye: Vec3,
+    ray: Vec3,
+) -> Vec<(f32, u32)> {
     draws
         .iter()
-        .flat_map(|&(first, count)| {
-            vertices[first as usize..(first + count) as usize].chunks_exact(4)
+        .flat_map(|&(page, first, count)| {
+            vertices[first as usize..(first + count) as usize]
+                .chunks_exact(4)
+                .filter_map(move |q| {
+                    hit(q, eye, ray).map(|d| (d, (page as u32) << 24 | q[0].color))
+                })
         })
-        .filter_map(|q| hit(q, eye, ray).map(|d| (d, q[0].color)))
         .collect()
 }
 fn inverted(list: &[(f32, u32)]) -> bool {
@@ -141,6 +149,7 @@ fn layers_from_both_sides_match_front_facing_ray_intersections() {
         let mut packed = vec![];
         let plan = AlphaPlan::build(&pages, &mut packed).unwrap();
         let mut counts = [0usize; 3];
+        let mut calls = [0usize; 2];
         for i in 0..32 {
             let theta = i as f32 * std::f32::consts::TAU / 32. + 0.033;
             for elevation in [0.14, 0.72] {
@@ -152,13 +161,15 @@ fn layers_from_both_sides_match_front_facing_ray_intersections() {
                 let old_draws: Vec<_> = order
                     .update(&old, eye.as_dvec3().to_array(), [0; 3])
                     .iter()
-                    .map(|&i| (old[i].first, old[i].count))
+                    .map(|&i| (old[i].page, old[i].first, old[i].count))
                     .collect();
                 let new_draws: Vec<_> = plan
                     .draws(eye.to_array())
                     .iter()
-                    .map(|r| (r.first, r.count))
+                    .map(|r| (r.page, r.first, r.count))
                     .collect();
+                calls[0] += old_draws.len();
+                calls[1] += new_draws.len();
                 for x in 0..11 {
                     for y in 0..5 {
                         let target =
@@ -182,7 +193,12 @@ fn layers_from_both_sides_match_front_facing_ray_intersections() {
             "{scene}: rays={}, inverted page={}, spatial={}",
             counts[0], counts[1], counts[2]
         );
-        assert!(counts[2] < counts[1], "{scene}: {counts:?}");
+        println!(
+            "mean draws: pages {:.2}, spatial {:.2}",
+            calls[0] as f64 / 64.,
+            calls[1] as f64 / 64.
+        );
+        assert!(counts[2] * 2 < counts[1], "{scene}: {counts:?}");
     }
 }
 

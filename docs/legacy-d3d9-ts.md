@@ -35,7 +35,9 @@ latest.log with the settings and view. DX9 pass wall time includes driver waits.
 
 Mesh conversion selects up to three levels of axis-aligned separating planes.
 Each cut must leave every quad wholly behind it, on it, or in front of it.
-When the eye crosses a cut, the two sides exchange draw order. Leaves group
+When the eye crosses a cut, the two sides exchange draw order. Small or multi-page
+groups can also peel outward faces on the boundary of their convex bounding box.
+Those faces can follow everything inside the box for any eye position. Leaves group
 parallel faces by winding and order them by signed plane depth. This also
 orders parallel layers on different atlas pages. A fragmented leaf can group
 by page to limit texture switches. Nonplanar and mixed-winding quads remain
@@ -47,7 +49,8 @@ The remaining faces already face away under the DX9 rasterizer's cull mode.
 The CPU stores one threshold per distinct plane and caches the draw ranges
 inside a camera-coordinate box bounded by the next ordering or facing change.
 Single-page coplanar sheets bypass the partition builder and quad sort.
-Adjacent same-page ranges coalesce. Turning in place reuses the same plan.
+Consecutive same-page ranges can bridge up to 32 proven back-facing vertices
+when the driver can discard them in a single draw. Turning in place reuses the same plan.
 The vertex attributes, shared index buffer, reverse depth test, alpha blend
 and section storage/eviction paths are preserved. Some mixed sections need
 more draw calls. The A/B measures this tradeoff on the actual driver.
@@ -63,12 +66,12 @@ The host test intersects actual DX9 triangles with rays from 64 viewpoints
 per synthetic scene. It checks the full multiset of front-facing hits and
 counts rays with at least one reversed pair of differently labelled surfaces.
 
-| Scene | Rays | Page order | Spatial order |
-| --- | ---: | ---: | ---: |
-| Water under ice | 3,520 | 1,281 | 0 |
-| Row of nested honey shells | 3,520 | 1,029 | 149 |
-| Sloping water extending past ice | 3,520 | 713 | 0 |
-| Slime, honey and ice with separate inset atlas page | 3,520 | 2,015 | 3 |
+| Scene | Rays | Inverted (A) | Inverted (B) | Mean draws A / B |
+| --- | ---: | ---: | ---: | ---: |
+| Water under ice | 3,520 | 1,281 | 0 | 1 / 1.00 |
+| Row of nested honey shells | 3,520 | 1,029 | 149 | 1 / 1.53 |
+| Sloping water extending past ice | 3,520 | 713 | 0 | 2 / 2.00 |
+| Slime, honey and ice with separate inset atlas page | 3,520 | 2,015 | 0 | 2 / 4.53 |
 
 For a 16×16 flat double-sided water sheet, A submits 2,048 vertices and B
 submits 1,024 from either side, each in one draw when resident in one VB.

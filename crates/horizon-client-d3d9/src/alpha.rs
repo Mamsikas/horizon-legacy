@@ -169,9 +169,42 @@ fn partition(quads: &mut [Quad], belongs: impl Fn(&Quad) -> bool) -> usize {
     end
 }
 
+fn on_envelope(q: &Quad, bounds: [[f32; 3]; 2]) -> bool {
+    q.face != OTHER && {
+        let axis = usize::from(q.face / 2);
+        let high = usize::from(q.face & 1 == 0);
+        q.lo[axis] == bounds[high][axis]
+    }
+}
+
+fn envelope(quads: &[Quad]) -> Option<[[f32; 3]; 2]> {
+    let mut lo = quads[0].lo;
+    let mut hi = quads[0].hi;
+    for q in &quads[1..] {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(q.lo[axis]);
+            hi[axis] = hi[axis].max(q.hi[axis]);
+        }
+    }
+    let bounds = [lo, hi];
+    // A single orientation is already a sorted prefix. Peel multiple facing
+    // directions together; a camera can't see their front faces on the same ray.
+    let mut axes = 0u8;
+    for q in quads {
+        if on_envelope(q, bounds) {
+            axes |= 1 << (q.face / 2);
+            if axes.count_ones() >= 2 {
+                return Some(bounds);
+            }
+        }
+    }
+    None
+}
+
 enum Node {
     Leaf(Range<usize>),
     Split { cut: Cut, children: [usize; 3] },
+    Shell { inside: usize, surface: usize },
 }
 
 struct Run {
@@ -206,6 +239,8 @@ struct DrawCache {
     lo: [f32; 3],
     hi: [f32; 3],
     draws: Vec<AlphaDraw>,
+    last_run_end: Option<u32>,
+    contiguous: bool,
 }
 impl DrawCache {
     fn includes(&self, eye: [f32; 3]) -> bool {
@@ -332,8 +367,25 @@ impl AlphaPlan {
     ) -> usize {
         let index = self.nodes.len();
         self.nodes.push(Node::Leaf(0..0));
+        if quads.is_empty() {
+            return index;
+        }
+        // Outward-facing support planes of the AABB can only be the nearest
+        // hit along a ray. Draw their contents first, then batch the faces of
+        // the convex envelope by material, independent of the eye.
         if depth > 0
-            && !quads.is_empty()
+            && (quads.len() <= 16 || quads.iter().any(|q| q.page != quads[0].page))
+            && let Some(bounds) = envelope(quads)
+        {
+            let inside_count = partition(quads, |q| !on_envelope(q, bounds));
+            let (inside, surface) = quads.split_at_mut(inside_count);
+            let inner = self.build_node(inside, depth - 1, pages, vertices);
+            let shell = self.build_surface(surface, pages, vertices);
+            self.nodes[index] = Node::Shell {
+                inside: inner,
+                surface: shell,
+            };
+        } else if depth > 0
             && let Some(cut) = choose_cut(quads)
         {
             let lower = partition(quads, |q| {
@@ -395,6 +447,25 @@ impl AlphaPlan {
         index
     }
 
+    fn build_surface(
+        &mut self,
+        quads: &mut [Quad],
+        pages: &[Vec<Vertex>],
+        vertices: &mut Vec<Vertex>,
+    ) -> usize {
+        quads.sort_unstable_by_key(|q| (q.page, q.face, q.first));
+        // For a handful of faces the HAL cull is cheaper than a draw for
+        // each direction. Larger surfaces keep their plane rejection.
+        for page in quads.chunk_by_mut(|a, b| a.page == b.page) {
+            if page.len() <= 16 && page.iter().any(|q| q.face != page[0].face) {
+                for q in page {
+                    q.face = OTHER;
+                }
+            }
+        }
+        self.build_node(quads, 0, pages, vertices)
+    }
+
     pub fn bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
             + self.runs.capacity() * size_of::<Run>()
@@ -407,6 +478,8 @@ impl AlphaPlan {
             let mut cache = self.cache.borrow_mut();
             if !cache.includes(eye) {
                 cache.draws.clear();
+                cache.last_run_end = None;
+                cache.contiguous = false;
                 cache.eye = Some(eye);
                 cache.lo = [f32::NEG_INFINITY; 3];
                 cache.hi = [f32::INFINITY; 3];
@@ -420,6 +493,10 @@ impl AlphaPlan {
 
     fn visit(&self, node: usize, eye: [f32; 3], out: &mut DrawCache) {
         match &self.nodes[node] {
+            Node::Shell { inside, surface } => {
+                self.visit(*inside, eye, out);
+                self.visit(*surface, eye, out);
+            }
             Node::Split {
                 cut,
                 children: [low, on, high],
@@ -459,13 +536,21 @@ impl AlphaPlan {
                         }
                         n
                     };
+                    // Across consecutive source runs every skipped vertex is
+                    // back-facing. Let the HAL discard very small holes when
+                    // bridging them saves a call; a traversal jump breaks the proof.
+                    out.contiguous &= out.last_run_end == Some(run.first);
+                    out.last_run_end = Some(levels.last().unwrap().end);
                     if visible == 0 {
                         continue;
                     }
                     let end = levels[visible - 1].end;
                     if let Some(last) = out.draws.last_mut()
                         && last.page == run.page
-                        && last.first + last.count == run.first
+                        && run
+                            .first
+                            .checked_sub(last.first + last.count)
+                            .is_some_and(|gap| gap == 0 || out.contiguous && gap <= 32)
                     {
                         last.count = end - last.first;
                     } else {
@@ -475,6 +560,7 @@ impl AlphaPlan {
                             count: end - run.first,
                         });
                     }
+                    out.contiguous = true;
                 }
             }
         }
