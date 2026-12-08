@@ -466,6 +466,14 @@ impl Device {
         self.benchmark_slot
             .and_then(crate::benchmark::Slot::entity_arm)
     }
+    pub fn cache_entity_faces(&self) -> bool {
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(slot) = self.benchmark_slot {
+            return self.caps.software_vertices
+                && slot.entity_arm() == Some(crate::benchmark::EntityArm::FaceCache);
+        }
+        self.caps.software_vertices
+    }
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
     }

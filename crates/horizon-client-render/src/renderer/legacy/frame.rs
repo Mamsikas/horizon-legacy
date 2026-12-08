@@ -1016,11 +1016,7 @@ impl Renderer {
         let mut sprite_batches = Vec::new();
         let mut glints = Vec::new();
         let mut armor_glint = None;
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let use_faces = matches!(phase, 0 | 1)
-            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::FaceCache);
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let use_faces = false;
+        let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
         let mut faces = use_faces.then(|| self.hud.atlas.entity_faces.borrow_mut());
         let mut cache_hits = 0;
         for quad in input.as_chunks::<4>().0 {

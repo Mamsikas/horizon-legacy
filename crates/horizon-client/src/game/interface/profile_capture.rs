@@ -160,11 +160,11 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in RouteArm::ARMS
-            .map(RouteArm::command)
-            .into_iter()
-            .chain(["solid_pack", "experiment"])
-        {
+        for command in RouteArm::ARMS.map(RouteArm::command).into_iter().chain([
+            "fine_standing",
+            "solid_pack",
+            "experiment",
+        ]) {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
@@ -676,21 +676,6 @@ impl Game<'_> {
         if side == Some(ProfileSide::Server) {
             return self.start_server_only(options, trigger);
         }
-        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-        let benchmark_options = (side == Some(ProfileSide::Client)
-            && trigger == Trigger::Command
-            && *options == StartOptions::default()
-            && self
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.supports_benchmark()))
-        .then(|| StartOptions {
-            seconds: Some(dx9_benchmark::SECONDS),
-            samples: false,
-            ..options.clone()
-        });
-        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-        let options = benchmark_options.as_ref().unwrap_or(options);
         let trigger = if trigger == Trigger::Ctl && self.options.benchmark.is_some() {
             Trigger::Benchmark
         } else {
@@ -708,18 +693,6 @@ impl Game<'_> {
             self.profile
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
-        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-        if benchmark_options.is_some() {
-            self.profile.dx9_benchmark = Some(Dx9Benchmark {
-                started: t,
-                mode: Dx9BenchmarkMode::FineStanding,
-            });
-            log::info!(
-                "D3D9 standing benchmark mode=fine_standing seconds={} samples=false",
-                dx9_benchmark::SECONDS
-            );
-            self.advance_dx9_benchmark(t);
-        }
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
         self.profile.trace_file = options.file.as_ref().map(|f| f.display().to_string());
@@ -960,6 +933,9 @@ impl Game<'_> {
         {
             if mode == "experiment" {
                 return self.start_dx9_trial(Dx9BenchmarkMode::Entity);
+            }
+            if mode == "fine_standing" {
+                return self.start_dx9_trial(Dx9BenchmarkMode::FineStanding);
             }
             if mode == "solid_pack" {
                 return self.start_dx9_trial(Dx9BenchmarkMode::SolidPack);

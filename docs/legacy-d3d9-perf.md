@@ -4139,6 +4139,11 @@ statistics by default.
   holds at most 512 faces and belongs to the atlas. Different draw states
   retain their original ordered batches.
 
+Ordinary SWVP play on this test branch also uses B so movement and visual
+checks exercise the candidate outside a capture. A plain client profile records
+that path. The historical standing terrain suite is available explicitly as
+`/profiler start client fine_standing`.
+
 The local `.hzperf` contains slot, variant and warmup marks. Look for
 `DX9 entity result` in its marks or in `latest.log` for per-variant measured
 FPS, slowest 1% mean and conversion/submission ms per frame (both dynamic
