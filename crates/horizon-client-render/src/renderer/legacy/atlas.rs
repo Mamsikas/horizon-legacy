@@ -740,6 +740,32 @@ impl<'a> PixelView<'a> {
         self.polygon_tiles(input, |page, vertices, _| emit(page, vertices));
     }
 
+    /// Base and foil share the mask UVs. Only the other vertex attributes
+    /// differ. Across a seam each layer needs its own interpolated vertices.
+    pub(super) fn entity_quad_with_foil(
+        self,
+        base: &[dx::Vertex; 4],
+        mut foil: [dx::Vertex; 4],
+        mut emit_base: impl FnMut(usize, &[dx::Vertex]),
+        mut emit_foil: impl FnMut(usize, &[dx::Vertex]),
+    ) {
+        let mut clipped = false;
+        self.polygon_tiles(base, |page, mapped, tile| {
+            emit_base(page, mapped);
+            if tile.is_some() {
+                for (v, mask) in foil.iter_mut().zip(mapped) {
+                    v.uv = mask.uv;
+                }
+                emit_foil(page, &foil);
+            } else {
+                clipped = true;
+            }
+        });
+        if clipped {
+            self.polygon(&foil, emit_foil);
+        }
+    }
+
     /// The main layout never relocates tiles. Compact slots may be recycled;
     /// a hit must pin the tile just like place() on the ordinary mapping path.
     pub(super) fn touch_face_tile(self, tile: FaceTile) -> bool {
@@ -955,6 +981,60 @@ mod tests {
             pieces += 1;
         });
         assert!(pieces > 1);
+    }
+
+    #[test]
+    fn shared_foil_masks_match_separate_passes_even_across_layouts_and_seams() {
+        let mut rgba = [0; 32 * 8 * 4];
+        for row in rgba.chunks_exact_mut(32 * 4) {
+            row[..16 * 4].fill(255);
+        }
+        let image = dx::TileImage::new(&rgba, 32, 8, 8, 1).unwrap();
+        let pixels = Pixels {
+            width: 32,
+            height: 8,
+            main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
+            // One tile fits. A seam uses both the compact and main layout.
+            entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
+            beams: Default::default(),
+            entity_faces: Default::default(),
+            image,
+        };
+        let view = pixels.entity_view().unwrap();
+        for (left, right, pieces) in [(1., 7., 1), (6., 12., 2), (10., 14., 1), (26., 30., 0)] {
+            let base =
+                [[left, 1.], [right, 1.], [right, 7.], [left, 7.]].map(|[x, y]| dx::Vertex {
+                    pos: [x, y, x - y],
+                    uv: [x / 32., y / 8.],
+                    color: 0xa0806040,
+                    light: [0.3, 0.8],
+                });
+            let foil = base.map(|v| dx::Vertex {
+                color: 0x10203040 * v.pos[1] as u32,
+                light: [v.pos[0] + 0.625, -v.pos[1]],
+                ..v
+            });
+            let bytes =
+                |page, poly: &[dx::Vertex]| (page, bytemuck::cast_slice::<_, u8>(poly).to_vec());
+            let mut base_draws = Vec::new();
+            let mut foil_draws = Vec::new();
+            view.entity_quad_with_foil(
+                &base,
+                foil,
+                |page, poly| base_draws.push(bytes(page, poly)),
+                |page, poly| foil_draws.push(bytes(page, poly)),
+            );
+            assert_eq!(foil_draws.len(), pieces);
+            for (source, draws) in [(&base, base_draws), (&foil, foil_draws)] {
+                let mut reference = Vec::new();
+                view.polygon(source, |page, poly| reference.push(bytes(page, poly)));
+                assert_eq!(draws, reference);
+                if pieces == 2 {
+                    assert_eq!(draws[0].0, ENTITY_PAGE);
+                    assert_ne!(draws[1].0, ENTITY_PAGE);
+                }
+            }
+        }
     }
 
     #[test]

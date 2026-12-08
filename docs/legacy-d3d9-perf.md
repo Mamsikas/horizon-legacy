@@ -4155,3 +4155,61 @@ Compare like workloads, individual adjacent pairs, frame tails and system
 CPU across all three local files. Check movement, changed lighting, player
 skins and enchanted equipment visually. GMA throughput and visual acceptance
 of B require recordings from the new binary.
+
+### EE1–EE3 on GMA3150: retain the face cache
+
+The three recordings and the matching log came from commit `504d3f4941`
+on the Atom N455 / GMA3150 HAL SWVP. Each capture finished all 12 pairs
+in 720 seconds. The in-game totals exclude the first five seconds of each
+slot and sum both dynamic phases. The last column counts faster B slots
+using only complete five-second conversion blocks within each measured slot.
+
+| Run | FPS A → B | Convert ms/frame A → B | Submit ms/frame A → B | Frame p99 ms A → B | B faster on conversion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EE1 | 15.909 → 15.984 | 5.413 → 5.168 | 7.053 → 7.055 | 72.53 → 69.54 | 11/12 |
+| EE2 | 16.264 → 16.470 | 5.410 → 5.106 | 7.188 → 7.139 | 93.69 → 69.50 | 12/12 |
+| EE3 | 16.261 → 16.489 | 5.412 → 5.097 | 7.133 → 7.075 | 93.64 → 68.19 | 12/12 |
+
+Across the measured frames, conversion fell from 5.412 to 5.123 ms/frame
+(5.33%). Combined throughput rose from 16.145 to 16.314 FPS (1.05%).
+B also won on FPS in 33 of 36 paired rounds. Frame p99 uses nearest rank on
+the frames in measured time windows. In each of EE2 and EE3, A had seven
+one-second health samples with at least 1.9 logical CPUs busy system-wide.
+B had two and zero respectively. These spikes limit attribution of the
+p99 improvement to the renderer.
+
+Deltas between counter samples wholly inside the measured slots give about
+2,922 input quads per frame for either arm. B reused about 893 faces per
+frame (30.6% of input quads). Both arms averaged 32 draws and 31 vertex
+buffer locks. In a settled five-second interval the log records 162 base
+ranges and 2,430 foil ranges over 81 frames. This makes foil mask batching
+the next comparison. The two base draws together account for roughly
+5 ms/frame in the staged-draw span. The old capture cannot isolate the
+time spent in the foil draws.
+
+### Second entity experiment: enchanted item and armor masks
+
+- **A, face_cache** is the measured winner above and the ordinary SWVP path.
+- **B, compact_glint** uses A and places the enchantment alpha mask on the
+  same compact entity atlas page as the underlying geometry. Adjacent foil
+  ranges with the same state can then merge. For whole single-tile quads
+  the base and foil share the physical mask UV calculation. Quads crossing
+  tile boundaries get each layer's original vertex interpolation. Compact
+  capacity misses use the main page. A failed compact upload rebuilds the
+  pass on the main layout before submission.
+
+Both arms submit the original geometry in order with the same animated
+glint coordinates, alpha test, tint, lighting, filtering and depth state.
+The experiment adds `dx9.entity.foil_ranges`, `dx9.entity.foil_vertices`
+and `d3d9_entity_foil_submit`. The result mark's `foil_submit_ms` is
+included in `submit_ms`. Compare both with total draws, locks, input quads,
+foil vertices, conversion and total frame time across all three captures.
+
+Use the same client architecture, server, position, camera and options as EE1–EE3.
+Keep enchanted equipment in view. Run `/profiler start client experiment`,
+close chat and leave the scene in view until the client reports a saved file.
+Repeat twice, for three separate 720-second files (36 minutes total). Each
+capture gives 300 measured seconds per arm. Send the three files from
+`%APPDATA%\horizon\reports` and the corresponding `latest.log`.
+Watch the moving glint, mask edges and transparent parts when the variant
+changes. Record the capture and approximate time of any visual difference.

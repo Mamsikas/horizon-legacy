@@ -1017,6 +1017,11 @@ impl Renderer {
         let mut glints = Vec::new();
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let compact_glint = compact
+            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::CompactGlint);
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let compact_glint = false;
         let mut faces = use_faces.then(|| self.hud.atlas.entity_faces.borrow_mut());
         let mut cache_hits = 0;
         for quad in input.as_chunks::<4>().0 {
@@ -1123,7 +1128,7 @@ impl Renderer {
                     v.color =
                         dx::glint_color(frame.glint_alpha, frame.pvp.glint, (v.color >> 24) as u8);
                 }
-                let state = DrawState {
+                let foil_state = DrawState {
                     glint: if armor { 2 } else { 1 },
                     blend: Blend::Additive,
                     lightmap: false,
@@ -1136,9 +1141,18 @@ impl Renderer {
                     }),
                     ..state
                 };
-                self.hud
-                    .atlas
-                    .polygon(&foil, |page, p| batch(&mut glints, page, state, p, false));
+                if compact_glint {
+                    pixels.entity_quad_with_foil(
+                        &vertices,
+                        foil,
+                        |page, p| batch(&mut batches, page, state, p, false),
+                        |page, p| batch(&mut glints, page, foil_state, p, false),
+                    );
+                    continue;
+                }
+                self.hud.atlas.polygon(&foil, |page, p| {
+                    batch(&mut glints, page, foil_state, p, false)
+                });
             }
             if overlay == 6 && quad[0].normal == crate::mesher::CULL_BACK {
                 let (u0, u1) = uv_extent(&vertices, 0);
@@ -1350,7 +1364,11 @@ impl Renderer {
                 .trial_enabled(dx::benchmark::Trial::GlintStaging);
         #[cfg(not(feature = "legacy-d3d9-dev"))]
         let stage_glint = false;
-        self.draw_glints(&glints, frame.pvp.glint, stage_glint)?;
+        {
+            let _span = (profile && !glints.is_empty())
+                .then(|| crate::spans::guard("d3d9_entity_foil_submit"));
+            self.draw_glints(&glints, frame.pvp.glint, compact, stage_glint)?;
+        }
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_submit");
         }
@@ -1366,6 +1384,8 @@ impl Renderer {
                 self.device.binds - before.1,
                 self.device.stream_uploads - before.2,
                 self.device.stream_locks - before.3,
+                glints.len() as u64,
+                glints.iter().map(|b| b.vertices.len() as u64).sum(),
             ]);
         }
         Ok(())

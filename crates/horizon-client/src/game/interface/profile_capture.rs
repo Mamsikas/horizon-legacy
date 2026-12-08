@@ -186,6 +186,7 @@ struct EntityTotals {
     frame_ms: f64,
     convert_ms: f64,
     submit_ms: f64,
+    foil_submit_ms: f64,
     timings: horizon_perf_format::TimingRecorder,
 }
 
@@ -201,6 +202,7 @@ impl EntityReport {
             match span.name {
                 "d3d9_dynamic_entity_convert" => totals.convert_ms += f64::from(span.ms),
                 "d3d9_dynamic_entity_submit" => totals.submit_ms += f64::from(span.ms),
+                "d3d9_entity_foil_submit" => totals.foil_submit_ms += f64::from(span.ms),
                 _ => {}
             }
         }
@@ -210,12 +212,13 @@ impl EntityReport {
         for (variant, totals) in self.variants {
             let frames = totals.frames as f64;
             let mut result = format!(
-                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4}",
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4}",
                 totals.frames,
                 totals.frame_ms / 1000.0,
                 frames * 1000.0 / totals.frame_ms,
                 totals.convert_ms / frames,
                 totals.submit_ms / frames,
+                totals.foil_submit_ms / frames,
             );
             if let Some(timing) = totals.timings.finish() {
                 use std::fmt::Write;

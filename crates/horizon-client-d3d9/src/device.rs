@@ -469,8 +469,7 @@ impl Device {
     pub fn cache_entity_faces(&self) -> bool {
         #[cfg(feature = "dev-diagnostics")]
         if let Some(slot) = self.benchmark_slot {
-            return self.caps.software_vertices
-                && slot.entity_arm() == Some(crate::benchmark::EntityArm::FaceCache);
+            return self.caps.software_vertices && slot.entity_arm().is_some();
         }
         self.caps.software_vertices
     }
