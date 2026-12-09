@@ -27,9 +27,10 @@ if [[ ! -f "$work/lib/$library" ]]; then
     git -C "$work/source" checkout --detach --force "$llvm_commit"
     git -C "$work/source" apply --include='*/ScheduleDAGRRList.cpp' "$work/fix.patch"
 
-    # The official rustc driver imports initializers for all its supported targets.
+    # Match Rust's Linux shared-library linkage and include all its codegen targets.
     cmake -S "$work/source/llvm" -B "$work/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+        '-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-Bsymbolic -static-libstdc++' \
         -DLLVM_USE_LINKER=lld -DLLVM_PARALLEL_LINK_JOBS=1 \
         '-DLLVM_TARGETS_TO_BUILD=AArch64;AMDGPU;ARM;BPF;Hexagon;LoongArch;MSP430;Mips;NVPTX;PowerPC;RISCV;Sparc;SystemZ;WebAssembly;X86' \
         '-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=AVR;M68k;CSKY;Xtensa' \
@@ -48,9 +49,21 @@ fi
 awk '/^\+; RUN:/ { test = 1 } test && /^\+/ { print substr($0, 2) }' \
     "$work/fix.patch" > "$work/scheduler-test.ll"
 grep -q '^define void @repro' "$work/scheduler-test.ll"
+# Rust's distributed llc references the C++ ABI through LLVM's symbol version.
+readelf --dyn-syms --wide "$work/lib/$library" | awk '
+    $7 != "UND" && $8 == "__cxa_pure_virtual@@LLVM_23.1" { print $8; found = 1 }
+    END {
+        if (!found) {
+            print "Rebuilt LLVM is missing the versioned C++ ABI symbol __cxa_pure_virtual@@LLVM_23.1" > "/dev/stderr"
+            exit 1
+        }
+    }
+'
 export LD_LIBRARY_PATH="$work/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ldd "$rustc" | grep -F "=> $work/lib/$library "
 ldd "$llc" | grep -F "=> $work/lib/$library "
-"$rustc" -Vv
-"$llc" -mtriple=x86_64-pc-windows-gnu -mattr=+sse3 -O3 -filetype=obj \
+LD_BIND_NOW=1 "$rustc" -Vv
+LD_BIND_NOW=1 "$llc" -mtriple=x86_64-pc-windows-gnu -mattr=+sse3 -O3 -filetype=obj \
     "$work/scheduler-test.ll" -o "$work/scheduler-test.o"
+test -s "$work/scheduler-test.o"
+printf 'Backported LLVM passed the Win64 SSE3 instruction-selection check.\n'

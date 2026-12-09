@@ -140,8 +140,9 @@ jobs:
       - *cache
       - *cross_compiler
       - name: Restore the backported LLVM library
+        id: llvm_cache
         if: inputs.llvm_scheduler_backport
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/win7-llvm/lib
           key: win7-llvm-233506-ubuntu-24.04-${{ hashFiles('tools/build_win7_llvm.sh') }}
@@ -150,8 +151,23 @@ jobs:
         run: |
           set -euo pipefail
           llvm_work="$RUNNER_TEMP/win7-llvm"
-          bash tools/build_win7_llvm.sh "$llvm_work"
+          mkdir -p "$llvm_work"
+          bash tools/build_win7_llvm.sh "$llvm_work" 2>&1 | tee "$llvm_work/preflight.log"
           printf 'WIN7_LLVM_LIBRARY_PATH=%s/lib\n' "$llvm_work" >> "$GITHUB_ENV"
+      - name: Upload the LLVM backport verification log
+        if: ${{ !cancelled() && inputs.llvm_scheduler_backport }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: win7-llvm-backport-preflight-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/win7-llvm/preflight.log
+      - name: Cache the verified LLVM library
+        if: inputs.llvm_scheduler_backport && steps.llvm_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/win7-llvm/lib
+          key: ${{ steps.llvm_cache.outputs.cache-primary-key }}
       - name: Verify compiler memory isolation
         run: |
           set -euo pipefail
@@ -198,6 +214,7 @@ jobs:
           fi
           free -h
       - name: Start client build in the background
+        id: win7_build
         env: *build_env
         run: |
           set -euo pipefail
@@ -263,7 +280,7 @@ jobs:
       - *checkpoint
       - *checkpoint
       - name: Upload full compiler log
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.win7_build.conclusion == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: win7-x64-build-log-${{ github.run_attempt }}
@@ -271,7 +288,7 @@ jobs:
           if-no-files-found: ignore
           path: ${{ runner.temp }}/win7-client/diagnostics/build.log
       - name: Upload client bitcode after ThinLTO optimization
-        if: ${{ !cancelled() && inputs.compiler_trace }}
+        if: ${{ !cancelled() && inputs.compiler_trace && steps.win7_build.conclusion == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: win7-x64-post-thinlto-${{ github.run_attempt }}
@@ -279,7 +296,7 @@ jobs:
           if-no-files-found: warn
           path: ${{ github.workspace }}/work/win7-client/target/x86_64-win7-windows-gnu/legacy/**/*horizon_client*thin-lto-after-pm.bc
       - name: Report x64 build result
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.win7_build.conclusion == 'success' }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/win7-client/diagnostics"

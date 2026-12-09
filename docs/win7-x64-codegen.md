@@ -13,6 +13,7 @@ provides the optimized input to the scheduler. The scheduler is where the alloca
 | December 2 sync with the original LLVM scheduler | [LLVM `SmallVector` requested capacity 4,294,967,296](https://github.com/Mamsikas/horizon-legacy/actions/runs/46882878567/job/143466282732) |
 | Fork synced through `03ce1483`, same Rust nightly and Win7 x64 profile | [The compiler reached about 12 GiB RSS and 23 GiB swapped before it was killed](https://github.com/Mamsikas/horizon-legacy/actions/runs/47847741314/job/146731475300) |
 | Pristine `03ce1483`, same nightly, Win7 x64 target, flags and profile, upstream `audio` feature | [The same scheduler grew a `SmallVector<long>` and the compiler was killed](https://github.com/Mamsikas/horizon-legacy/actions/runs/47850099834/job/146736212871) |
+| Pristine `03ce1483`, upstream Windows x64 Cargo command, Rust 1.99.1, LLVM 23.1.1, native MSVC | All four executables built in 38m 58s and passed the PE x64 check. The highest sampled working set for `horizon_official/bin` was 5,696 MiB. [Windows control](https://github.com/Mamsikas/horizon-legacy/actions/runs/47894039011/job/146891676774) |
 | Fork synced through `03ce1483`, Win7 x86, normal scheduler | [Package and import audit passed](https://github.com/Mamsikas/horizon-legacy/actions/runs/47823372225/job/146682246263) |
 
 The pre-sync and failing fork builds use the same compiler date and x64 CPU baseline.
@@ -22,6 +23,14 @@ is relevant because some arguments go on the stack, changing how call sequences 
 flags constrain instruction order. The source cut is the upstream range after `10b9f347`
 and through `8c402229`, where the first failing sync has already been reproduced. The
 individual Horizon function and introducing commit remain to be isolated.
+
+The upstream Windows control uses the published `cargo build --release --locked`
+command with `horizon-official`, `horizon-ctl`, `horizon-prepare` and `horizon-server`.
+Its build uses the default features, the release profile and
+`RUSTFLAGS="-C target-feature=+crt-static"`. Both tests use ThinLTO.
+The result distinguishes the published build configuration from the Win7 GNU
+configuration. The compiler version, target and program entry point vary together.
+[Published Windows recipe](https://gitlab.com/horizon-rust/horizon/-/blob/03ce1483e9f7fd56db24827e2dd3457ebd4e93ee/.github/workflows/game-build.yml)
 
 ## Matching the LLVM report
 
@@ -54,7 +63,12 @@ use. The older `linearize` plus `MachineScheduler` configuration took a differen
 generation path. It produced packages, but both its pre-sync and synced EXEs exited
 with `0xc0000005` before logging on the Atom. This test keeps SelectionDAG scheduling and
 changes its recovery only when the first interference involves `CallResource`.
-[Backport and x64 CI run](https://github.com/Mamsikas/horizon-legacy/actions/runs/47886785006) · [x86 CI run](https://github.com/Mamsikas/horizon-legacy/actions/runs/47886814088)
+
+The first backport run reached the LLVM loader check. The stock `llc` required
+`__cxa_pure_virtual@LLVM_23.1` from the replacement library. The host build now
+uses Rust's Linux distribution linker flags for the shared LLVM, and the check
+requires both the versioned symbol and a successful Win64 codegen test.
+[First backport run](https://github.com/Mamsikas/horizon-legacy/actions/runs/47886785006/job/146865907947) · [x86 CI run](https://github.com/Mamsikas/horizon-legacy/actions/runs/47886814088)
 
 The sync candidate on `dx9-dev` integrates the GitLab game tree through `077db1f3`.
 The fork launcher subtree remains outside this client sync, as in the previous merge.
