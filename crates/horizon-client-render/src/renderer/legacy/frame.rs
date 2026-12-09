@@ -638,6 +638,13 @@ impl Renderer {
                 .filter(|s| s.gpu.is_empty())
                 .map(|s| s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64)
                 .sum();
+            let solid_mode = dx::SolidMode::load(&self.convert_scratch.solid_mode);
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let solid_mode = if self.device.legacy_benchmark_active() {
+                dx::SolidMode::Fine
+            } else {
+                solid_mode
+            };
             let clip = self
                 .device
                 .caps
@@ -647,10 +654,7 @@ impl Renderer {
                     camera: frame.camera,
                     layout: self.layout,
                     fine_clusters: self.device.fine_solid_clusters(),
-                    face_bands: self
-                        .convert_scratch
-                        .solid_faces
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                    mode: solid_mode,
                 });
             self.solid_reused = self.solid_cache.update(
                 &self.sections,
@@ -671,7 +675,7 @@ impl Renderer {
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
             if !self.solid_reused {
-                let min_gap = self.device.solid_gap_min_vertices();
+                let min_gap = solid_mode.split_threshold(self.device.solid_gap_min_vertices());
                 let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
@@ -758,21 +762,16 @@ impl Renderer {
                                         .or_default();
                                     let gpu_first = slice.first + first - slice.source.start;
                                     if has_cluster_trims {
-                                        let full = gpu_first..gpu_first + end - first;
-                                        let keep = trim.map_or_else(
-                                            || full.clone(),
-                                            |t| {
-                                                let start = first.max(t.vertices.start);
-                                                let end = end.min(t.vertices.end);
-                                                if start < end {
-                                                    gpu_first + start - first
-                                                        ..gpu_first + end - first
-                                                } else {
-                                                    0..0
-                                                }
-                                            },
-                                        );
-                                        batch.append_clipped(full, keep);
+                                        if let Some(trim) = trim {
+                                            trim.window.emit_slice(
+                                                first..end,
+                                                gpu_first,
+                                                |full, kept| batch.append_clipped(full, kept),
+                                            );
+                                        } else {
+                                            let full = gpu_first..gpu_first + end - first;
+                                            batch.append_clipped(full.clone(), full);
+                                        }
                                     } else {
                                         batch.append(gpu_first, end - first);
                                     }

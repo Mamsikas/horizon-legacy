@@ -274,14 +274,14 @@ impl Renderer {
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
         let ts_mode = Arc::new(std::sync::atomic::AtomicU8::new(dx::TsMode::ViewTrim as u8));
-        let solid_faces = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let solid_mode = Arc::new(std::sync::atomic::AtomicU8::new(dx::SolidMode::Faces as u8));
         let compactor = mesh::Compactor::new(
             sprites.layout.clone(),
             device.compact_vertices(),
             honey_layers,
             cull_solid,
             Arc::clone(&ts_mode),
-            Arc::clone(&solid_faces),
+            Arc::clone(&solid_mode),
         );
         let glint = glint::Glint::new(&mut device, glint_pixels, glint_armor)?;
         let mut entity_staging = device.caps.software_vertices;
@@ -402,7 +402,7 @@ impl Renderer {
                 honey_layers,
                 cull_solid,
                 ts_mode,
-                solid_faces,
+                solid_mode,
             ),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),

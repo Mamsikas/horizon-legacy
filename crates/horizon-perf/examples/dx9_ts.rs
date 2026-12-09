@@ -142,7 +142,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         .find_map(|s| s.strip_prefix("trial="))
         .unwrap_or("ts_ab");
     println!("experiment {experiment}");
-    let solid_trial = experiment == "solid1_ab";
+    let solid_trial = matches!(experiment, "solid1_ab" | "solid2_abc");
     let plan = ids.get("terrain indices/cold draws").copied();
     let entities = ids.get("entities").copied();
     if solid_trial && plan.is_none() {
@@ -228,6 +228,8 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 println!("  resident face index: {bytes} bytes");
             }
             let mut totals = [0u64; 3];
+            let mut gaps = [0u64; 2];
+            let mut gap_samples = 0u32;
             let mut resident = 0u32;
             let mut cold = 0u32;
             for m in capture.marks.iter().filter(|m| {
@@ -245,6 +247,13 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                         continue;
                     }
                     resident += 1;
+                    if let [Some(interior), Some(bridged)] =
+                        ["interior_removed", "bridged"].map(value)
+                    {
+                        gap_samples += 1;
+                        gaps[0] += interior;
+                        gaps[1] += bridged;
+                    }
                     for (sum, v) in totals.iter_mut().zip([draws, vertices, removed]) {
                         *sum += v;
                     }
@@ -254,6 +263,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 let [d, v, r] = totals.map(|v| v as f64 / f64::from(resident));
                 println!(
                     "  {resident} resident snapshots: {d:.1} solid draws, {v:.0} submitted vertices, {r:.0} plane-trimmed before coalescing"
+                );
+            }
+            if gap_samples > 0 {
+                let [i, b] = gaps.map(|v| v as f64 / f64::from(gap_samples));
+                println!(
+                    "  {gap_samples} resident snapshots: {i:.0} internal back-facing vertices removed before coalescing, {b:.0} clipped vertices bridged"
                 );
             }
             if cold > 0 {

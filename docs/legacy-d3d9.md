@@ -136,7 +136,9 @@ The DX9 performance work is tracked in TZ 3.
   profiler. On software VP they use ordered entity uploads, stream and
   base-texture state reuse and the Fine solid plan. It refines conservative
   coarse bounds with smaller groups within the 128-box section budget and
-  splits draws at culled gaps of at least 512 vertices. The
+  clips back-facing packet ends using the measured Solid1 plane index and
+  splits draws at culled gaps of at least 512 vertices.
+  [Solid trials and results](legacy-d3d9-solid.md) describe the standing comparison. The
   [performance journal](legacy-d3d9-perf.md) records the GMA measurements.
 
 ## Supported scope and explicit gaps

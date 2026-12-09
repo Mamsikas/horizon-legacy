@@ -10,14 +10,14 @@ pub(super) struct Clip<'a> {
     pub camera: DVec3,
     pub layout: ColumnLayout,
     pub fine_clusters: bool,
-    pub face_bands: bool,
+    pub mode: dx::SolidMode,
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Trim {
     slot: u32,
     pub packet: usize,
-    pub vertices: Range<u32>,
+    pub window: dx::SolidWindow,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -38,10 +38,10 @@ pub(super) struct SolidCache {
     probe_trims: Vec<Trim>,
     trimmed_vertices: u64,
     pub(super) face_trimmed: u64,
+    pub(super) interior_trimmed: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub fn invalidate(&mut self) {
         self.generation = None;
     }
@@ -84,8 +84,10 @@ impl SolidCache {
         fog: Option<dx::Fog>,
         clip: Option<Clip<'_>>,
     ) -> bool {
-        let face_bands = sides && clip.is_some_and(|c| c.face_bands);
+        let face_bands = sides && clip.is_some_and(|c| c.mode != dx::SolidMode::Fine);
+        let interior = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Interior);
         self.face_trimmed = 0;
+        self.interior_trimmed = 0;
         self.probe.clear();
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
@@ -105,6 +107,7 @@ impl SolidCache {
                 self.visible_buckets.clear();
                 self.trimmed_vertices = 0;
                 self.face_trimmed = 0;
+                self.interior_trimmed = 0;
                 self.generation = None;
                 return false;
             }
@@ -171,12 +174,24 @@ impl SolidCache {
                         range = packet.face_bands.trim(packet.bucket, eye, range);
                         self.face_trimmed += (count - range.len()) as u64;
                     }
-                    if range.len() != packet.count as usize {
-                        self.trimmed_vertices += (packet.count as usize - range.len()) as u64;
+                    let gap = if by_plane && interior {
+                        packet
+                            .face_bands
+                            .interior_gap(packet.bucket, eye, range.clone())
+                    } else {
+                        0..0
+                    };
+                    if range.len() != packet.count as usize || !gap.is_empty() {
+                        self.interior_trimmed += gap.len() as u64;
+                        self.trimmed_vertices +=
+                            (packet.count as usize - range.len() + gap.len()) as u64;
                         self.probe_trims.push(Trim {
                             slot: v.slot,
                             packet: i,
-                            vertices: packet.first + range.start..packet.first + range.end,
+                            window: dx::SolidWindow {
+                                kept: packet.first + range.start..packet.first + range.end,
+                                gap: packet.first + gap.start..packet.first + gap.end,
+                            },
                         });
                     }
                 }

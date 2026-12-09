@@ -241,9 +241,9 @@ impl Renderer {
     pub fn ts_workload(&self) -> [u64; 4] {
         self.as_d3d9().map_or([0; 4], legacy::Renderer::ts_workload)
     }
-    pub fn set_solid_faces(&mut self, on: bool) -> bool {
+    pub fn set_solid_mode(&mut self, mode: super::SolidMode) -> bool {
         if let Self::D3d9(r) = self {
-            r.set_solid_faces(on)
+            r.set_solid_mode(mode)
         } else {
             false
         }
@@ -255,9 +255,9 @@ impl Renderer {
         self.as_d3d9()
             .is_some_and(legacy::Renderer::supports_solid_faces)
     }
-    pub fn solid_workload(&self) -> [u64; 4] {
+    pub fn solid_workload(&self) -> [u64; 6] {
         self.as_d3d9()
-            .map_or([0; 4], legacy::Renderer::solid_workload)
+            .map_or([0; 6], legacy::Renderer::solid_workload)
     }
     pub fn set_ts_mode(&mut self, mode: super::TsMode) -> bool {
         if let Self::D3d9(r) = self {

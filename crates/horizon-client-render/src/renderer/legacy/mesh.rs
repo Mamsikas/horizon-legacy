@@ -95,11 +95,16 @@ impl Renderer {
         self.translucent_stats
     }
 
-    pub fn set_solid_faces(&mut self, on: bool) -> bool {
-        self.convert_scratch
-            .solid_faces
-            .swap(on, std::sync::atomic::Ordering::Relaxed)
-            != on
+    pub fn set_solid_mode(&mut self, mode: dx::SolidMode) -> bool {
+        let previous = self
+            .convert_scratch
+            .solid_mode
+            .swap(mode as u8, std::sync::atomic::Ordering::Relaxed);
+        if previous == mode as u8 {
+            return false;
+        }
+        self.solid_cache.invalidate();
+        true
     }
 
     pub fn solid_face_bytes(&self) -> usize {
@@ -113,7 +118,7 @@ impl Renderer {
         self.device.caps.software_vertices && self.sides
     }
 
-    pub fn solid_workload(&self) -> [u64; 4] {
+    pub fn solid_workload(&self) -> [u64; 6] {
         // Queried only on trial snapshots. Count final ranges after gap coalescing.
         let vertices = self
             .solid_batches
@@ -126,6 +131,11 @@ impl Renderer {
             vertices,
             self.solid_cache.face_trimmed,
             self.uncached_mesh_bytes,
+            self.solid_cache.interior_trimmed,
+            self.solid_batches
+                .values()
+                .map(|b| b.bridged_vertices)
+                .sum(),
         ]
     }
 
@@ -192,6 +202,7 @@ struct PendingArena {
 pub(super) struct DrawBatch {
     pub next: Vec<(u32, u32)>,
     clipped: Vec<ClippedRange>,
+    bridged_vertices: u64,
     ranges: Vec<(u32, u32)>,
     indices: Option<dx::Indices>,
     dense_attempted: bool,
@@ -209,6 +220,7 @@ struct ClippedRange {
 impl DrawBatch {
     pub fn start_plan(&mut self) {
         self.next.clear();
+        self.bridged_vertices = 0;
         self.clipped.clear();
         #[cfg(feature = "legacy-d3d9-dev")]
         {
@@ -261,6 +273,9 @@ impl DrawBatch {
                 if !part.kept.is_empty() {
                     if kept.is_empty() {
                         kept.start = part.kept.start;
+                    } else {
+                        self.bridged_vertices +=
+                            u64::from(part.kept.start.saturating_sub(kept.end));
                     }
                     kept.end = part.kept.end;
                 }
@@ -1086,6 +1101,7 @@ mod tests {
             batch.append_clipped(0..4, 0..4);
             batch.finish_plan(threshold);
             assert_eq!(batch.next, expected);
+            assert_eq!(batch.bridged_vertices, 768 - u64::from(removed));
             assert_eq!(
                 (batch.gap_draws_added, batch.gap_vertices_removed),
                 (splits, removed)

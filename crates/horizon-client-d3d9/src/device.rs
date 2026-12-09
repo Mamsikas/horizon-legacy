@@ -439,10 +439,18 @@ impl Device {
     pub fn trial_enabled(&self, trial: crate::benchmark::Trial) -> bool {
         trial.enabled(self.caps.software_vertices)
     }
+    #[cfg(feature = "dev-diagnostics")]
+    pub fn legacy_benchmark_active(&self) -> bool {
+        self.benchmark_slot.is_some()
+    }
+
     pub fn solid_gap_min_vertices(&self) -> Option<u32> {
         #[cfg(feature = "dev-diagnostics")]
         {
-            crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
+            crate::benchmark::solid_gap_min_vertices(
+                self.caps.software_vertices,
+                self.benchmark_slot,
+            )
         }
         #[cfg(not(feature = "dev-diagnostics"))]
         {

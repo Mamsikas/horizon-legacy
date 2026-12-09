@@ -31,8 +31,8 @@ rendering path.
    profiles the local client while connected to the control server.
 3. Each capture takes ten minutes and contains three windows per arm (AB, BA,
    AB). Each switch refreshes the meshes and waits at least 25 seconds and
-   for the upload backlog before marking the measurement interval. Normal
-   play, cancellation and completion use A. For repeatability use three
+   for the upload backlog before marking the measurement interval. In the original Solid1 build, normal
+   play, cancellation and completion used A. Later builds restore Solid1 B. For repeatability use three
    test-world captures and one server control at the previous viewpoints.
 4. Read the local capture with
    `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf`.
@@ -51,3 +51,58 @@ In the host geometry check a synthetic packet of 16 parallel quads facing +X
 at x=15 through x=0 submits 16 of 64 vertices for an eye at x=3 under B,
 keeping the edge-on plane. This exercises the algorithm; hardware speed and
 scene coverage must be measured in the paired runs.
+
+## Solid1 measurements on GMA3150
+
+All four captures used software VP. Each of the 24 slots supplied 70 seconds of
+complete render-thread blocks. Solid + plan is the median of slot means. FPS
+uses total measured frames divided by measured time. Frame p95 below is the
+median of the slot-level typical one-second p95 values.
+
+| Capture | Solid + plan A / B, ms/frame | FPS A / B | Typical frame p95 A / B, ms |
+| --- | ---: | ---: | ---: |
+| s1_1 | 8.044 / 7.866 | 48.95 / 49.16 | 24.31 / 24.25 |
+| s1_2 | 7.962 / 7.774 | 49.30 / 49.50 | 23.95 / 23.82 |
+| s1_3 | 8.158 / 7.889 | 48.31 / 48.84 | 24.78 / 24.48 |
+| s1_server | 21.069 / 18.462 | 16.34 / 17.44 | 65.81 / 62.36 |
+
+Across nine test-world slots per arm, Solid + plan fell from 8.044 to 7.819 ms
+and FPS rose from 48.85 to 49.17. Median planning time rose from 0.160 to
+0.174 ms. The resident index payload was 64,896 bytes. The B snapshots showed
+1,156 vertices rejected by face direction before coalescing. Median final
+submitted vertices fell from 22,436 to 22,024, with 30 draws for both arms.
+The vertex delta includes the final batch layout. On the server the payload
+was 155,892 bytes, planning took 0.333 / 0.364 ms, and median submitted
+vertices were 67,587 / 55,232. Entities also fell from 15.476 to 14.495 ms in
+this single capture, so they contributed to the measured frame-rate difference.
+Solid1 B is the new software-VP default.
+
+## Solid2 experiment
+
+Use `/profiler start client solid2_abc` from the same stationary viewpoint and
+settings. Each 9 min 45 s capture contains three windows per arm in the order
+ABC, BCA, CAB. The client reloads the section meshes at each switch, warms
+up for at least 25 seconds, and waits for the upload backlog to drain.
+Use the existing analyzer, three captures in the test world and one on the
+control server. Normal play resumes with Solid1 B on completion or early stop.
+
+| Arm | Minimum gap for splitting a contiguous draw | Internal face gap lookup |
+| --- | ---: | --- |
+| A (accepted Solid1 B) | 512 vertices | Off |
+| B | 128 vertices | Off |
+| C | 128 vertices | On |
+
+B measures whether saving more software-transformed vertices pays for extra
+draw calls. C also indexes the longest consecutive hidden run inside the
+packet's outer window for each camera-plane threshold. Only a run of at least
+32 back-facing quads qualifies at build time. Camera and frustum clipping and
+arena slice boundaries can shorten it. The normal coalescer decides which
+resulting gaps to bridge. Build cost is bounded by the packet's 17 plane bins.
+Every arm preserves vertex order and uses TS2.
+
+For B versus A inspect the final submitted vertices, actual draws and the
+`bridged` count after coalescing. For C versus B inspect `interior_removed`
+before coalescing, final work, resident index bytes and Solid + plan wall time.
+Inspect full-frame throughput, typical frame p95 and the entity interval in the
+same windows. Solid2 has host geometry and scheduling coverage. Its frame
+time on the target hardware remains to be measured.

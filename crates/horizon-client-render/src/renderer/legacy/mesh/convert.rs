@@ -30,7 +30,7 @@ pub(in super::super) struct Scratch {
     vertices: Vec<dx::Vertex>,
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
-    pub(in super::super) solid_faces: Arc<std::sync::atomic::AtomicBool>,
+    pub(in super::super) solid_mode: Arc<std::sync::atomic::AtomicU8>,
     pub(super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
     honey: Option<honey::Layers>,
     software_vertices: bool,
@@ -52,11 +52,11 @@ impl Scratch {
         honey: Option<[u16; 3]>,
         software_vertices: bool,
         ts_mode: Arc<std::sync::atomic::AtomicU8>,
-        solid_faces: Arc<std::sync::atomic::AtomicBool>,
+        solid_mode: Arc<std::sync::atomic::AtomicU8>,
     ) -> Self {
         Self {
             ts_mode,
-            solid_faces,
+            solid_mode,
             honey: honey.map(honey::Layers),
             software_vertices,
             ..Self::default()
@@ -145,9 +145,9 @@ impl Scratch {
             (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
-        let build_faces = self.software_vertices
-            && thresholds.is_some()
-            && self.solid_faces.load(std::sync::atomic::Ordering::Relaxed);
+        let solid_mode = dx::SolidMode::load(&self.solid_mode);
+        let build_faces =
+            self.software_vertices && thresholds.is_some() && solid_mode != dx::SolidMode::Fine;
         for (i, part) in self
             .groups
             .iter()
@@ -193,9 +193,10 @@ impl Scratch {
             let _span = crate::spans::guard("d3d9_solid_face_index");
             for packet in &mut solid {
                 let first = packet.first as usize;
-                packet.face_bands = dx::SolidFaceBands::build(
+                packet.face_bands = dx::SolidFaceBands::build_with_gaps(
                     packet.bucket,
                     &vertices[first..first + packet.count as usize],
+                    solid_mode == dx::SolidMode::Interior,
                 );
             }
         }

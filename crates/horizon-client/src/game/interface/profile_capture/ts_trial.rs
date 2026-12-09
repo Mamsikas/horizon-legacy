@@ -1,6 +1,6 @@
 //! A client-only standing or moving-camera capture, with one active terrain layout at a time.
 use super::*;
-use horizon_client::renderer::TsMode;
+use horizon_client::renderer::{SolidMode, TsMode};
 
 #[derive(Clone, Copy)]
 pub(super) enum Experiment {
@@ -9,6 +9,7 @@ pub(super) enum Experiment {
     Turn,
     Strafe,
     SolidFaces,
+    SolidGaps,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -17,6 +18,7 @@ impl Experiment {
             "ts2_ab" => Some(Self::Ts2),
             "ts2_turn" => Some(Self::Turn),
             "ts2_strafe" => Some(Self::Strafe),
+            "solid2_abc" => Some(Self::SolidGaps),
             "solid1_ab" => Some(Self::SolidFaces),
             _ => None,
         }
@@ -28,13 +30,33 @@ impl Experiment {
             Self::Turn => "ts2_turn",
             Self::Strafe => "ts2_strafe",
             Self::SolidFaces => "solid1_ab",
+            Self::SolidGaps => "solid2_abc",
         }
     }
-    fn modes(self) -> [TsMode; 2] {
+    fn solid(self) -> bool {
+        matches!(self, Self::SolidFaces | Self::SolidGaps)
+    }
+
+    fn modes(self, index: usize) -> (TsMode, SolidMode) {
         match self {
-            Self::Ts1 => [TsMode::Pages, TsMode::Spatial],
-            Self::SolidFaces => [TsMode::ViewTrim; 2],
-            Self::Ts2 | Self::Turn | Self::Strafe => [TsMode::Spatial, TsMode::ViewTrim],
+            Self::Ts1 => ([TsMode::Pages, TsMode::Spatial][index], SolidMode::Fine),
+            Self::Ts2 | Self::Turn | Self::Strafe => {
+                ([TsMode::Spatial, TsMode::ViewTrim][index], SolidMode::Fine)
+            }
+            Self::SolidFaces => (TsMode::ViewTrim, [SolidMode::Fine, SolidMode::Faces][index]),
+            Self::SolidGaps => (
+                TsMode::ViewTrim,
+                [SolidMode::Faces, SolidMode::Tight, SolidMode::Interior][index],
+            ),
+        }
+    }
+
+    fn schedule(self) -> (&'static [usize], u32) {
+        match self {
+            // Rotate the three arms through early, middle and late positions.
+            // All slots start at the same phase of the five-second profiler blocks.
+            Self::SolidGaps => (&[0, 1, 2, 1, 2, 0, 2, 0, 1], 65),
+            _ => (&[0, 1, 1, 0, 0, 1], 100),
         }
     }
 }
@@ -72,12 +94,6 @@ pub(super) struct Trial {
     next_sample: u32,
 }
 
-// Give every arm one window per repeat. Reverse alternate rounds to limit drift.
-// Keep within the profiler's ten-minute cap when adding another implementation.
-const ARM_COUNT: usize = 2;
-const REPEATS: usize = 3;
-const SECONDS: u32 = 600;
-const SLOT_SECONDS: u32 = SECONDS / (REPEATS * ARM_COUNT) as u32;
 const WARMUP: u32 = 25;
 const DETAIL_SECONDS: f64 = 20.0;
 
@@ -109,7 +125,7 @@ impl Game<'_> {
             self.profiler_status();
             return;
         }
-        if matches!(experiment, Experiment::SolidFaces)
+        if experiment.solid()
             && !self
                 .renderer
                 .as_ref()
@@ -120,8 +136,9 @@ impl Game<'_> {
             ));
             return;
         }
+        let (order, slot_seconds) = experiment.schedule();
         let options = StartOptions {
-            seconds: Some(SLOT_SECONDS * (REPEATS * ARM_COUNT) as u32),
+            seconds: Some(slot_seconds * order.len() as u32),
             samples: false,
             ..Default::default()
         };
@@ -148,39 +165,34 @@ impl Game<'_> {
             return;
         };
         let elapsed = (now - trial.started) as u32;
-        let slot = (elapsed / SLOT_SECONDS) as usize;
-        if slot >= REPEATS * ARM_COUNT {
-            return;
-        }
-        let pos = slot % ARM_COUNT;
-        let index = if (slot / ARM_COUNT).is_multiple_of(2) {
-            pos
-        } else {
-            ARM_COUNT - 1 - pos
-        };
-        let arm = ['A', 'B'][index];
         let experiment = trial.experiment;
+        let (order, slot_seconds) = experiment.schedule();
+        let slot = (elapsed / slot_seconds) as usize;
+        let Some(&index) = order.get(slot) else {
+            return;
+        };
+        let arm = ['A', 'B', 'C'][index];
         let phase = if trial.slot != Some(slot) {
             trial.slot = Some(slot);
             trial.phase = Phase::Warmup;
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                renderer.set_ts_mode(experiment.modes()[index]);
-                renderer
-                    .set_solid_faces(matches!(experiment, Experiment::SolidFaces) && index == 1);
+                let (ts, solid) = experiment.modes(index);
+                renderer.set_ts_mode(ts);
+                renderer.set_solid_mode(solid);
             }
             // Invalidate the old worker epoch and resident VBs, including when the
             // same arm repeats. Keep reload, compaction and warmup out of the sample.
             self.all_sections_changed();
             "warmup"
         } else if matches!(trial.phase, Phase::Warmup)
-            && elapsed % SLOT_SECONDS >= WARMUP
+            && elapsed % slot_seconds >= WARMUP
             && self.pending_uploads.is_empty()
             && !self.streaming.busy()
             && self.renderer.as_ref().is_some_and(|r| r.ts_uploads_ready())
         {
-            if matches!(experiment, Experiment::Ts1 | Experiment::SolidFaces) {
-                if matches!(experiment, Experiment::SolidFaces)
+            if matches!(experiment, Experiment::Ts1) || experiment.solid() {
+                if experiment.solid()
                     && let Some(r) = &self.renderer
                 {
                     let msg = format!(
@@ -238,11 +250,17 @@ impl Game<'_> {
             if matches!(trial.phase, Phase::Measure) && elapsed >= trial.next_sample {
                 trial.next_sample = elapsed + 5;
                 if let Some(renderer) = &mut self.renderer {
-                    let sample = if matches!(experiment, Experiment::SolidFaces) {
-                        let [draws, vertices, plane_removed, cold_bytes] =
-                            renderer.solid_workload();
+                    let sample = if experiment.solid() {
+                        let [
+                            draws,
+                            vertices,
+                            plane_removed,
+                            cold_bytes,
+                            interior_removed,
+                            bridged,
+                        ] = renderer.solid_workload();
                         format!(
-                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes}",
+                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes} interior_removed={interior_removed} bridged={bridged}",
                             slot + 1
                         )
                     } else {
@@ -259,11 +277,7 @@ impl Game<'_> {
             }
             return;
         };
-        let pass = if matches!(experiment, Experiment::SolidFaces) {
-            "Solid"
-        } else {
-            "TS"
-        };
+        let pass = if experiment.solid() { "Solid" } else { "TS" };
         let marker = format!(
             "DX9 {pass} slot={} arm={arm} phase={phase} trial={}",
             slot + 1,
@@ -280,7 +294,7 @@ impl Game<'_> {
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                let solid_changed = renderer.set_solid_faces(false);
+                let solid_changed = renderer.set_solid_mode(SolidMode::Faces);
                 if renderer.set_ts_mode(TsMode::ViewTrim) || solid_changed {
                     self.all_sections_changed();
                 }
