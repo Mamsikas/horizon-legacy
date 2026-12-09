@@ -2,7 +2,7 @@
 
 ## TS1 results on the GMA3150
 
-TS1 is the reference for the next experiment. All four client captures have six
+TS1 was the reference for the TS2 experiment. All four client captures have six
 marked slots, three per implementation. Each slot supplied 70 seconds of complete
 render-thread blocks after warmup. TS below is the median of the three slot means
 in ms/frame. FPS is total frames divided by measured seconds.
@@ -37,6 +37,41 @@ test-world frames had 70 to 58 draws, 65 to 53 binds and 14,056 to 11,592
 submitted vertices. The control had 25 to 24 draws, 9 binds in both arms and
 1,388 to 1,292 vertices. These captures contain total pass wall time and
 work counts. They cannot isolate order-cache or view-trim timings.
+
+## TS2 moving-camera results on the GMA3150
+
+TS2 is the baseline for future experiments on software VP. Existing `ts2_*`
+commands retain TS1 as A and TS2 as B so these comparisons can be repeated.
+The three `tst` captures recorded the turn route. The `tss` capture recorded
+the strafe route. Every slot supplied 50 seconds of complete render blocks
+with detailed timing disabled. TS is the median of slot means. FPS is total
+frames divided by total measured seconds within each route and arm.
+
+| Route | Slots per arm | TS1 ms/frame | TS2 ms/frame | TS1 FPS | TS2 FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Turn in place | 9 | 6.236 | 5.867 | 42.67 | 43.67 |
+| Turn and strafe | 3 | 6.443 | 6.249 | 46.79 | 47.39 |
+
+The separate instrumented windows show what movement exercised. The table
+counts per-section rebuilds across all sampled TS2 frames on each route.
+Times are amortized per sampled frame. Preparation includes both rebuild
+timers, cached range lookups and instrumentation.
+
+| TS2 route | Sampled frames | Order rebuilds | View-trim rebuilds | Preparation ms/frame (% of pass) | View trim ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Turn in place | 1,122 | 0 | 13,761 | 0.151 (2.52%) | 0.079 |
+| Turn and strafe | 408 | 1 | 4,310 | 0.132 (2.08%) | 0.069 |
+
+The single sampled TS2 section order rebuild took 6.775 µs. Shared
+visible-section sorting and mesh construction occur outside these timers.
+On the turn route TS1 averaged 71.7 draws and 13,858 vertices per sampled
+frame and TS2 averaged 61.2 and 12,337. On the strafe route those figures
+were 66.6 and 13,073 for TS1 and 59.4 and 12,153 for TS2. The observed
+resident view-index footprint for TS2 across both routes was 17.5–18.2 KiB.
+Both routes exercised the new view tests thousands of times. A sustained
+walk through section boundaries or frequent mesh replacement remains a
+separate workload. The strafe capture gives little evidence about the cost
+of rebuilding many section orders in the same frame.
 
 ## TS2 camera trials
 
