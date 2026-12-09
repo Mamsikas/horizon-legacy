@@ -250,6 +250,13 @@ impl Renderer {
             .is_some_and(legacy::Renderer::supports_benchmark)
     }
     #[cfg(feature = "legacy-d3d9-dev")]
+    pub fn take_static_index_audit(&mut self) -> Vec<String> {
+        match self {
+            Self::D3d9(renderer) => renderer.take_static_index_audit(),
+            Self::Wgpu(_) => Vec::new(),
+        }
+    }
+    #[cfg(feature = "legacy-d3d9-dev")]
     pub fn set_benchmark_slot(&mut self, slot: Option<super::dx9_benchmark::Slot>) -> bool {
         match self {
             Self::D3d9(renderer) => renderer.set_benchmark_slot(slot),

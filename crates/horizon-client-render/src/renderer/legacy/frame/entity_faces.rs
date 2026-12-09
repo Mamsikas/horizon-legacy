@@ -62,6 +62,67 @@ impl FaceCache {
         count.min(self.history.len())
     }
 
+    /// The scalar path has just appended the leading face to this batch.
+    /// Replay its ordered neighbors only while that same draw state and page apply.
+    #[cfg(any(feature = "legacy-d3d9-dev", test))]
+    pub(in crate::renderer::legacy) fn append_run(
+        &self,
+        ordinal: usize,
+        tail: &[[Vertex; 4]],
+        lead: &Vertex,
+        nether: bool,
+        pixels: atlas::PixelView<'_>,
+        batch: &mut Batch,
+        stats: &mut HistoryStats,
+    ) -> usize {
+        let mut pinned = None;
+        let mut count = 0;
+        stats.run_attempts += 1;
+        for (entry, quad) in self
+            .history
+            .get(ordinal..)
+            .unwrap_or_default()
+            .iter()
+            .zip(tail)
+        {
+            // The leading face already selected an ordinary overlay. Its low
+            // layer bits and culling flag determine every per-quad state input.
+            if quad[0].layer as u16 != lead.layer as u16 || quad[0].normal[3] != lead.normal[3] {
+                stats.state_stops += 1;
+                break;
+            }
+            stats.probes += 1;
+            let Some(face) = entry else {
+                stats.empty_stops += 1;
+                break;
+            };
+            if !face.matches(quad, nether) {
+                stats.attribute_stops += 1;
+                break;
+            }
+            if face.tile.page != batch.page {
+                stats.tile_stops += 1;
+                break;
+            }
+            if pinned != Some(face.tile) {
+                stats.run_tile_checks += 1;
+                if !pixels.touch_face_tile(face.tile) {
+                    stats.tile_stops += 1;
+                    break;
+                }
+                // A run only reads history and appends vertices. No atlas
+                // placement or eviction can intervene before the next face.
+                pinned = Some(face.tile);
+            }
+            batch.vertices.extend_from_slice(&face.live_vertices(quad));
+            count += 1;
+        }
+        stats.hits += count as u64;
+        stats.run_faces += count as u64;
+        stats.runs += u64::from(count != 0);
+        count
+    }
+
     pub(in crate::renderer::legacy) fn slots(
         &mut self,
         quad: &[Vertex; 4],
@@ -93,21 +154,33 @@ pub(in crate::renderer::legacy) struct FaceSlots<'a> {
 pub(in crate::renderer::legacy) struct HistoryStats {
     pub probes: u64,
     pub hits: u64,
+    pub run_attempts: u64,
+    pub runs: u64,
+    pub run_faces: u64,
+    pub run_tile_checks: u64,
+    pub state_stops: u64,
+    pub empty_stops: u64,
+    pub attribute_stops: u64,
+    pub tile_stops: u64,
 }
 
 impl FaceSlots<'_> {
     pub(in crate::renderer::legacy) fn replay(
-        &self,
+        &mut self,
         quad: &[Vertex; 4],
         nether: bool,
         pixels: atlas::PixelView<'_>,
         stats: &mut HistoryStats,
+        seed_history: bool,
     ) -> Option<(usize, [dx::Vertex; 4])> {
         if let Some(hit) = self
             .shared
             .as_ref()
             .and_then(|f| f.replay(quad, nether, pixels))
         {
+            if seed_history && let Some(slot) = self.previous.as_deref_mut() {
+                *slot = *self.shared;
+            }
             return Some(hit);
         }
         let previous = self.previous.as_deref()?;
@@ -148,29 +221,35 @@ impl Face {
         nether: bool,
         pixels: atlas::PixelView<'_>,
     ) -> Option<(usize, [dx::Vertex; 4])> {
-        if self.nether != nether
-            || !self
+        if !self.matches(quad, nether) || !pixels.touch_face_tile(self.tile) {
+            return None;
+        }
+        Some((self.tile.page, self.live_vertices(quad)))
+    }
+
+    fn matches(&self, quad: &[Vertex; 4], nether: bool) -> bool {
+        self.nether == nether
+            && self
                 .corners
                 .iter()
                 .zip(quad)
                 .all(|(a, b)| *a == Corner::from(b))
-            || !pixels.touch_face_tile(self.tile)
-        {
-            return None;
-        }
+    }
+
+    fn live_vertices(&self, quad: &[Vertex; 4]) -> [dx::Vertex; 4] {
         let mut vertices = self.vertices;
         for (dst, src) in vertices.iter_mut().zip(quad) {
             dst.pos = src.pos;
         }
-        Some((self.tile.page, vertices))
+        vertices
     }
 }
 
 /// Record per-pass deltas once, outside the face loop. The standard client
 /// capture samples these totals alongside process/system CPU and frame times.
-pub(super) fn record(counts: [u64; 13]) {
+pub(super) fn record(counts: [u64; 21]) {
     use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 13]> = std::sync::OnceLock::new();
+    static COUNTERS: std::sync::OnceLock<[Counter; 21]> = std::sync::OnceLock::new();
     let counters = COUNTERS.get_or_init(|| {
         [
             "dx9.entity.input_quads",
@@ -186,6 +265,14 @@ pub(super) fn record(counts: [u64; 13]) {
             "dx9.entity.uv_split_hits",
             "dx9.entity.history_probes",
             "dx9.entity.history_hits",
+            "dx9.entity.run_attempts",
+            "dx9.entity.runs",
+            "dx9.entity.run_faces",
+            "dx9.entity.run_tile_checks",
+            "dx9.entity.run_state_stops",
+            "dx9.entity.run_empty_stops",
+            "dx9.entity.run_attribute_stops",
+            "dx9.entity.run_tile_stops",
         ]
         .map(|name| counter(name, &[]))
     });

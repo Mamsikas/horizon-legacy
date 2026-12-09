@@ -111,13 +111,7 @@ impl GuiBatches {
         }
     }
 }
-fn batch(
-    out: &mut Vec<Batch>,
-    page: usize,
-    state: DrawState,
-    poly: &[dx::Vertex],
-    as_triangles: bool,
-) {
+pub(super) fn material_batch(out: &mut Vec<Batch>, page: usize, state: DrawState) -> &mut Batch {
     if out
         .last()
         .is_none_or(|b| b.page != page || b.state != state || b.beam_v.is_some())
@@ -129,12 +123,21 @@ fn batch(
             beam_v: None,
         });
     }
-    if let Some(b) = out.last_mut() {
-        if as_triangles {
-            atlas::triangles(poly, &mut b.vertices);
-        } else {
-            atlas::quads(poly, &mut b.vertices);
-        }
+    out.last_mut()
+        .expect("a material batch was just selected or added")
+}
+fn batch(
+    out: &mut Vec<Batch>,
+    page: usize,
+    state: DrawState,
+    poly: &[dx::Vertex],
+    as_triangles: bool,
+) {
+    let b = material_batch(out, page, state);
+    if as_triangles {
+        atlas::triangles(poly, &mut b.vertices);
+    } else {
+        atlas::quads(poly, &mut b.vertices);
     }
 }
 fn draw_pixels(
@@ -873,18 +876,8 @@ impl Renderer {
             self.draw_entities(frame, frame.world_primitives.quads, fog, 2)?;
             self.device.profile_pass(dx::SubmitPass::StaticEntities);
             if self.static_entities.enabled() {
-                #[cfg(feature = "legacy-d3d9-dev")]
-                let indexed = self.device.caps.software_vertices
-                    && self.device.entity_experiment()
-                        == Some(dx::benchmark::EntityArm::IndexedStatic);
-                #[cfg(not(feature = "legacy-d3d9-dev"))]
-                let indexed = false;
-                self.static_entities.begin(
-                    frame,
-                    self.device.resets,
-                    self.hud.atlas.revision(),
-                    indexed,
-                );
+                self.static_entities
+                    .begin(frame, self.device.resets, self.hud.atlas.revision());
             }
             for section in frame.static_block_entities {
                 if !frame
@@ -1029,6 +1022,11 @@ impl Renderer {
         let mut glints = Vec::new();
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let face_runs = use_faces
+            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::FaceRuns);
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let face_runs = false;
         let compact_glint = compact && use_faces;
         let mut caches = use_faces.then(|| {
             (
@@ -1042,7 +1040,11 @@ impl Renderer {
         let mut history_stats = entity_faces::HistoryStats::default();
         let mut uv_stats = [0; 3];
         let mut cache_hits = 0;
-        for (ordinal, quad) in input.as_chunks::<4>().0.iter().enumerate() {
+        let quads = input.as_chunks::<4>().0;
+        let mut remaining = quads;
+        while let Some((quad, tail)) = remaining.split_first() {
+            let ordinal = quads.len() - remaining.len();
+            remaining = tail;
             let overlay = quad[0].layer & 0xffff;
             if overlay == 13 {
                 continue;
@@ -1093,15 +1095,36 @@ impl Renderer {
             // These overlays use ordinary polygon mapping and standard normals.
             // Keep foil, beams, portals, cracks and sprite/native models on their
             // specialized paths, even when they happen to emit just one quad.
-            let face_slot = caches
+            let mut face_slot = caches
                 .as_mut()
                 .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
                 .map(|(shared, uv)| (shared.slots(quad, ordinal, history_len), uv));
-            if let Some((page, vertices)) = face_slot.as_ref().and_then(|(slot, _)| {
-                slot.replay(quad, frame.nether_lighting, pixels, &mut history_stats)
+            if let Some((page, vertices)) = face_slot.as_mut().and_then(|(slot, _)| {
+                slot.replay(
+                    quad,
+                    frame.nether_lighting,
+                    pixels,
+                    &mut history_stats,
+                    face_runs,
+                )
             }) {
-                batch(&mut batches, page, state, &vertices, false);
+                let batch = material_batch(&mut batches, page, state);
+                batch.vertices.extend_from_slice(&vertices);
                 cache_hits += 1;
+                #[cfg(feature = "legacy-d3d9-dev")]
+                if face_runs && let Some((faces, _)) = &caches {
+                    let count = faces.append_run(
+                        ordinal + 1,
+                        tail,
+                        &quad[0],
+                        frame.nether_lighting,
+                        pixels,
+                        batch,
+                        &mut history_stats,
+                    );
+                    remaining = &tail[count..];
+                    cache_hits += count as u64;
+                }
                 continue;
             }
             let mut vertices: [dx::Vertex; 4] = std::array::from_fn(|i| {
@@ -1414,6 +1437,14 @@ impl Renderer {
                 uv_stats[2],
                 history_stats.probes,
                 history_stats.hits,
+                history_stats.run_attempts,
+                history_stats.runs,
+                history_stats.run_faces,
+                history_stats.run_tile_checks,
+                history_stats.state_stops,
+                history_stats.empty_stops,
+                history_stats.attribute_stops,
+                history_stats.tile_stops,
             ]);
         }
         Ok(())

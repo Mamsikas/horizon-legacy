@@ -176,6 +176,8 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
 #[derive(Default)]
 struct EntityReport {
     measuring: Option<dx9_benchmark::EntityArm>,
+    run_attempts_start: u64,
+    run_faces_start: u64,
     variants: std::collections::BTreeMap<&'static str, EntityTotals>,
 }
 
@@ -190,11 +192,32 @@ struct EntityTotals {
     base_draw_ms: f64,
     stream_upload_ms: f64,
     static_submit_ms: f64,
+    run_attempts: u64,
+    run_faces: u64,
     timings: horizon_perf_format::TimingRecorder,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 impl EntityReport {
+    fn set_measuring(&mut self, arm: Option<dx9_benchmark::EntityArm>) {
+        if arm == self.measuring {
+            return;
+        }
+        // Sample at arm boundaries so warm-up and time outside the
+        // experiment contribute no coverage to the per-variant results.
+        let attempts = horizon_perf_format::counter("dx9.entity.run_attempts", &[]).get();
+        let faces = horizon_perf_format::counter("dx9.entity.run_faces", &[]).get();
+        if let Some(previous) = self.measuring
+            && let Some(total) = self.variants.get_mut(previous.name())
+        {
+            total.run_attempts += attempts - self.run_attempts_start;
+            total.run_faces += faces - self.run_faces_start;
+        }
+        self.run_attempts_start = attempts;
+        self.run_faces_start = faces;
+        self.measuring = arm;
+    }
+
     fn frame(&mut self, wall_ms: f32, spans: &[Span]) {
         let Some(arm) = self.measuring else { return };
         let totals = self.variants.entry(arm.name()).or_default();
@@ -216,11 +239,12 @@ impl EntityReport {
         }
     }
 
-    fn finish(self, now: f64, perf: &mut ClientPerf) {
+    fn finish(mut self, now: f64, perf: &mut ClientPerf) {
+        self.set_measuring(None);
         for (variant, totals) in self.variants {
             let frames = totals.frames as f64;
             let mut result = format!(
-                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4}",
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2}",
                 totals.frames,
                 totals.frame_ms / 1000.0,
                 frames * 1000.0 / totals.frame_ms,
@@ -230,6 +254,8 @@ impl EntityReport {
                 totals.base_draw_ms / frames,
                 totals.stream_upload_ms / frames,
                 totals.static_submit_ms / frames,
+                totals.run_attempts as f64 / frames,
+                totals.run_faces as f64 / frames,
             );
             if let Some(timing) = totals.timings.finish() {
                 use std::fmt::Write;
@@ -809,6 +835,13 @@ impl Game<'_> {
         }
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if let Some(report) = self.profile.entity_report.take() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                // A manual stop during warm-up still saves its partial audit.
+                renderer.set_benchmark_slot(None);
+                for mark in renderer.take_static_index_audit() {
+                    self.profile.perf.mark(t, &mark);
+                }
+            }
             report.finish(t, &mut self.profile.perf);
         }
         let gpu = self.gpu_readout();
@@ -845,12 +878,15 @@ impl Game<'_> {
                 None
             };
             if let Some(report) = &mut self.profile.entity_report {
-                report.measuring = slot.filter(|s| s.measuring).and_then(|s| s.entity_arm());
+                report.set_measuring(slot.filter(|s| s.measuring).and_then(|s| s.entity_arm()));
             }
-            if renderer.set_benchmark_slot(slot)
-                && let Some(slot) = slot
-            {
-                self.profile.perf.mark(now, &slot.marker());
+            if renderer.set_benchmark_slot(slot) {
+                if let Some(slot) = slot {
+                    self.profile.perf.mark(now, &slot.marker());
+                }
+                for mark in renderer.take_static_index_audit() {
+                    self.profile.perf.mark(now, &mark);
+                }
             }
         }
     }

@@ -1722,15 +1722,6 @@ impl Device {
             VertexEncoding::Full,
         )
     }
-    /// An indexed entity VB can end on any vertex. The separate index
-    /// windows determine the primitive count and are checked at draw time.
-    pub fn indexed_entity_mesh(&mut self, vertices: &[Vertex]) -> Result<Mesh> {
-        self.mesh_bytes(
-            bytemuck::cast_slice(vertices),
-            vertices.len(),
-            VertexEncoding::Full,
-        )
-    }
     pub fn mesh_encoded(&mut self, vertices: &EncodedVertices) -> Result<Mesh> {
         self.mesh_encoded_range(vertices, 0..vertices.len())
     }
@@ -1757,8 +1748,8 @@ impl Device {
         )
     }
     fn mesh_bytes(&mut self, bytes: &[u8], count: usize, encoding: VertexEncoding) -> Result<Mesh> {
-        if count == 0 || count > self.max_vertices() {
-            return Err("D3D9 mesh outside the caps/index limit".into());
+        if count == 0 || count > self.max_vertices() || count % 4 != 0 {
+            return Err("D3D9 mesh must contain complete quads within the caps/index limit".into());
         }
         let mut raw = None;
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
@@ -2017,22 +2008,11 @@ impl Device {
         self.draw_cached_group(mesh, indices, 0)
     }
     pub fn draw_cached_group(&mut self, mesh: &Mesh, indices: &Indices, group: u32) -> Result<()> {
-        self.draw_cached_group_vertices(mesh, indices, group)
-            .map(|_| ())
-    }
-    /// Submit one material range and return the actual SWVP vertex window.
-    pub fn draw_cached_group_vertices(
-        &mut self,
-        mesh: &Mesh,
-        indices: &Indices,
-        group: u32,
-    ) -> Result<u32> {
         let window = indices
             .windows
             .get(group as usize)
             .ok_or("D3D9 missing cached index group")?;
-        self.draw_index_windows(mesh, indices, std::slice::from_ref(window))?;
-        Ok(window.end - window.start)
+        self.draw_index_windows(mesh, indices, std::slice::from_ref(window))
     }
     pub fn draw_dense_solid(
         &mut self,

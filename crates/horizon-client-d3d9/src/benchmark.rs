@@ -39,16 +39,16 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityArm {
     UserMemory,
-    IndexedStatic,
+    FaceRuns,
 }
 
 impl EntityArm {
-    const ARMS: &[Self] = &[Self::UserMemory, Self::IndexedStatic];
+    const ARMS: &[Self] = &[Self::UserMemory, Self::FaceRuns];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::UserMemory => "user_memory",
-            Self::IndexedStatic => "indexed_static",
+            Self::FaceRuns => "face_runs",
         }
     }
 }

@@ -658,7 +658,7 @@ impl Pixels {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct FaceTile {
     id: usize,
     pub(super) page: usize,
@@ -1049,30 +1049,30 @@ mod tests {
         assert!(
             cache
                 .slots(&moved, 0, 0)
-                .replay(&moved, false, view, &mut stats)
+                .replay(&moved, false, view, &mut stats, false)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 1, len)
-                .replay(&moved, false, view, &mut stats)
+                .replay(&moved, false, view, &mut stats, false)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 2, len)
-                .replay(&moved, false, view, &mut stats)
+                .replay(&moved, false, view, &mut stats, false)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 0, len)
-                .replay(&moved, true, view, &mut stats)
+                .replay(&moved, true, view, &mut stats, false)
                 .is_none()
         );
         let (page, cached) = cache
             .slots(&moved, 0, len)
-            .replay(&moved, false, view, &mut stats)
+            .replay(&moved, false, view, &mut stats, false)
             .unwrap();
         view.polygon(&moved.each_ref().map(vertex), |live_page, poly| {
             assert_eq!(page, live_page);
@@ -1082,6 +1082,117 @@ mod tests {
             );
         });
         assert_eq!((stats.probes, stats.hits), (3, 1));
+    }
+
+    #[test]
+    fn face_runs_preserve_live_positions_and_stop_at_the_first_changed_face() {
+        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        let image = dx::TileImage::new(&[255; 32 * 8 * 4], 32, 8, 8, 1).unwrap();
+        let mut pixels = Pixels {
+            width: 32,
+            height: 8,
+            main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
+            entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
+            beams: Default::default(),
+            entity_faces: Default::default(),
+            entity_uv: Default::default(),
+            image,
+        };
+        let quad = [[0., 0.], [0.25, 0.], [0.25, 1.], [0., 1.]].map(|uv| Vertex {
+            uv,
+            pos: [1.; 3],
+            color: 0x23456789,
+            normal: [0; 4],
+            light: 1234,
+            layer: 0,
+            glint_uv: [0.; 2],
+        });
+        let mut cache = FaceCache::default();
+        let len = cache.prepare_history(3);
+        let view = pixels.entity_view().unwrap();
+        view.polygon_tiles(&quad.each_ref().map(vertex), |_, poly, tile| {
+            cache.slots(&quad, 0, len).store(Face::new(
+                &quad,
+                false,
+                tile.unwrap(),
+                poly.try_into().unwrap(),
+            ));
+        });
+        let mut stats = HistoryStats::default();
+        for i in 1..3 {
+            // Other instances can populate adjacent history slots via the shared cache.
+            cache
+                .slots(&quad, i, len)
+                .replay(&quad, false, view, &mut stats, true)
+                .unwrap();
+        }
+        let mut live = [quad; 3];
+        let mut expected = Vec::new();
+        for (i, q) in live.iter_mut().enumerate() {
+            for (j, v) in q.iter_mut().enumerate() {
+                v.pos = [i as f32, -0., j as f32];
+            }
+            view.polygon(&q.each_ref().map(vertex), |page, vs| {
+                assert_eq!(page, ENTITY_PAGE);
+                expected.extend_from_slice(vs);
+            });
+        }
+        let mut batches = Vec::new();
+        let batch = frame::material_batch(&mut batches, ENTITY_PAGE, Default::default());
+        assert_eq!(
+            cache.append_run(0, &live, &quad[0], false, view, batch, &mut stats),
+            3
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&batch.vertices),
+            bytemuck::cast_slice::<_, u8>(&expected)
+        );
+        assert_eq!(
+            (stats.runs, stats.run_faces, stats.run_tile_checks),
+            (1, 3, 1)
+        );
+        for field in 0..4 {
+            let mut changed = live;
+            match field {
+                0 => changed[1][0].layer = 36,    // foil needs its own pass
+                1 => changed[1][0].normal[3] = 1, // culling state
+                2 => changed[1][2].color ^= 1,
+                _ => changed[1][3].uv[0] = -0.,
+            }
+            batch.vertices.clear();
+            assert_eq!(
+                cache.append_run(0, &changed, &quad[0], false, view, batch, &mut stats),
+                1
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&batch.vertices),
+                bytemuck::cast_slice::<_, u8>(&expected[..4])
+            );
+        }
+        assert_eq!(
+            cache.append_run(0, &live, &quad[0], true, view, batch, &mut stats),
+            0
+        );
+        assert_eq!(
+            cache.append_run(2, &live, &quad[0], false, view, batch, &mut stats),
+            1
+        );
+        for _ in 0..2 {
+            pixels.begin_entity_frame();
+        }
+        let view = pixels.entity_view().unwrap();
+        let other = quad.map(|mut v| {
+            v.uv[0] += 0.25;
+            vertex(&v)
+        });
+        view.polygon(&other, |page, _| assert_eq!(page, ENTITY_PAGE));
+        assert_eq!(
+            cache.append_run(0, &live, &quad[0], false, view, batch, &mut stats),
+            0
+        );
+        assert_eq!(stats.state_stops, 2);
+        assert_eq!(stats.attribute_stops, 3);
+        assert_eq!(stats.tile_stops, 1);
     }
 
     #[test]

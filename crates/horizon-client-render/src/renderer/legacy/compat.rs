@@ -32,8 +32,8 @@ impl Renderer {
                 self.gpu_mesh_bytes,
             ),
             (
-                "D3D9 static block entity VB/IB (system memory)",
-                self.static_entities.buffer_bytes(),
+                "D3D9 static block entity VB (system memory)",
+                self.static_entities.vertex_bytes(),
             ),
             (
                 "D3D9 cached visibility indices (caps-selected pool)",

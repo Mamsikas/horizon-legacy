@@ -4433,3 +4433,92 @@ in place through `Saved`. Repeat twice for three 12-minute captures, with
 300 measured seconds per arm in each. Send the three new files from
 `%APPDATA%\horizon\reports` and the matching `latest.log`. If a static
 block entity changes appearance at a switch, record the run and time.
+
+### ee5_1–ee5_3 on Atom N455: retire indexed static block entities
+
+All three supplied captures used c26e233883 on the x64 software vertex path.
+They completed 24 slots in 720 s each and reported zero dropped samples.
+The log also contains an interrupted capture ending at 21:48:59 after a
+disconnect. Its 225/233 measured seconds and result marks do not match any
+of the three supplied files. It is excluded below.
+
+| Capture | FPS A → B | Static submit ms/frame A → B | B wins for static time (of 12 pairs) |
+| --- | ---: | ---: | ---: |
+| ee5_1 | 16.957 → 17.052 | 3.177 → 3.167 | 5 |
+| ee5_2 | 16.604 → 16.661 | 3.143 → 3.129 | 5 |
+| ee5_3 | 17.054 → 17.292 | 3.195 → 3.134 | 9 |
+
+The schedule selected B (`indexed_static`) and the static cache rebuilt at
+arm changes. In every capture, both measured arms submitted 8,784 of 8,784
+source vertices per frame through seven regular draws. The indexed-draw
+counter stayed at zero. Across the entire native StaticEntities log the
+CreateIndexBuffer call count and index-upload bytes were both zero, including
+warm-up. The pass recorded no failed native calls. The planner in this build
+can decline before native allocation, and did not record the reason. These
+captures establish zero use of the candidate geometry on this scene.
+
+Pooled FPS was 16.872 → 17.002 (+0.77%) and static submission was
+3.172 → 3.143 ms/frame. The full captures include long frames and other
+variation. With identical draw paths in the measured scene, the FPS drift
+does not measure a benefit from the new index buffer. Remove that path and
+its cache rebuild on arm changes. Keep the accepted dynamic user-memory
+path and the static submit timing.
+
+#### Check the ee5 decision during the next capture
+
+The first five-second warm-up of the next entity suite clears the static mesh
+cache once. On its ordinary capped rebuilds, a dev-only CPU audit inspects the
+actual post-atlas vertices and the former planner's material ranges. It logs one
+`DX9 ee5 audit` line per examined section, with section coordinates, revision
+and outcome. The same lines are saved as marks in the capture. A closing mark
+reports visible and resident sections, the number of records and any omitted
+marks. Budget deferrals and unsupported overlays are reported separately. The
+timed A and B slots use regular static buffers and do no audit work.
+
+Read the fields `source`, `positions`, `position_uv`, `position_uv_color`
+and `full` in that order. The last four count distinct bit patterns within
+each material range and sum across the section. An increase between columns
+shows which additional attribute separates corners at the same position.
+`section_full` counts complete records across ranges, showing whether their
+only duplicates cross a material boundary. `no_duplicates_in_range` means the
+ee5 planner had no vertices to merge. If it could merge vertices, the audit
+compares required upload bytes and retained storage to the available budgets
+using the original index and range-vector capacity growth. `eligible` means
+the CPU gates pass on this geometry and these budgets. The audit does not
+create a candidate GPU buffer. A scratch allocation failure is identified as
+a failure of the current audit. A host-side comparison against the planner
+from c26e233883 agreed on all 896 generated geometry/budget combinations,
+including the exact upload and retained-byte thresholds.
+
+### Seventh entity experiment: replay consecutive dynamic faces as a run
+
+A (`user_memory`) prepares dynamic faces individually. In ee5 it spent
+about 3.1 ms/frame converting 2,922 input quads. About 2,657 already hit
+the shared or positional face cache. B (`face_runs`) uses a leading cache
+hit to select the material batch, then appends consecutive valid entries
+from the existing positional history directly to it. A shared-cache hit
+also seeds the current ordinal. Each following face checks the current
+overlay, culling flag, vertex attributes, lighting mode and atlas page.
+While appending consecutive faces using the same tile, one validation pins
+its atlas location. Each emitted vertex takes its current position from the
+input. The first mismatch resumes individual conversion at exactly that
+quad. Foil, beams, native models and other specialized overlays go through
+their ordinary material setup. Both variants draw the same ordered batches.
+
+The end marks in the log and capture include `run_attempts_per_frame` and
+`run_faces_per_frame`. The latter counts only extra faces actually appended
+after the leading hit. In the capture, `dx9.entity.runs` counts nonempty
+runs and `dx9.entity.run_tile_checks` counts atlas checks inside attempts.
+The `run_state_stops`, `run_empty_stops`, `run_attribute_stops` and
+`run_tile_stops` counters distinguish material changes, empty history slots,
+changed attributes and atlas boundaries. Reaching the end of the input or
+the bounded history naturally ends the run.
+Use the measured coverage together with conversion, FPS and slow frames.
+Compare dynamic input, draws, upload bytes and foil vertices between arms.
+
+Use the Win7 x64 development artifact, the ee5 scene, position, camera and
+settings. Run `/profiler start client experiment`, close chat and keep the
+view fixed until `Saved`. Repeat twice. Each run takes 720 s with 300
+measured seconds per arm. Return the three new files from
+`%APPDATA%\horizon\reports` and the matching `latest.log`. If the texture
+or lighting on a moving model changes at a switch, note the run and time.
