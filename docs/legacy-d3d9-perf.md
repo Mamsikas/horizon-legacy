@@ -4315,3 +4315,61 @@ Use the same Win7 x64 scene, settings and camera as ee2. Enter
 Run it three times (12 minutes each) and return the three local `.hzperf`
 files and `latest.log`. If a moving character shows a texture or lighting
 change when A/B switches, record the run number and approximate time.
+
+### ee3_1–ee3_3 on Atom N455: retain face history
+
+All three Win7 x64 captures from a5db827902 completed 24 slots in 720 s.
+The logger and capture result marks agree. All three report zero dropped
+samples. A used shared UV plans. B added the bounded per-position history.
+
+| Run | Measured FPS A → B | Dynamic conversion ms/frame A → B | Frame p99 ms A → B |
+| --- | ---: | ---: | ---: |
+| ee3_1 | 16.195 → 16.960 | 5.022 → 3.088 | 102.38 → 70.09 |
+| ee3_2 | 16.142 → 16.959 | 4.963 → 3.101 | 97.43 → 67.26 |
+| ee3_3 | 16.557 → 17.142 | 4.895 → 3.087 | 68.53 → 65.88 |
+
+Across measured frames, FPS rose from 16.298 to 17.020 (+4.43%) and
+conversion fell from 4.959 to 3.092 ms (−37.65%). FPS and conversion both
+favored B in all 36 adjacent pairs. Dropping the first pair leaves an FPS
+gain in each capture (+3.35%, +3.48%, +3.72%). Of approximately 2,922
+input quads/frame, full-face hits rose from 893 to 2,657. Remaining UV-plan
+lookups fell from 1,903 to 138–139. Both arms recorded three dynamic draws,
+two stream locks and approximately 409 kB of explicit vertex uploads per
+frame. Total dynamic submission averaged 5.998 → 5.901 ms/frame.
+
+The highest wall time was 720.6 ms in ee3_2, 17.8 s into the first A slot.
+The renderer accounted for 76.1 ms and tick for 42.0 ms. The capture leaves
+most of that delay unattributed. The first paired minute also accounts for
+much of the p99 difference in ee3_1 and ee3_2. Keep the reproducible
+conversion and FPS gains as the basis for accepting history.
+
+### Fifth entity experiment: submit base vertices from CPU memory
+
+A (`face_history`) is the accepted SWVP path. In the ee3 B measurements its
+buffered base draws took 4.94–5.17 ms/frame, the base stream upload took
+0.32 ms/frame and foil submission took 0.48–0.50 ms/frame. The fifth B
+(`user_memory`) passes each eligible base batch directly to
+`DrawIndexedPrimitiveUP`. The vertex slice comes from the same converter.
+The index prefix is taken from the exact CPU table used to create the shared
+index buffer. Base and sprite ranges keep their order, textures, states and
+triangle winding. Foil continues to use the buffered path. The dev device
+retains at most 192 KiB of CPU indices across A and B.
+
+In the ee3 scene this can avoid one explicit lock and around 392 kB of
+base vertex copies per frame. DX9 may copy both vertices and indices
+internally. Judge B on measured FPS, dynamic submission and slow frames.
+The result marks give `base_draw_ms` and `stream_upload_ms` per frame.
+The `.hzperf` records `dx9.entity.user_memory_draws`,
+`dx9.entity.user_memory_vertices` and `dx9.entity.user_memory_fallback_draws`.
+For this scene expect about two successful UP draws, one remaining foil
+draw and zero fallbacks per B frame. Compare total draw/primitive counts
+and foil vertices as well. The renderer invalidates the stream and index
+bindings after each UP call. If the driver rejects it, the current range
+uses the transient path and subsequent passes use ordinary staging.
+
+Use the Win7 x64 dev artifact and the same ee3 scene, camera and settings.
+Enter `/profiler start client experiment`, close chat, and keep the camera
+still through `Saved`. Repeat twice. Each run includes twelve pairs in
+720 seconds, with 300 measured seconds per variant. Return all three
+`.hzperf` files and the matching `latest.log`. If a model, its equipment
+or glint flickers at an arm switch, note the run and approximate time.

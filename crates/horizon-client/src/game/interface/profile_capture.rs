@@ -187,6 +187,8 @@ struct EntityTotals {
     convert_ms: f64,
     submit_ms: f64,
     foil_submit_ms: f64,
+    base_draw_ms: f64,
+    stream_upload_ms: f64,
     timings: horizon_perf_format::TimingRecorder,
 }
 
@@ -202,6 +204,10 @@ impl EntityReport {
             match span.name {
                 "d3d9_dynamic_entity_convert" => totals.convert_ms += f64::from(span.ms),
                 "d3d9_dynamic_entity_submit" => totals.submit_ms += f64::from(span.ms),
+                "d3d9_entity_staged_draws" | "d3d9_entity_user_memory_draws" => {
+                    totals.base_draw_ms += f64::from(span.ms)
+                }
+                "d3d9_entity_stream_upload" => totals.stream_upload_ms += f64::from(span.ms),
                 "d3d9_entity_foil_submit" => totals.foil_submit_ms += f64::from(span.ms),
                 _ => {}
             }
@@ -212,13 +218,15 @@ impl EntityReport {
         for (variant, totals) in self.variants {
             let frames = totals.frames as f64;
             let mut result = format!(
-                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4}",
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4}",
                 totals.frames,
                 totals.frame_ms / 1000.0,
                 frames * 1000.0 / totals.frame_ms,
                 totals.convert_ms / frames,
                 totals.submit_ms / frames,
                 totals.foil_submit_ms / frames,
+                totals.base_draw_ms / frames,
+                totals.stream_upload_ms / frames,
             );
             if let Some(timing) = totals.timings.finish() {
                 use std::fmt::Write;

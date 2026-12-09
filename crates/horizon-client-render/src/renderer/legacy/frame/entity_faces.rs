@@ -5,7 +5,6 @@ use super::*;
 use atlas::FaceTile;
 
 const ENTRIES: usize = 512;
-#[cfg(any(feature = "legacy-d3d9-dev", test))]
 const MAX_HISTORY: usize = 4096;
 
 #[derive(Default)]
@@ -48,7 +47,6 @@ impl FaceCache {
 
     /// Called once per pass. Limit optional storage even for unusually large crowds.
     /// The shared table still handles every quad beyond the retained prefix.
-    #[cfg(any(feature = "legacy-d3d9-dev", test))]
     pub(in crate::renderer::legacy) fn prepare_history(&mut self, count: usize) -> usize {
         let count = count.min(MAX_HISTORY);
         if count > self.history.len() {
@@ -188,6 +186,23 @@ pub(super) fn record(counts: [u64; 13]) {
             "dx9.entity.uv_split_hits",
             "dx9.entity.history_probes",
             "dx9.entity.history_hits",
+        ]
+        .map(|name| counter(name, &[]))
+    });
+    for (counter, n) in counters.iter().zip(counts) {
+        counter.add(n);
+    }
+}
+
+#[cfg(feature = "legacy-d3d9-dev")]
+pub(super) fn record_user_memory(counts: [u64; 3]) {
+    use horizon_perf_format::{Counter, counter};
+    static COUNTERS: std::sync::OnceLock<[Counter; 3]> = std::sync::OnceLock::new();
+    let counters = COUNTERS.get_or_init(|| {
+        [
+            "dx9.entity.user_memory_draws",
+            "dx9.entity.user_memory_vertices",
+            "dx9.entity.user_memory_fallback_draws",
         ]
         .map(|name| counter(name, &[]))
     });
