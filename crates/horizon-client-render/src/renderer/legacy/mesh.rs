@@ -16,6 +16,7 @@ pub(super) struct Packet {
     pub bucket: u8,
     pub clusters: Range<u16>,
     pub fine_clusters: Range<u16>,
+    pub face_bands: dx::SolidFaceBands,
 }
 pub(super) type Bounds = [Vec3; 2];
 pub(super) type SolidBounds = [Bounds; 7];
@@ -92,6 +93,40 @@ impl Renderer {
 
     pub fn ts_workload(&self) -> [u64; 4] {
         self.translucent_stats
+    }
+
+    pub fn set_solid_faces(&mut self, on: bool) -> bool {
+        self.convert_scratch
+            .solid_faces
+            .swap(on, std::sync::atomic::Ordering::Relaxed)
+            != on
+    }
+
+    pub fn solid_face_bytes(&self) -> usize {
+        self.sections
+            .values()
+            .flat_map(|s| &s.solid)
+            .map(|p| p.face_bands.bytes())
+            .sum()
+    }
+    pub fn supports_solid_faces(&self) -> bool {
+        self.device.caps.software_vertices && self.sides
+    }
+
+    pub fn solid_workload(&self) -> [u64; 4] {
+        // Queried only on trial snapshots. Count final ranges after gap coalescing.
+        let vertices = self
+            .solid_batches
+            .values()
+            .flat_map(|b| &b.next)
+            .map(|&(_, count)| u64::from(count))
+            .sum();
+        [
+            self.solid_draws,
+            vertices,
+            self.solid_cache.face_trimmed,
+            self.uncached_mesh_bytes,
+        ]
     }
 
     pub fn set_ts_mode(&mut self, mode: dx::TsMode) -> bool {
@@ -500,6 +535,10 @@ impl Renderer {
             gpu,
         } = ready;
         let bytes = shadow.bytes()
+            + solid
+                .iter()
+                .map(|p| p.face_bands.bytes() as u64)
+                .sum::<u64>()
             + u64::from(solid_bounds.is_some()) * size_of::<SolidBounds>() as u64
             + size_of_val(solid_clusters.as_ref()) as u64;
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;

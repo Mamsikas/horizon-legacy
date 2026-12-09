@@ -106,6 +106,7 @@ pub struct Renderer {
     #[cfg(feature = "legacy-d3d9-dev")]
     visible_pack: mesh::visible_pack::Cache,
     solid_reused: bool,
+    solid_draws: u64,
     translucent_stats: [u64; 4],
     ts_view: Option<(DVec3, Mat4)>,
     ts_view_generation: u64,
@@ -273,12 +274,14 @@ impl Renderer {
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
         let ts_mode = Arc::new(std::sync::atomic::AtomicU8::new(dx::TsMode::ViewTrim as u8));
+        let solid_faces = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let compactor = mesh::Compactor::new(
             sprites.layout.clone(),
             device.compact_vertices(),
             honey_layers,
             cull_solid,
             Arc::clone(&ts_mode),
+            Arc::clone(&solid_faces),
         );
         let glint = glint::Glint::new(&mut device, glint_pixels, glint_armor)?;
         let mut entity_staging = device.caps.software_vertices;
@@ -395,12 +398,18 @@ impl Renderer {
             pending_mesh_uploads: 0,
             seen_resets: 0,
             decode_scratch: Vec::new(),
-            convert_scratch: mesh::convert::Scratch::new(honey_layers, cull_solid, ts_mode),
+            convert_scratch: mesh::convert::Scratch::new(
+                honey_layers,
+                cull_solid,
+                ts_mode,
+                solid_faces,
+            ),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),
             #[cfg(feature = "legacy-d3d9-dev")]
             visible_pack: mesh::visible_pack::Cache::default(),
             solid_reused: false,
+            solid_draws: 0,
             translucent_stats: [0; 4],
             ts_view: None,
             ts_view_generation: 0,

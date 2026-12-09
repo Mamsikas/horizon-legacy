@@ -572,6 +572,7 @@ impl Renderer {
         )?;
         self.drawn_sections = 0;
         self.section_draws = 0;
+        self.solid_draws = 0;
         self.section_draw_calls = 0;
         self.solid_reused = false;
         self.uncached_mesh_bytes = 0;
@@ -646,6 +647,10 @@ impl Renderer {
                     camera: frame.camera,
                     layout: self.layout,
                     fine_clusters: self.device.fine_solid_clusters(),
+                    face_bands: self
+                        .convert_scratch
+                        .solid_faces
+                        .load(std::sync::atomic::Ordering::Relaxed),
                 });
             self.solid_reused = self.solid_cache.update(
                 &self.sections,
@@ -858,7 +863,8 @@ impl Renderer {
                     cached_bytes += batch.cached_bytes();
                 }
             }
-            self.section_draws = (self.device.draws - before) as usize;
+            self.solid_draws = self.device.draws - before;
+            self.section_draws = self.solid_draws as usize;
             self.device.profile_pass(dx::SubmitPass::DynamicEntities);
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),

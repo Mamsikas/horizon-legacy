@@ -30,6 +30,7 @@ pub(in super::super) struct Scratch {
     vertices: Vec<dx::Vertex>,
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
+    pub(in super::super) solid_faces: Arc<std::sync::atomic::AtomicBool>,
     pub(super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
     honey: Option<honey::Layers>,
     software_vertices: bool,
@@ -51,9 +52,11 @@ impl Scratch {
         honey: Option<[u16; 3]>,
         software_vertices: bool,
         ts_mode: Arc<std::sync::atomic::AtomicU8>,
+        solid_faces: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             ts_mode,
+            solid_faces,
             honey: honey.map(honey::Layers),
             software_vertices,
             ..Self::default()
@@ -142,6 +145,9 @@ impl Scratch {
             (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
+        let build_faces = self.software_vertices
+            && thresholds.is_some()
+            && self.solid_faces.load(std::sync::atomic::Ordering::Relaxed);
         for (i, part) in self
             .groups
             .iter()
@@ -179,8 +185,19 @@ impl Scratch {
                 bucket: bucket as u8,
                 clusters: start..solid_clusters.len() as u16,
                 fine_clusters: 0..0,
+                face_bands: Default::default(),
             });
             vertices.extend_from_slice(part);
+        }
+        if build_faces && !solid.is_empty() {
+            let _span = crate::spans::guard("d3d9_solid_face_index");
+            for packet in &mut solid {
+                let first = packet.first as usize;
+                packet.face_bands = dx::SolidFaceBands::build(
+                    packet.bucket,
+                    &vertices[first..first + packet.count as usize],
+                );
+            }
         }
         if self.software_vertices {
             // Fine boxes use the remaining section budget and follow vertex order.

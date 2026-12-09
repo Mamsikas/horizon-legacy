@@ -10,6 +10,7 @@ pub(super) struct Clip<'a> {
     pub camera: DVec3,
     pub layout: ColumnLayout,
     pub fine_clusters: bool,
+    pub face_bands: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub(super) struct SolidCache {
     saved_trims: Vec<Trim>,
     probe_trims: Vec<Trim>,
     trimmed_vertices: u64,
+    pub(super) face_trimmed: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
@@ -82,6 +84,8 @@ impl SolidCache {
         fog: Option<dx::Fog>,
         clip: Option<Clip<'_>>,
     ) -> bool {
+        let face_bands = sides && clip.is_some_and(|c| c.face_bands);
+        self.face_trimmed = 0;
         self.probe.clear();
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
@@ -100,6 +104,7 @@ impl SolidCache {
                 // must include all sections before any saved mask can be used.
                 self.visible_buckets.clear();
                 self.trimmed_vertices = 0;
+                self.face_trimmed = 0;
                 self.generation = None;
                 return false;
             }
@@ -112,9 +117,9 @@ impl SolidCache {
                 let region = mesh::region_origin(mesh::region_key(v.key), clip.layout, clip.camera);
                 Some((Clipper::new(clip.frustum, region), bounds))
             });
-            let buckets = clipper
-                .as_ref()
-                .map_or(ALL_BUCKETS, |(clipper, bounds)| visible_buckets(bounds, clipper));
+            let buckets = clipper.as_ref().map_or(ALL_BUCKETS, |(clipper, bounds)| {
+                visible_buckets(bounds, clipper)
+            });
             if clip.is_some() {
                 self.visible_buckets.push(buckets);
             }
@@ -137,11 +142,17 @@ impl SolidCache {
                 stamp.ranges[0] = [0, u32::MAX];
                 stamp.count = 1;
             }
-            if let Some((clipper, _)) = clipper
-                && !section.solid_clusters.is_empty()
-            {
+            let eye = v.origin.map(|p| -p);
+            let partial = if face_bands {
+                dx::SolidFaceBands::partial_buckets(eye)
+            } else {
+                0
+            };
+            if partial != 0 || (clipper.is_some() && !section.solid_clusters.is_empty()) {
                 for (i, packet) in section.solid.iter().enumerate() {
-                    if packet.clusters.is_empty()
+                    let by_plane =
+                        partial & (1 << packet.bucket) != 0 && !packet.face_bands.is_empty();
+                    if (!by_plane && (clipper.is_none() || packet.clusters.is_empty()))
                         || buckets & (1 << packet.bucket) == 0
                         || !stamp.ranges[..stamp.count].iter().any(|&[first, count]| {
                             first < packet.source.end && packet.source.start < first + count
@@ -149,22 +160,17 @@ impl SolidCache {
                     {
                         continue;
                     }
-                    let clusters = &section.solid_clusters
-                        [usize::from(packet.clusters.start)..usize::from(packet.clusters.end)];
-                    let width = mesh::cluster_vertices(packet.count);
-                    let range = cluster_window(clusters, packet.count, width, &clipper);
-                    let range = if fine_clusters && !packet.fine_clusters.is_empty() {
-                        let fine = &section.solid_clusters[usize::from(packet.fine_clusters.start)
-                            ..usize::from(packet.fine_clusters.end)];
-                        refine_cluster_window(
-                            fine,
-                            range,
-                            mesh::fine_cluster_vertices(packet.count),
-                            &clipper,
-                        )
-                    } else {
-                        range
-                    };
+                    let mut range = clipped_packet(
+                        section,
+                        packet,
+                        clipper.as_ref().map(|c| &c.0),
+                        fine_clusters,
+                    );
+                    if by_plane {
+                        let count = range.len();
+                        range = packet.face_bands.trim(packet.bucket, eye, range);
+                        self.face_trimmed += (count - range.len()) as u64;
+                    }
                     if range.len() != packet.count as usize {
                         self.trimmed_vertices += (packet.count as usize - range.len()) as u64;
                         self.probe_trims.push(Trim {
@@ -221,6 +227,33 @@ impl<'a> Clipper<'a> {
             && !self
                 .frustum
                 .intersects(lo + self.min_offset, hi + self.max_offset)
+    }
+}
+
+fn clipped_packet(
+    section: &mesh::Section,
+    packet: &mesh::Packet,
+    clipper: Option<&Clipper<'_>>,
+    fine_clusters: bool,
+) -> Range<u32> {
+    let Some(clipper) = clipper.filter(|_| !packet.clusters.is_empty()) else {
+        return 0..packet.count;
+    };
+    let clusters = &section.solid_clusters
+        [usize::from(packet.clusters.start)..usize::from(packet.clusters.end)];
+    let width = mesh::cluster_vertices(packet.count);
+    let range = cluster_window(clusters, packet.count, width, clipper);
+    if fine_clusters && !packet.fine_clusters.is_empty() {
+        let fine = &section.solid_clusters
+            [usize::from(packet.fine_clusters.start)..usize::from(packet.fine_clusters.end)];
+        refine_cluster_window(
+            fine,
+            range,
+            mesh::fine_cluster_vertices(packet.count),
+            clipper,
+        )
+    } else {
+        range
     }
 }
 

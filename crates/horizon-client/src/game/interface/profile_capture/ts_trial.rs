@@ -8,6 +8,7 @@ pub(super) enum Experiment {
     Ts2,
     Turn,
     Strafe,
+    SolidFaces,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -16,6 +17,7 @@ impl Experiment {
             "ts2_ab" => Some(Self::Ts2),
             "ts2_turn" => Some(Self::Turn),
             "ts2_strafe" => Some(Self::Strafe),
+            "solid1_ab" => Some(Self::SolidFaces),
             _ => None,
         }
     }
@@ -25,11 +27,13 @@ impl Experiment {
             Self::Ts2 => "ts2_ab",
             Self::Turn => "ts2_turn",
             Self::Strafe => "ts2_strafe",
+            Self::SolidFaces => "solid1_ab",
         }
     }
     fn modes(self) -> [TsMode; 2] {
         match self {
             Self::Ts1 => [TsMode::Pages, TsMode::Spatial],
+            Self::SolidFaces => [TsMode::ViewTrim; 2],
             Self::Ts2 | Self::Turn | Self::Strafe => [TsMode::Spatial, TsMode::ViewTrim],
         }
     }
@@ -105,6 +109,17 @@ impl Game<'_> {
             self.profiler_status();
             return;
         }
+        if matches!(experiment, Experiment::SolidFaces)
+            && !self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.supports_solid_faces())
+        {
+            self.notify(lines::error(
+                "Solid face trial requires DX9 software vertex processing and block face culling",
+            ));
+            return;
+        }
         let options = StartOptions {
             seconds: Some(SLOT_SECONDS * (REPEATS * ARM_COUNT) as u32),
             samples: false,
@@ -151,6 +166,8 @@ impl Game<'_> {
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
                 renderer.set_ts_mode(experiment.modes()[index]);
+                renderer
+                    .set_solid_faces(matches!(experiment, Experiment::SolidFaces) && index == 1);
             }
             // Invalidate the old worker epoch and resident VBs, including when the
             // same arm repeats. Keep reload, compaction and warmup out of the sample.
@@ -162,7 +179,18 @@ impl Game<'_> {
             && !self.streaming.busy()
             && self.renderer.as_ref().is_some_and(|r| r.ts_uploads_ready())
         {
-            if matches!(experiment, Experiment::Ts1) {
+            if matches!(experiment, Experiment::Ts1 | Experiment::SolidFaces) {
+                if matches!(experiment, Experiment::SolidFaces)
+                    && let Some(r) = &self.renderer
+                {
+                    let msg = format!(
+                        "DX9 Solid index slot={} arm={arm} bytes={}",
+                        slot + 1,
+                        r.solid_face_bytes()
+                    );
+                    log::info!("{msg}");
+                    self.profile.perf.mark(now, &msg);
+                }
                 trial.phase = Phase::Measure;
                 trial.next_sample = elapsed + 1;
                 "measure"
@@ -210,20 +238,34 @@ impl Game<'_> {
             if matches!(trial.phase, Phase::Measure) && elapsed >= trial.next_sample {
                 trial.next_sample = elapsed + 5;
                 if let Some(renderer) = &mut self.renderer {
-                    let [draws, binds, ranges, vertices] = renderer.ts_workload();
-                    let sample = format!(
-                        "DX9 TS work trial={} slot={} arm={arm} draws={draws} binds={binds} ranges={ranges} vertices={vertices}",
-                        experiment.command(),
-                        slot + 1
-                    );
+                    let sample = if matches!(experiment, Experiment::SolidFaces) {
+                        let [draws, vertices, plane_removed, cold_bytes] =
+                            renderer.solid_workload();
+                        format!(
+                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes}",
+                            slot + 1
+                        )
+                    } else {
+                        let [draws, binds, ranges, vertices] = renderer.ts_workload();
+                        format!(
+                            "DX9 TS work trial={} slot={} arm={arm} draws={draws} binds={binds} ranges={ranges} vertices={vertices}",
+                            experiment.command(),
+                            slot + 1
+                        )
+                    };
                     log::info!("{sample}");
                     self.profile.perf.mark(now, &sample);
                 }
             }
             return;
         };
+        let pass = if matches!(experiment, Experiment::SolidFaces) {
+            "Solid"
+        } else {
+            "TS"
+        };
         let marker = format!(
-            "DX9 TS slot={} arm={arm} phase={phase} trial={}",
+            "DX9 {pass} slot={} arm={arm} phase={phase} trial={}",
             slot + 1,
             experiment.command()
         );
@@ -238,7 +280,8 @@ impl Game<'_> {
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                if renderer.set_ts_mode(TsMode::ViewTrim) {
+                let solid_changed = renderer.set_solid_faces(false);
+                if renderer.set_ts_mode(TsMode::ViewTrim) || solid_changed {
                     self.all_sections_changed();
                 }
             }

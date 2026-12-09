@@ -119,6 +119,7 @@ mod tests {
             bucket: 0,
             clusters: 0..0,
             fine_clusters: 0..0,
+            face_bands: Default::default(),
         }
     }
 

@@ -33,6 +33,8 @@ pub use atlas::{AtlasLayout, AtlasSet, AtlasUv};
 #[cfg(windows)]
 pub mod clipboard;
 
+mod solid_faces;
+pub use solid_faces::SolidFaceBands;
 mod geometry;
 pub use geometry::{IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, Vertex, fog_interval};
 mod preferences;

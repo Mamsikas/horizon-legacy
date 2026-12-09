@@ -1,4 +1,4 @@
-//! Print full-client baseline or measured TS windows, excluding blocks crossing a switch.
+//! Report matched DX9 terrain experiments, excluding blocks crossing an arm switch.
 use horizon_perf::read_capture;
 use horizon_perf_format::v1::Side;
 use std::{
@@ -102,7 +102,10 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     let marks: Vec<_> = capture
         .marks
         .iter()
-        .filter(|m| m.side() == Side::Client && m.name.starts_with("DX9 TS slot="))
+        .filter(|m| {
+            m.side() == Side::Client
+                && (m.name.starts_with("DX9 TS slot=") || m.name.starts_with("DX9 Solid slot="))
+        })
         .collect();
     println!("{}", path.display());
     if marks.is_empty() {
@@ -139,6 +142,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         .find_map(|s| s.strip_prefix("trial="))
         .unwrap_or("ts_ab");
     println!("experiment {experiment}");
+    let solid_trial = experiment == "solid1_ab";
+    let plan = ids.get("terrain indices/cold draws").copied();
+    let entities = ids.get("entities").copied();
+    if solid_trial && plan.is_none() {
+        return Err("missing Solid planning span".into());
+    }
     for (i, mark) in marks.iter().enumerate() {
         let fields: HashMap<_, _> = mark
             .name
@@ -164,7 +173,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         let end = marks.get(i + 1).map_or(stop, |m| m.t);
         let mut frames = 0u64;
         let mut seconds = 0.;
-        let mut sums = [0.; 2];
+        let mut sums = [0.; 4];
         for block in capture.span_blocks.iter().filter(|b| {
             b.side() == Side::Client
                 && b.thread == thread
@@ -174,6 +183,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             for (&id, &wall) in block.span.iter().zip(&block.wall_ms) {
                 if id == ts {
                     sums[0] += f64::from(wall);
+                }
+                if Some(id) == entities {
+                    sums[3] += f64::from(wall);
+                }
+                if Some(id) == plan {
+                    sums[2] += f64::from(wall);
                 }
                 if id == solid {
                     sums[1] += f64::from(wall);
@@ -186,11 +201,65 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             println!("slot {slot} {arm}: no complete measured blocks");
             continue;
         }
-        let [alpha, solid] = sums.map(|s| s / frames as f64);
+        let [alpha, solid, planning, entity_ms] = sums.map(|s| s / frames as f64);
         println!(
             "slot {slot} {arm}  {seconds:.0} s  {frames} frames  {:.2} FPS  TS {alpha:.3} ms/frame  Solid {solid:.3} ms/frame",
             frames as f64 / seconds
         );
+        if solid_trial {
+            if entities.is_some() {
+                println!("  entities {entity_ms:.3} ms/frame");
+            }
+            println!(
+                "  Solid plan/cold {planning:.3} ms/frame; combined {:.3} ms/frame",
+                solid + planning
+            );
+            if let Some(bytes) = capture
+                .marks
+                .iter()
+                .find(|m| {
+                    m.side() == Side::Client
+                        && m.name.starts_with("DX9 Solid index ")
+                        && field_value(&m.name, "slot") == Some(slot)
+                        && field_value(&m.name, "arm") == Some(arm)
+                })
+                .and_then(|m| field_value(&m.name, "bytes"))
+            {
+                println!("  resident face index: {bytes} bytes");
+            }
+            let mut totals = [0u64; 3];
+            let mut resident = 0u32;
+            let mut cold = 0u32;
+            for m in capture.marks.iter().filter(|m| {
+                m.side() == Side::Client
+                    && m.t >= mark.t
+                    && m.t < end
+                    && m.name.starts_with("DX9 Solid work ")
+            }) {
+                let value = |key| field_value(&m.name, key).and_then(|v| v.parse::<u64>().ok());
+                if let [Some(draws), Some(vertices), Some(removed), Some(cold_bytes)] =
+                    ["draws", "vertices", "plane_removed", "cold_bytes"].map(value)
+                {
+                    if cold_bytes != 0 {
+                        cold += 1;
+                        continue;
+                    }
+                    resident += 1;
+                    for (sum, v) in totals.iter_mut().zip([draws, vertices, removed]) {
+                        *sum += v;
+                    }
+                }
+            }
+            if resident > 0 {
+                let [d, v, r] = totals.map(|v| v as f64 / f64::from(resident));
+                println!(
+                    "  {resident} resident snapshots: {d:.1} solid draws, {v:.0} submitted vertices, {r:.0} plane-trimmed before coalescing"
+                );
+            }
+            if cold > 0 {
+                println!("  {cold} cold snapshots excluded from work counts");
+            }
+        }
         // Captures store per-second percentiles, not all individual frame times.
         let mut p95: Vec<_> = capture
             .health
@@ -265,7 +334,10 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 "  {samples} sampled frames: {d:.1} draws, {b:.1} binds, {r:.1} ranges, {v:.0} vertices"
             );
         }
-        by_arm.entry(arm).or_default().push(alpha);
+        by_arm
+            .entry(arm)
+            .or_default()
+            .push(if solid_trial { solid + planning } else { alpha });
         let total = totals.entry(arm).or_default();
         total.0 += frames;
         total.1 += seconds;
@@ -273,8 +345,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     for (arm, mut values) in by_arm {
         values.sort_by(f64::total_cmp);
         let median = (values[values.len() / 2] + values[(values.len() - 1) / 2]) * 0.5;
+        let metric = if solid_trial { "Solid + plan" } else { "TS" };
         println!(
-            "{arm}  measured slots {}  median TS {median:.3} ms/frame  {:.2} FPS",
+            "{arm}  measured slots {}  median {metric} {median:.3} ms/frame  {:.2} FPS",
             values.len(),
             totals[arm].0 as f64 / totals[arm].1
         );
