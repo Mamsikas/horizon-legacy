@@ -157,9 +157,6 @@ impl Renderer {
         if !self.device.set_benchmark_slot(slot) {
             return false;
         }
-        self.static_entities.set_index_audit(
-            slot.is_some_and(|s| s.entity_arm().is_some() && s.number == 0 && !s.measuring),
-        );
         let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
         let packing = self.device.pack_visible_solid();
         if gap_changed || was_fine != self.device.fine_solid_clusters() {
@@ -176,10 +173,6 @@ impl Renderer {
         true
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub(super) fn take_static_index_audit(&mut self) -> Vec<String> {
-        self.static_entities.take_index_audit()
-    }
 
     pub async fn new(
         window: Arc<Window>,

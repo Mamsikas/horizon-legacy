@@ -1049,30 +1049,30 @@ mod tests {
         assert!(
             cache
                 .slots(&moved, 0, 0)
-                .replay(&moved, false, view, &mut stats, false)
+                .replay(&moved, false, view, &mut stats)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 1, len)
-                .replay(&moved, false, view, &mut stats, false)
+                .replay(&moved, false, view, &mut stats)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 2, len)
-                .replay(&moved, false, view, &mut stats, false)
+                .replay(&moved, false, view, &mut stats)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 0, len)
-                .replay(&moved, true, view, &mut stats, false)
+                .replay(&moved, true, view, &mut stats)
                 .is_none()
         );
         let (page, cached) = cache
             .slots(&moved, 0, len)
-            .replay(&moved, false, view, &mut stats, false)
+            .replay(&moved, false, view, &mut stats)
             .unwrap();
         view.polygon(&moved.each_ref().map(vertex), |live_page, poly| {
             assert_eq!(page, live_page);
@@ -1123,7 +1123,7 @@ mod tests {
             // Other instances can populate adjacent history slots via the shared cache.
             cache
                 .slots(&quad, i, len)
-                .replay(&quad, false, view, &mut stats, true)
+                .replay(&quad, false, view, &mut stats)
                 .unwrap();
         }
         let mut live = [quad; 3];

@@ -1,6 +1,4 @@
 //! Lossless CPU shadows and quad index batches, independent of COM/Windows.
-#[cfg(feature = "dev-diagnostics")]
-pub mod static_index_audit;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]

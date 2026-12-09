@@ -38,16 +38,20 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 /// Add each real implementation here to include it in the same capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityArm {
-    UserMemory,
     FaceRuns,
+    StaticRangeTrim,
+    FaceRunsControl,
 }
 
 impl EntityArm {
-    const ARMS: &[Self] = &[Self::UserMemory, Self::FaceRuns];
+    const ARMS: &[Self] = &[Self::FaceRuns, Self::StaticRangeTrim];
+
+    const CONTROL: &[Self] = &[Self::FaceRuns, Self::FaceRunsControl];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::UserMemory => "user_memory",
+            Self::StaticRangeTrim => "static_range_trim",
+            Self::FaceRunsControl => "face_runs_control",
             Self::FaceRuns => "face_runs",
         }
     }
@@ -56,17 +60,21 @@ impl EntityArm {
 // Each round visits every implementation. Reverse alternate rounds to balance
 // early/late exposure; rotate pairs of rounds for suites with more than two arms.
 // For larger suites extend the run to keep enough complete 5 s span blocks.
-const ENTITY_ROUNDS: u32 = 12;
+const ENTITY_ROUNDS: u32 = 18;
+const ENTITY_MEASURED_SECONDS: u32 = 720;
 const ENTITY_WARMUP: u32 = 5;
 const fn entity_slot_seconds(arms: u32) -> u32 {
-    let blocks = SECONDS.div_ceil(ENTITY_ROUNDS * arms * 5);
+    let blocks = ENTITY_MEASURED_SECONDS.div_ceil(ENTITY_ROUNDS * arms * 5);
     let measured = if blocks < 2 { 10 } else { blocks * 5 };
     measured + ENTITY_WARMUP
 }
 
-pub const ENTITY_SECONDS: u32 = ENTITY_ROUNDS
-    * EntityArm::ARMS.len() as u32
-    * entity_slot_seconds(EntityArm::ARMS.len() as u32);
+const fn entity_duration(arms: u32) -> u32 {
+    ENTITY_ROUNDS * arms * entity_slot_seconds(arms)
+}
+
+pub const ENTITY_SECONDS: u32 = entity_duration(EntityArm::ARMS.len() as u32);
+pub const ENTITY_CONTROL_SECONDS: u32 = entity_duration(EntityArm::CONTROL.len() as u32);
 
 fn entity_interval(second: u32, arms: u32) -> Option<(u32, u32, bool)> {
     let width = entity_slot_seconds(arms);
@@ -142,13 +150,21 @@ impl Slot {
         Self::scheduled(elapsed_seconds, &ORDER, TrialKind::SolidPack)
     }
 
-    pub fn entity_at(second: u32) -> Option<Self> {
-        let (number, index, measuring) = entity_interval(second, EntityArm::ARMS.len() as u32)?;
+    pub fn entity_at(second: u32, reverse: bool, control: bool) -> Option<Self> {
+        let variants = if control {
+            EntityArm::CONTROL
+        } else {
+            EntityArm::ARMS
+        };
+        let arms = variants.len() as u32;
+        let (number, index, measuring) = entity_interval(second, arms)?;
+        let index = if reverse { arms - 1 - index } else { index };
+        let variant = variants[index as usize];
         Some(Self {
             number,
             arm: index,
             measuring,
-            trial: TrialKind::Entity(EntityArm::ARMS[index as usize]),
+            trial: TrialKind::Entity(variant),
         })
     }
 
@@ -255,12 +271,38 @@ mod tests {
             assert_eq!(entity_interval(duration, arms), None);
         }
         for second in 0..ENTITY_SECONDS {
-            let slot = Slot::entity_at(second).unwrap();
+            let slot = Slot::entity_at(second, false, false).unwrap();
             assert!(slot.fine_clusters());
             assert_eq!(slot.solid_gap_min_vertices(), Some(SOLID_GAP_VERTICES));
             assert!(!slot.pack_visible_solid());
         }
-        assert_eq!(ENTITY_SECONDS, 720);
+        assert_eq!(ENTITY_SECONDS, 900);
+        for reverse in [false, true] {
+            let mut totals = [0; 2];
+            let mut first = [0; 2];
+            for second in 0..ENTITY_SECONDS {
+                let active = Slot::entity_at(second, reverse, false).unwrap();
+                let control = Slot::entity_at(second, reverse, true).unwrap();
+                assert_eq!(
+                    (active.arm, active.measuring),
+                    (control.arm, control.measuring)
+                );
+                assert_eq!(
+                    control.entity_arm(),
+                    Some(if active.arm == 0 {
+                        EntityArm::FaceRuns
+                    } else {
+                        EntityArm::FaceRunsControl
+                    })
+                );
+                totals[active.arm as usize] += u32::from(active.measuring);
+                if second % 50 == 0 {
+                    first[active.arm as usize] += 1;
+                }
+            }
+            assert_eq!(totals, [360; 2]);
+            assert_eq!(first, [9; 2]);
+        }
     }
 
     #[test]

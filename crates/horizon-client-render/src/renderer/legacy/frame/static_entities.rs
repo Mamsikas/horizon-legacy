@@ -1,6 +1,10 @@
 use super::*;
 use crate::block_entity_render::StaticSectionSnapshot;
 
+#[cfg(feature = "legacy-d3d9-dev")]
+#[path = "static_bounds.rs"]
+mod bounds;
+
 const MAX_SECTIONS: usize = 256;
 const BUILDS_PER_FRAME: usize = 4;
 const UPLOAD_BYTES_PER_FRAME: usize = 512 << 10;
@@ -20,6 +24,8 @@ struct Section {
 
 struct Buffer {
     mesh: dx::Mesh,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    bounds: Box<[mesh::Bounds]>,
     ranges: Box<[DrawRange]>,
 }
 
@@ -32,7 +38,11 @@ struct DrawRange {
 
 impl Buffer {
     fn bytes(&self) -> usize {
-        self.mesh.bytes() as usize + std::mem::size_of_val(self.ranges.as_ref())
+        let ordinary = self.mesh.bytes() as usize + std::mem::size_of_val(self.ranges.as_ref());
+        #[cfg(feature = "legacy-d3d9-dev")]
+        return ordinary + std::mem::size_of_val(self.bounds.as_ref());
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        ordinary
     }
 }
 
@@ -51,74 +61,20 @@ pub(in crate::renderer::legacy) struct Cache {
     uploaded_bytes: u64,
     warned: bool,
     #[cfg(feature = "legacy-d3d9-dev")]
-    audit: IndexAuditLog,
+    work: StaticWork,
 }
 
 #[cfg(feature = "legacy-d3d9-dev")]
 #[derive(Default)]
-struct IndexAuditLog {
-    active: bool,
-    marks: Vec<String>,
-    omitted: usize,
-    visible: usize,
-}
-
-#[cfg(feature = "legacy-d3d9-dev")]
-impl IndexAuditLog {
-    fn record(&mut self, section: &StaticSectionSnapshot, detail: String) {
-        let mark = format!(
-            "DX9 ee5 audit section={:?} revision={} {detail}",
-            section.section, section.revision
-        );
-        log::info!("{mark}");
-        if self.marks.len() < MAX_SECTIONS {
-            self.marks.push(mark);
-        } else {
-            self.omitted += 1;
-        }
-    }
+struct StaticWork {
+    resident_vertices: u64,
+    submitted_vertices: u64,
+    tested_groups: u64,
+    fallback_source_vertices: u64,
+    draws: u64,
 }
 
 impl Cache {
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub fn set_index_audit(&mut self, first_warmup: bool) {
-        if first_warmup == self.audit.active {
-            return;
-        }
-        if first_warmup {
-            // Recreate the previously cached, visible section meshes once, using
-            // the standard build budget. Both timed arms then use the same cache.
-            self.clear();
-            self.audit = IndexAuditLog {
-                active: true,
-                ..Default::default()
-            };
-        } else {
-            self.audit.active = false;
-            let resident = self
-                .sections
-                .values()
-                .filter(|s| s.buffer.is_some())
-                .count();
-            let summary = format!(
-                "DX9 ee5 audit finished visible={} resident_cache_sections={} reported={} omitted={}",
-                self.audit.visible,
-                resident,
-                self.audit.marks.len(),
-                self.audit.omitted
-            );
-            log::info!("{summary}");
-            self.audit.marks.push(summary);
-        }
-    }
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub fn take_index_audit(&mut self) -> Vec<String> {
-        if self.audit.active {
-            return Vec::new();
-        }
-        std::mem::take(&mut self.audit.marks)
-    }
-
     pub fn new(budget: usize) -> Self {
         Self {
             sections: HashMap::default(),
@@ -135,7 +91,37 @@ impl Cache {
             uploaded_bytes: 0,
             warned: false,
             #[cfg(feature = "legacy-d3d9-dev")]
-            audit: IndexAuditLog::default(),
+            work: StaticWork::default(),
+        }
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub(super) fn record_frame(&mut self, frame: &Frame) {
+        use horizon_perf_format::{Counter, counter};
+        static COUNTERS: std::sync::OnceLock<[Counter; 7]> = std::sync::OnceLock::new();
+        let counters = COUNTERS.get_or_init(|| {
+            [
+                "dx9.entity.static_resident_vertices",
+                "dx9.entity.static_sent_vertices",
+                "dx9.entity.static_groups_tested",
+                "dx9.entity.static_fallback_source_vertices",
+                "dx9.entity.static_resident_draws",
+                "dx9.entity.static_catalog_sections",
+                "dx9.entity.static_visible_sections",
+            ]
+            .map(|name| counter(name, &[]))
+        });
+        let work = std::mem::take(&mut self.work);
+        for (counter, delta) in counters.iter().zip([
+            work.resident_vertices,
+            work.submitted_vertices,
+            work.tested_groups,
+            work.fallback_source_vertices,
+            work.draws,
+            frame.static_block_entities.len() as u64,
+            frame.visible_static_block_entity_sections.len() as u64,
+        ]) {
+            counter.add(delta);
         }
     }
 
@@ -164,18 +150,6 @@ impl Cache {
             frame.static_block_entity_stats.snapshot_revision,
             frame.static_block_entities,
         );
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if self.audit.active {
-            self.audit.visible = frame
-                .static_block_entities
-                .iter()
-                .filter(|s| {
-                    frame
-                        .visible_static_block_entity_sections
-                        .contains(&s.section)
-                })
-                .count();
-        }
         self.uploads_left = UPLOAD_BYTES_PER_FRAME;
         self.builds_left = BUILDS_PER_FRAME;
     }
@@ -242,33 +216,6 @@ impl Cache {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "legacy-d3d9-dev")]
-    #[test]
-    fn audit_runs_once_and_flushes_at_the_end_of_warmup() {
-        let mut cache = Cache::new(8 << 20);
-        cache.set_index_audit(true);
-        cache.sections.insert(
-            [0; 3],
-            Section {
-                revision: 7,
-                buffer: None,
-            },
-        );
-        cache.audit.marks.push("section record".into());
-        cache.set_index_audit(true);
-        assert!(cache.sections.contains_key(&[0; 3]));
-        assert!(cache.take_index_audit().is_empty());
-        cache.set_index_audit(false);
-        let marks = cache.take_index_audit();
-        assert_eq!(marks.len(), 2);
-        assert_eq!(marks[0], "section record");
-        assert!(marks[1].contains("reported=1 omitted=0"));
-        cache.set_index_audit(false);
-        assert!(cache.take_index_audit().is_empty());
-        cache.set_index_audit(true);
-        assert!(cache.sections.is_empty());
-    }
-
     #[test]
     fn catalog_change_retires_changed_and_unloaded_sections() {
         let mut cache = Cache::new(8 << 20);
@@ -302,8 +249,15 @@ impl Renderer {
         frame: &Frame,
         section: &StaticSectionSnapshot,
         fog: Option<dx::Fog>,
+        #[cfg(feature = "legacy-d3d9-dev")] visibility: (&Frustum, Vec3),
     ) -> Result<()> {
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let arm = self.device.entity_experiment();
         if !self.static_entities.enabled() {
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if arm.is_some() {
+                self.static_entities.work.fallback_source_vertices += section.vertices.len() as u64;
+            }
             return self.draw_entities(frame, &section.vertices, fog, 2);
         }
 
@@ -327,12 +281,6 @@ impl Renderer {
                 self.retain_static_entity_buffer(section, &batches.pixels)?;
                 uncached = Some(batches.pixels);
             } else {
-                #[cfg(feature = "legacy-d3d9-dev")]
-                if self.static_entities.audit.active {
-                    self.static_entities
-                        .audit
-                        .record(section, "decision=special_overlay".into());
-                }
                 self.static_entities.sections.insert(
                     section.section,
                     Section {
@@ -351,6 +299,10 @@ impl Renderer {
             .and_then(|entry| entry.buffer.as_ref())
             .filter(|buffer| buffer.mesh.resident())
         else {
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if arm.is_some() {
+                self.static_entities.work.fallback_source_vertices += section.vertices.len() as u64;
+            }
             self.static_entities.fallbacks += 1;
             let _span = crate::spans::guard("d3d9_static_entity_fallback");
             if let Some(batches) = uncached {
@@ -370,9 +322,43 @@ impl Renderer {
         self.hud.atlas.prepare(&mut self.device)?;
         let textures = self.hud.atlas.textures();
         let before = self.device.draws;
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let mut bounds = buffer.bounds.as_ref();
         for range in &buffer.ranges {
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let groups = if bounds.is_empty() {
+                &[][..]
+            } else {
+                let (current, rest) = bounds.split_at(bounds::groups(range.count as usize));
+                bounds = rest;
+                current
+            };
             let Some(texture) = &textures[range.page] else {
                 continue;
+            };
+            let vertices = range.first..range.first + range.count;
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let vertices = {
+                let work = &mut self.static_entities.work;
+                let trimmed = if arm == Some(dx::benchmark::EntityArm::StaticRangeTrim) {
+                    bounds::trim(
+                        vertices,
+                        groups,
+                        visibility.0,
+                        visibility.1,
+                        &mut work.tested_groups,
+                    )
+                } else {
+                    vertices
+                };
+                if arm.is_some() {
+                    work.resident_vertices += u64::from(range.count);
+                    work.submitted_vertices += u64::from(trimmed.end - trimmed.start);
+                }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                trimmed
             };
             self.device.state(
                 DrawState {
@@ -383,7 +369,12 @@ impl Renderer {
                 texture,
                 Some(&self.lightmap),
             )?;
-            self.device.draw(&buffer.mesh, range.first, range.count)?;
+            self.device
+                .draw(&buffer.mesh, vertices.start, vertices.end - vertices.start)?;
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if arm.is_some() {
+            self.static_entities.work.draws += self.device.draws - before;
         }
         self.static_entities.draws += self.device.draws - before;
         Ok(())
@@ -404,13 +395,6 @@ impl Renderer {
         });
         let cache = &mut self.static_entities;
         let Some(vertices) = vertices else {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if cache.audit.active {
-                cache.audit.record(
-                    section,
-                    format!("decision=converted_section_limit max_vertices={limit}"),
-                );
-            }
             cache.sections.insert(
                 section.section,
                 Section {
@@ -423,42 +407,7 @@ impl Renderer {
         let bytes = vertices * size_of::<dx::Vertex>();
         let retained = bytes + batches.len() * size_of::<DrawRange>();
         if bytes > cache.uploads_left || retained > cache.budget - cache.bytes {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if cache.audit.active {
-                cache.audit.record(section, format!("decision=ordinary_budget_deferred vertices={vertices} upload_room={} storage_room={}",cache.uploads_left,cache.budget - cache.bytes));
-            }
             return Ok(());
-        }
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if cache.audit.active {
-            let upload_room = cache.uploads_left;
-            let storage_room = cache.budget - cache.bytes - batches.len() * size_of::<DrawRange>();
-            let detail = match dx::static_index_audit::inspect(
-                batches.iter().map(|b| b.vertices.as_slice()),
-                upload_room,
-                storage_room,
-            ) {
-                Ok(a) => format!(
-                    "decision={} ranges={} source={} positions={} position_uv={} position_uv_color={} full={} section_full={} upload_needed={} upload_room={} storage_needed={} storage_room={}",
-                    a.decision,
-                    batches.len(),
-                    a.source,
-                    a.positions,
-                    a.position_uv,
-                    a.position_uv_color,
-                    a.full,
-                    a.section_full,
-                    a.upload_bytes,
-                    upload_room,
-                    a.retained_bytes,
-                    storage_room
-                ),
-                Err(reason) => format!(
-                    "decision={reason} ranges={} vertices={vertices}",
-                    batches.len()
-                ),
-            };
-            cache.audit.record(section, detail);
         }
         let mut buffer = None;
         if vertices != 0 {
@@ -481,10 +430,18 @@ impl Renderer {
             self.entity_stage_vertices.clear();
             match mesh {
                 Ok(mesh) => {
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    let bounds = bounds::collect(batches, cache.budget - cache.bytes - retained);
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    {
+                        cache.bytes += std::mem::size_of_val(bounds.as_ref());
+                    }
                     cache.bytes += retained;
                     cache.uploaded_bytes += bytes as u64;
                     cache.uploads_left -= bytes;
                     buffer = Some(Buffer {
+                        #[cfg(feature = "legacy-d3d9-dev")]
+                        bounds,
                         mesh,
                         ranges: ranges.into_boxed_slice(),
                     });

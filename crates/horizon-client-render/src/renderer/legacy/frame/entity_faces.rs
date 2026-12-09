@@ -64,7 +64,6 @@ impl FaceCache {
 
     /// The scalar path has just appended the leading face to this batch.
     /// Replay its ordered neighbors only while that same draw state and page apply.
-    #[cfg(any(feature = "legacy-d3d9-dev", test))]
     pub(in crate::renderer::legacy) fn append_run(
         &self,
         ordinal: usize,
@@ -171,14 +170,13 @@ impl FaceSlots<'_> {
         nether: bool,
         pixels: atlas::PixelView<'_>,
         stats: &mut HistoryStats,
-        seed_history: bool,
     ) -> Option<(usize, [dx::Vertex; 4])> {
         if let Some(hit) = self
             .shared
             .as_ref()
             .and_then(|f| f.replay(quad, nether, pixels))
         {
-            if seed_history && let Some(slot) = self.previous.as_deref_mut() {
+            if let Some(slot) = self.previous.as_deref_mut() {
                 *slot = *self.shared;
             }
             return Some(hit);

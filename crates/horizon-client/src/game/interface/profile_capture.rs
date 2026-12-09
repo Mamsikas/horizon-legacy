@@ -123,12 +123,14 @@ enum Job {
 struct Dx9Benchmark {
     started: f64,
     mode: Dx9BenchmarkMode,
+    reverse: bool,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 #[derive(Clone, Copy)]
 enum Dx9BenchmarkMode {
     Entity,
+    EntityControl,
     FineStanding,
     SolidPack,
     Route(RouteArm),
@@ -139,6 +141,7 @@ impl Dx9BenchmarkMode {
     fn command(self) -> &'static str {
         match self {
             Self::Entity => "experiment",
+            Self::EntityControl => "experiment_control",
             Self::FineStanding => "fine_standing",
             Self::SolidPack => "solid_pack",
             Self::Route(arm) => arm.command(),
@@ -148,6 +151,7 @@ impl Dx9BenchmarkMode {
     fn seconds(self) -> Option<u32> {
         match self {
             Self::Entity => Some(dx9_benchmark::ENTITY_SECONDS),
+            Self::EntityControl => Some(dx9_benchmark::ENTITY_CONTROL_SECONDS),
             Self::Route(_) => None,
             _ => Some(dx9_benchmark::SECONDS),
         }
@@ -164,6 +168,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "fine_standing",
             "solid_pack",
             "experiment",
+            "experiment_control",
         ]) {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
@@ -175,58 +180,130 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 #[derive(Default)]
 struct EntityReport {
-    measuring: Option<dx9_benchmark::EntityArm>,
-    run_attempts_start: u64,
-    run_faces_start: u64,
+    measuring: Option<dx9_benchmark::Slot>,
+    start: EntityInterval,
+    first_view: Option<([f64; 3], f32, f32, f32)>,
+    different_view_frames: u64,
+    no_world_frames: u64,
+    work_start: [u64; ENTITY_COUNTERS.len()],
     variants: std::collections::BTreeMap<&'static str, EntityTotals>,
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+const ENTITY_COUNTERS: [&str; 7] = [
+    "dx9.entity.run_attempts",
+    "dx9.entity.run_faces",
+    "dx9.entity.static_resident_vertices",
+    "dx9.entity.static_sent_vertices",
+    "dx9.entity.static_groups_tested",
+    "dx9.entity.static_fallback_source_vertices",
+    "dx9.entity.static_resident_draws",
+];
+
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[derive(Default, Clone, Copy)]
+struct EntityInterval {
+    frames: u64,
+    frame_ms: f64,
+    convert_ms: f64,
+    static_pass_ms: f64,
+    geometry_ms: f64,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 #[derive(Default)]
 struct EntityTotals {
-    frames: u64,
-    frame_ms: f64,
-    convert_ms: f64,
+    interval: EntityInterval,
     submit_ms: f64,
     foil_submit_ms: f64,
     base_draw_ms: f64,
     stream_upload_ms: f64,
     static_submit_ms: f64,
-    run_attempts: u64,
-    run_faces: u64,
+    work: [u64; ENTITY_COUNTERS.len()],
     timings: horizon_perf_format::TimingRecorder,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 impl EntityReport {
-    fn set_measuring(&mut self, arm: Option<dx9_benchmark::EntityArm>) {
-        if arm == self.measuring {
+    fn set_measuring(
+        &mut self,
+        slot: Option<dx9_benchmark::Slot>,
+        now: f64,
+        perf: &mut ClientPerf,
+    ) {
+        if slot == self.measuring {
             return;
         }
-        // Sample at arm boundaries so warm-up and time outside the
-        // experiment contribute no coverage to the per-variant results.
-        let attempts = horizon_perf_format::counter("dx9.entity.run_attempts", &[]).get();
-        let faces = horizon_perf_format::counter("dx9.entity.run_faces", &[]).get();
+        // Boundary reads exclude warm-ups and attribute the last frame of each
+        // window to the arm that rendered it, including at the capture deadline.
+        let counts = ENTITY_COUNTERS.map(|name| horizon_perf_format::counter(name, &[]).get());
         if let Some(previous) = self.measuring
-            && let Some(total) = self.variants.get_mut(previous.name())
+            && let Some(arm) = previous.entity_arm()
+            && let Some(total) = self.variants.get_mut(arm.name())
         {
-            total.run_attempts += attempts - self.run_attempts_start;
-            total.run_faces += faces - self.run_faces_start;
+            let delta: [u64; ENTITY_COUNTERS.len()] =
+                std::array::from_fn(|i| counts[i] - self.work_start[i]);
+            for (sum, increment) in total.work.iter_mut().zip(delta) {
+                *sum += increment;
+            }
+            let end = total.interval;
+            let frames = end.frames - self.start.frames;
+            let wall = end.frame_ms - self.start.frame_ms;
+            if frames != 0 && wall > 0.0 {
+                let n = frames as f64;
+                let [_, run_faces, resident, sent, tested, fallback, draws] = delta;
+                let result = format!(
+                    "DX9 entity interval slot={} variant={} frames={frames} measured_s={:.3} fps={:.3} convert_ms={:.4} static_pass_ms={:.4} geometry_ms={:.4} run_faces={run_faces} resident_vertices={resident} sent_vertices={sent} groups_tested={tested} fallback_source_vertices={fallback} resident_draws={draws} different_view_frames={} no_world_frames={}",
+                    previous.number,
+                    arm.name(),
+                    wall / 1000.,
+                    n * 1000. / wall,
+                    (end.convert_ms - self.start.convert_ms) / n,
+                    (end.static_pass_ms - self.start.static_pass_ms) / n,
+                    (end.geometry_ms - self.start.geometry_ms) / n,
+                    self.different_view_frames,
+                    self.no_world_frames,
+                );
+                let result = if let Some(([x, y, z], yaw, pitch, fov)) = self.first_view {
+                    format!(
+                        "{result} eye=[{x:.3},{y:.3},{z:.3}] yaw={yaw:.3} pitch={pitch:.3} fov={fov:.3}"
+                    )
+                } else {
+                    result
+                };
+                perf.mark(now, &result);
+                log::info!("{result}");
+            }
         }
-        self.run_attempts_start = attempts;
-        self.run_faces_start = faces;
-        self.measuring = arm;
+        self.first_view = None;
+        self.different_view_frames = 0;
+        self.no_world_frames = 0;
+        self.work_start = counts;
+        self.measuring = slot;
+        self.start = slot
+            .and_then(|s| s.entity_arm())
+            .and_then(|a| self.variants.get(a.name()))
+            .map_or_else(EntityInterval::default, |t| t.interval);
     }
 
-    fn frame(&mut self, wall_ms: f32, spans: &[Span]) {
-        let Some(arm) = self.measuring else { return };
+    fn frame(&mut self, wall_ms: f32, spans: &[Span], view: Option<([f64; 3], f32, f32, f32)>) {
+        let Some(arm) = self.measuring.and_then(|s| s.entity_arm()) else {
+            return;
+        };
+        if let Some(view) = view {
+            self.different_view_frames += u64::from(*self.first_view.get_or_insert(view) != view);
+        } else {
+            self.no_world_frames += 1;
+        }
         let totals = self.variants.entry(arm.name()).or_default();
-        totals.frames += 1;
-        totals.frame_ms += f64::from(wall_ms);
+        totals.interval.frames += 1;
+        totals.interval.frame_ms += f64::from(wall_ms);
         totals.timings.record(wall_ms);
         for span in spans {
             match span.name {
-                "d3d9_dynamic_entity_convert" => totals.convert_ms += f64::from(span.ms),
+                "d3d9_dynamic_entity_convert" => totals.interval.convert_ms += f64::from(span.ms),
+                "d3d9_static_entity_pass" => totals.interval.static_pass_ms += f64::from(span.ms),
+                "entity_geometry" => totals.interval.geometry_ms += f64::from(span.ms),
                 "d3d9_dynamic_entity_submit" => totals.submit_ms += f64::from(span.ms),
                 "d3d9_entity_staged_draws" | "d3d9_entity_user_memory_draws" => {
                     totals.base_draw_ms += f64::from(span.ms)
@@ -240,22 +317,30 @@ impl EntityReport {
     }
 
     fn finish(mut self, now: f64, perf: &mut ClientPerf) {
-        self.set_measuring(None);
+        self.set_measuring(None, now, perf);
         for (variant, totals) in self.variants {
-            let frames = totals.frames as f64;
+            let frames = totals.interval.frames as f64;
+            let [attempts, faces, resident, sent, tested, fallback, draws] = totals.work;
             let mut result = format!(
-                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2}",
-                totals.frames,
-                totals.frame_ms / 1000.0,
-                frames * 1000.0 / totals.frame_ms,
-                totals.convert_ms / frames,
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2} static_pass_ms={:.4} geometry_ms={:.4} resident_vertices_per_frame={:.2} sent_vertices_per_frame={:.2} groups_tested_per_frame={:.2} fallback_source_vertices_per_frame={:.2} resident_draws_per_frame={:.2}",
+                totals.interval.frames,
+                totals.interval.frame_ms / 1000.0,
+                frames * 1000.0 / totals.interval.frame_ms,
+                totals.interval.convert_ms / frames,
                 totals.submit_ms / frames,
                 totals.foil_submit_ms / frames,
                 totals.base_draw_ms / frames,
                 totals.stream_upload_ms / frames,
                 totals.static_submit_ms / frames,
-                totals.run_attempts as f64 / frames,
-                totals.run_faces as f64 / frames,
+                attempts as f64 / frames,
+                faces as f64 / frames,
+                totals.interval.static_pass_ms / frames,
+                totals.interval.geometry_ms / frames,
+                resident as f64 / frames,
+                sent as f64 / frames,
+                tested as f64 / frames,
+                fallback as f64 / frames,
+                draws as f64 / frames,
             );
             if let Some(timing) = totals.timings.finish() {
                 use std::fmt::Write;
@@ -295,6 +380,8 @@ pub(super) struct Profile {
     dx9_benchmark: Option<Dx9Benchmark>,
     #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
     entity_report: Option<EntityReport>,
+    #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+    next_entity_reverse: bool,
     /// The file the running capture was asked to write by `trace` or `HORIZON_TRACE`.
     trace_file: Option<String>,
     hardware_warmed: bool,
@@ -337,6 +424,8 @@ impl Profile {
             dx9_benchmark: None,
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
             entity_report: None,
+            #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+            next_entity_reverse: false,
             trace_file: None,
             hardware_warmed: false,
             env_tried: false,
@@ -835,13 +924,6 @@ impl Game<'_> {
         }
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if let Some(report) = self.profile.entity_report.take() {
-            if let Some(renderer) = self.renderer.as_mut() {
-                // A manual stop during warm-up still saves its partial audit.
-                renderer.set_benchmark_slot(None);
-                for mark in renderer.take_static_index_audit() {
-                    self.profile.perf.mark(t, &mark);
-                }
-            }
             report.finish(t, &mut self.profile.perf);
         }
         let gpu = self.gpu_readout();
@@ -869,7 +951,13 @@ impl Game<'_> {
             let slot = if renderer.supports_benchmark() {
                 let elapsed = (now - benchmark.started) as u32;
                 match benchmark.mode {
-                    Dx9BenchmarkMode::Entity => dx9_benchmark::Slot::entity_at(elapsed),
+                    Dx9BenchmarkMode::Entity | Dx9BenchmarkMode::EntityControl => {
+                        dx9_benchmark::Slot::entity_at(
+                            elapsed,
+                            benchmark.reverse,
+                            matches!(benchmark.mode, Dx9BenchmarkMode::EntityControl),
+                        )
+                    }
                     Dx9BenchmarkMode::FineStanding => dx9_benchmark::Slot::fine_at(elapsed),
                     Dx9BenchmarkMode::SolidPack => dx9_benchmark::Slot::at(elapsed),
                     Dx9BenchmarkMode::Route(arm) => Some(arm.slot()),
@@ -878,15 +966,16 @@ impl Game<'_> {
                 None
             };
             if let Some(report) = &mut self.profile.entity_report {
-                report.set_measuring(slot.filter(|s| s.measuring).and_then(|s| s.entity_arm()));
+                report.set_measuring(
+                    slot.filter(|s| s.measuring && s.entity_arm().is_some()),
+                    now,
+                    &mut self.profile.perf,
+                );
             }
-            if renderer.set_benchmark_slot(slot) {
-                if let Some(slot) = slot {
-                    self.profile.perf.mark(now, &slot.marker());
-                }
-                for mark in renderer.take_static_index_audit() {
-                    self.profile.perf.mark(now, &mark);
-                }
+            if renderer.set_benchmark_slot(slot)
+                && let Some(slot) = slot
+            {
+                self.profile.perf.mark(now, &slot.marker());
             }
         }
     }
@@ -933,10 +1022,27 @@ impl Game<'_> {
             Ok(_) => {
                 let now = self.profile.perf.now();
                 let started = now - self.profile.perf.status(now).unwrap().elapsed_s;
-                if matches!(mode, Dx9BenchmarkMode::Entity) {
+                let reverse = self.profile.next_entity_reverse;
+                if matches!(
+                    mode,
+                    Dx9BenchmarkMode::Entity | Dx9BenchmarkMode::EntityControl
+                ) {
+                    let sha = option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown");
+                    self.profile.perf.mark(
+                        now,
+                        &format!(
+                            "DX9 entity suite sha={sha} mode={} reverse={reverse}",
+                            mode.command()
+                        ),
+                    );
+                    self.profile.next_entity_reverse = !reverse;
                     self.profile.entity_report = Some(EntityReport::default());
                 }
-                self.profile.dx9_benchmark = Some(Dx9Benchmark { started, mode });
+                self.profile.dx9_benchmark = Some(Dx9Benchmark {
+                    started,
+                    mode,
+                    reverse,
+                });
                 log::info!("D3D9 benchmark mode={} samples=false", mode.command());
                 self.advance_dx9_benchmark(now);
                 self.notify(lines::started(Some(ProfileSide::Client)));
@@ -983,6 +1089,9 @@ impl Game<'_> {
         {
             if mode == "experiment" {
                 return self.start_dx9_trial(Dx9BenchmarkMode::Entity);
+            }
+            if mode == "experiment_control" {
+                return self.start_dx9_trial(Dx9BenchmarkMode::EntityControl);
             }
             if mode == "fine_standing" {
                 return self.start_dx9_trial(Dx9BenchmarkMode::FineStanding);
@@ -1277,14 +1386,14 @@ impl Game<'_> {
         self.profile.perf.set_connection(connection);
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if let Some(report) = &mut self.profile.entity_report {
-            report.frame(wall_ms, frame_spans);
+            report.frame(wall_ms, frame_spans, self.locator_camera);
             // frame_with_gpu closes its writer at the deadline. Append the
             // final measured frame and results before that automatic stop.
-            if self
-                .profile
-                .dx9_benchmark
-                .is_some_and(|b| t - b.started >= f64::from(dx9_benchmark::ENTITY_SECONDS))
-                && let Some(report) = self.profile.entity_report.take()
+            if self.profile.dx9_benchmark.is_some_and(|b| {
+                b.mode
+                    .seconds()
+                    .is_some_and(|seconds| t - b.started >= f64::from(seconds))
+            }) && let Some(report) = self.profile.entity_report.take()
             {
                 report.finish(t, &mut self.profile.perf);
             }

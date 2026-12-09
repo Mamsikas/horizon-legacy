@@ -34,8 +34,6 @@ pub use atlas::{AtlasLayout, AtlasSet, AtlasUv};
 pub mod clipboard;
 
 mod geometry;
-#[cfg(feature = "dev-diagnostics")]
-pub use geometry::static_index_audit;
 pub use geometry::{IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, Vertex, fog_interval};
 mod preferences;
 pub use preferences::{ColorDepth, Preferences, VertexProcessing};

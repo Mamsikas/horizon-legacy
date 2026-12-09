@@ -4522,3 +4522,74 @@ view fixed until `Saved`. Repeat twice. Each run takes 720 s with 300
 measured seconds per arm. Return the three new files from
 `%APPDATA%\horizon\reports` and the matching `latest.log`. If the texture
 or lighting on a moving model changes at a switch, note the run and time.
+
+### ee6 on Atom N455 and GMA3150
+
+All three x64 captures from `3b58846aab` stopped normally after 720 seconds.
+FPS uses measured frames divided by measured time. Adjacent A/B windows
+are compared within each capture. The pooled result weights the frames
+and time of the three complete captures.
+
+| Capture | A FPS | B FPS | Change | FPS pairs won by B | Dynamic conversion A → B (ms/frame) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ee6_1 | 17.357 | 17.853 | +2.86% | 12/12 | 3.194 → 2.308 |
+| ee6_2 | 17.616 | 17.963 | +1.97% | 12/12 | 3.084 → 2.246 |
+| ee6_3 | 17.719 | 17.981 | +1.48% | 10/12 | 3.068 → 2.238 |
+
+Face runs replayed 2,519–2,523 adjacent faces/frame. Conversion fell in
+all 36 pairs, from 3.115 to 2.264 ms/frame pooled. FPS went from 17.564
+to 17.932 (+2.10%). Use face runs as the ordinary SWVP path and as the
+new A. The slowest 1% of frames varied in both directions. In ee6_1 the
+first measured A interval contained several seconds at 10–12 FPS. Dropping
+the first pair as a sensitivity check changes that run to +1.98%. The
+reported result includes it. The capture does not identify what triggered
+that burst.
+
+Each capture reported all five visible static sections, with zero omitted
+records. The actual ee5 planner input had 8,784 corners, 2,640 distinct
+positions and 6,576 position/UV combinations, summed within material ranges.
+Including color already produced 8,784 unique entries. Every section reported
+`no_duplicates_in_range`. There was nothing to merge on this geometry.
+Retire the warm-up audit and its forced cache reset.
+
+### ee7: trim off-screen ends of cached DX9 static draws
+
+A uses the ee6 face runs and full static material ranges. B
+(`static_range_trim`) uses the same dynamic renderer and static mesh.
+Once per mesh revision, the dev build collects padded-frustum test inputs
+from the final geometry in groups of 128 consecutive vertices per material.
+The two arms share this metadata and its budget. Each B draw trims entirely
+off-screen groups from the two ends, preserving every intervening quad,
+its order and its material. A fully rejected range needs zero draws.
+Missing bounds or insufficient metadata space keep the full range.
+Transient and special-overlay geometry retain their regular route.
+
+The renderer receives visible section keys from Horizon. A visible section
+can still contain off-screen chests. This test measures their cached DX9
+submission cost. Checking the current camera frustum cannot establish that a
+wall occludes an object inside it. Entity discovery and geometry preparation
+before the backend are visible separately in the existing CPU spans.
+
+Use the Win7 x64 dev artifact and run `/profiler start client experiment`
+three times at the same location, facing the same direction. Keep the camera
+still until each capture saves. A scene with a row of closed chests extending
+past the edge of the screen exercises partial static ranges. Check for
+popping while turning past that edge outside the measured runs. Return the
+three files in `%APPDATA%\horizon\reports` and the matching `latest.log`.
+
+The two-arm suite lasts 900 seconds: 18 adjacent pairs, 5 seconds to settle
+and 20 measured seconds per slot, 360 measured seconds per arm. Each arm
+goes first in nine pairs. Successive runs in the same process reverse the
+starting order. All pairs count. For a separate noise measurement,
+`/profiler start client experiment_control` runs the same schedule with
+face runs and full static draws on both sides.
+
+The capture stores the build SHA, schedule, view and per-slot frame totals,
+upstream geometry time, DX9 conversion and the full CPU time of the static
+pass. It counts resident vertices before and after trimming, groups tested,
+actual resident draws and fallback source vertices. Interval marks flag
+missing world views and frames whose view differs from the first world frame
+of that interval. Capture counters also cover published and visible static
+sections. On this GMA3150 the three captures reported GPU pass timestamps
+unavailable. The native EVENT samples in the log bound completion and cannot
+attribute exact GPU time to an entity or pass.

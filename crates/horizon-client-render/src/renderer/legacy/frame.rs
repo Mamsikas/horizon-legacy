@@ -875,6 +875,11 @@ impl Renderer {
             self.draw_entities(frame, frame.entities, fog, 0)?;
             self.draw_entities(frame, frame.world_primitives.quads, fog, 2)?;
             self.device.profile_pass(dx::SubmitPass::StaticEntities);
+            #[cfg(feature = "legacy-d3d9-dev")]
+            let static_pass = self
+                .device
+                .entity_experiment()
+                .map(|_| crate::spans::guard("d3d9_static_entity_pass"));
             if self.static_entities.enabled() {
                 self.static_entities
                     .begin(frame, self.device.resets, self.hud.atlas.revision());
@@ -893,7 +898,18 @@ impl Renderer {
                     view.view.to_cols_array(),
                     projection.to_cols_array(),
                 )?;
-                self.draw_static_entity_section(frame, section, fog)?;
+                self.draw_static_entity_section(
+                    frame,
+                    section,
+                    fog,
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    (&frustum, origin),
+                )?;
+            }
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if static_pass.is_some() {
+                self.static_entities.record_frame(frame);
+                drop(static_pass);
             }
             self.stamp("entities", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Translucent);
@@ -1022,11 +1038,6 @@ impl Renderer {
         let mut glints = Vec::new();
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let face_runs = use_faces
-            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::FaceRuns);
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let face_runs = false;
         let compact_glint = compact && use_faces;
         let mut caches = use_faces.then(|| {
             (
@@ -1100,19 +1111,12 @@ impl Renderer {
                 .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
                 .map(|(shared, uv)| (shared.slots(quad, ordinal, history_len), uv));
             if let Some((page, vertices)) = face_slot.as_mut().and_then(|(slot, _)| {
-                slot.replay(
-                    quad,
-                    frame.nether_lighting,
-                    pixels,
-                    &mut history_stats,
-                    face_runs,
-                )
+                slot.replay(quad, frame.nether_lighting, pixels, &mut history_stats)
             }) {
                 let batch = material_batch(&mut batches, page, state);
                 batch.vertices.extend_from_slice(&vertices);
                 cache_hits += 1;
-                #[cfg(feature = "legacy-d3d9-dev")]
-                if face_runs && let Some((faces, _)) = &caches {
+                if let Some((faces, _)) = &caches {
                     let count = faces.append_run(
                         ordinal + 1,
                         tail,
