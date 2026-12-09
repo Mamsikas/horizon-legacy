@@ -142,7 +142,8 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         .find_map(|s| s.strip_prefix("trial="))
         .unwrap_or("ts_ab");
     println!("experiment {experiment}");
-    let solid_trial = matches!(experiment, "solid1_ab" | "solid2_abc");
+    let solid_trial = matches!(experiment, "solid1_ab" | "solid2_abc" | "solid3_ab");
+    let mut solid_pairs: BTreeMap<usize, [Option<f64>; 2]> = BTreeMap::new();
     let plan = ids.get("terrain indices/cold draws").copied();
     let entities = ids.get("entities").copied();
     if solid_trial && plan.is_none() {
@@ -214,21 +215,35 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 "  Solid plan/cold {planning:.3} ms/frame; combined {:.3} ms/frame",
                 solid + planning
             );
-            if let Some(bytes) = capture
-                .marks
-                .iter()
-                .find(|m| {
-                    m.side() == Side::Client
-                        && m.name.starts_with("DX9 Solid index ")
-                        && field_value(&m.name, "slot") == Some(slot)
-                        && field_value(&m.name, "arm") == Some(arm)
-                })
-                .and_then(|m| field_value(&m.name, "bytes"))
-            {
-                println!("  resident face index: {bytes} bytes");
+            if experiment == "solid3_ab" {
+                let slot = slot
+                    .parse::<usize>()?
+                    .checked_sub(1)
+                    .ok_or("invalid Solid slot")?;
+                let index = match arm {
+                    "A" => 0,
+                    "B" => 1,
+                    _ => return Err("unexpected Solid3 arm".into()),
+                };
+                solid_pairs.entry(slot / 2 + 1).or_default()[index] = Some(solid + planning);
+            }
+            if let Some(index) = capture.marks.iter().find(|m| {
+                m.side() == Side::Client
+                    && m.name.starts_with("DX9 Solid index ")
+                    && field_value(&m.name, "slot") == Some(slot)
+                    && field_value(&m.name, "arm") == Some(arm)
+            }) {
+                if let Some(bytes) = field_value(&index.name, "bytes") {
+                    println!("  resident face index: {bytes} bytes");
+                }
+                if let Some(bytes) = field_value(&index.name, "edge_bytes") {
+                    println!("  resident edge index: {bytes} bytes");
+                }
             }
             let mut totals = [0u64; 3];
             let mut gaps = [0u64; 2];
+            let mut edge_totals = [0u64; 2];
+            let mut edge_samples = 0u32;
             let mut gap_samples = 0u32;
             let mut resident = 0u32;
             let mut cold = 0u32;
@@ -254,6 +269,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                         gaps[0] += interior;
                         gaps[1] += bridged;
                     }
+                    if let [Some(removed), Some(tests)] = ["edge_removed", "edge_tests"].map(value)
+                    {
+                        edge_samples += 1;
+                        edge_totals[0] += removed;
+                        edge_totals[1] += tests;
+                    }
                     for (sum, v) in totals.iter_mut().zip([draws, vertices, removed]) {
                         *sum += v;
                     }
@@ -269,6 +290,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 let [i, b] = gaps.map(|v| v as f64 / f64::from(gap_samples));
                 println!(
                     "  {gap_samples} resident snapshots: {i:.0} internal back-facing vertices removed before coalescing, {b:.0} clipped vertices bridged"
+                );
+            }
+            if edge_samples > 0 {
+                let [removed, tests] = edge_totals.map(|v| v as f64 / f64::from(edge_samples));
+                println!(
+                    "  {edge_samples} resident snapshots: {tests:.1} edge groups checked, {removed:.0} extra vertices clipped before coalescing"
                 );
             }
             if cold > 0 {
@@ -356,6 +383,16 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         let total = totals.entry(arm).or_default();
         total.0 += frames;
         total.1 += seconds;
+    }
+    for (pair, costs) in solid_pairs {
+        if let [Some(a), Some(b)] = costs {
+            println!(
+                "pair {pair}  Solid + plan B minus A  {:+.3} ms/frame",
+                b - a
+            );
+        } else {
+            println!("pair {pair}  missing measured arm");
+        }
     }
     for (arm, mut values) in by_arm {
         values.sort_by(f64::total_cmp);

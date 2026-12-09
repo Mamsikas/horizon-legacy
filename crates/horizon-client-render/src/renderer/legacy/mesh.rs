@@ -16,6 +16,7 @@ pub(super) struct Packet {
     pub bucket: u8,
     pub clusters: Range<u16>,
     pub fine_clusters: Range<u16>,
+    pub edge_groups: dx::EdgeGroups,
     pub face_bands: dx::SolidFaceBands,
 }
 pub(super) type Bounds = [Vec3; 2];
@@ -55,6 +56,7 @@ impl Alpha {
 pub(super) struct Section {
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
+    pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
     pub translucent: Alpha,
     pub vertices: Arc<dx::MeshData>,
@@ -118,7 +120,11 @@ impl Renderer {
         self.device.caps.software_vertices && self.sides
     }
 
-    pub fn solid_workload(&self) -> [u64; 6] {
+    pub fn solid_edge_bytes(&self) -> usize {
+        self.sections.values().map(|s| s.edge_boxes.bytes()).sum()
+    }
+
+    pub fn solid_workload(&self) -> [u64; 8] {
         // Queried only on trial snapshots. Count final ranges after gap coalescing.
         let vertices = self
             .solid_batches
@@ -136,6 +142,8 @@ impl Renderer {
                 .values()
                 .map(|b| b.bridged_vertices)
                 .sum(),
+            self.solid_cache.edge_trimmed,
+            self.solid_cache.edge_tests,
         ]
     }
 
@@ -182,6 +190,13 @@ pub(super) fn region_key(key: SectionKey) -> RegionKey {
         key.0.div_euclid(8),
         key.1.div_euclid(8),
         key.2.div_euclid(8),
+    )
+}
+pub(super) fn section_offset(key: SectionKey) -> Vec3 {
+    Vec3::new(
+        (key.0.rem_euclid(8) * 16) as f32,
+        (key.1.rem_euclid(8) * 16) as f32,
+        (key.2.rem_euclid(8) * 16) as f32,
     )
 }
 pub(super) fn region_origin(region: RegionKey, layout: ColumnLayout, camera: DVec3) -> Vec3 {
@@ -541,6 +556,7 @@ impl Renderer {
             solid,
             solid_bounds,
             solid_clusters,
+            edge_boxes,
             translucent,
             shadow,
             sides,
@@ -555,7 +571,8 @@ impl Renderer {
                 .map(|p| p.face_bands.bytes() as u64)
                 .sum::<u64>()
             + u64::from(solid_bounds.is_some()) * size_of::<SolidBounds>() as u64
-            + size_of_val(solid_clusters.as_ref()) as u64;
+            + size_of_val(solid_clusters.as_ref()) as u64
+            + edge_boxes.bytes() as u64;
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;
         self.release_gpu_section(key);
         if let Some(old) = self.sections.remove(&key) {
@@ -569,6 +586,7 @@ impl Renderer {
                 solid,
                 solid_bounds,
                 solid_clusters,
+                edge_boxes,
                 translucent,
                 vertices: shadow,
                 gpu: Vec::new(),
@@ -1117,6 +1135,7 @@ mod tests {
             solid: Vec::new(),
             solid_bounds: None,
             solid_clusters: Box::default(),
+            edge_boxes: Default::default(),
             translucent: Alpha::Empty,
             vertices: Arc::new(dx::MeshData::new(&[])),
             gpu: Vec::new(),

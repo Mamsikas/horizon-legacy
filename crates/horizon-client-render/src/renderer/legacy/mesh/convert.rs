@@ -38,6 +38,7 @@ pub(in super::super) struct Scratch {
 pub(in super::super) struct Converted {
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
+    pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
     pub translucent: Alpha,
     pub shadow: Arc<dx::MeshData>,
@@ -136,11 +137,7 @@ impl Scratch {
         let vertices = &mut self.vertices;
         vertices.clear();
         vertices.reserve(mesh.solid.len() + mesh.translucent.len());
-        let offset = Vec3::new(
-            (key.0.rem_euclid(8) * 16) as f32,
-            (key.1.rem_euclid(8) * 16) as f32,
-            (key.2.rem_euclid(8) * 16) as f32,
-        );
+        let offset = section_offset(key);
         let mut solid_bounds =
             (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
@@ -185,6 +182,7 @@ impl Scratch {
                 bucket: bucket as u8,
                 clusters: start..solid_clusters.len() as u16,
                 fine_clusters: 0..0,
+                edge_groups: Default::default(),
                 face_bands: Default::default(),
             });
             vertices.extend_from_slice(part);
@@ -198,6 +196,15 @@ impl Scratch {
                     &vertices[first..first + packet.count as usize],
                     solid_mode == dx::SolidMode::Interior,
                 );
+            }
+        }
+        let mut edge_boxes = dx::SolidEdges::default();
+        if self.software_vertices && solid_mode == dx::SolidMode::Edges && !solid.is_empty() {
+            let _span = crate::spans::guard("d3d9_solid_edge_index");
+            for packet in &mut solid {
+                let first = packet.first as usize;
+                packet.edge_groups =
+                    edge_boxes.append(&vertices[first..first + packet.count as usize]);
             }
         }
         if self.software_vertices {
@@ -293,6 +300,7 @@ impl Scratch {
             solid,
             solid_bounds,
             solid_clusters: solid_clusters.into_boxed_slice(),
+            edge_boxes,
             translucent,
             shadow,
             sides,

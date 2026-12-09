@@ -32,7 +32,7 @@ rendering path.
 3. Each capture takes ten minutes and contains three windows per arm (AB, BA,
    AB). Each switch refreshes the meshes and waits at least 25 seconds and
    for the upload backlog before marking the measurement interval. In the original Solid1 build, normal
-   play, cancellation and completion used A. Later builds restore Solid1 B. For repeatability use three
+   play, cancellation and completion used A. Completion restores the accepted default of the running build. For repeatability use three
    test-world captures and one server control at the previous viewpoints.
 4. Read the local capture with
    `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf`.
@@ -75,7 +75,7 @@ The vertex delta includes the final batch layout. On the server the payload
 was 155,892 bytes, planning took 0.333 / 0.364 ms, and median submitted
 vertices were 67,587 / 55,232. Entities also fell from 15.476 to 14.495 ms in
 this single capture, so they contributed to the measured frame-rate difference.
-Solid1 B is the new software-VP default.
+Solid1 B became the baseline for Solid2.
 
 ## Solid2 experiment
 
@@ -84,7 +84,7 @@ settings. Each 9 min 45 s capture contains three windows per arm in the order
 ABC, BCA, CAB. The client reloads the section meshes at each switch, warms
 up for at least 25 seconds, and waits for the upload backlog to drain.
 Use the existing analyzer, three captures in the test world and one on the
-control server. Normal play resumes with Solid1 B on completion or early stop.
+control server. The original Solid2 build restored Solid1 B on completion or early stop.
 
 | Arm | Minimum gap for splitting a contiguous draw | Internal face gap lookup |
 | --- | ---: | --- |
@@ -104,5 +104,52 @@ For B versus A inspect the final submitted vertices, actual draws and the
 `bridged` count after coalescing. For C versus B inspect `interior_removed`
 before coalescing, final work, resident index bytes and Solid + plan wall time.
 Inspect full-frame throughput, typical frame p95 and the entity interval in the
-same windows. Solid2 has host geometry and scheduling coverage. Its frame
-time on the target hardware remains to be measured.
+same windows. The same measurement definitions apply to Solid2.
+
+## Solid2 measurements on GMA3150
+
+All 36 slots supplied 35 s of complete render-thread blocks. Each arm has nine
+slot means across three test-world captures and three slot means in one server
+capture. Draws and vertices are medians of slot-level resident snapshot means.
+
+| Scene | Arm | Solid + plan (ms/frame) | FPS | Typical frame p95 (ms) | Draws | Submitted vertices |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Test world | A | 7.827 | 49.10 | 24.55 | 29 | 22,024 |
+| Test world | B | 7.604 | 49.82 | 24.25 | 31 | 21,692 |
+| Test world | C | 7.601 | 49.94 | 24.04 | 30 | 21,692 |
+| Server control | A | 18.402 | 17.18 | 63.20 | 105.5 | 55,440 |
+| Server control | B | 18.174 | 17.34 | 62.84 | 133.5 | 50,812 |
+| Server control | C | 17.859 | 17.47 | 61.74 | 120 | 50,960 |
+
+Solid2 B is the software-VP default. The three test-world captures each favor
+B over A by 0.164, 0.284 and 0.268 ms/frame respectively. On the server the
+smaller gap bridged 440 previously rejected vertices per sampled frame versus
+5,068 in A. Fewer vertices can offset extra draw calls under software VP.
+The server's three within-block Solid + plan differences (B minus A) were
+−0.567, −0.717 and +0.446 ms/frame. This single control supports the change in
+workload; the server timing effect remains uncertain. C removed zero extra
+interior vertices in all four captures and allocated additional index memory.
+
+## Solid3 experiment
+
+Use `/profiler start client solid3_ab` at each previous stationary viewpoint
+with software VP and block face culling enabled. Record three test-world runs
+and one server control with the same settings. Each capture lasts 12 minutes,
+with four pairs of 90 s slots in the order AB, BA, BA, AB. All slots reload
+and wait at least 25 s for warmup and upload completion. A usual full slot
+contains 60 s of complete measured blocks. The analyzer prints B minus A for
+each pair. Keep the sign and size of all four differences when interpreting
+small gains; record the frame p95 and changing entity load alongside them.
+
+A is Solid2 B. New B adds a section-local index on software VP. It checks the
+ends of the surviving range only for sections crossing the frustum. Each box
+covers at least eight consecutive quads, rounds outward to eighths of a block
+and uses the same padded clip test as the existing frustum plan. An unknown
+box keeps its geometry. The extra box payload is bounded at 6 KiB per indexed
+section. Original packet order, the 128-vertex split threshold and TS2 apply
+to both arms. Opening the world, finishing or stopping the trial uses A.
+
+Compare `edge_removed` (before coalescing), final submitted vertices, draws and
+Solid + plan. `edge_tests` counts group bounds examined per sampled resident
+frame and `edge_bytes` measures allocated resident box payload. The optional
+`d3d9_solid_edge_index` span covers index construction during conversion.

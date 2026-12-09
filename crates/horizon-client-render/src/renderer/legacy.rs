@@ -274,7 +274,9 @@ impl Renderer {
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
         let ts_mode = Arc::new(std::sync::atomic::AtomicU8::new(dx::TsMode::ViewTrim as u8));
-        let solid_mode = Arc::new(std::sync::atomic::AtomicU8::new(dx::SolidMode::Faces as u8));
+        let solid_mode = Arc::new(std::sync::atomic::AtomicU8::new(
+            dx::SolidMode::default() as u8
+        ));
         let compactor = mesh::Compactor::new(
             sprites.layout.clone(),
             device.compact_vertices(),

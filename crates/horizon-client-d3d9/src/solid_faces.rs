@@ -11,11 +11,12 @@ const TIGHT_GAP: u32 = 128;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum SolidMode {
-    #[default]
     Faces,
     Fine,
+    #[default]
     Tight,
     Interior,
+    Edges,
 }
 
 impl SolidMode {
@@ -24,13 +25,15 @@ impl SolidMode {
             x if x == Self::Fine as u8 => Self::Fine,
             x if x == Self::Tight as u8 => Self::Tight,
             x if x == Self::Interior as u8 => Self::Interior,
-            _ => Self::Faces,
+            x if x == Self::Faces as u8 => Self::Faces,
+            x if x == Self::Edges as u8 => Self::Edges,
+            _ => Self::default(),
         }
     }
 
     pub fn split_threshold(self, original: Option<u32>) -> Option<u32> {
         match self {
-            Self::Tight | Self::Interior => original.map(|_| TIGHT_GAP),
+            Self::Tight | Self::Interior | Self::Edges => original.map(|_| TIGHT_GAP),
             _ => original,
         }
     }

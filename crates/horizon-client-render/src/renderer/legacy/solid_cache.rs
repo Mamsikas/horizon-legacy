@@ -39,6 +39,8 @@ pub(super) struct SolidCache {
     trimmed_vertices: u64,
     pub(super) face_trimmed: u64,
     pub(super) interior_trimmed: u64,
+    pub(super) edge_trimmed: u64,
+    pub(super) edge_tests: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
@@ -85,9 +87,12 @@ impl SolidCache {
         clip: Option<Clip<'_>>,
     ) -> bool {
         let face_bands = sides && clip.is_some_and(|c| c.mode != dx::SolidMode::Fine);
+        let edges = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Edges);
         let interior = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Interior);
         self.face_trimmed = 0;
         self.interior_trimmed = 0;
+        self.edge_trimmed = 0;
+        self.edge_tests = 0;
         self.probe.clear();
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
@@ -108,6 +113,8 @@ impl SolidCache {
                 self.trimmed_vertices = 0;
                 self.face_trimmed = 0;
                 self.interior_trimmed = 0;
+                self.edge_trimmed = 0;
+                self.edge_tests = 0;
                 self.generation = None;
                 return false;
             }
@@ -151,11 +158,22 @@ impl SolidCache {
             } else {
                 0
             };
-            if partial != 0 || (clipper.is_some() && !section.solid_clusters.is_empty()) {
+            // Use the same region transform, driver padding and frustum as the coarse pass.
+            let edge_clip = clipper
+                .as_ref()
+                .filter(|_| edges && section.edge_boxes.bytes() != 0)
+                .map(|(clipper, _)| (clipper, mesh::section_offset(v.key)));
+            if partial != 0
+                || edge_clip.is_some()
+                || (clipper.is_some() && !section.solid_clusters.is_empty())
+            {
                 for (i, packet) in section.solid.iter().enumerate() {
                     let by_plane =
                         partial & (1 << packet.bucket) != 0 && !packet.face_bands.is_empty();
-                    if (!by_plane && (clipper.is_none() || packet.clusters.is_empty()))
+                    let edge = edge_clip.filter(|_| !packet.edge_groups.is_empty());
+                    if (!by_plane
+                        && edge.is_none()
+                        && (clipper.is_none() || packet.clusters.is_empty()))
                         || buckets & (1 << packet.bucket) == 0
                         || !stamp.ranges[..stamp.count].iter().any(|&[first, count]| {
                             first < packet.source.end && packet.source.start < first + count
@@ -173,6 +191,18 @@ impl SolidCache {
                         let count = range.len();
                         range = packet.face_bands.trim(packet.bucket, eye, range);
                         self.face_trimmed += (count - range.len()) as u64;
+                    }
+                    if let Some((clipper, offset)) = edge {
+                        let before = range.len();
+                        let (kept, tests) =
+                            section
+                                .edge_boxes
+                                .refine(packet.edge_groups, range, |bounds| {
+                                    clipper.outside(bounds.map(|p| p + offset))
+                                });
+                        self.edge_trimmed += (before - kept.len()) as u64;
+                        self.edge_tests += u64::from(tests);
+                        range = kept;
                     }
                     let gap = if by_plane && interior {
                         packet

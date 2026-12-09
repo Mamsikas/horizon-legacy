@@ -10,6 +10,7 @@ pub(super) enum Experiment {
     Strafe,
     SolidFaces,
     SolidGaps,
+    SolidEdges,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -18,6 +19,7 @@ impl Experiment {
             "ts2_ab" => Some(Self::Ts2),
             "ts2_turn" => Some(Self::Turn),
             "ts2_strafe" => Some(Self::Strafe),
+            "solid3_ab" => Some(Self::SolidEdges),
             "solid2_abc" => Some(Self::SolidGaps),
             "solid1_ab" => Some(Self::SolidFaces),
             _ => None,
@@ -31,10 +33,11 @@ impl Experiment {
             Self::Strafe => "ts2_strafe",
             Self::SolidFaces => "solid1_ab",
             Self::SolidGaps => "solid2_abc",
+            Self::SolidEdges => "solid3_ab",
         }
     }
     fn solid(self) -> bool {
-        matches!(self, Self::SolidFaces | Self::SolidGaps)
+        matches!(self, Self::SolidFaces | Self::SolidGaps | Self::SolidEdges)
     }
 
     fn modes(self, index: usize) -> (TsMode, SolidMode) {
@@ -44,6 +47,10 @@ impl Experiment {
                 ([TsMode::Spatial, TsMode::ViewTrim][index], SolidMode::Fine)
             }
             Self::SolidFaces => (TsMode::ViewTrim, [SolidMode::Fine, SolidMode::Faces][index]),
+            Self::SolidEdges => (
+                TsMode::ViewTrim,
+                [SolidMode::Tight, SolidMode::Edges][index],
+            ),
             Self::SolidGaps => (
                 TsMode::ViewTrim,
                 [SolidMode::Faces, SolidMode::Tight, SolidMode::Interior][index],
@@ -56,6 +63,8 @@ impl Experiment {
             // Rotate the three arms through early, middle and late positions.
             // All slots start at the same phase of the five-second profiler blocks.
             Self::SolidGaps => (&[0, 1, 2, 1, 2, 0, 2, 0, 1], 65),
+            // Four matched pairs. Both arms have the same mean slot position.
+            Self::SolidEdges => (&[0, 1, 1, 0, 1, 0, 0, 1], 90),
             _ => (&[0, 1, 1, 0, 0, 1], 100),
         }
     }
@@ -196,9 +205,10 @@ impl Game<'_> {
                     && let Some(r) = &self.renderer
                 {
                     let msg = format!(
-                        "DX9 Solid index slot={} arm={arm} bytes={}",
+                        "DX9 Solid index slot={} arm={arm} bytes={} edge_bytes={}",
                         slot + 1,
-                        r.solid_face_bytes()
+                        r.solid_face_bytes(),
+                        r.solid_edge_bytes()
                     );
                     log::info!("{msg}");
                     self.profile.perf.mark(now, &msg);
@@ -258,9 +268,11 @@ impl Game<'_> {
                             cold_bytes,
                             interior_removed,
                             bridged,
+                            edge_removed,
+                            edge_tests,
                         ] = renderer.solid_workload();
                         format!(
-                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes} interior_removed={interior_removed} bridged={bridged}",
+                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes} interior_removed={interior_removed} bridged={bridged} edge_removed={edge_removed} edge_tests={edge_tests}",
                             slot + 1
                         )
                     } else {
@@ -294,7 +306,7 @@ impl Game<'_> {
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                let solid_changed = renderer.set_solid_mode(SolidMode::Faces);
+                let solid_changed = renderer.set_solid_mode(SolidMode::default());
                 if renderer.set_ts_mode(TsMode::ViewTrim) || solid_changed {
                     self.all_sections_changed();
                 }
