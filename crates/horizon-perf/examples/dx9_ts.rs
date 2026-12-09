@@ -142,8 +142,11 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         .find_map(|s| s.strip_prefix("trial="))
         .unwrap_or("ts_ab");
     println!("experiment {experiment}");
-    let solid_trial = matches!(experiment, "solid1_ab" | "solid2_abc" | "solid3_ab");
-    let mut solid_pairs: BTreeMap<usize, [Option<f64>; 2]> = BTreeMap::new();
+    let solid_trial = matches!(
+        experiment,
+        "solid1_ab" | "solid2_abc" | "solid3_ab" | "solid4_ab"
+    );
+    let mut solid_pairs: BTreeMap<usize, [Option<(f64, f64)>; 2]> = BTreeMap::new();
     let plan = ids.get("terrain indices/cold draws").copied();
     let entities = ids.get("entities").copied();
     if solid_trial && plan.is_none() {
@@ -215,7 +218,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 "  Solid plan/cold {planning:.3} ms/frame; combined {:.3} ms/frame",
                 solid + planning
             );
-            if experiment == "solid3_ab" {
+            if matches!(experiment, "solid3_ab" | "solid4_ab") {
                 let slot = slot
                     .parse::<usize>()?
                     .checked_sub(1)
@@ -223,9 +226,10 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 let index = match arm {
                     "A" => 0,
                     "B" => 1,
-                    _ => return Err("unexpected Solid3 arm".into()),
+                    _ => return Err("unexpected matched Solid arm".into()),
                 };
-                solid_pairs.entry(slot / 2 + 1).or_default()[index] = Some(solid + planning);
+                solid_pairs.entry(slot / 2 + 1).or_default()[index] =
+                    Some((solid + planning, planning));
             }
             if let Some(index) = capture.marks.iter().find(|m| {
                 m.side() == Side::Client
@@ -244,6 +248,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             let mut gaps = [0u64; 2];
             let mut edge_totals = [0u64; 2];
             let mut edge_samples = 0u32;
+            let mut parent_checks = 0u64;
+            let mut contained_packets = 0u64;
+            let mut parent_samples = 0u32;
             let mut gap_samples = 0u32;
             let mut resident = 0u32;
             let mut cold = 0u32;
@@ -275,6 +282,13 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                         edge_totals[0] += removed;
                         edge_totals[1] += tests;
                     }
+                    if let [Some(checks), Some(packets)] =
+                        ["parent_tests", "contained_packets"].map(value)
+                    {
+                        parent_checks += checks;
+                        contained_packets += packets;
+                        parent_samples += 1;
+                    }
                     for (sum, v) in totals.iter_mut().zip([draws, vertices, removed]) {
                         *sum += v;
                     }
@@ -296,6 +310,14 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 let [removed, tests] = edge_totals.map(|v| v as f64 / f64::from(edge_samples));
                 println!(
                     "  {edge_samples} resident snapshots: {tests:.1} edge groups checked, {removed:.0} extra vertices clipped before coalescing"
+                );
+            }
+            if parent_samples > 0 {
+                let samples = f64::from(parent_samples);
+                println!(
+                    "  {parent_samples} resident snapshots: {:.1} parent boxes tested, {:.1} packets skipped child frustum checks",
+                    parent_checks as f64 / samples,
+                    contained_packets as f64 / samples
                 );
             }
             if cold > 0 {
@@ -385,11 +407,14 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         total.1 += seconds;
     }
     for (pair, costs) in solid_pairs {
-        if let [Some(a), Some(b)] = costs {
+        if let [Some((a, plan_a)), Some((b, plan_b))] = costs {
             println!(
                 "pair {pair}  Solid + plan B minus A  {:+.3} ms/frame",
                 b - a
             );
+            if experiment == "solid4_ab" {
+                println!("  plan/cold B minus A  {:+.3} ms/frame", plan_b - plan_a);
+            }
         } else {
             println!("pair {pair}  missing measured arm");
         }

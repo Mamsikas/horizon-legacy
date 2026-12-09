@@ -121,7 +121,7 @@ capture. Draws and vertices are medians of slot-level resident snapshot means.
 | Server control | B | 18.174 | 17.34 | 62.84 | 133.5 | 50,812 |
 | Server control | C | 17.859 | 17.47 | 61.74 | 120 | 50,960 |
 
-Solid2 B is the software-VP default. The three test-world captures each favor
+Solid2 B became the baseline for Solid3. The three test-world captures each favor
 B over A by 0.164, 0.284 and 0.268 ms/frame respectively. On the server the
 smaller gap bridged 440 previously rejected vertices per sampled frame versus
 5,068 in A. Fewer vertices can offset extra draw calls under software VP.
@@ -147,9 +147,59 @@ covers at least eight consecutive quads, rounds outward to eighths of a block
 and uses the same padded clip test as the existing frustum plan. An unknown
 box keeps its geometry. The extra box payload is bounded at 6 KiB per indexed
 section. Original packet order, the 128-vertex split threshold and TS2 apply
-to both arms. Opening the world, finishing or stopping the trial uses A.
+to both arms. The original Solid3 build restored A outside the trial.
 
 Compare `edge_removed` (before coalescing), final submitted vertices, draws and
 Solid + plan. `edge_tests` counts group bounds examined per sampled resident
 frame and `edge_bytes` measures allocated resident box payload. The optional
 `d3d9_solid_edge_index` span covers index construction during conversion.
+
+## Solid3 measurements on GMA3150
+
+All 32 slots contributed 60 s of complete render-thread measurements and 13
+resident work snapshots each. The three world captures ran in one process.
+The server capture ran after a client restart. Each difference below compares
+two arms within the same capture. Times are ms/frame.
+
+| Scene | Solid + plan A / B | FPS A / B | Typical frame p95 A / B | Paired Solid + plan B minus A |
+| --- | ---: | ---: | ---: | ---: |
+| Test world 1 | 7.689 / 7.766 | 49.25 / 49.20 | 23.92 / 23.89 | +0.028, +0.027, +0.127, −0.050 |
+| Test world 2 | 7.752 / 7.694 | 49.28 / 49.14 | 24.39 / 24.26 | −0.004, +0.062, −0.411, +0.071 |
+| Test world 3 | 7.790 / 7.662 | 49.12 / 49.44 | 23.81 / 23.64 | −0.017, −0.114, −0.181, −0.178 |
+| Three world captures | 7.771 / 7.684 | 49.22 / 49.26 | 23.97 / 23.78 | median −0.011 |
+| Server control | 17.988 / 17.299 | 17.74 / 17.99 | 60.69 / 60.29 | −0.698, −0.922, −0.707, −0.497 |
+
+B becomes the new software-VP default. In the test world it submitted 20,996
+vertices versus 21,692 in A, with 30 versus 31 draws. It examined 89 extra
+edge groups per sampled frame and planning rose from 0.396 to 0.485 ms.
+The small world timing benefit varied across repeats. On the server B sent
+about 47,896 vertices versus 50,904, with 122.7 versus 126.8 draws. Planning
+rose from 0.379 to 0.491 ms but the Solid draw fell from 17.609 to 16.809 ms.
+Edge index payloads were 61,392 and 150,336 bytes respectively. Server Entity
+cost was 14.123 / 14.171 ms in A / B and slightly higher in B in every pair.
+The earlier interrupted server attempts were excluded. The cause of the
+reported higher Entity cost before restarting is undetermined.
+
+## Solid4 experiment
+
+Run `/profiler start client solid4_ab` three times at the previous test-world
+viewpoint and once at the server control viewpoint, with the same settings.
+Each capture uses four pairs, AB, BA, BA, AB, over twelve minutes. Normal play,
+completion and cancellation use the accepted Solid3 B.
+
+A is Solid3 B. In the new B, a surviving indexed packet can inherit full
+frustum containment from its parent face bucket. All packets in the bucket
+share one padded bounds test per section per frame. If the parent is wholly
+inside, child coarse, fine and edge frustum tests can be skipped. Partial or
+unknown parents use A's tests. Back-facing planes and gap coalescing still
+apply. The two arms use the same mesh and indices. Only the initial slot
+forces a mesh reload so allocator placement stays matched between arms.
+Each slot still waits for the usual warmup and upload backlog. Ordinary
+world updates continue throughout the capture.
+
+Compare paired `terrain indices/cold draws`, Solid + plan, and full-frame
+timing. Inspect `parent_tests`, `contained_packets` and `edge_tests` for
+the cost and coverage of the shortcut. With the same camera, resident scene
+and arena layout, both arms should produce the same plane/edge trim counts,
+draws and final vertex ranges. Host geometry comparisons across 801 synthetic
+views exercised movement, partial containment and back-facing planes.

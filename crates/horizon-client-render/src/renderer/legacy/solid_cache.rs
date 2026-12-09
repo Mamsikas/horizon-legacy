@@ -41,6 +41,8 @@ pub(super) struct SolidCache {
     pub(super) interior_trimmed: u64,
     pub(super) edge_trimmed: u64,
     pub(super) edge_tests: u64,
+    pub(super) parent_tests: u64,
+    pub(super) contained_packets: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
@@ -87,12 +89,15 @@ impl SolidCache {
         clip: Option<Clip<'_>>,
     ) -> bool {
         let face_bands = sides && clip.is_some_and(|c| c.mode != dx::SolidMode::Fine);
-        let edges = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Edges);
+        let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());
+        let hierarchy = edges && clip.is_some_and(|c| c.mode == dx::SolidMode::Contained);
         let interior = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Interior);
         self.face_trimmed = 0;
         self.interior_trimmed = 0;
         self.edge_trimmed = 0;
         self.edge_tests = 0;
+        self.parent_tests = 0;
+        self.contained_packets = 0;
         self.probe.clear();
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
@@ -115,6 +120,8 @@ impl SolidCache {
                 self.interior_trimmed = 0;
                 self.edge_trimmed = 0;
                 self.edge_tests = 0;
+                self.parent_tests = 0;
+                self.contained_packets = 0;
                 self.generation = None;
                 return false;
             }
@@ -167,6 +174,8 @@ impl SolidCache {
                 || edge_clip.is_some()
                 || (clipper.is_some() && !section.solid_clusters.is_empty())
             {
+                let parent_clip = clipper.as_ref().filter(|_| hierarchy);
+                let mut parents = Containment::default();
                 for (i, packet) in section.solid.iter().enumerate() {
                     let by_plane =
                         partial & (1 << packet.bucket) != 0 && !packet.face_bands.is_empty();
@@ -181,18 +190,31 @@ impl SolidCache {
                     {
                         continue;
                     }
-                    let mut range = clipped_packet(
-                        section,
-                        packet,
-                        clipper.as_ref().map(|c| &c.0),
-                        fine_clusters,
-                    );
+                    // A packet in a fully contained bucket can still have back-facing ends.
+                    let contained = parent_clip.is_some_and(|(clipper, bounds)| {
+                        (!packet.clusters.is_empty() || edge.is_some())
+                            && parents.check(packet.bucket, bounds, clipper)
+                    });
+                    let mut range = if contained {
+                        self.contained_packets += 1;
+                        if !by_plane {
+                            continue;
+                        }
+                        0..packet.count
+                    } else {
+                        clipped_packet(
+                            section,
+                            packet,
+                            clipper.as_ref().map(|c| &c.0),
+                            fine_clusters,
+                        )
+                    };
                     if by_plane {
                         let count = range.len();
                         range = packet.face_bands.trim(packet.bucket, eye, range);
                         self.face_trimmed += (count - range.len()) as u64;
                     }
-                    if let Some((clipper, offset)) = edge {
+                    if !contained && let Some((clipper, offset)) = edge {
                         let before = range.len();
                         let (kept, tests) =
                             section
@@ -225,6 +247,7 @@ impl SolidCache {
                         });
                     }
                 }
+                self.parent_tests += u64::from(parents.tested.count_ones());
             }
             self.probe.push(stamp);
         }
@@ -244,6 +267,32 @@ impl SolidCache {
             self.generation = Some(generation);
             false
         }
+    }
+}
+
+// Per section and frame. Only test a parent when a surviving child has a clip index.
+#[derive(Default)]
+struct Containment {
+    tested: u8,
+    inside: u8,
+}
+impl Containment {
+    fn check(&mut self, bucket: u8, bounds: &mesh::SolidBounds, clipper: &Clipper<'_>) -> bool {
+        let bit = 1 << bucket;
+        if self.tested & bit == 0 {
+            self.tested |= bit;
+            let [lo, hi] = bounds[usize::from(bucket)];
+            if lo.is_finite()
+                && hi.is_finite()
+                && lo.cmple(hi).all()
+                && clipper
+                    .frustum
+                    .contains(lo + clipper.min_offset, hi + clipper.max_offset)
+            {
+                self.inside |= bit;
+            }
+        }
+        self.inside & bit != 0
     }
 }
 
@@ -374,6 +423,24 @@ pub(super) fn section_fog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fully_contained_finite_parent_boxes_skip_child_tests() {
+        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
+        let clipper = Clipper::new(&frustum, Vec3::new(-4., 0., 0.));
+        let mut bounds = [[Vec3::NAN; 2]; 7];
+        bounds[0] = [Vec3::new(3.5, -0.5, -0.5), Vec3::new(4.5, 0.5, 0.5)];
+        bounds[1] = [bounds[0][0], Vec3::new(4.999, 0.5, 0.5)];
+        bounds[2] = [Vec3::ONE, Vec3::ZERO];
+        bounds[3] = [Vec3::splat(10.), Vec3::splat(11.)];
+        let mut parents = Containment::default();
+        for bucket in [0, 0, 1, 2, 3, 4] {
+            assert_eq!(parents.check(bucket, &bounds, &clipper), bucket == 0);
+        }
+        assert_eq!(parents.tested.count_ones(), 5);
+        let moved = Clipper::new(&frustum, Vec3::ZERO);
+        assert!(!Containment::default().check(0, &bounds, &moved));
+    }
 
     #[test]
     fn solid_group_culling_keeps_clip_edges_and_unknown_bounds() {

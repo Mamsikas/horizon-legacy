@@ -124,7 +124,7 @@ impl Renderer {
         self.sections.values().map(|s| s.edge_boxes.bytes()).sum()
     }
 
-    pub fn solid_workload(&self) -> [u64; 8] {
+    pub fn solid_workload(&self) -> [u64; 10] {
         // Queried only on trial snapshots. Count final ranges after gap coalescing.
         let vertices = self
             .solid_batches
@@ -144,6 +144,8 @@ impl Renderer {
                 .sum(),
             self.solid_cache.edge_trimmed,
             self.solid_cache.edge_tests,
+            self.solid_cache.parent_tests,
+            self.solid_cache.contained_packets,
         ]
     }
 

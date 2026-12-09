@@ -11,6 +11,7 @@ pub(super) enum Experiment {
     SolidFaces,
     SolidGaps,
     SolidEdges,
+    SolidContained,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -19,6 +20,7 @@ impl Experiment {
             "ts2_ab" => Some(Self::Ts2),
             "ts2_turn" => Some(Self::Turn),
             "ts2_strafe" => Some(Self::Strafe),
+            "solid4_ab" => Some(Self::SolidContained),
             "solid3_ab" => Some(Self::SolidEdges),
             "solid2_abc" => Some(Self::SolidGaps),
             "solid1_ab" => Some(Self::SolidFaces),
@@ -34,10 +36,14 @@ impl Experiment {
             Self::SolidFaces => "solid1_ab",
             Self::SolidGaps => "solid2_abc",
             Self::SolidEdges => "solid3_ab",
+            Self::SolidContained => "solid4_ab",
         }
     }
     fn solid(self) -> bool {
-        matches!(self, Self::SolidFaces | Self::SolidGaps | Self::SolidEdges)
+        matches!(
+            self,
+            Self::SolidFaces | Self::SolidGaps | Self::SolidEdges | Self::SolidContained
+        )
     }
 
     fn modes(self, index: usize) -> (TsMode, SolidMode) {
@@ -47,6 +53,10 @@ impl Experiment {
                 ([TsMode::Spatial, TsMode::ViewTrim][index], SolidMode::Fine)
             }
             Self::SolidFaces => (TsMode::ViewTrim, [SolidMode::Fine, SolidMode::Faces][index]),
+            Self::SolidContained => (
+                TsMode::ViewTrim,
+                [SolidMode::Edges, SolidMode::Contained][index],
+            ),
             Self::SolidEdges => (
                 TsMode::ViewTrim,
                 [SolidMode::Tight, SolidMode::Edges][index],
@@ -64,7 +74,7 @@ impl Experiment {
             // All slots start at the same phase of the five-second profiler blocks.
             Self::SolidGaps => (&[0, 1, 2, 1, 2, 0, 2, 0, 1], 65),
             // Four matched pairs. Both arms have the same mean slot position.
-            Self::SolidEdges => (&[0, 1, 1, 0, 1, 0, 0, 1], 90),
+            Self::SolidEdges | Self::SolidContained => (&[0, 1, 1, 0, 1, 0, 0, 1], 90),
             _ => (&[0, 1, 1, 0, 0, 1], 100),
         }
     }
@@ -190,9 +200,11 @@ impl Game<'_> {
                 renderer.set_ts_mode(ts);
                 renderer.set_solid_mode(solid);
             }
-            // Invalidate the old worker epoch and resident VBs, including when the
-            // same arm repeats. Keep reload, compaction and warmup out of the sample.
-            self.all_sections_changed();
+            // Solid4 compares two frame planners over the same mesh. Keep arena
+            // placement paired after the initial load; ordinary world edits still apply.
+            if slot == 0 || !matches!(experiment, Experiment::SolidContained) {
+                self.all_sections_changed();
+            }
             "warmup"
         } else if matches!(trial.phase, Phase::Warmup)
             && elapsed % slot_seconds >= WARMUP
@@ -270,9 +282,11 @@ impl Game<'_> {
                             bridged,
                             edge_removed,
                             edge_tests,
+                            parent_tests,
+                            contained_packets,
                         ] = renderer.solid_workload();
                         format!(
-                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes} interior_removed={interior_removed} bridged={bridged} edge_removed={edge_removed} edge_tests={edge_tests}",
+                            "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes} interior_removed={interior_removed} bridged={bridged} edge_removed={edge_removed} edge_tests={edge_tests} parent_tests={parent_tests} contained_packets={contained_packets}",
                             slot + 1
                         )
                     } else {
@@ -306,8 +320,9 @@ impl Game<'_> {
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                let solid_changed = renderer.set_solid_mode(SolidMode::default());
-                if renderer.set_ts_mode(TsMode::ViewTrim) || solid_changed {
+                let reload_solid = renderer.set_solid_mode(SolidMode::default())
+                    && !matches!(trial.experiment, Experiment::SolidContained);
+                if renderer.set_ts_mode(TsMode::ViewTrim) || reload_solid {
                     self.all_sections_changed();
                 }
             }

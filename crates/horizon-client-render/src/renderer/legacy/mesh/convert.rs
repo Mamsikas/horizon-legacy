@@ -199,7 +199,7 @@ impl Scratch {
             }
         }
         let mut edge_boxes = dx::SolidEdges::default();
-        if self.software_vertices && solid_mode == dx::SolidMode::Edges && !solid.is_empty() {
+        if self.software_vertices && solid_mode.uses_edge_index() && !solid.is_empty() {
             let _span = crate::spans::guard("d3d9_solid_edge_index");
             for packet in &mut solid {
                 let first = packet.first as usize;
