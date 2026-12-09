@@ -23,7 +23,7 @@ pub(crate) fn staged_quad_count(slices: &[&[Vertex]], limit: usize) -> Option<us
 
 /// A user-memory draw starts at vertex zero and consumes the same INDEX16
 /// prefix as the shared IB. Its backing table already reflects the HAL caps.
-#[cfg(any(all(windows, feature = "dev-diagnostics"), test))]
+#[cfg(any(windows, test))]
 pub(crate) fn quad_index_prefix(indices: &[u16], vertices: usize) -> Option<&[u16]> {
     if !vertices.is_multiple_of(4) {
         return None;
@@ -320,6 +320,44 @@ impl IndexBatch {
         self.end = self.end.max(end);
         Ok(())
     }
+    /// Build a separate tight vertex window for each static entity material
+    /// range. Compare every FVF bit, including signed zero and both UV sets.
+    /// Called only when constructing a section, never when drawing a frame.
+    pub fn shared_entity_vertices<'a>(
+        ranges: impl Iterator<Item = &'a [Vertex]>,
+    ) -> Option<(Vec<Vertex>, Self)> {
+        use std::collections::HashMap;
+        let mut seen = HashMap::<[u32; 8], u16>::new();
+        let mut vertices = Vec::new();
+        let mut batch = Self::default();
+        let mut source = 0usize;
+        for range in ranges {
+            source = source.checked_add(range.len())?;
+            if range.is_empty() || !range.len().is_multiple_of(4) || source > 65536 {
+                return None;
+            }
+            seen.clear();
+            seen.try_reserve(range.len()).ok()?;
+            vertices.try_reserve(range.len()).ok()?;
+            batch.indices.try_reserve(range.len() / 4 * 6).ok()?;
+            batch.windows.try_reserve(1).ok()?;
+            batch.window_start = vertices.len() as u32;
+            for quad in range.as_chunks::<4>().0 {
+                let [a, b, c, d] = quad.each_ref().map(|v| {
+                    *seen.entry(bytemuck::cast(*v)).or_insert_with(|| {
+                        let index = vertices.len() as u16;
+                        vertices.push(*v);
+                        index
+                    })
+                });
+                batch.indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+            batch.window_end = vertices.len() as u32;
+            batch.finish_group()?;
+        }
+        batch.end = vertices.len() as u32;
+        (vertices.len() < source).then_some((vertices, batch))
+    }
     /// Build ordered windows from canonical solid ranges. Each joined window
     /// can expose at most 1/16 more vertices to software VP than it references.
     pub fn dense_solid(
@@ -461,6 +499,71 @@ pub fn fog_interval(environment: (f32, f32), distance: (f32, f32)) -> (f32, f32)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indexed_entity_ranges_replay_the_exact_triangle_stream() {
+        use bytemuck::Zeroable;
+        let v = Vertex::zeroed();
+        let pos = Vertex {
+            pos: [-0.0, 0.0, 0.0],
+            ..v
+        };
+        let uv = Vertex {
+            uv: [1.0, 0.0],
+            ..v
+        };
+        let light = Vertex {
+            light: [0.0, 1.0],
+            ..v
+        };
+        let color = Vertex { color: 123, ..v };
+        let nan = Vertex {
+            pos: [f32::from_bits(0x7fc0_1234), 0.0, 0.0],
+            ..v
+        };
+        let one = [v, pos, uv, light, v, nan, color, nan];
+        let two = [uv, uv, v, v];
+        let ranges = [one.as_slice(), two.as_slice()];
+        let (vertices, plan) = IndexBatch::shared_entity_vertices(ranges.into_iter()).unwrap();
+        assert_eq!(vertices.len(), 8);
+        assert_eq!((plan.start_vertex(), plan.end_vertex()), (0, 8));
+        assert!(plan.groups_complete());
+        let windows = plan.windows();
+        assert_eq!((windows[0].start, windows[0].end), (0, 6));
+        assert_eq!((windows[1].start, windows[1].end), (6, 8));
+        for (range, win) in ranges.into_iter().zip(windows) {
+            let original = range
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]])
+                .map(bytemuck::cast::<_, [u32; 8]>)
+                .collect::<Vec<_>>();
+            let replay = plan.indices()[win.first as usize..(win.first + win.count) as usize]
+                .iter()
+                .map(|&i| bytemuck::cast::<_, [u32; 8]>(vertices[i as usize]))
+                .collect::<Vec<_>>();
+            assert_eq!(original, replay);
+        }
+        assert!(IndexBatch::shared_entity_vertices([&one[..4], &one[..4]].into_iter()).is_none());
+        assert!(IndexBatch::shared_entity_vertices([&one[..3]].into_iter()).is_none());
+    }
+
+    #[test]
+    fn indexed_entity_ranges_fit_the_16_bit_address_space() {
+        use bytemuck::Zeroable;
+        let mut vertices = vec![Vertex::zeroed(); 65536];
+        for (i, v) in vertices.iter_mut().enumerate() {
+            v.color = i as u32;
+        }
+        vertices[65535] = vertices[0];
+        let (unique, plan) =
+            IndexBatch::shared_entity_vertices([vertices.as_slice()].into_iter()).unwrap();
+        assert_eq!(unique.len(), 65535);
+        assert_eq!(plan.indices().iter().max(), Some(&65534));
+        vertices.extend_from_within(..4);
+        assert!(IndexBatch::shared_entity_vertices([vertices.as_slice()].into_iter()).is_none());
+    }
+
     #[test]
     fn user_quads_restart_at_zero_and_require_a_complete_index_prefix() {
         let indices = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];

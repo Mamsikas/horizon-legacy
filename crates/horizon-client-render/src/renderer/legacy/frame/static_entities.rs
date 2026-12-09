@@ -10,6 +10,7 @@ struct Context {
     reset: u64,
     atlas_presence: u64,
     nether_lighting: bool,
+    indexed: bool,
 }
 
 struct Section {
@@ -20,6 +21,7 @@ struct Section {
 
 struct Buffer {
     mesh: dx::Mesh,
+    indices: Option<dx::Indices>,
     ranges: Box<[DrawRange]>,
 }
 
@@ -31,8 +33,13 @@ struct DrawRange {
 }
 
 impl Buffer {
+    fn buffer_bytes(&self) -> u64 {
+        self.mesh.bytes() + self.indices.as_ref().map_or(0, dx::Indices::bytes)
+    }
     fn bytes(&self) -> usize {
-        self.mesh.bytes() as usize + std::mem::size_of_val(self.ranges.as_ref())
+        self.buffer_bytes() as usize
+            + std::mem::size_of_val(self.ranges.as_ref())
+            + self.indices.as_ref().map_or(0, dx::Indices::cpu_bytes)
     }
 }
 
@@ -82,9 +89,10 @@ impl Cache {
         self.bytes = 0;
     }
 
-    pub fn begin(&mut self, frame: &Frame, reset: u64, atlas_presence: u64) {
+    pub fn begin(&mut self, frame: &Frame, reset: u64, atlas_presence: u64, indexed: bool) {
         let context = Context {
             reset,
+            indexed,
             atlas_presence,
             nether_lighting: frame.nether_lighting,
         };
@@ -130,11 +138,11 @@ impl Cache {
             && vertices * size_of::<dx::Vertex>() <= self.budget - self.bytes
     }
 
-    pub fn vertex_bytes(&self) -> u64 {
+    pub fn buffer_bytes(&self) -> u64 {
         self.sections
             .values()
             .filter_map(|s| s.buffer.as_ref())
-            .map(|b| b.mesh.bytes())
+            .map(Buffer::buffer_bytes)
             .sum()
     }
 
@@ -257,7 +265,9 @@ impl Renderer {
         self.hud.atlas.prepare(&mut self.device)?;
         let textures = self.hud.atlas.textures();
         let before = self.device.draws;
-        for range in &buffer.ranges {
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let mut counts = [0; 4];
+        for (group, range) in buffer.ranges.iter().enumerate() {
             let Some(texture) = &textures[range.page] else {
                 continue;
             };
@@ -270,7 +280,24 @@ impl Renderer {
                 texture,
                 Some(&self.lightmap),
             )?;
-            self.device.draw(&buffer.mesh, range.first, range.count)?;
+            let _submitted = if let Some(indices) = &buffer.indices {
+                self.device
+                    .draw_cached_group_vertices(&buffer.mesh, indices, group as u32)?
+            } else {
+                self.device.draw(&buffer.mesh, range.first, range.count)?;
+                range.count
+            };
+            #[cfg(feature = "legacy-d3d9-dev")]
+            {
+                counts[0] += u64::from(range.count);
+                counts[1] += u64::from(_submitted);
+                counts[2] += u64::from(buffer.indices.is_some());
+                counts[3] += u64::from(buffer.indices.is_none());
+            }
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if self.device.entity_experiment().is_some() {
+            record_static_draws(counts);
         }
         self.static_entities.draws += self.device.draws - before;
         Ok(())
@@ -322,17 +349,30 @@ impl Renderer {
                 self.entity_stage_vertices
                     .extend_from_slice(&batch.vertices);
             }
-            let mesh = self.device.mesh(&self.entity_stage_vertices);
+            let before = self.device.mesh_uploads + self.device.index_uploads;
+            let indexed = cache.context.is_some_and(|c| c.indexed);
+            let geometry = static_geometry(
+                &mut self.device,
+                indexed,
+                batches,
+                &self.entity_stage_vertices,
+                cache.uploads_left,
+                cache.budget - cache.bytes - ranges.len() * size_of::<DrawRange>(),
+            );
+            // Account for a successful first upload even if the second one fails.
+            let uploaded = self.device.mesh_uploads + self.device.index_uploads - before;
+            cache.uploaded_bytes += uploaded;
+            cache.uploads_left -= uploaded as usize;
             self.entity_stage_vertices.clear();
-            match mesh {
-                Ok(mesh) => {
-                    cache.bytes += retained;
-                    cache.uploaded_bytes += bytes as u64;
-                    cache.uploads_left -= bytes;
-                    buffer = Some(Buffer {
+            match geometry {
+                Ok((mesh, indices)) => {
+                    let ready = Buffer {
                         mesh,
+                        indices,
                         ranges: ranges.into_boxed_slice(),
-                    });
+                    };
+                    cache.bytes += ready.bytes();
+                    buffer = Some(ready);
                 }
                 Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
                 Err(error) if !cache.warned => {
@@ -352,5 +392,60 @@ impl Renderer {
             },
         );
         Ok(())
+    }
+}
+
+fn static_geometry(
+    device: &mut dx::Device,
+    indexed: bool,
+    batches: &[Batch],
+    source: &[dx::Vertex],
+    upload_room: usize,
+    storage_room: usize,
+) -> Result<(dx::Mesh, Option<dx::Indices>)> {
+    if indexed
+        && let Some((vertices, plan)) =
+            dx::IndexBatch::shared_entity_vertices(batches.iter().map(|b| b.vertices.as_slice()))
+    {
+        let vb_bytes = std::mem::size_of_val(vertices.as_slice());
+        let ib_bytes = std::mem::size_of_val(plan.indices());
+        if vb_bytes + ib_bytes <= upload_room && vb_bytes + plan.bytes() <= storage_room {
+            let before = device.index_uploads;
+            let result = device
+                .cache_indices(&plan)
+                .and_then(|indices| Ok((device.indexed_entity_mesh(&vertices)?, Some(indices))));
+            match result {
+                Ok(geometry) => return Ok(geometry),
+                Err(e) if dx::is_device_lost(e.as_ref()) => return Err(e),
+                Err(e) => {
+                    let spent = (device.index_uploads - before) as usize;
+                    if std::mem::size_of_val(source) > upload_room - spent {
+                        return Err(e);
+                    }
+                    log::debug!(
+                        "D3D9 static entity index allocation unavailable ({e}), using ordinary quads"
+                    );
+                }
+            }
+        }
+    }
+    Ok((device.mesh(source)?, None))
+}
+
+#[cfg(feature = "legacy-d3d9-dev")]
+fn record_static_draws(counts: [u64; 4]) {
+    use horizon_perf_format::{Counter, counter};
+    static COUNTERS: std::sync::OnceLock<[Counter; 4]> = std::sync::OnceLock::new();
+    let counters = COUNTERS.get_or_init(|| {
+        [
+            "dx9.entity.static_source_vertices",
+            "dx9.entity.static_submitted_vertices",
+            "dx9.entity.static_indexed_draws",
+            "dx9.entity.static_plain_draws",
+        ]
+        .map(|name| counter(name, &[]))
+    });
+    for (counter, value) in counters.iter().zip(counts) {
+        counter.add(value);
     }
 }

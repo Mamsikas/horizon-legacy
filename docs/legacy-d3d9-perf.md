@@ -4373,3 +4373,63 @@ still through `Saved`. Repeat twice. Each run includes twelve pairs in
 720 seconds, with 300 measured seconds per variant. Return all three
 `.hzperf` files and the matching `latest.log`. If a model, its equipment
 or glint flickers at an arm switch, note the run and approximate time.
+
+### ee4_1–ee4_3 on Atom N455: retain user-memory submission
+
+The three x64 captures from 3c11378bda each completed all 24 slots in 720 s.
+The marks agree with ee4.log and the capture reader reported zero samples
+dropped. A used the staged VB. B used the same face history and submitted
+the converted base batches with DrawIndexedPrimitiveUP.
+
+| Run | FPS A → B | Dynamic submit ms/frame A → B | Frame p99 ms A → B | FPS pairs favoring B |
+| --- | ---: | ---: | ---: | ---: |
+| ee4_1 | 16.765 → 17.013 | 5.799 → 5.446 | 83.48 → 68.22 | 11/12 |
+| ee4_2 | 17.031 → 17.172 | 5.789 → 5.457 | 66.78 → 66.25 | 11/12 |
+| ee4_3 | 17.021 → 17.177 | 5.838 → 5.445 | 80.59 → 65.85 | 9/12 |
+
+Across 15,245 A and 15,410 B measured frames, FPS rose from 16.939 to
+17.120 (+1.07%). Dynamic submission fell from 5.809 to 5.449 ms/frame
+(−6.19%) and favored B in 36/36 paired comparisons of complete span blocks.
+Base draw time alone went from 4.971 to 4.935 ms. Removing the explicit
+0.323 ms staging step accounts for most of the saving. Dropping the first
+pair still leaves B ahead on FPS in each capture.
+
+B made two successful UP draws for about 12,251 base vertices per frame.
+The native log recorded zero UP failures and the fallback counter stayed
+at zero. Both arms recorded three dynamic draws, including the 520-vertex
+foil draw. Explicit VB writes fell from about 408,669 to 16,640 bytes/frame,
+and stream locks from two to one. The slowest frames in the three complete
+captures were 105.4, 109.1 and 108.8 ms respectively.
+
+### Sixth entity experiment: share identical vertices in static block entities
+
+A (`user_memory`) is the accepted path for dynamic base entities in ordinary
+SWVP play. Both arms use it. The ee4 static pass took about 3.0 ms/frame.
+Steady native windows show five section draws, 8,784 submitted vertices and
+4,392 triangles per frame. Each section's cached mesh was already resident.
+
+B (`indexed_static`) builds a vertex table and an immutable INDEX16 buffer
+when caching a static block-entity section. Each material range has a tight,
+separate vertex window. Vertices share an index only if position, color,
+both atlas coordinates and both light coordinates match bit for bit. The
+triangles retain their order, winding and all corner values. Different UV
+seams and lighting stay distinct. Rebuilding the table uses the existing
+section revision, atlas, lighting and device-reset invalidation. A change of
+arm rebuilds the static cache during warm-up. Allocation uses the existing
+cache and upload budgets. A section with no duplicate vertices uses regular geometry. Live fallbacks still render in full.
+
+The result mark adds `static_submit_ms`. Compare it with FPS and frame p99.
+The capture records `dx9.entity.static_source_vertices`,
+`dx9.entity.static_submitted_vertices`, `dx9.entity.static_indexed_draws`
+and `dx9.entity.static_plain_draws` for resident meshes. The native
+StaticEntities pass also reports triangles, vertex windows and draw calls.
+Use the build/fallback spans to identify intervals spent outside resident
+submission. The counters distinguish useful vertex sharing from a B that
+used ordinary buffers throughout.
+
+Use the Win7 x64 development artifact and the same ee4 server scene, camera
+and options. Enter `/profiler start client experiment`, close chat and stay
+in place through `Saved`. Repeat twice for three 12-minute captures, with
+300 measured seconds per arm in each. Send the three new files from
+`%APPDATA%\horizon\reports` and the matching `latest.log`. If a static
+block entity changes appearance at a switch, record the run and time.

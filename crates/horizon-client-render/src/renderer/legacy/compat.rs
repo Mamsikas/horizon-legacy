@@ -32,8 +32,8 @@ impl Renderer {
                 self.gpu_mesh_bytes,
             ),
             (
-                "D3D9 static block entity VB (system memory)",
-                self.static_entities.vertex_bytes(),
+                "D3D9 static block entity VB/IB (system memory)",
+                self.static_entities.buffer_bytes(),
             ),
             (
                 "D3D9 cached visibility indices (caps-selected pool)",
@@ -86,8 +86,9 @@ impl Renderer {
             ),
             ("D3D9 retained CPU geometry", self.mesh_bytes as usize),
             (
-                "D3D9 entity staging scratch",
-                self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>(),
+                "D3D9 entity staging scratch and quad indices",
+                self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>()
+                    + self.device.user_index_bytes(),
             ),
             (
                 "D3D9 static block entity buffers and ranges",

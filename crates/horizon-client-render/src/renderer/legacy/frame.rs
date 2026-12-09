@@ -873,8 +873,18 @@ impl Renderer {
             self.draw_entities(frame, frame.world_primitives.quads, fog, 2)?;
             self.device.profile_pass(dx::SubmitPass::StaticEntities);
             if self.static_entities.enabled() {
-                self.static_entities
-                    .begin(frame, self.device.resets, self.hud.atlas.revision());
+                #[cfg(feature = "legacy-d3d9-dev")]
+                let indexed = self.device.caps.software_vertices
+                    && self.device.entity_experiment()
+                        == Some(dx::benchmark::EntityArm::IndexedStatic);
+                #[cfg(not(feature = "legacy-d3d9-dev"))]
+                let indexed = false;
+                self.static_entities.begin(
+                    frame,
+                    self.device.resets,
+                    self.hud.atlas.revision(),
+                    indexed,
+                );
             }
             for section in frame.static_block_entities {
                 if !frame
@@ -1447,11 +1457,9 @@ impl Renderer {
                 .filter_map(|b| textures.get(b.page).map(|texture| (b, texture)))
                 .chain(sprites.iter().map(|b| (b, &self.sprites.pages[b.page])))
         };
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if self.device.caps.software_vertices
-            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::UserMemory)
-        {
+        if self.device.cache_entity_faces() {
             if self.device.has_user_quad_indices() {
+                #[cfg(feature = "legacy-d3d9-dev")]
                 let mut counts = [0; 3];
                 for (b, texture) in draw_batches() {
                     self.device.state(b.state, texture, Some(&self.lightmap))?;
@@ -1459,23 +1467,33 @@ impl Renderer {
                         continue;
                     }
                     if self.device.try_draw_user_quads(&b.vertices)? {
-                        counts[0] += 1;
-                        counts[1] += b.vertices.len() as u64;
+                        #[cfg(feature = "legacy-d3d9-dev")]
+                        {
+                            counts[0] += 1;
+                            counts[1] += b.vertices.len() as u64;
+                        }
                     } else {
                         self.device.draw_transient(&b.vertices)?;
-                        counts[2] += 1;
+                        #[cfg(feature = "legacy-d3d9-dev")]
+                        {
+                            counts[2] += 1;
+                        }
                     }
                 }
+                #[cfg(feature = "legacy-d3d9-dev")]
                 if let Some(laps) = &mut stage_laps {
                     laps.lap("d3d9_entity_user_memory_draws");
+                    entity_faces::record_user_memory(counts);
                 }
-                entity_faces::record_user_memory(counts);
                 return Ok(true);
             }
-            let fallback_draws = draw_batches()
-                .filter(|(b, _)| !b.vertices.is_empty())
-                .count();
-            entity_faces::record_user_memory([0, 0, fallback_draws as u64]);
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if stage_laps.is_some() {
+                let fallbacks = draw_batches()
+                    .filter(|(b, _)| !b.vertices.is_empty())
+                    .count();
+                entity_faces::record_user_memory([0, 0, fallbacks as u64]);
+            }
         }
         let direct = self.device.direct_entity_slices();
         let upload = if direct {
