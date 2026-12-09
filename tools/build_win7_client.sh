@@ -2,6 +2,7 @@
 # The client uses its own Tier 3 std and opens the renderer on the selected GPU.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source_tree=${WIN7_DIAGNOSTIC_SOURCE:-$repo}
 toolchain=${WIN7_TOOLCHAIN:-nightly-2026-11-11}
 # dx9-dev packages carry opt-in instrumentation and log it by default. The same
 # EXE supports HORIZON_D3D9_LOG_STATS=0 for an instrumentation-overhead pair.
@@ -19,6 +20,15 @@ case "$dev_build" in
     0) ;;
     *) echo 'WIN7_D3D9_DEV must be 0 or 1.' >&2; exit 2 ;;
 esac
+cargo_profile=()
+if [[ $source_tree != "$repo" ]]; then
+    # The upstream tree has the release profile. Supply the fork's legacy settings for this probe.
+    cargo_profile=(--config 'profile.legacy.inherits="release"'
+        --config 'profile.legacy.lto="thin"' --config 'profile.legacy.codegen-units=1'
+        --config 'profile.legacy.strip="debuginfo"' --config 'profile.legacy.panic="abort"')
+    metadata_features=horizon-game/audio
+    game_features=audio
+fi
 architecture=${WIN7_ARCH:-x64}
 case "$architecture" in
     x64)
@@ -51,6 +61,10 @@ cc=${WIN7_CC:-"$cross/usr/bin/$prefix-gcc-posix"}
 command -v rustup >/dev/null || { echo 'Install rustup first (use the work-local CARGO_HOME and RUSTUP_HOME).' >&2; exit 1; }
 [[ -x "$cc" ]] || { echo "Run tools/bootstrap_win7_cross.sh '$cross' '$architecture' first (or set WIN7_CC)." >&2; exit 1; }
 rustup toolchain install "$toolchain" --profile minimal --component rust-src
+if [[ -n ${WIN7_LLVM_LIBRARY_PATH:-} ]]; then
+    export LD_LIBRARY_PATH="$WIN7_LLVM_LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    printf 'LLVM scheduler backport: https://github.com/llvm/llvm-project/pull/233506\n'
+fi
 target_key=${target//-/_}
 export "CARGO_TARGET_${target_key^^}_LINKER=$cc"
 export "CC_$target_key=$cc"
@@ -60,12 +74,18 @@ unset CARGO_ENCODED_RUSTFLAGS
 # Both targets use SSE3 so the x64 client can also start on Athlon II/K10.
 # Neither inherits the build host's SSSE3/SSE4/POPCNT/AVX.
 export RUSTFLAGS="--cfg windows_slim_errors $cpu_flags -C panic=abort -C link-arg=-Wl,--major-subsystem-version,6 -C link-arg=-Wl,--minor-subsystem-version,1 -C link-arg=-static"
-cd -- "$repo"
+cd -- "$source_tree"
 export HORIZON_D3D9_BUILD_SHA=$(git rev-parse HEAD)
 export HORIZON_D3D9_BUILD_DIRTY=0
 if [[ -n $(git status --porcelain -- . ':(exclude)work/') ]]; then export HORIZON_D3D9_BUILD_DIRTY=1; fi
 export HORIZON_D3D9_BUILD_RUSTC=$(rustc "+$toolchain" --version)
 export HORIZON_D3D9_BUILD_CC=$("$cc" --version | head -1)
+if [[ ${WIN7_RUNNER_DIAGNOSTICS:-0} == 1 ]]; then
+    printf 'Win7 codegen source %s, target %s, game features %s\n' \
+        "$HORIZON_D3D9_BUILD_SHA" "$target" "$game_features"
+    rustc "+$toolchain" -Vv
+    printf 'Target flags: %s\n' "$RUSTFLAGS"
+fi
 # Older windows-targets build scripts do not recognize the win7 vendor. Supply their
 # checksum-verified import libraries without patching the registry or the modern build.
 cargo "+$toolchain" metadata --locked --format-version 1 --filter-platform "$target" \
@@ -81,13 +101,24 @@ link_args=()
 for directory in "${import_dirs[@]}"; do link_args+=(-L "native=$directory"); done
 # Catch Windows binding/import-library changes before spending time on game LTO.
 # This ABI probe is not part of either distribution package.
-cargo "+$toolchain" rustc --locked --profile legacy -p horizon-guest-stack --example win7_com_imports \
-    --target "$target" -Z build-std=std,panic_abort -- "${link_args[@]}"
-python3 tools/check_win7_imports.py --architecture "$architecture" \
-    "$CARGO_TARGET_DIR/$target/legacy/examples/win7_com_imports.exe"
-cargo "+$toolchain" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
+if [[ $source_tree == "$repo" ]]; then
+    cargo "+$toolchain" rustc --locked --profile legacy -p horizon-guest-stack --example win7_com_imports \
+        --target "$target" -Z build-std=std,panic_abort -- "${link_args[@]}"
+    python3 tools/check_win7_imports.py --architecture "$architecture" \
+        "$CARGO_TARGET_DIR/$target/legacy/examples/win7_com_imports.exe"
+fi
+rustc_diagnostics=()
+if [[ ${WIN7_RUNNER_DIAGNOSTICS:-0} == 1 ]]; then
+    rustc_diagnostics=(-Ztime-passes)
+fi
+if [[ ${WIN7_COMPILER_TRACE:-0} == 1 ]]; then
+    # Apply to the final rustc only. Its ThinLTO backend emits dependency CGUs too.
+    rustc_diagnostics+=(-Csave-temps -Cllvm-args=-debug-pass=Executions)
+fi
+cargo "+$toolchain" "${cargo_profile[@]}" rustc --locked --profile legacy -p horizon-game --bin horizon-client \
     --target "$target" -Z build-std=std,panic_abort \
-    --no-default-features --features "$game_features" -- "${link_args[@]}"
+    --no-default-features --features "$game_features" -- "${link_args[@]}" "${rustc_diagnostics[@]}"
+if [[ $source_tree != "$repo" ]]; then exit 0; fi
 binary="$CARGO_TARGET_DIR/$target/legacy/horizon-client.exe"
 if ! python3 tools/check_win7_imports.py --architecture "$architecture" --d3d9 --with-wgpu --json "$binary" > "$work/imports-client-win7-$architecture.json"; then
     cat "$work/imports-client-win7-$architecture.json" >&2
@@ -101,6 +132,9 @@ mkdir -p "$stage"
 # Retire the previous package's external diagnostics files on an incremental build.
 rm -f "$stage/horizon-ctl.exe" "$stage"/imports-control-win7-*.json
 rustc "+$toolchain" -Vv > "$stage/build-info.txt"
+if [[ -n ${WIN7_LLVM_LIBRARY_PATH:-} ]]; then
+    printf '%s\n' 'llvm_scheduler_backport=36528dd7124d3be94c874b5cff2590718a141015' >> "$stage/build-info.txt"
+fi
 printf '%s\n' 'profile=legacy opt-level=3 lto=thin codegen-units=1' >> "$stage/build-info.txt"
 printf '%s\n' "dev_diagnostics=$dev_build" "source_dirty=$HORIZON_D3D9_BUILD_DIRTY" >> "$stage/build-info.txt"
 printf '%s\n' 'renderer_selection=wgpu-d3d9' >> "$stage/build-info.txt"

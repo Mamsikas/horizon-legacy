@@ -258,6 +258,7 @@ impl Renderer {
     }
 
     dispatch! {
+        fn suspended(self: &Self) -> bool;
         fn config(self: &Self) -> &wgpu::SurfaceConfiguration;
         fn info(self: &Self) -> &wgpu::AdapterInfo;
         fn last_wait(self: &Self) -> Duration;
@@ -297,7 +298,8 @@ impl Renderer {
         fn set_lines_shader(self: &mut Self, program: Option<&crate::core_shader::CoreProgram>);
         fn set_sky_shaders(self: &mut Self,
             disc: Option<&crate::core_shader::CoreProgram>,
-            stars: Option<&crate::core_shader::CoreProgram>);
+            stars: Option<&crate::core_shader::CoreProgram>,
+            sunrise: Option<&crate::core_shader::CoreProgram>);
         fn release_surface(self: &mut Self);
         fn recreate_surface(self: &mut Self) -> Result<()>;
         fn set_present_mode(self: &mut Self, vsync: bool, mode: crate::graphics::PresentMode);
@@ -407,7 +409,13 @@ impl Renderer {
                 Vec<(u32, u32)>,
                 (block_light::LightTable, ray_lights::Sources),
             )>) -> std::result::Result<Vec<String>, String>;
-        fn pack_inputs(self: &mut Self) -> horizon_shaders::GameInputs;
+        fn shader_pack_loading(self: &Self) -> bool;
+        fn native_pack_loading(self: &Self) -> bool;
+        fn shader_pack_out_of_room(self: &Self) -> bool;
+        fn shader_pack_material_maps(self: &Self) -> bool;
+        fn pack_jitters(self: &Self) -> bool;
+        fn unload_shader_pack(self: &mut Self);
+        fn pack_inputs(self: &mut Self) -> std::result::Result<horizon_shaders::GameInputs, gfx::Refused>;
         fn set_pass_timing(self: &mut Self, on: bool);
         fn set_pass_detail(self: &mut Self, on: bool);
         fn set_keep_timed_frames(self: &mut Self, on: bool);

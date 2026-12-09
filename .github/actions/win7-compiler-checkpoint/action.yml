@@ -1,0 +1,26 @@
+name: Save Win7 compiler checkpoint
+description: Upload the latest compiler log excerpt and runner samples during a manual x64 build
+runs:
+  using: composite
+  steps:
+    - id: snapshot
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/win7-client/diagnostics"
+        # Wake up immediately if the build ends before the next upload window.
+        flock -E 75 -w 180 "$dir/build.lock" true || [[ $? == 75 ]]
+        source="$dir/checkpoint.txt"
+        snapshot="$dir/upload/checkpoint.txt"
+        if [[ ! -f "$source" ]] || cmp -s "$source" "$snapshot"; then exit 0; fi
+        mkdir -p "$dir/upload"
+        cp "$source" "$snapshot"
+        cat "$snapshot"
+        printf 'artifact=win7-x64-compiler-%s-%s\n' "$GITHUB_RUN_ATTEMPT" "$(date -u +%Y%m%dT%H%M%S%NZ)" >> "$GITHUB_OUTPUT"
+    - if: steps.snapshot.outputs.artifact != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.snapshot.outputs.artifact }}
+        path: ${{ runner.temp }}/win7-client/diagnostics/upload/checkpoint.txt
+        retention-days: 3
+        if-no-files-found: error

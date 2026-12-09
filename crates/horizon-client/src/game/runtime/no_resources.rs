@@ -121,6 +121,7 @@ impl ApplicationHandler for Missing {
                     #[cfg(all(windows, feature = "legacy-d3d9"))]
                     &self.settings.horizon,
                     false,
+                    horizon_client::graphics::RayTracingMode::Auto,
                 )?;
                 Ok((window, renderer))
             });

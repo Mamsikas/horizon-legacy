@@ -584,6 +584,7 @@ pub(super) fn load_resources(
     // server thread's (horizon_threads::jobs), sized before any world opens.
     horizon_threads::jobs::configure(threads);
     horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
+    horizon_client::sprites::set_pbr_budget(settings.horizon.pbr_budget_mib);
     horizon_client::sprites::set_labpbr_maps(shader_packs::picks_material_pack(settings));
     // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
     // published at once so the title screen can appear while the world bundle
@@ -729,7 +730,15 @@ pub(super) fn load_resources(
             visibility,
             api_values::mod_tint_values(assets.registry)?,
         )
-        .map(|tables| tables.with_polytone_colormaps(resolved.source(), assets.registry))
+        .map(|tables| {
+            // The packs' Polytone colormaps only tint what a client draws
+            // (terrain, particles); a server skips the scan of their files.
+            if headless {
+                tables
+            } else {
+                tables.with_polytone_colormaps(resolved.source(), assets.registry)
+            }
+        })
     })?);
     let pack_step = startup::step("pack.assemble");
     let mut pack = PackResources::assemble(
@@ -740,6 +749,7 @@ pub(super) fn load_resources(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
+        !headless,
     );
     pack.additional_data = additional_data.into();
     drop(pack_step);
