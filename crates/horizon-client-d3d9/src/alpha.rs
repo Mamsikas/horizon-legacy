@@ -5,6 +5,7 @@ use std::{
     cell::{Ref, RefCell},
     cmp::Ordering,
     ops::Range,
+    time::{Duration, Instant},
 };
 
 mod clip;
@@ -15,6 +16,21 @@ pub enum TsMode {
     ViewTrim = 0,
     Spatial,
     Pages,
+}
+
+/// Elapsed render-thread time on the same sampled frames. Order and clip
+/// count cache misses only. Prepare includes both and cached lookups.
+#[derive(Default, Clone, Copy)]
+pub struct TsTiming {
+    pub frames: u64,
+    pub pass: Duration,
+    pub prepare: Duration,
+    pub order: Duration,
+    pub clip: Duration,
+    pub orders: u64,
+    pub clips: u64,
+    pub draws: u64,
+    pub vertices: u64,
 }
 
 const OTHER: u8 = 6;
@@ -238,6 +254,7 @@ pub struct AlphaDraw {
 #[derive(Default)]
 pub struct AlphaPlan {
     view_clip: Option<Box<clip::ViewClip>>,
+    pub build_times: Option<[Duration; 2]>,
     nodes: Vec<Node>,
     runs: Vec<Run>,
     levels: Vec<Level>,
@@ -482,9 +499,32 @@ impl AlphaPlan {
         pages: &[Vec<Vertex>],
         vertices: &mut Vec<Vertex>,
     ) -> Result<Self, String> {
+        Self::build_measured(pages, vertices, true, false)
+    }
+
+    pub fn build_measured(
+        pages: &[Vec<Vertex>],
+        vertices: &mut Vec<Vertex>,
+        trim: bool,
+        profile: bool,
+    ) -> Result<Self, String> {
         let first = vertices.len();
+        let start = profile.then(Instant::now);
         let mut plan = Self::build(pages, vertices)?;
-        plan.view_clip = clip::ViewClip::new(first as u32, &vertices[first..]);
+        let packed = start.map(|_| Instant::now());
+        if trim {
+            plan.view_clip = clip::ViewClip::new(first as u32, &vertices[first..]);
+        }
+        if let (Some(start), Some(packed)) = (start, packed) {
+            plan.build_times = Some([
+                packed - start,
+                if trim {
+                    packed.elapsed()
+                } else {
+                    Duration::ZERO
+                },
+            ]);
+        }
         Ok(plan)
     }
 
@@ -500,8 +540,41 @@ impl AlphaPlan {
         }
     }
 
-    pub fn bytes(&self) -> usize {
+    pub fn clip_bytes(&self) -> usize {
         self.view_clip.as_ref().map_or(0, |clip| clip.bytes())
+    }
+
+    pub fn sampled_draws(
+        &self,
+        eye: [f32; 3],
+        generation: u64,
+        outside: impl FnMut([glam::Vec3; 2]) -> bool,
+        timing: &mut TsTiming,
+    ) -> Ref<'_, [AlphaDraw]> {
+        let start = Instant::now();
+        let mut order = || {
+            self.draws_with(eye, |cache| {
+                let t = Instant::now();
+                self.reorder(eye, cache);
+                timing.order += t.elapsed();
+                timing.orders += 1;
+            })
+        };
+        let result = match &self.view_clip {
+            Some(clip) => clip.draws_with(generation, order, |src, dst| {
+                let t = Instant::now();
+                clip.trim(src, dst, outside);
+                timing.clip += t.elapsed();
+                timing.clips += 1;
+            }),
+            None => order(),
+        };
+        timing.prepare += start.elapsed();
+        result
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.clip_bytes()
             + self.nodes.capacity() * size_of::<Node>()
             + self.runs.capacity() * size_of::<Run>()
             + self.levels.capacity() * size_of::<Level>()
@@ -509,21 +582,33 @@ impl AlphaPlan {
     }
 
     pub fn draws(&self, eye: [f32; 3]) -> Ref<'_, [AlphaDraw]> {
+        self.draws_with(eye, |cache| self.reorder(eye, cache))
+    }
+
+    fn draws_with(
+        &self,
+        eye: [f32; 3],
+        rebuild: impl FnOnce(&mut DrawCache),
+    ) -> Ref<'_, [AlphaDraw]> {
         {
             let mut cache = self.cache.borrow_mut();
             if !cache.includes(eye) {
-                cache.draws.clear();
-                cache.last_run_end = None;
-                cache.contiguous = false;
-                cache.eye = Some(eye);
-                cache.lo = [f32::NEG_INFINITY; 3];
-                cache.hi = [f32::INFINITY; 3];
-                if !self.nodes.is_empty() {
-                    self.visit(0, eye, &mut cache);
-                }
+                rebuild(&mut cache);
             }
         }
         Ref::map(self.cache.borrow(), |cache| cache.draws.as_slice())
+    }
+
+    fn reorder(&self, eye: [f32; 3], cache: &mut DrawCache) {
+        cache.draws.clear();
+        cache.last_run_end = None;
+        cache.contiguous = false;
+        cache.eye = Some(eye);
+        cache.lo = [f32::NEG_INFINITY; 3];
+        cache.hi = [f32::INFINITY; 3];
+        if !self.nodes.is_empty() {
+            self.visit(0, eye, cache);
+        }
     }
 
     fn visit(&self, node: usize, eye: [f32; 3], out: &mut DrawCache) {

@@ -249,11 +249,12 @@ impl Scratch {
                 Default::default(),
             )))
         } else {
-            let plan = if ts_mode == dx::TsMode::ViewTrim as u8 && self.software_vertices {
-                dx::AlphaPlan::build_for_view(&self.groups[..pages], vertices)?
-            } else {
-                dx::AlphaPlan::build(&self.groups[..pages], vertices)?
-            };
+            let plan = dx::AlphaPlan::build_measured(
+                &self.groups[..pages],
+                vertices,
+                ts_mode == dx::TsMode::ViewTrim as u8 && self.software_vertices,
+                crate::spans::recording_here(),
+            )?;
             Alpha::Spatial(Box::new(plan))
         };
         for v in vertices.iter_mut() {

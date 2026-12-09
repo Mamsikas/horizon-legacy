@@ -13,6 +13,8 @@ impl Game<'_> {
             .player
             .as_ref()
             .map(|_| (remote.entity_id, remote.profile));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.finish_ts_on_logout();
         self.native_client_player_logging_out(player.map(|p| p.0), player.map(|p| p.1));
         self.native_lifecycle.begin_close();
         self.native_lifecycle_world_closed();

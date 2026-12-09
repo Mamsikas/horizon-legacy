@@ -69,6 +69,27 @@ impl Renderer {
     pub fn ts_uploads_ready(&self) -> bool {
         self.pending_sections.is_empty()
     }
+    /// Snapshot after warmup. Include worker-built plans only after installation.
+    pub fn ts_plan_inventory(&self) -> (usize, usize, Duration, Duration) {
+        let (mut bytes, mut timed, mut order, mut clip) = (0, 0, Duration::ZERO, Duration::ZERO);
+        for (_, section) in self.sections.iter() {
+            if let Alpha::Spatial(plan) = &section.translucent {
+                bytes += plan.clip_bytes();
+                if let Some([a, b]) = plan.build_times {
+                    timed += 1;
+                    order += a;
+                    clip += b;
+                }
+            }
+        }
+        (bytes, timed, order, clip)
+    }
+
+    pub fn take_ts_timing(&mut self, enable: bool) -> dx::TsTiming {
+        std::mem::replace(&mut self.ts_timing, enable.then(dx::TsTiming::default))
+            .unwrap_or_default()
+    }
+
     pub fn ts_workload(&self) -> [u64; 4] {
         self.translucent_stats
     }

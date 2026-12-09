@@ -893,6 +893,12 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
+            let mut timing = if self.frames.is_multiple_of(7) {
+                self.ts_timing
+            } else {
+                None
+            };
+            let ts_start = timing.as_ref().map(|_| Instant::now());
             let view_key = (frame.camera, view_projection);
             if self.ts_view != Some(view_key) {
                 self.ts_view = Some(view_key);
@@ -906,20 +912,19 @@ impl Renderer {
                     mesh::Alpha::Empty => continue,
                     mesh::Alpha::Spatial(plan) => {
                         let mut clipper = None;
-                        let draws = plan.draws_for_view(
-                            v.origin.map(|p| -p),
-                            self.ts_view_generation,
-                            |bounds| {
-                                clipper
-                                    .get_or_insert_with(|| {
-                                        solid_cache::Clipper::new(
-                                            &frustum,
-                                            Vec3::from_array(v.origin),
-                                        )
-                                    })
-                                    .outside(bounds)
-                            },
-                        );
+                        let outside = |bounds| {
+                            clipper
+                                .get_or_insert_with(|| {
+                                    solid_cache::Clipper::new(&frustum, Vec3::from_array(v.origin))
+                                })
+                                .outside(bounds)
+                        };
+                        let eye = v.origin.map(|p| -p);
+                        let draws = if let Some(timing) = &mut timing {
+                            plan.sampled_draws(eye, self.ts_view_generation, outside, timing)
+                        } else {
+                            plan.draws_for_view(eye, self.ts_view_generation, outside)
+                        };
                         if draws.is_empty() {
                             continue;
                         }
@@ -1007,6 +1012,13 @@ impl Renderer {
                 }
             }
             self.visible = visible;
+            if let (Some(mut sampled), Some(start)) = (timing, ts_start) {
+                sampled.pass += start.elapsed();
+                sampled.frames += 1;
+                sampled.draws += self.device.draws - before_translucent;
+                sampled.vertices += self.translucent_stats[3];
+                self.ts_timing = Some(sampled);
+            }
             self.stamp("terrain translucent", &mut clock);
             self.translucent_stats[0] = self.device.draws - before_translucent;
             self.translucent_stats[1] = self.device.binds - before_translucent_binds;

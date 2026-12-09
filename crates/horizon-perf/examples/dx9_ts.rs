@@ -7,6 +7,75 @@ use std::{
     path::Path,
 };
 
+fn field_value<'a>(message: &'a str, key: &str) -> Option<&'a str> {
+    message
+        .split_whitespace()
+        .filter_map(|s| s.split_once('='))
+        .find_map(|(k, v)| (k == key).then_some(v))
+}
+
+const TIMING_FIELDS: [&str; 9] = [
+    "frames",
+    "pass_ns",
+    "prepare_ns",
+    "order_ns",
+    "clip_ns",
+    "orders",
+    "clips",
+    "draws",
+    "vertices",
+];
+#[derive(Default)]
+struct Timing([u64; 9]);
+impl Timing {
+    fn include(&mut self, line: &str) {
+        let mut values = [0; 9];
+        for (value, key) in values.iter_mut().zip(TIMING_FIELDS) {
+            let Some(v) = field_value(line, key).and_then(|v| v.parse::<u64>().ok()) else {
+                return;
+            };
+            *value = v;
+        }
+        for (sum, v) in self.0.iter_mut().zip(values) {
+            *sum += v;
+        }
+    }
+    fn print(&self) {
+        let [
+            frames,
+            pass,
+            prepare,
+            order,
+            clip,
+            orders,
+            clips,
+            draws,
+            vertices,
+        ] = self.0;
+        if frames == 0 || pass == 0 {
+            return;
+        }
+        let ms = |ns| ns as f64 / (1e6 * frames as f64);
+        let pct = |ns| ns as f64 * 100. / pass as f64;
+        println!(
+            "  {} timed frames: TS {:.4} ms/frame, range preparation {:.5} ms ({:.2}%), order rebuild {:.5} ms ({:.2}%), view trim rebuild {:.5} ms ({:.2}%)",
+            frames,
+            ms(pass),
+            ms(prepare),
+            pct(prepare),
+            ms(order),
+            pct(order),
+            ms(clip),
+            pct(clip)
+        );
+        println!(
+            "  section order/trim rebuilds {orders}/{clips}, {:.1} draws and {:.0} vertices per timed frame",
+            draws as f64 / frames as f64,
+            vertices as f64 / frames as f64
+        );
+    }
+}
+
 fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     let capture = read_capture(&std::fs::read(path)?)?;
     let ids: HashMap<_, _> = capture
@@ -62,6 +131,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let mut by_arm: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut timings: BTreeMap<&str, Timing> = BTreeMap::new();
     let mut totals: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
     let experiment = marks[0]
         .name
@@ -79,12 +149,13 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         let slot = *fields.get("slot").ok_or("missing slot")?;
         if fields.get("phase") != Some(&"measure") {
             if fields.get("phase") == Some(&"warmup")
-                && !marks.get(i + 1).is_some_and(|m| {
-                    m.name.contains("phase=measure")
-                        && m.name
-                            .split_whitespace()
-                            .any(|s| s.strip_prefix("slot=") == Some(slot))
-                })
+                && !marks[i + 1..]
+                    .iter()
+                    .take_while(|m| field_value(&m.name, "phase") != Some("warmup"))
+                    .any(|m| {
+                        field_value(&m.name, "phase") == Some("measure")
+                            && field_value(&m.name, "slot") == Some(slot)
+                    })
             {
                 println!("slot {slot} {arm}: no measurement");
             }
@@ -120,6 +191,20 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             "slot {slot} {arm}  {seconds:.0} s  {frames} frames  {:.2} FPS  TS {alpha:.3} ms/frame  Solid {solid:.3} ms/frame",
             frames as f64 / seconds
         );
+        // Captures store per-second percentiles, not all individual frame times.
+        let mut p95: Vec<_> = capture
+            .health
+            .iter()
+            .filter(|h| h.side() == Side::Client && h.t - 1.0 >= mark.t && h.t <= end)
+            .filter_map(|h| h.frame_ms_p95)
+            .collect();
+        p95.sort_unstable_by(f32::total_cmp);
+        if !p95.is_empty() {
+            println!(
+                "  median of one-second frame p95: {:.2} ms",
+                (p95[(p95.len() - 1) / 2] + p95[p95.len() / 2]) * 0.5
+            );
+        }
         let mut work = [0u64; 4];
         let mut samples = 0u64;
         for sample in capture.marks.iter().filter(|m| {
@@ -145,6 +230,35 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 samples += 1;
             }
         }
+        let mut slot_timing = Timing::default();
+        for item in capture.marks.iter().filter(|m| {
+            m.side() == Side::Client
+                && field_value(&m.name, "slot") == Some(slot)
+                && field_value(&m.name, "arm") == Some(arm)
+        }) {
+            if item.name.starts_with("DX9 TS timing ") {
+                slot_timing.include(&item.name);
+                timings.entry(arm).or_default().include(&item.name);
+            }
+            if item.name.starts_with("DX9 TS plans ") {
+                let count = field_value(&item.name, "timed_sections")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let cost = |key| {
+                    field_value(&item.name, key)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .unwrap_or(0.)
+                        / 1e6
+                };
+                println!(
+                    "  resident clip bytes {}, {count} timed section builds: plan+pack {:.3} ms, view index {:.3} ms total",
+                    field_value(&item.name, "clip_bytes").unwrap_or("?"),
+                    cost("plan_ns"),
+                    cost("index_ns")
+                );
+            }
+        }
+        slot_timing.print();
         if samples > 0 {
             let [d, b, r, v] = work.map(|x| x as f64 / samples as f64);
             println!(
@@ -164,6 +278,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             values.len(),
             totals[arm].0 as f64 / totals[arm].1
         );
+        if let Some(timing) = timings.get(arm) {
+            timing.print();
+        }
     }
     Ok(())
 }

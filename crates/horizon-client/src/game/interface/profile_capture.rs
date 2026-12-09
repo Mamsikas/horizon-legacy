@@ -160,7 +160,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in ["ts_ab", "ts2_ab"] {
+        for command in ["ts_ab", "ts2_ab", "ts2_turn", "ts2_strafe"] {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }

@@ -19,37 +19,80 @@ ms/frame and throughput rose from 44.34 to 47.23 FPS. The control scene spent
 about 21 ms/frame in Solid and 16.5 ms/frame drawing entities. The player
 reported improved water and ice ordering and some remaining honey/slime artifacts.
 
-## TS2 standing test
+## TS2 standing results on the GMA3150
 
-The experimental build uses TS2 on software VP during normal play. Use the same
-DX9 settings, resolution, FOV, game folder and test world as TS1.
+The original TS2 capture build compared TS1 (A) with TS2 (B) in six 100-second
+slots. All 24 slots supplied 70 seconds of complete measured render blocks.
 
-1. Stand at the saved TS1 view and allow the world to settle.
-2. Run `/profiler start client ts2_ab` and hold the camera fixed for ten
-   minutes. A uses the accepted TS1 spatial plan. B trims its offscreen draw
-   ranges. The sequence is A B, B A, A B. Each 100-second slot reloads resident
-   meshes and has a warmup of at least 25 seconds, extended until mesh and upload
-   queues drain. Run three captures at the original view and one at the control
-   server view for a repeat of the TS1 comparison.
-3. The client saves a local `.hzperf` in `reports/`. Both automatic completion
-   and `/profiler stop client` restore the experimental default. While measuring,
-   one frame every five seconds is sampled for TS draws, texture binds, nonempty
-   ranges and submitted vertices. These samples and the slot boundaries are
-   recorded in both the capture and the normal client log. The full DX9 device
-   diagnostics remain available in developer builds.
-4. Outside the standing capture, pan past both screen edges over the water and
-   the row of blocks. Check that surfaces stay visible as they enter the view.
-   Use F2 for a repeatable discrepancy.
+| Capture | TS1 TS ms/frame | TS2 TS ms/frame | TS1 FPS | TS2 FPS |
+| --- | ---: | ---: | ---: | ---: |
+| TS2_1 | 5.789 | 5.211 | 44.40 | 45.58 |
+| TS2_2 | 5.675 | 5.185 | 44.98 | 46.22 |
+| TS2_3 | 5.695 | 5.161 | 44.74 | 45.42 |
+| TS2_server | 1.214 | 1.189 | 14.60 | 14.66 |
 
-Run `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf` to print
-the measured slots, TS and Solid wall time, pooled FPS and sampled workload.
-Only complete five-second render-thread blocks within the measured windows
-contribute to timing. The sampled counters describe individual measured frames.
-DX9 pass wall time includes driver waits.
+The test-world median over nine slots per arm was 5.705 to 5.195 ms/frame.
+Across the same windows throughput rose from 44.70 to 45.74 FPS. All sampled
+test-world frames had 70 to 58 draws, 65 to 53 binds and 14,056 to 11,592
+submitted vertices. The control had 25 to 24 draws, 9 binds in both arms and
+1,388 to 1,292 vertices. These captures contain total pass wall time and
+work counts. They cannot isolate order-cache or view-trim timings.
 
-The original `/profiler start client ts_ab` still compares 0.1 to TS1. The
-experiment name is embedded in new captures. An unmarked profile is an ordinary
-baseline. On hardware VP, TS2 uses TS1 geometry and submission.
+## TS2 camera trials
+
+Use the same DX9 settings and starting view. Each command runs for ten minutes,
+compares TS1 against the same TS2 implementation, and records three slots per
+arm in AB, BA, AB order. TS2 is the software-VP test build's normal play path.
+
+- `/profiler start client ts2_turn` sweeps the render camera ±55° horizontally
+  and ±6° vertically. The position stays fixed. This isolates repeated
+  view clipping while each section can reuse its eye-dependent draw order.
+- `/profiler start client ts2_strafe` repeats those angles and shifts the
+  camera up to 1.5 blocks to either side of the starting view. Use a place
+  with 1.5 blocks of clear space to each side. This exercises eye-dependent
+  ordering too. The render-camera offset does not involve player physics,
+  network movement, collision or a chunk traversal.
+- `/profiler start client ts2_ab` is the stationary counterpart.
+  `/profiler start client ts_ab` retains the 0.1 versus TS1 experiment.
+
+The camera offset follows a ten-second wall-clock cycle in every slot. Leave
+mouse and movement keys alone. The offset applies to the ordinary camera each
+frame. A completed run, an early `/profiler stop client` or leaving the world
+restores normal viewing. Neither player coordinates nor network look angles are
+set by the trial. The primary comparison is three turn captures at the prior
+test-world view and one at the prior control-server view. Use a separate strafe
+capture to examine position changes.
+
+After each section reload, wait at least 25 seconds and for the queues to drain.
+The TS2 commands then collect detail for 20 seconds (two complete camera cycles),
+sampling every seventh rendered frame. Afterward the detailed timers are off for
+the rest of the slot. Only whole five-second blocks in this final phase contribute
+to the primary FPS and TS wall-time comparison. The existing once-per-five-second
+work snapshots are preserved. For moving views the more frequent detail samples
+also report submitted draws and vertices per sampled frame.
+
+The log and the local `.hzperf` in `reports/` include the arm and phase. Analyze
+with `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf`.
+
+- **Order rebuild** times the traversal and regeneration of a section's ordered
+  ranges on an eye-cache miss. A cache hit contributes zero to this metric.
+- **View trim rebuild** times group rejection and writing the clipped ranges
+  after the spatial order is available.
+- **Range preparation** includes both rebuilds, cached lookups and timing
+  overhead. The percentages use summed pass wall time on the very same sampled
+  frames. These clocks include any scheduling delay. The shared visible-section
+  sort takes place in the earlier visibility pass.
+- **Plan construction** reports the sum of recorded section-local partitioning,
+  ordering and vertex packing at mesh conversion for the currently resident
+  timed plans. View-index construction is reported separately. These build
+  durations are outside the translucent draw pass. The clip-byte snapshot
+  counts the additional view-index object, group bounds and cached draw capacity.
+- The median of the one-second frame-time p95 readings describes typical slower
+  frames during the clean phase. The whole-capture frame quantile cannot be
+  reconstructed from one-second percentiles.
+
+On hardware VP the TS2 path uses the TS1 submission. Rotation and camera
+translation should be compared within the same machine and route.
 
 ## TS2 range trimming
 
@@ -65,7 +108,7 @@ The tradeoff is extra CPU mesh metadata and bounds tests for changing views.
 
 In the CPU test of a 16×16 double-sided sheet, a view covering four strips
 submits 256 vertices in one draw versus 1,024 in one draw for TS1. This
-measures the input to software vertex processing. The TS2 hardware timing is pending.
+measures the input to software vertex processing. The standing hardware measurements are reported above.
 
 ## Mesh and draw plan
 

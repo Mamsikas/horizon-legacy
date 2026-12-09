@@ -52,7 +52,7 @@ pub use animation::AnimationCache;
 mod upload_batch;
 pub use upload_batch::{UploadBatch, UploadPage, UploadPart};
 mod alpha;
-pub use alpha::{AlphaDraw, AlphaPlan, TsMode};
+pub use alpha::{AlphaDraw, AlphaPlan, TsMode, TsTiming};
 mod texture_pages;
 pub use texture_pages::{PageOrder, TextureRange, append_texture_pages};
 mod shadow_queue;

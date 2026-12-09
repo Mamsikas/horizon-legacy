@@ -65,46 +65,66 @@ impl ViewClip {
         source: impl FnOnce() -> Ref<'a, [AlphaDraw]>,
         mut outside: impl FnMut([Vec3; 2]) -> bool,
     ) -> Ref<'_, [AlphaDraw]> {
+        self.draws_with(generation, source, |src, dst| {
+            self.trim(src, dst, &mut outside)
+        })
+    }
+
+    pub(super) fn draws_with<'a>(
+        &self,
+        generation: u64,
+        source: impl FnOnce() -> Ref<'a, [AlphaDraw]>,
+        trim: impl FnOnce(&[AlphaDraw], &mut Vec<AlphaDraw>),
+    ) -> Ref<'_, [AlphaDraw]> {
         let mut cache = self.cache.borrow_mut();
         if cache.generation != Some(generation) {
             cache.draws.clear();
-            let mut tested = 0u64;
-            let mut rejected = 0u64;
-            let mut misses = |group: u32| {
-                let bit = 1u64 << group;
-                if tested & bit == 0 {
-                    tested |= bit;
-                    if outside(self.bounds[group as usize]) {
-                        rejected |= bit;
-                    }
-                }
-                rejected & bit != 0
-            };
-            for draw in source().iter() {
-                let start = draw.first - self.first;
-                let end = start + draw.count;
-                let mut lo = start >> self.shift;
-                let mut hi = (end - 1) >> self.shift;
-                while lo <= hi && misses(lo) {
-                    lo += 1;
-                }
-                if lo > hi {
-                    continue;
-                }
-                while hi > lo && misses(hi) {
-                    hi -= 1;
-                }
-                let kept_start = start.max(lo << self.shift);
-                let kept_end = (u64::from(hi + 1) << self.shift).min(u64::from(end)) as u32;
-                cache.draws.push(AlphaDraw {
-                    first: self.first + kept_start,
-                    count: kept_end - kept_start,
-                    page: draw.page,
-                });
-            }
+            trim(&source(), &mut cache.draws);
             cache.generation = Some(generation);
         }
         drop(cache);
         Ref::map(self.cache.borrow(), |c| c.draws.as_slice())
+    }
+
+    pub(super) fn trim(
+        &self,
+        source: &[AlphaDraw],
+        draws: &mut Vec<AlphaDraw>,
+        mut outside: impl FnMut([Vec3; 2]) -> bool,
+    ) {
+        let mut tested = 0u64;
+        let mut rejected = 0u64;
+        let mut misses = |group: u32| {
+            let bit = 1u64 << group;
+            if tested & bit == 0 {
+                tested |= bit;
+                if outside(self.bounds[group as usize]) {
+                    rejected |= bit;
+                }
+            }
+            rejected & bit != 0
+        };
+        for draw in source {
+            let start = draw.first - self.first;
+            let end = start + draw.count;
+            let mut lo = start >> self.shift;
+            let mut hi = (end - 1) >> self.shift;
+            while lo <= hi && misses(lo) {
+                lo += 1;
+            }
+            if lo > hi {
+                continue;
+            }
+            while hi > lo && misses(hi) {
+                hi -= 1;
+            }
+            let kept_start = start.max(lo << self.shift);
+            let kept_end = (u64::from(hi + 1) << self.shift).min(u64::from(end)) as u32;
+            draws.push(AlphaDraw {
+                first: self.first + kept_start,
+                count: kept_end - kept_start,
+                page: draw.page,
+            });
+        }
     }
 }

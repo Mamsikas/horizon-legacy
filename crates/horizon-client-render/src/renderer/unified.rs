@@ -227,6 +227,17 @@ impl Renderer {
         self.as_d3d9()
             .is_some_and(legacy::Renderer::ts_uploads_ready)
     }
+    pub fn ts_plan_inventory(&self) -> (usize, usize, std::time::Duration, std::time::Duration) {
+        self.as_d3d9()
+            .map(legacy::Renderer::ts_plan_inventory)
+            .unwrap_or_default()
+    }
+    pub fn take_ts_timing(&mut self, enable: bool) -> super::TsTiming {
+        match self {
+            Self::D3d9(r) => r.take_ts_timing(enable),
+            _ => Default::default(),
+        }
+    }
     pub fn ts_workload(&self) -> [u64; 4] {
         self.as_d3d9().map_or([0; 4], legacy::Renderer::ts_workload)
     }

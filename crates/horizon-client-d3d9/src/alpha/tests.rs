@@ -439,3 +439,43 @@ fn clipped_mixed_blocks_match_the_spatial_fragment_sequence_inside_the_view() {
     }
     assert!(rays_with_hits > 100 && removed > 0);
 }
+
+#[test]
+fn timing_measures_only_misses_and_keeps_the_draw_sequence() {
+    let mut pages = vec![vec![]];
+    for x in 0..16 {
+        cube(
+            &mut pages,
+            0,
+            [x as f32, 0., 0.],
+            [x as f32 + 1., 1., 1.],
+            1,
+        );
+    }
+    for trim in [false, true] {
+        let baseline = AlphaPlan::build_measured(&pages, &mut vec![], trim, false).unwrap();
+        let instrumented = AlphaPlan::build_measured(&pages, &mut vec![], trim, true).unwrap();
+        assert!(instrumented.build_times.is_some() && baseline.build_times.is_none());
+        assert_eq!(instrumented.clip_bytes() > 0, trim);
+        let mut t = TsTiming::default();
+        for (view, x) in [(1, 30.), (1, 30.), (2, 30.), (3, -10.)] {
+            let eye = [x, 3., 3.];
+            let outside = |[lo, hi]: [Vec3; 2]| {
+                if view % 2 == 0 {
+                    hi.x < 5.0
+                } else {
+                    lo.x > 10.0
+                }
+            };
+            let a = baseline.draws_for_view(eye, view, outside);
+            let b = instrumented.sampled_draws(eye, view, outside, &mut t);
+            assert!(
+                a.iter()
+                    .map(|r| (r.page, r.first, r.count))
+                    .eq(b.iter().map(|r| (r.page, r.first, r.count)))
+            );
+            assert_eq!(t.orders, if view == 3 { 2 } else { 1 });
+            assert_eq!(t.clips, if trim { view } else { 0 });
+        }
+    }
+}

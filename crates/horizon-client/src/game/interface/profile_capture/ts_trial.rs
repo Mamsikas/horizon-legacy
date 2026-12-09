@@ -1,4 +1,4 @@
-//! A client-only standing capture, with one active terrain layout at a time.
+//! A client-only standing or moving-camera capture, with one active terrain layout at a time.
 use super::*;
 use horizon_client::renderer::TsMode;
 
@@ -6,12 +6,16 @@ use horizon_client::renderer::TsMode;
 pub(super) enum Experiment {
     Ts1,
     Ts2,
+    Turn,
+    Strafe,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
         match command {
             "ts_ab" => Some(Self::Ts1),
             "ts2_ab" => Some(Self::Ts2),
+            "ts2_turn" => Some(Self::Turn),
+            "ts2_strafe" => Some(Self::Strafe),
             _ => None,
         }
     }
@@ -19,20 +23,47 @@ impl Experiment {
         match self {
             Self::Ts1 => "ts_ab",
             Self::Ts2 => "ts2_ab",
+            Self::Turn => "ts2_turn",
+            Self::Strafe => "ts2_strafe",
         }
     }
     fn modes(self) -> [TsMode; 2] {
         match self {
             Self::Ts1 => [TsMode::Pages, TsMode::Spatial],
-            Self::Ts2 => [TsMode::Spatial, TsMode::ViewTrim],
+            Self::Ts2 | Self::Turn | Self::Strafe => [TsMode::Spatial, TsMode::ViewTrim],
         }
     }
+}
+
+type Pose = (glam::DVec3, f32, f32);
+
+fn route(experiment: Experiment, elapsed: f64, (mut eye, yaw, pitch): Pose) -> Pose {
+    // Ten seconds divides both the 100 s slot and each usual 70 s measured
+    // block sequence. Use wall time so different frame rates traverse the same arc.
+    let phase = std::f64::consts::TAU * elapsed.rem_euclid(10.0) / 10.0;
+    let wave = phase.sin();
+    if matches!(experiment, Experiment::Strafe) {
+        let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
+        eye += glam::DVec3::new(cos, 0.0, sin) * (1.5 * wave);
+    }
+    (
+        eye,
+        yaw + 55.0 * wave as f32,
+        (pitch + 6.0 * (2.0 * phase).sin() as f32).clamp(-90., 90.),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Warmup,
+    Detail(f64),
+    Measure,
 }
 
 pub(super) struct Trial {
     started: f64,
     slot: Option<usize>,
-    measuring: bool,
+    phase: Phase,
     experiment: Experiment,
     next_sample: u32,
 }
@@ -44,8 +75,31 @@ const REPEATS: usize = 3;
 const SECONDS: u32 = 600;
 const SLOT_SECONDS: u32 = SECONDS / (REPEATS * ARM_COUNT) as u32;
 const WARMUP: u32 = 25;
+const DETAIL_SECONDS: f64 = 20.0;
 
 impl Game<'_> {
+    /// A render-only offset. Dropping the trial on completion or cancellation
+    /// restores the ordinary camera without moving or rotating the player.
+    pub(in crate::game) fn ts_trial_view(&self, base: Pose) -> Pose {
+        if let Some(trial) = &self.profile.ts_trial
+            && matches!(trial.experiment, Experiment::Turn | Experiment::Strafe)
+            && self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
+        {
+            return route(
+                trial.experiment,
+                self.profile.perf.now() - trial.started,
+                base,
+            );
+        }
+        base
+    }
+
+    pub(in crate::game) fn finish_ts_on_logout(&mut self) {
+        if self.profile.ts_trial.is_some() {
+            let _ = self.stop_profile(StopReason::Disconnected);
+        }
+    }
+
     pub(super) fn start_ts_trial(&mut self, experiment: Experiment) {
         if self.profile_busy() {
             self.profiler_status();
@@ -62,7 +116,7 @@ impl Game<'_> {
                 self.profile.ts_trial = Some(Trial {
                     started,
                     slot: None,
-                    measuring: false,
+                    phase: Phase::Warmup,
                     experiment,
                     next_sample: 0,
                 });
@@ -93,27 +147,69 @@ impl Game<'_> {
         let experiment = trial.experiment;
         let phase = if trial.slot != Some(slot) {
             trial.slot = Some(slot);
-            trial.measuring = false;
+            trial.phase = Phase::Warmup;
             if let Some(renderer) = &mut self.renderer {
+                renderer.take_ts_timing(false);
                 renderer.set_ts_mode(experiment.modes()[index]);
             }
             // Invalidate the old worker epoch and resident VBs, including when the
             // same arm repeats. Keep reload, compaction and warmup out of the sample.
             self.all_sections_changed();
             "warmup"
-        } else if !trial.measuring
+        } else if matches!(trial.phase, Phase::Warmup)
             && elapsed % SLOT_SECONDS >= WARMUP
             && self.pending_uploads.is_empty()
             && !self.streaming.busy()
             && self.renderer.as_ref().is_some_and(|r| r.ts_uploads_ready())
         {
-            trial.measuring = true;
+            if matches!(experiment, Experiment::Ts1) {
+                trial.phase = Phase::Measure;
+                trial.next_sample = elapsed + 1;
+                "measure"
+            } else {
+                trial.phase = Phase::Detail(now);
+                if let Some(r) = &mut self.renderer {
+                    r.take_ts_timing(true);
+                }
+                "detail"
+            }
+        } else if let Phase::Detail(began) = trial.phase
+            && now - began >= DETAIL_SECONDS
+        {
+            if let Some(r) = &mut self.renderer {
+                let t = r.take_ts_timing(false);
+                let costs = format!(
+                    "DX9 TS timing slot={} arm={arm} frames={} pass_ns={} prepare_ns={} order_ns={} clip_ns={} orders={} clips={} draws={} vertices={}",
+                    slot + 1,
+                    t.frames,
+                    t.pass.as_nanos(),
+                    t.prepare.as_nanos(),
+                    t.order.as_nanos(),
+                    t.clip.as_nanos(),
+                    t.orders,
+                    t.clips,
+                    t.draws,
+                    t.vertices
+                );
+                log::info!("{costs}");
+                self.profile.perf.mark(now, &costs);
+                let (bytes, timed, build, index) = r.ts_plan_inventory();
+                let inventory = format!(
+                    "DX9 TS plans slot={} arm={arm} clip_bytes={bytes} timed_sections={timed} plan_ns={} index_ns={}",
+                    slot + 1,
+                    build.as_nanos(),
+                    index.as_nanos()
+                );
+                log::info!("{inventory}");
+                self.profile.perf.mark(now, &inventory);
+            }
+            trial.phase = Phase::Measure;
             trial.next_sample = elapsed + 1;
             "measure"
         } else {
-            if trial.measuring && elapsed >= trial.next_sample {
+            if matches!(trial.phase, Phase::Measure) && elapsed >= trial.next_sample {
                 trial.next_sample = elapsed + 5;
-                if let Some(renderer) = &self.renderer {
+                if let Some(renderer) = &mut self.renderer {
                     let [draws, binds, ranges, vertices] = renderer.ts_workload();
                     let sample = format!(
                         "DX9 TS work trial={} slot={} arm={arm} draws={draws} binds={binds} ranges={ranges} vertices={vertices}",
@@ -140,10 +236,11 @@ impl Game<'_> {
             self.profile
                 .stopped_after
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
-            if let Some(renderer) = &mut self.renderer
-                && renderer.set_ts_mode(TsMode::ViewTrim)
-            {
-                self.all_sections_changed();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.take_ts_timing(false);
+                if renderer.set_ts_mode(TsMode::ViewTrim) {
+                    self.all_sections_changed();
+                }
             }
         }
     }
