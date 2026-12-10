@@ -154,8 +154,12 @@ impl Renderer {
         let previous_gap = self.device.solid_gap_min_vertices();
         let was_fine = self.device.fine_solid_clusters();
         let was_packing = self.device.pack_visible_solid();
+        let was_entity = self.device.entity_experiment().is_some();
         if !self.device.set_benchmark_slot(slot) {
             return false;
+        }
+        if was_entity && slot.and_then(|s| s.entity_arm()).is_none() {
+            self.end_static_page_trial();
         }
         let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
         let packing = self.device.pack_visible_solid();

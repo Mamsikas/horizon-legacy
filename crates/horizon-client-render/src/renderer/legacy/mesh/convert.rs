@@ -3,7 +3,7 @@ use super::*;
 mod honey;
 const EMPTY_BOUNDS: Bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
 
-pub(in crate::renderer::legacy) fn position_bounds(vertices: &[dx::Vertex], offset: Vec3) -> Bounds {
+fn position_bounds(vertices: &[dx::Vertex], offset: Vec3) -> Bounds {
     let [mut lo, mut hi] = EMPTY_BOUNDS;
     for vertex in vertices {
         let pos = Vec3::from_array(vertex.pos) + offset;

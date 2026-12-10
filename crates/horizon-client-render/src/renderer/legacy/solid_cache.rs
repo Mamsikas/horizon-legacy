@@ -196,14 +196,14 @@ impl SolidCache {
     }
 }
 
-pub(super) struct Clipper<'a> {
+struct Clipper<'a> {
     frustum: &'a Frustum,
     min_offset: Vec3,
     max_offset: Vec3,
 }
 
 impl<'a> Clipper<'a> {
-    pub(super) fn new(frustum: &'a Frustum, origin: Vec3) -> Self {
+    fn new(frustum: &'a Frustum, origin: Vec3) -> Self {
         // Round away from the clip planes to cover the f32 region transform
         // and driver matrix arithmetic.
         let pad =
@@ -214,7 +214,7 @@ impl<'a> Clipper<'a> {
             max_offset: origin + pad,
         }
     }
-    pub(super) fn outside(&self, [lo, hi]: mesh::Bounds) -> bool {
+    fn outside(&self, [lo, hi]: mesh::Bounds) -> bool {
         lo.is_finite()
             && hi.is_finite()
             && lo.cmple(hi).all()
@@ -240,24 +240,15 @@ fn cluster_window(
     width: u32,
     clipper: &Clipper<'_>,
 ) -> Range<u32> {
-    cluster_window_by(clusters, count, width, |bounds| !clipper.outside(bounds))
-}
-
-pub(super) fn cluster_window_by(
-    clusters: &[mesh::Bounds],
-    count: u32,
-    width: u32,
-    mut visible: impl FnMut(mesh::Bounds) -> bool,
-) -> Range<u32> {
-    let Some(first) = clusters.iter().copied().position(&mut visible) else {
+    let Some(first) = clusters.iter().position(|&bounds| !clipper.outside(bounds)) else {
         return 0..0;
     };
     // Only trim the two ends. A hole inside the window would add a draw
     // and trade the saved SWVP vertices for a new driver submission.
     let last = first
         + clusters[first..]
-            .iter().copied()
-            .rposition(visible)
+            .iter()
+            .rposition(|&bounds| !clipper.outside(bounds))
             .unwrap_or(0);
     first as u32 * width..((last + 1) as u32 * width).min(count)
 }

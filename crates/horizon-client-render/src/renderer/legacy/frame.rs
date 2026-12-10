@@ -10,6 +10,14 @@ pub(super) struct Batch {
     pub(super) vertices: Vec<dx::Vertex>,
     beam_v: Option<[f32; 2]>,
 }
+#[derive(Clone, Copy)]
+enum EntityLayout {
+    Main,
+    Dynamic,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    Static,
+}
+
 struct EntityBatches {
     pixels: Vec<Batch>,
     sprites: Vec<Batch>,
@@ -550,6 +558,11 @@ impl Renderer {
             *old = (selected, 0, 0);
         }
         let mut texture_bytes = self.texture_bytes();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if texture_bytes > self.texture_budget && self.hud.atlas.static_page_view().is_some() {
+            self.discard_static_page();
+            texture_bytes = self.texture_bytes();
+        }
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
             self.hud.atlas.drop_entity_page();
             texture_bytes = self.texture_bytes();
@@ -898,13 +911,7 @@ impl Renderer {
                     view.view.to_cols_array(),
                     projection.to_cols_array(),
                 )?;
-                self.draw_static_entity_section(
-                    frame,
-                    section,
-                    fog,
-                    #[cfg(feature = "legacy-d3d9-dev")]
-                    (&frustum, origin),
-                )?;
+                self.draw_static_entity_section(frame, section, fog)?;
             }
             #[cfg(feature = "legacy-d3d9-dev")]
             if static_pass.is_some() {
@@ -1030,15 +1037,24 @@ impl Renderer {
         input: &[Vertex],
         fog: Option<dx::Fog>,
         phase: u8,
-        compact: bool,
+        layout: EntityLayout,
     ) -> Result<EntityBatches> {
-        let pixels = self.hud.atlas.entity_or_main(compact);
+        let pixels = match layout {
+            EntityLayout::Main => self.hud.atlas.view(),
+            EntityLayout::Dynamic => self.hud.atlas.entity_or_main(true),
+            #[cfg(feature = "legacy-d3d9-dev")]
+            EntityLayout::Static => self
+                .hud
+                .atlas
+                .static_page_view()
+                .expect("static layout prepared"),
+        };
         let mut batches = Vec::new();
         let mut sprite_batches = Vec::new();
         let mut glints = Vec::new();
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
-        let compact_glint = compact && use_faces;
+        let compact_glint = matches!(layout, EntityLayout::Dynamic) && use_faces;
         let mut caches = use_faces.then(|| {
             (
                 self.hud.atlas.entity_faces.borrow_mut(),
@@ -1307,7 +1323,17 @@ impl Renderer {
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);
         let mut compact = dynamic && self.hud.atlas.entity_view().is_some();
-        let mut batches = self.entity_batches(frame, input, fog, phase, compact)?;
+        let mut batches = self.entity_batches(
+            frame,
+            input,
+            fog,
+            phase,
+            if compact {
+                EntityLayout::Dynamic
+            } else {
+                EntityLayout::Main
+            },
+        )?;
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_convert");
         }
@@ -1328,7 +1354,7 @@ impl Renderer {
                 );
                 self.hud.atlas.drop_entity_page();
                 compact = false;
-                batches = self.entity_batches(frame, input, fog, phase, false)?;
+                batches = self.entity_batches(frame, input, fog, phase, EntityLayout::Main)?;
             }
         }
         let EntityBatches {

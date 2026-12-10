@@ -39,18 +39,18 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityArm {
     FaceRuns,
-    StaticRangeTrim,
+    StaticTexturePage,
     FaceRunsControl,
 }
 
 impl EntityArm {
-    const ARMS: &[Self] = &[Self::FaceRuns, Self::StaticRangeTrim];
+    const ARMS: &[Self] = &[Self::FaceRuns, Self::StaticTexturePage];
 
     const CONTROL: &[Self] = &[Self::FaceRuns, Self::FaceRunsControl];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::StaticRangeTrim => "static_range_trim",
+            Self::StaticTexturePage => "static_texture_page",
             Self::FaceRunsControl => "face_runs_control",
             Self::FaceRuns => "face_runs",
         }

@@ -195,7 +195,7 @@ const ENTITY_COUNTERS: [&str; 7] = [
     "dx9.entity.run_faces",
     "dx9.entity.static_resident_vertices",
     "dx9.entity.static_sent_vertices",
-    "dx9.entity.static_groups_tested",
+    "dx9.entity.static_draws_saved",
     "dx9.entity.static_fallback_source_vertices",
     "dx9.entity.static_resident_draws",
 ];
@@ -251,9 +251,9 @@ impl EntityReport {
             let wall = end.frame_ms - self.start.frame_ms;
             if frames != 0 && wall > 0.0 {
                 let n = frames as f64;
-                let [_, run_faces, resident, sent, tested, fallback, draws] = delta;
+                let [_, run_faces, resident, sent, saved, fallback, draws] = delta;
                 let result = format!(
-                    "DX9 entity interval slot={} variant={} frames={frames} measured_s={:.3} fps={:.3} convert_ms={:.4} static_pass_ms={:.4} geometry_ms={:.4} run_faces={run_faces} resident_vertices={resident} sent_vertices={sent} groups_tested={tested} fallback_source_vertices={fallback} resident_draws={draws} different_view_frames={} no_world_frames={}",
+                    "DX9 entity interval slot={} variant={} frames={frames} measured_s={:.3} fps={:.3} convert_ms={:.4} static_pass_ms={:.4} geometry_ms={:.4} run_faces={run_faces} resident_vertices={resident} sent_vertices={sent} draws_saved={saved} fallback_source_vertices={fallback} resident_draws={draws} different_view_frames={} no_world_frames={}",
                     previous.number,
                     arm.name(),
                     wall / 1000.,
@@ -320,9 +320,9 @@ impl EntityReport {
         self.set_measuring(None, now, perf);
         for (variant, totals) in self.variants {
             let frames = totals.interval.frames as f64;
-            let [attempts, faces, resident, sent, tested, fallback, draws] = totals.work;
+            let [attempts, faces, resident, sent, saved, fallback, draws] = totals.work;
             let mut result = format!(
-                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2} static_pass_ms={:.4} geometry_ms={:.4} resident_vertices_per_frame={:.2} sent_vertices_per_frame={:.2} groups_tested_per_frame={:.2} fallback_source_vertices_per_frame={:.2} resident_draws_per_frame={:.2}",
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2} static_pass_ms={:.4} geometry_ms={:.4} resident_vertices_per_frame={:.2} sent_vertices_per_frame={:.2} draws_saved_per_frame={:.2} fallback_source_vertices_per_frame={:.2} resident_draws_per_frame={:.2}",
                 totals.interval.frames,
                 totals.interval.frame_ms / 1000.0,
                 frames * 1000.0 / totals.interval.frame_ms,
@@ -338,7 +338,7 @@ impl EntityReport {
                 totals.interval.geometry_ms / frames,
                 resident as f64 / frames,
                 sent as f64 / frames,
-                tested as f64 / frames,
+                saved as f64 / frames,
                 fallback as f64 / frames,
                 draws as f64 / frames,
             );

@@ -4593,3 +4593,64 @@ of that interval. Capture counters also cover published and visible static
 sections. On this GMA3150 the three captures reported GPU pass timestamps
 unavailable. The native EVENT samples in the log bound completion and cannot
 attribute exact GPU time to an entity or pass.
+
+### ee7 on the warehouse scene
+
+Six captures from `b79c761bc5` ended normally with 36 measured slots per
+capture. Every measured slot reported a world view, a fixed eye position
+and zero changed-view frames. File times below are the UTC filename suffixes.
+
+| Time | Mode and yaw | A FPS | B FPS | B change | FPS pairs won by B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 084354 | Warehouse, 0.037° | 17.090 | 17.046 | −0.26% | 6/18 |
+| 085951 | Warehouse, 0.037° | 16.787 | 16.756 | −0.18% | 5/18 |
+| 091528 | Warehouse, 0.037° | 17.174 | 17.200 | +0.15% | 6/18 |
+| 093515 | Warehouse, 0.037° | 17.105 | 17.004 | −0.59% | 10/18 |
+| 095122 | Warehouse, A/A | 16.925 | 16.946 | +0.12% | 9/18 |
+| 100905 | Turned, −90.039° | 26.675 | 26.789 | +0.43% | 10/18 |
+
+Across the four warehouse A/B runs, pooled FPS fell from 17.039 to 17.002.
+The full static pass rose from 5.342 to 5.363 ms/frame. B tested 97 groups
+to save 72 of 8,784 vertices and one of 49 draws. Turning left already
+reduced A to 72 vertices in one draw. B tested two bounds there and
+submitted the same draw. The A/A run used the same path twice and shows
+one realization of the variation on this scene. Retire the trim and its
+bounds metadata. Keep the measured dynamic face runs and full static ranges.
+
+The warehouse A log contains 735 DrawIndexedPrimitive and 690 SetTexture
+calls over 15 frames, across five section transforms per frame. Most
+adjacent range transitions only changed the base texture. In ee6 the same
+vertex count could use five draws. The shared atlas assigns physical
+slots by access order, so range counts are useful alongside vertex counts
+when comparing sessions.
+
+### ee8: one stable texture page for cached static block entities
+
+A uses the original mesh and shared atlas. B (`static_texture_page`)
+tries to put the tiles of fragmented static meshes on one additional page
+at the same texel scale, in encounter order. It uses the existing tile
+clipping, padding and pixel updates. Placements stay fixed while the meshes
+reference them. A full page sends additional tiles to the ordinary atlas.
+The candidate keeps the original vertex and material order and uses a second
+mesh only when it retains the vertex count and reduces contiguous draw ranges.
+Both meshes stay available across slot switches. Their combined storage and
+upload limits use the ordinary section budgets. Texture or optional mesh
+allocation failures can use the ordinary mesh immediately. Ordinary sections
+take priority under pressure. Stopping the experiment releases the extra meshes
+and page.
+
+Only resident, ordinary static block-entity geometry is eligible. Horizon
+supplies closed chests, stationary shulker boxes, resting bells, the static banner
+support, decorated pots at rest and copper golem statues when the corresponding
+cache settings and materials allow them. Animated and fractional-alpha geometry
+use their established paths. Paintings, item frames and armor stands do not
+enter this section buffer.
+
+Run `/profiler start client experiment` three times in one client at the
+usual warehouse pose facing the chests. Each run lasts 15 minutes.
+Return the three `.hzperf` files and the corresponding log. The capture
+records `resident_draws_per_frame`, `draws_saved_per_frame`, vertices,
+fallbacks, full static pass time and paired FPS. The native StaticEntities
+records independently report actual DrawIndexedPrimitive and SetTexture calls.
+If a session already starts with one material range per section, the extra
+layout has no ranges to combine. A separate A/A or turned run is optional.

@@ -195,6 +195,8 @@ mod tests {
             height: 24,
             main: RefCell::new(PixelPages::new(&image, 32, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
+            #[cfg(feature = "legacy-d3d9-dev")]
+            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
