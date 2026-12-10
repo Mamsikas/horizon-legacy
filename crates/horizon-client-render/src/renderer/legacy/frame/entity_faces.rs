@@ -11,7 +11,6 @@ const MAX_HISTORY: usize = 4096;
 pub(in crate::renderer::legacy) struct FaceCache {
     entries: Vec<Option<Face>>,
     history: Vec<Option<Face>>,
-    #[cfg(feature = "legacy-d3d9-dev")]
     blocks: Blocks,
 }
 
@@ -44,10 +43,7 @@ pub(in crate::renderer::legacy) struct Face {
 
 impl FaceCache {
     pub fn bytes(&self) -> usize {
-        #[cfg(feature = "legacy-d3d9-dev")]
         let extra = self.blocks.slots.capacity() * size_of::<Option<Block>>();
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let extra = 0;
         extra + (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
     }
 
@@ -178,11 +174,8 @@ pub(in crate::renderer::legacy) struct HistoryStats {
     pub empty_stops: u64,
     pub attribute_stops: u64,
     pub tile_stops: u64,
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub block_probes: u64,
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub block_faces: u64,
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub block_stores: u64,
 }
 
@@ -195,10 +188,8 @@ impl HistoryStats {
     }
 }
 
-#[cfg(feature = "legacy-d3d9-dev")]
 #[path = "face_blocks.rs"]
 mod face_blocks;
-#[cfg(feature = "legacy-d3d9-dev")]
 use face_blocks::{Block, Blocks};
 
 impl FaceSlots<'_> {

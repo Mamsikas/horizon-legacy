@@ -36,10 +36,6 @@ impl FaceCache {
         }
     }
 
-    pub(in crate::renderer::legacy) fn release_blocks(&mut self) {
-        self.blocks = Blocks::default();
-    }
-
     pub(in crate::renderer::legacy) fn append_blocks(
         &mut self,
         start: usize,

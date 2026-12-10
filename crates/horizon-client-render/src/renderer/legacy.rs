@@ -110,6 +110,8 @@ pub struct Renderer {
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    entity_scratch: frame::entity_output::EntityScratch,
     entity_stage_stats: [u64; 2],
     entity_stage_warned: bool,
     entity_page_pending: bool,
@@ -159,7 +161,7 @@ impl Renderer {
             return false;
         }
         if was_entity && slot.and_then(|s| s.entity_arm()).is_none() {
-            self.hud.atlas.entity_faces.get_mut().release_blocks();
+            self.entity_scratch = Default::default();
         }
         let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
         let packing = self.device.pack_visible_solid();
@@ -405,6 +407,8 @@ impl Renderer {
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,
+            #[cfg(feature = "legacy-d3d9-dev")]
+            entity_scratch: Default::default(),
             entity_stage_stats: [0; 2],
             entity_stage_warned: false,
             entity_page_pending,

@@ -1108,7 +1108,6 @@ mod tests {
         (pixels, quad)
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
     #[test]
     fn face_blocks_require_exact_geometry_state_and_current_tile() {
         use frame::entity_faces::{Face, FaceCache, HistoryStats};
@@ -1198,9 +1197,6 @@ mod tests {
             0
         );
         assert_eq!(stats.block_faces, 24);
-        let bytes = cache.bytes();
-        cache.release_blocks();
-        assert!(cache.bytes() < bytes);
     }
 
     #[test]

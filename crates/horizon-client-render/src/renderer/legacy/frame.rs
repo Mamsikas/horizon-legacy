@@ -1,6 +1,7 @@
 use super::*;
 use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
+pub(super) mod entity_output;
 pub(super) mod gui_cache;
 pub(super) mod static_entities;
 
@@ -10,7 +11,14 @@ pub(super) struct Batch {
     pub(super) vertices: Vec<dx::Vertex>,
     beam_v: Option<[f32; 2]>,
 }
+impl Batch {
+    fn continues(&self, page: usize, state: DrawState) -> bool {
+        self.page == page && self.state == state && self.beam_v.is_none()
+    }
+}
 struct EntityBatches {
+    #[cfg(feature = "legacy-d3d9-dev")]
+    output_counts: [u64; 3],
     pixels: Vec<Batch>,
     sprites: Vec<Batch>,
     glints: Vec<Batch>,
@@ -112,10 +120,7 @@ impl GuiBatches {
     }
 }
 pub(super) fn material_batch(out: &mut Vec<Batch>, page: usize, state: DrawState) -> &mut Batch {
-    if out
-        .last()
-        .is_none_or(|b| b.page != page || b.state != state || b.beam_v.is_some())
-    {
+    if out.last().is_none_or(|b| !b.continues(page, state)) {
         out.push(Batch {
             page,
             state,
@@ -1027,9 +1032,18 @@ impl Renderer {
         compact: bool,
     ) -> Result<EntityBatches> {
         let pixels = self.hud.atlas.entity_or_main(compact);
-        let mut batches = Vec::new();
-        let mut sprite_batches = Vec::new();
-        let mut glints = Vec::new();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let scratch = if phase == 0
+            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::BatchStorage)
+        {
+            std::mem::take(&mut self.entity_scratch)
+        } else {
+            entity_output::EntityScratch::default()
+        };
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let scratch = entity_output::EntityScratch::default();
+        let [mut batches, mut sprite_batches, mut glints] =
+            scratch.lists.map(entity_output::Output::new);
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
         let compact_glint = compact && use_faces;
@@ -1042,11 +1056,8 @@ impl Renderer {
         let history_len = caches
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let block_trial = phase == 0
-            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::FaceBlocks);
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if block_trial && let Some((faces, _)) = &mut caches {
+        let use_blocks = phase == 0 && use_faces;
+        if use_blocks && let Some((faces, _)) = &mut caches {
             faces.prepare_blocks(history_len, self.hud.atlas.revision());
         }
         let mut history_stats = entity_faces::HistoryStats::default();
@@ -1114,14 +1125,13 @@ impl Renderer {
             if let Some((page, vertices)) = face_slot.as_mut().and_then(|(slot, _)| {
                 slot.replay(quad, frame.nether_lighting, pixels, &mut history_stats)
             }) {
-                let batch = material_batch(&mut batches, page, state);
+                let batch = batches.material(page, state);
                 batch.vertices.extend_from_slice(&vertices);
                 cache_hits += 1;
                 if let Some((faces, _)) = &mut caches {
                     let start = ordinal + 1;
                     let nether = frame.nether_lighting;
-                    #[cfg(feature = "legacy-d3d9-dev")]
-                    let count = if block_trial {
+                    let count = if use_blocks {
                         faces.append_blocks(
                             start,
                             tail,
@@ -1142,16 +1152,6 @@ impl Renderer {
                             &mut history_stats,
                         )
                     };
-                    #[cfg(not(feature = "legacy-d3d9-dev"))]
-                    let count = faces.append_run(
-                        start,
-                        tail,
-                        &quad[0],
-                        nether,
-                        pixels,
-                        batch,
-                        &mut history_stats,
-                    );
                     remaining = &tail[count..];
                     cache_hits += count as u64;
                 }
@@ -1216,14 +1216,14 @@ impl Renderer {
                     pixels.entity_quad_with_foil(
                         &vertices,
                         foil,
-                        |page, p| batch(&mut batches, page, state, p, false),
-                        |page, p| batch(&mut glints, page, foil_state, p, false),
+                        |page, p| batches.quad(page, state, p),
+                        |page, p| glints.quad(page, foil_state, p),
                     );
                     continue;
                 }
-                self.hud.atlas.polygon(&foil, |page, p| {
-                    batch(&mut glints, page, foil_state, p, false)
-                });
+                self.hud
+                    .atlas
+                    .polygon(&foil, |page, p| glints.quad(page, foil_state, p));
             }
             if overlay == 6 && quad[0].normal == crate::mesher::CULL_BACK {
                 let (u0, u1) = uv_extent(&vertices, 0);
@@ -1238,26 +1238,19 @@ impl Renderer {
                         for v in poly.iter_mut() {
                             v.uv = [(v.uv[0] - u0) / (u1 - u0), v.uv[1] - band];
                         }
-                        batch(
-                            &mut batches,
+                        batches.quad(
                             page,
                             DrawState {
                                 wrap_v: true,
                                 ..state
                             },
                             poly,
-                            false,
                         );
                         Ok(())
                     })?;
                 } else {
                     // A fallback quad is expanded in bounded pieces at submission time.
-                    batches.push(Batch {
-                        page: 0,
-                        state,
-                        vertices: vertices.to_vec(),
-                        beam_v: Some([rect[1], rect[3]]),
-                    });
+                    batches.beam(state, [rect[1], rect[3]], &vertices);
                 }
             } else if matches!(overlay, 41..=44) {
                 let layer = if overlay == 41 {
@@ -1266,15 +1259,13 @@ impl Renderer {
                     quad[0].layer >> 16
                 };
                 self.sprites.quad(layer, &vertices, |page, p| {
-                    batch(
-                        &mut sprite_batches,
+                    sprite_batches.quad(
                         page,
                         DrawState {
                             mipmaps: self.mipmaps,
                             ..state
                         },
                         p,
-                        false,
                     )
                 })?;
             } else {
@@ -1289,12 +1280,12 @@ impl Renderer {
                     let rect = frame.crumbling_sprite;
                     repeat_quad(&vertices, rect, |p| {
                         pixels.polygon(p, |page, poly| {
-                            batch(&mut batches, page, state, poly, false);
+                            batches.quad(page, state, poly);
                         });
                     });
                 } else if let Some((mut slot, uv)) = face_slot {
                     let emit = |page, p: &[dx::Vertex], tile| {
-                        batch(&mut batches, page, state, p, false);
+                        batches.quad(page, state, p);
                         if let Some(tile) = tile
                             && let Ok(mapped) = p.try_into()
                         {
@@ -1309,15 +1300,25 @@ impl Renderer {
                     uv.polygon(pixels, &vertices, emit, &mut uv_stats);
                 } else {
                     pixels.polygon(&vertices, |page, p| {
-                        batch(&mut batches, page, state, p, false);
+                        batches.quad(page, state, p);
                     });
                 }
             }
         }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let mut output_counts = [0; 3];
+        let [pixels, sprites, glints] = [batches, sprite_batches, glints].map(|out| {
+            out.finish(
+                #[cfg(feature = "legacy-d3d9-dev")]
+                &mut output_counts,
+            )
+        });
         Ok(EntityBatches {
-            pixels: batches,
-            sprites: sprite_batches,
+            pixels,
+            sprites,
             glints,
+            #[cfg(feature = "legacy-d3d9-dev")]
+            output_counts,
             cache_hits,
             uv_stats,
             history_stats,
@@ -1358,6 +1359,8 @@ impl Renderer {
             }
         }
         let EntityBatches {
+            #[cfg(feature = "legacy-d3d9-dev")]
+            output_counts,
             pixels: batches,
             sprites: sprite_batches,
             glints,
@@ -1426,7 +1429,7 @@ impl Renderer {
                 &batches,
                 false,
             )?;
-            for b in sprite_batches {
+            for b in &sprite_batches {
                 self.device
                     .state(b.state, &self.sprites.pages[b.page], Some(&self.lightmap))?;
                 self.device.draw_transient(&b.vertices)?;
@@ -1478,6 +1481,17 @@ impl Renderer {
                 history_stats.attribute_stops,
                 history_stats.tile_stops,
             ]);
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
+        if profile && phase == 0 {
+            entity_output::record(output_counts);
+            let _finish = crate::spans::guard("d3d9_entity_output_finish");
+            let lists = [batches, sprite_batches, glints];
+            if self.device.entity_experiment() == Some(dx::benchmark::EntityArm::BatchStorage) {
+                self.entity_scratch.retain(lists);
+            } else {
+                drop(lists);
+            }
         }
         Ok(())
     }

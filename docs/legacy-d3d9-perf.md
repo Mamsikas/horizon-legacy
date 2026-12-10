@@ -4699,3 +4699,50 @@ the profile reports populated-block probes, faces actually replayed and
 blocks stored, alongside conversion time and FPS. Compare these with
 ordinary run faces, draw counts and slow frames. Return all three
 `.hzperf` files and the matching log.
+
+### ee9 on Atom N455 and GMA3150
+
+All three x64 files from `9584bad9d5` completed 900 seconds and 18 A/B
+pairs. The interval and result marks match ee9.log. All measured frames
+had a world view at the same warehouse pose. The second run started with B.
+
+| Capture | FPS A → B | FPS change | FPS pairs won | Conversion ms/frame A → B | Faster conversion pairs | B block faces/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ee9_1 | 17.726 → 17.817 | +0.51% | 14/18 | 2.4693 → 2.3792 | 18/18 | 1,218.76 |
+| ee9_2 | 17.840 → 17.785 | −0.31% | 12/18 | 2.2946 → 2.2174 | 17/18 | 1,223.32 |
+| ee9_3 | 17.782 → 17.799 | +0.09% | 11/18 | 2.2719 → 2.1895 | 18/18 | 1,224.78 |
+
+The B windows replayed exactly 23,503,384 faces across 19,229 measured
+frames. This was 48.43% of the 2,523.89 faces/frame appended by runs in B.
+A recorded zero block faces. Frame-weighted conversion fell from 2.3451
+to 2.2621 ms (−3.54%). Pooled FPS went from 17.7826 to 17.8003 (+0.10%).
+The slowest 1% improved in the first capture and took longer in the other
+two. Retain ee9 as the ordinary SWVP base conversion path for the repeatable
+CPU saving. These measurements leave the whole-frame gain uncertain.
+
+### ee10 reuses storage for converted dynamic entity batches
+
+Both arms use the accepted ee9 face blocks. The native dynamic pass in
+ee9 logged about 12,770 vertices per frame across two base draws and one
+foil draw in a steady warehouse window. At 32 bytes per vertex this is
+about 399 KiB of output every frame. The converter starts new vertex
+vectors for each material run and fills them as it walks the input.
+
+B (`batch_storage`) reuses the allocations of the previous B base pass
+by draw ordinal, separately for pixel-atlas geometry, sprites and foil.
+It fills every vertex with current data and rebuilds all material, page and
+beam state in order. Shorter lists drop surplus entries. If the final list
+capacities exceed 2 MiB in total, B releases them after drawing the frame.
+Ending the suite releases its retained output storage.
+
+Interval and result marks report all base-pass output vertices, vertices in
+ranges that fit their starting capacity, and ranges that required growth.
+Each affected range contributes one even if it grows several times. Compare coverage,
+conversion time, paired FPS and the slowest 1%. The capture also records
+`d3d9_entity_output_finish` for retention or disposal after drawing.
+
+Use the x64 Win7 client, the usual warehouse position facing the chests,
+and the same settings. Run `/profiler start client experiment` three times
+in one client, waiting for `Saved` after each 15-minute run. Return the three
+captures and the matching log. This is the last optimization experiment
+before bug fixes and final performance validation.

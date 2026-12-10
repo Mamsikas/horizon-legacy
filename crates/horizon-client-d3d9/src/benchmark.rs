@@ -38,21 +38,21 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 /// Add each real implementation here to include it in the same capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityArm {
-    FaceRuns,
     FaceBlocks,
-    FaceRunsControl,
+    BatchStorage,
+    FaceBlocksControl,
 }
 
 impl EntityArm {
-    const ARMS: &[Self] = &[Self::FaceRuns, Self::FaceBlocks];
+    const ARMS: &[Self] = &[Self::FaceBlocks, Self::BatchStorage];
 
-    const CONTROL: &[Self] = &[Self::FaceRuns, Self::FaceRunsControl];
+    const CONTROL: &[Self] = &[Self::FaceBlocks, Self::FaceBlocksControl];
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::BatchStorage => "batch_storage",
+            Self::FaceBlocksControl => "face_blocks_control",
             Self::FaceBlocks => "face_blocks",
-            Self::FaceRunsControl => "face_runs_control",
-            Self::FaceRuns => "face_runs",
         }
     }
 }
@@ -290,9 +290,9 @@ mod tests {
                 assert_eq!(
                     control.entity_arm(),
                     Some(if active.arm == 0 {
-                        EntityArm::FaceRuns
+                        EntityArm::FaceBlocks
                     } else {
-                        EntityArm::FaceRunsControl
+                        EntityArm::FaceBlocksControl
                     })
                 );
                 totals[active.arm as usize] += u32::from(active.measuring);

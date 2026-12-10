@@ -190,7 +190,7 @@ struct EntityReport {
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
-const ENTITY_COUNTERS: [&str; 9] = [
+const ENTITY_COUNTERS: [&str; 12] = [
     "dx9.entity.run_attempts",
     "dx9.entity.run_faces",
     "dx9.entity.static_resident_vertices",
@@ -200,6 +200,9 @@ const ENTITY_COUNTERS: [&str; 9] = [
     "dx9.entity.block_stores",
     "dx9.entity.static_fallback_source_vertices",
     "dx9.entity.static_resident_draws",
+    "dx9.entity.output_vertices",
+    "dx9.entity.output_fit_vertices",
+    "dx9.entity.output_grown_ranges",
 ];
 
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
@@ -263,9 +266,12 @@ impl EntityReport {
                     stores,
                     fallback,
                     draws,
+                    output,
+                    fit,
+                    grown,
                 ] = delta;
                 let result = format!(
-                    "DX9 entity interval slot={} variant={} frames={frames} measured_s={:.3} fps={:.3} convert_ms={:.4} static_pass_ms={:.4} geometry_ms={:.4} run_faces={run_faces} resident_vertices={resident} sent_vertices={sent} block_probes={probes} block_faces={replayed} block_stores={stores} fallback_source_vertices={fallback} resident_draws={draws} different_view_frames={} no_world_frames={}",
+                    "DX9 entity interval slot={} variant={} frames={frames} measured_s={:.3} fps={:.3} convert_ms={:.4} static_pass_ms={:.4} geometry_ms={:.4} run_faces={run_faces} resident_vertices={resident} sent_vertices={sent} block_probes={probes} block_faces={replayed} block_stores={stores} fallback_source_vertices={fallback} resident_draws={draws} output_vertices={output} fit_vertices={fit} grown_ranges={grown} different_view_frames={} no_world_frames={}",
                     previous.number,
                     arm.name(),
                     wall / 1000.,
@@ -342,9 +348,12 @@ impl EntityReport {
                 stores,
                 fallback,
                 draws,
+                output,
+                fit,
+                grown,
             ] = totals.work;
             let mut result = format!(
-                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2} static_pass_ms={:.4} geometry_ms={:.4} resident_vertices_per_frame={:.2} sent_vertices_per_frame={:.2} block_probes_per_frame={:.2} block_faces_per_frame={:.2} block_stores_per_frame={:.2} fallback_source_vertices_per_frame={:.2} resident_draws_per_frame={:.2}",
+                "DX9 entity result variant={variant} frames={} measured_s={:.3} fps={:.3} convert_ms={:.4} submit_ms={:.4} foil_submit_ms={:.4} base_draw_ms={:.4} stream_upload_ms={:.4} static_submit_ms={:.4} run_attempts_per_frame={:.2} run_faces_per_frame={:.2} static_pass_ms={:.4} geometry_ms={:.4} resident_vertices_per_frame={:.2} sent_vertices_per_frame={:.2} block_probes_per_frame={:.2} block_faces_per_frame={:.2} block_stores_per_frame={:.2} fallback_source_vertices_per_frame={:.2} resident_draws_per_frame={:.2} output_vertices_per_frame={:.2} fit_vertices_per_frame={:.2} grown_ranges_per_frame={:.2}",
                 totals.interval.frames,
                 totals.interval.frame_ms / 1000.0,
                 frames * 1000.0 / totals.interval.frame_ms,
@@ -365,6 +374,9 @@ impl EntityReport {
                 stores as f64 / frames,
                 fallback as f64 / frames,
                 draws as f64 / frames,
+                output as f64 / frames,
+                fit as f64 / frames,
+                grown as f64 / frames,
             );
             if let Some(timing) = totals.timings.finish() {
                 use std::fmt::Write;
