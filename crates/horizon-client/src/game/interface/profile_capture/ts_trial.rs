@@ -12,6 +12,7 @@ pub(super) enum Experiment {
     SolidGaps,
     SolidEdges,
     SolidContained,
+    SolidFog,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -20,6 +21,7 @@ impl Experiment {
             "ts2_ab" => Some(Self::Ts2),
             "ts2_turn" => Some(Self::Turn),
             "ts2_strafe" => Some(Self::Strafe),
+            "solid5_ab" => Some(Self::SolidFog),
             "solid4_ab" => Some(Self::SolidContained),
             "solid3_ab" => Some(Self::SolidEdges),
             "solid2_abc" => Some(Self::SolidGaps),
@@ -37,12 +39,17 @@ impl Experiment {
             Self::SolidGaps => "solid2_abc",
             Self::SolidEdges => "solid3_ab",
             Self::SolidContained => "solid4_ab",
+            Self::SolidFog => "solid5_ab",
         }
     }
     fn solid(self) -> bool {
         matches!(
             self,
-            Self::SolidFaces | Self::SolidGaps | Self::SolidEdges | Self::SolidContained
+            Self::SolidFaces
+                | Self::SolidGaps
+                | Self::SolidEdges
+                | Self::SolidContained
+                | Self::SolidFog
         )
     }
 
@@ -53,6 +60,10 @@ impl Experiment {
                 ([TsMode::Spatial, TsMode::ViewTrim][index], SolidMode::Fine)
             }
             Self::SolidFaces => (TsMode::ViewTrim, [SolidMode::Fine, SolidMode::Faces][index]),
+            Self::SolidFog => (
+                TsMode::ViewTrim,
+                [SolidMode::Edges, SolidMode::DrawFog][index],
+            ),
             Self::SolidContained => (
                 TsMode::ViewTrim,
                 [SolidMode::Edges, SolidMode::Contained][index],
@@ -74,7 +85,9 @@ impl Experiment {
             // All slots start at the same phase of the five-second profiler blocks.
             Self::SolidGaps => (&[0, 1, 2, 1, 2, 0, 2, 0, 1], 65),
             // Four matched pairs. Both arms have the same mean slot position.
-            Self::SolidEdges | Self::SolidContained => (&[0, 1, 1, 0, 1, 0, 0, 1], 90),
+            Self::SolidEdges | Self::SolidContained | Self::SolidFog => {
+                (&[0, 1, 1, 0, 1, 0, 0, 1], 90)
+            }
             _ => (&[0, 1, 1, 0, 0, 1], 100),
         }
     }
@@ -200,9 +213,14 @@ impl Game<'_> {
                 renderer.set_ts_mode(ts);
                 renderer.set_solid_mode(solid);
             }
-            // Solid4 compares two frame planners over the same mesh. Keep arena
+            // Solid4 and Solid5 use the same mesh in both arms. Keep arena
             // placement paired after the initial load; ordinary world edits still apply.
-            if slot == 0 || !matches!(experiment, Experiment::SolidContained) {
+            if slot == 0
+                || !matches!(
+                    experiment,
+                    Experiment::SolidContained | Experiment::SolidFog
+                )
+            {
                 self.all_sections_changed();
             }
             "warmup"
@@ -285,10 +303,22 @@ impl Game<'_> {
                             parent_tests,
                             contained_packets,
                         ] = renderer.solid_workload();
-                        format!(
+                        let mut msg = format!(
                             "DX9 Solid work slot={} arm={arm} draws={draws} vertices={vertices} plane_removed={plane_removed} cold_bytes={cold_bytes} interior_removed={interior_removed} bridged={bridged} edge_removed={edge_removed} edge_tests={edge_tests} parent_tests={parent_tests} contained_packets={contained_packets}",
                             slot + 1
-                        )
+                        );
+                        if matches!(experiment, Experiment::SolidFog) {
+                            use std::fmt::Write;
+                            let [
+                                eligible,
+                                eligible_vertices,
+                                changed,
+                                changed_vertices,
+                                plan_bytes,
+                            ] = renderer.solid_fog_workload();
+                            write!(msg, " fog_eligible={eligible} fog_eligible_vertices={eligible_vertices} fog_changed={changed} fog_changed_vertices={changed_vertices} fog_plan_bytes={plan_bytes}").unwrap();
+                        }
+                        msg
                     } else {
                         let [draws, binds, ranges, vertices] = renderer.ts_workload();
                         format!(
@@ -321,7 +351,10 @@ impl Game<'_> {
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
                 let reload_solid = renderer.set_solid_mode(SolidMode::default())
-                    && !matches!(trial.experiment, Experiment::SolidContained);
+                    && !matches!(
+                        trial.experiment,
+                        Experiment::SolidContained | Experiment::SolidFog
+                    );
                 if renderer.set_ts_mode(TsMode::ViewTrim) || reload_solid {
                     self.all_sections_changed();
                 }

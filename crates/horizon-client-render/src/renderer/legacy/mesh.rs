@@ -106,6 +106,11 @@ impl Renderer {
             return false;
         }
         self.solid_cache.invalidate();
+        if previous == dx::SolidMode::DrawFog as u8 {
+            for batch in self.solid_batches.values_mut() {
+                batch.fog_bounds = None;
+            }
+        }
         true
     }
 
@@ -122,6 +127,20 @@ impl Renderer {
 
     pub fn solid_edge_bytes(&self) -> usize {
         self.sections.values().map(|s| s.edge_boxes.bytes()).sum()
+    }
+
+    pub fn solid_fog_workload(&self) -> [u64; 5] {
+        let mut eligible = [0, 0];
+        let mut bytes = 0;
+        for ((_, _, _, program), batch) in &self.solid_batches {
+            bytes += batch.fog_bounds.as_ref().map_or(0, |f| f.bytes()) as u64;
+            if program.position() {
+                eligible[0] += batch.next.len() as u64;
+                eligible[1] += batch.next.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
+            }
+        }
+        let [draws, vertices] = self.solid_fog_changed;
+        [eligible[0], eligible[1], draws, vertices, bytes]
     }
 
     pub fn solid_workload(&self) -> [u64; 10] {
@@ -218,6 +237,7 @@ struct PendingArena {
 #[derive(Default)]
 pub(super) struct DrawBatch {
     pub next: Vec<(u32, u32)>,
+    pub fog_bounds: Option<Box<dx::SolidFogRanges>>,
     clipped: Vec<ClippedRange>,
     bridged_vertices: u64,
     ranges: Vec<(u32, u32)>,
@@ -237,6 +257,9 @@ struct ClippedRange {
 impl DrawBatch {
     pub fn start_plan(&mut self) {
         self.next.clear();
+        if let Some(fog) = &mut self.fog_bounds {
+            fog.clear();
+        }
         self.bridged_vertices = 0;
         self.clipped.clear();
         #[cfg(feature = "legacy-d3d9-dev")]
@@ -244,6 +267,36 @@ impl DrawBatch {
             self.gap_draws_added = 0;
             self.gap_vertices_removed = 0;
         }
+    }
+
+    pub fn add_fog_bounds(
+        &mut self,
+        section: &Section,
+        packet: &Packet,
+        source: Range<u32>,
+        gpu_first: u32,
+    ) {
+        let fog = self.fog_bounds.get_or_insert_with(Box::default);
+        let (clusters, width) = if packet.fine_clusters.is_empty() {
+            (&packet.clusters, cluster_vertices(packet.count))
+        } else {
+            (&packet.fine_clusters, fine_cluster_vertices(packet.count))
+        };
+        if clusters.is_empty() {
+            if let Some(buckets) = &section.solid_bounds {
+                fog.add(
+                    gpu_first..gpu_first + source.len() as u32,
+                    buckets[packet.bucket as usize],
+                );
+            }
+            return;
+        }
+        fog.add_clusters(
+            source.start - packet.first..source.end - packet.first,
+            gpu_first,
+            width,
+            &section.solid_clusters[usize::from(clusters.start)..usize::from(clusters.end)],
+        );
     }
 
     pub fn append(&mut self, first: u32, count: u32) {
@@ -319,6 +372,7 @@ impl DrawBatch {
     pub fn bytes(&self) -> usize {
         (self.next.capacity() + self.ranges.capacity()) * size_of::<(u32, u32)>()
             + self.clipped.capacity() * size_of::<ClippedRange>()
+            + self.fog_bounds.as_ref().map_or(0, |fog| fog.bytes())
             + self.indices.as_ref().map_or(0, dx::Indices::cpu_bytes)
     }
     pub fn gpu_bytes(&self) -> u64 {

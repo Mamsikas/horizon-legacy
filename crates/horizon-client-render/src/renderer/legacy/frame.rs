@@ -573,6 +573,7 @@ impl Renderer {
         self.drawn_sections = 0;
         self.section_draws = 0;
         self.solid_draws = 0;
+        self.solid_fog_changed = [0; 2];
         self.section_draw_calls = 0;
         self.solid_reused = false;
         self.uncached_mesh_bytes = 0;
@@ -645,6 +646,12 @@ impl Renderer {
             } else {
                 solid_mode
             };
+            let fog_variants =
+                if solid_mode == dx::SolidMode::DrawFog && self.device.caps.software_vertices {
+                    self.device.fog_variant_mask()
+                } else {
+                    0
+                };
             let clip = self
                 .device
                 .caps
@@ -761,6 +768,14 @@ impl Renderer {
                                         ))
                                         .or_default();
                                     let gpu_first = slice.first + first - slice.source.start;
+                                    if fog_variants != 0 && fog_program.position() {
+                                        batch.add_fog_bounds(
+                                            section,
+                                            packet,
+                                            first..end,
+                                            gpu_first,
+                                        );
+                                    }
                                     if has_cluster_trims {
                                         if let Some(trim) = trim {
                                             trim.window.emit_slice(
@@ -782,6 +797,9 @@ impl Renderer {
                 }
                 for batch in self.solid_batches.values_mut() {
                     batch.finish_plan(min_gap);
+                    if let Some(fog) = &mut batch.fog_bounds {
+                        fog.finish(&batch.next);
+                    }
                 }
             }
             self.decode_scratch = decoded;
@@ -822,28 +840,51 @@ impl Renderer {
                     continue;
                 }
                 let arena = &self.arenas[&id];
+                let origin = mesh::region_origin(arena.region, self.layout, frame.camera);
                 self.device.transform(
-                    Mat4::from_translation(mesh::region_origin(
-                        arena.region,
-                        self.layout,
-                        frame.camera,
-                    ))
-                    .to_cols_array(),
+                    Mat4::from_translation(origin).to_cols_array(),
                     view.view.to_cols_array(),
                     projection.to_cols_array(),
                 )?;
-                self.device.state(
-                    DrawState {
-                        alpha_test: cutout,
-                        fog,
-                        fog_program,
-                        linear: self.linear,
-                        mipmaps: self.mipmaps,
-                        ..Default::default()
-                    },
-                    &self.sprites.pages[page],
-                    Some(&self.lightmap),
-                )?;
+                let state = DrawState {
+                    alpha_test: cutout,
+                    fog,
+                    fog_program,
+                    linear: self.linear,
+                    mipmaps: self.mipmaps,
+                    ..Default::default()
+                };
+                if fog_variants != 0
+                    && let Some(fog) = fog
+                    && let Some(bounds) = &mut batch.fog_bounds
+                    && let Some(programs) = bounds.programs(origin, fog, fog_program, fog_variants)
+                    && programs.len() == batch.next.len()
+                {
+                    let mut last = None;
+                    for (&(first, count), &program) in batch.next.iter().zip(programs) {
+                        if last != Some(program) {
+                            self.device.state(
+                                DrawState {
+                                    fog_program: program,
+                                    ..state
+                                },
+                                &self.sprites.pages[page],
+                                Some(&self.lightmap),
+                            )?;
+                            last = Some(program);
+                        }
+                        self.device.draw(&arena.mesh, first, count)?;
+                        if program != fog_program {
+                            self.solid_fog_changed[0] += 1;
+                            self.solid_fog_changed[1] += u64::from(count);
+                        }
+                    }
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    batch.profile_gaps(&mut self.device);
+                    continue;
+                }
+                self.device
+                    .state(state, &self.sprites.pages[page], Some(&self.lightmap))?;
                 #[cfg(feature = "legacy-d3d9-dev")]
                 if let Some(packed) = packed
                     && packed.draw(&mut self.device, (page, cutout, id, fog_program))?

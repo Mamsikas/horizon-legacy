@@ -144,7 +144,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     println!("experiment {experiment}");
     let solid_trial = matches!(
         experiment,
-        "solid1_ab" | "solid2_abc" | "solid3_ab" | "solid4_ab"
+        "solid1_ab" | "solid2_abc" | "solid3_ab" | "solid4_ab" | "solid5_ab"
     );
     let mut solid_pairs: BTreeMap<usize, [Option<(f64, f64)>; 2]> = BTreeMap::new();
     let plan = ids.get("terrain indices/cold draws").copied();
@@ -218,7 +218,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 "  Solid plan/cold {planning:.3} ms/frame; combined {:.3} ms/frame",
                 solid + planning
             );
-            if matches!(experiment, "solid3_ab" | "solid4_ab") {
+            if matches!(experiment, "solid3_ab" | "solid4_ab" | "solid5_ab") {
                 let slot = slot
                     .parse::<usize>()?
                     .checked_sub(1)
@@ -244,6 +244,8 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     println!("  resident edge index: {bytes} bytes");
                 }
             }
+            let mut fog_samples = 0u32;
+            let mut fog_counts = [0u64; 5];
             let mut totals = [0u64; 3];
             let mut gaps = [0u64; 2];
             let mut edge_totals = [0u64; 2];
@@ -289,6 +291,20 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                         contained_packets += packets;
                         parent_samples += 1;
                     }
+                    if let [Some(d), Some(v), Some(s), Some(w), Some(bytes)] = [
+                        "fog_eligible",
+                        "fog_eligible_vertices",
+                        "fog_changed",
+                        "fog_changed_vertices",
+                        "fog_plan_bytes",
+                    ]
+                    .map(value)
+                    {
+                        fog_samples += 1;
+                        for (sum, count) in fog_counts.iter_mut().zip([d, v, s, w, bytes]) {
+                            *sum += count;
+                        }
+                    }
                     for (sum, v) in totals.iter_mut().zip([draws, vertices, removed]) {
                         *sum += v;
                     }
@@ -318,6 +334,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     "  {parent_samples} resident snapshots: {:.1} parent boxes tested, {:.1} packets skipped child frustum checks",
                     parent_checks as f64 / samples,
                     contained_packets as f64 / samples
+                );
+            }
+            if fog_samples > 0 {
+                let [d, v, s, w, bytes] = fog_counts.map(|x| x as f64 / f64::from(fog_samples));
+                println!(
+                    "  {fog_samples} resident fog snapshots: {s:.1}/{d:.1} eligible draws specialized, {w:.0}/{v:.0} eligible vertices, {bytes:.0} plan bytes"
                 );
             }
             if cold > 0 {
@@ -412,7 +434,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 "pair {pair}  Solid + plan B minus A  {:+.3} ms/frame",
                 b - a
             );
-            if experiment == "solid4_ab" {
+            if matches!(experiment, "solid4_ab" | "solid5_ab") {
                 println!("  plan/cold B minus A  {:+.3} ms/frame", plan_b - plan_a);
             }
         } else {

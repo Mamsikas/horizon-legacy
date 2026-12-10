@@ -35,6 +35,8 @@ pub mod clipboard;
 
 mod solid_edges;
 pub use solid_edges::{EdgeGroups, SolidEdges};
+mod solid_fog;
+pub use solid_fog::SolidFogRanges;
 mod solid_faces;
 pub use solid_faces::{SolidFaceBands, SolidMode, SolidWindow};
 mod geometry;

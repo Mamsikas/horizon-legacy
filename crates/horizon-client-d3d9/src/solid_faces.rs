@@ -18,6 +18,7 @@ pub enum SolidMode {
     #[default]
     Edges,
     Contained,
+    DrawFog,
 }
 
 impl SolidMode {
@@ -29,17 +30,18 @@ impl SolidMode {
             x if x == Self::Faces as u8 => Self::Faces,
             x if x == Self::Edges as u8 => Self::Edges,
             x if x == Self::Contained as u8 => Self::Contained,
+            x if x == Self::DrawFog as u8 => Self::DrawFog,
             _ => Self::default(),
         }
     }
 
     pub fn uses_edge_index(self) -> bool {
-        matches!(self, Self::Edges | Self::Contained)
+        matches!(self, Self::Edges | Self::Contained | Self::DrawFog)
     }
 
     pub fn split_threshold(self, original: Option<u32>) -> Option<u32> {
         match self {
-            Self::Tight | Self::Interior | Self::Edges | Self::Contained => {
+            Self::Tight | Self::Interior | Self::Edges | Self::Contained | Self::DrawFog => {
                 original.map(|_| TIGHT_GAP)
             }
             _ => original,

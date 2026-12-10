@@ -203,3 +203,45 @@ the cost and coverage of the shortcut. With the same camera, resident scene
 and arena layout, both arms should produce the same plane/edge trim counts,
 draws and final vertex ranges. Host geometry comparisons across 801 synthetic
 views exercised movement, partial containment and back-facing planes.
+
+## Solid4 measurements on GMA3150
+
+All eight slots in each of the four captures contributed 60 seconds of measured
+blocks and 13 resident snapshots. The A / B columns give the medians of the
+slot means in ms/frame. The final column gives the median of the adjacent pair
+differences, preserving the comparisons within each run.
+
+| Scene | Planning A / B | Solid + plan A / B | Paired Solid + plan B minus A |
+| --- | ---: | ---: | ---: |
+| Three test-world captures | 0.216 / 0.211 | 7.378 / 7.473 | −0.004 |
+| Server control | 0.488 / 0.480 | 17.854 / 18.091 | +0.180 |
+
+At the world viewpoint B tested 49 parent boxes per sampled frame, skipped
+child checks for 11 packets and reduced edge tests from 89 to 81. A and B
+submitted 21,004 vertices in the first capture and 20,940 in the other two.
+Seven of twelve pairs favored B, with differences from −0.111 to +0.272 ms.
+On the server, 84 parent checks covered 26 packets and reduced typical edge
+tests from about 314 to 293. All four pairs favored A on Solid + plan
+(B minus A was +0.130, +0.102, +0.372 and +0.230 ms). Server workload varied
+between slots. Solid3 B remains the baseline.
+
+## Solid5 experiment
+
+Use `/profiler start client solid5_ab` three times at the same test-world
+viewpoint and once at the server viewpoint. Use the same DX9 settings, camera
+and fog as in Solid4. Each capture uses eight 90-second slots in four pairs
+(AB, BA, BA, AB), for twelve minutes total. The initial slot rebuilds
+the mesh. Both arms reuse its arena placement.
+
+A uses Solid3 B and its section-level fog program. On software VP, B checks
+whether a simpler supported shader gives the same fog for an entire existing
+draw. Its bounds include all vertices covered by the draw, including gaps that
+the coalescer bridges. Unknown bounds keep the section shader. Camera position
+and fog changes invalidate cached classifications. Ordinary play and stopping
+the capture use A.
+
+Compare the paired Solid + plan times, planning alone, and frame p95. For the
+same resident geometry, compare submitted draws and vertices as a control.
+The report shows how many eligible draws and vertices used a simpler shader
+and how many bytes the draw bounds and their cache occupied. These counts
+distinguish low coverage from a saving offset by setup and shader switches.

@@ -459,6 +459,15 @@ impl Device {
                 .then_some(crate::SOLID_GAP_VERTICES)
         }
     }
+    pub fn fog_variant_mask(&self) -> u8 {
+        self.fog_variants
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, shader)| {
+                mask | (u8::from(shader.is_some()) << (i + 1))
+            })
+    }
+
     pub fn fine_solid_clusters(&self) -> bool {
         #[cfg(feature = "dev-diagnostics")]
         if let Some(slot) = self.benchmark_slot {
