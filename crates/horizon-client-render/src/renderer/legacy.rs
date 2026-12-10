@@ -159,7 +159,7 @@ impl Renderer {
             return false;
         }
         if was_entity && slot.and_then(|s| s.entity_arm()).is_none() {
-            self.end_static_page_trial();
+            self.hud.atlas.entity_faces.get_mut().release_blocks();
         }
         let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
         let packing = self.device.pack_visible_solid();

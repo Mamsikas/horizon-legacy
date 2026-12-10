@@ -312,8 +312,6 @@ pub(super) struct Pixels {
     image: dx::TileImage,
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    static_page: Option<RefCell<PixelPages>>,
     beams: RefCell<beam::Sprites>,
     pub(super) entity_uv: RefCell<UvCache>,
     pub(in crate::renderer::legacy) entity_faces: RefCell<frame::entity_faces::FaceCache>,
@@ -546,8 +544,6 @@ impl Pixels {
             image,
             main,
             entities: None,
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
@@ -592,35 +588,6 @@ impl Pixels {
         Ok(())
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub fn static_page_view(&self) -> Option<PixelView<'_>> {
-        Some(PixelView {
-            compact: Some(self.static_page.as_ref()?),
-            ..self.view()
-        })
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub fn enable_static_page(&mut self, max_side: u32, available_bytes: u64) -> Result<bool> {
-        if self.static_page.is_some() {
-            return Ok(true);
-        }
-        // Use the main layout's texel scale. A single page can hold several
-        // tiles, keeps its coordinates for its lifetime, and never recycles.
-        let side = self.main.borrow().side;
-        let bytes = u64::from(side).pow(2) * 4;
-        if side > max_side || side / self.image.cell() < 2 || bytes > available_bytes {
-            return Ok(false);
-        }
-        self.static_page = Some(RefCell::new(PixelPages::new(&self.image, side, false)?));
-        Ok(true)
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub fn drop_static_page(&mut self) {
-        self.static_page = None;
-    }
-
     pub fn drop_entity_page(&mut self) {
         self.entities = None;
     }
@@ -644,12 +611,7 @@ impl Pixels {
     }
 
     pub fn bytes(&self) -> u64 {
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let extra = self.static_page.as_ref().map_or(0, |p| p.borrow().bytes());
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let extra = 0;
-        extra
-            + self.main.borrow().bytes()
+        self.main.borrow().bytes()
             + self.beams.borrow().bytes()
             + self
                 .entities
@@ -658,15 +620,7 @@ impl Pixels {
     }
 
     pub fn cpu_bytes(&self) -> usize {
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let extra = self
-            .static_page
-            .as_ref()
-            .map_or(0, |p| p.borrow().cpu_bytes());
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let extra = 0;
-        extra
-            + self.image.bytes()
+        self.image.bytes()
             + self.entity_faces.borrow().bytes()
             + self.entity_uv.borrow().bytes()
             + self.main.borrow().cpu_bytes()
@@ -687,10 +641,6 @@ impl Pixels {
     pub fn patch(&mut self, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
         for id in self.image.patch(x, y, width, height, rgba)? {
             self.main.get_mut().queue(id);
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if let Some(pages) = &mut self.static_page {
-                pages.get_mut().queue(id);
-            }
             if let Some(pages) = &mut self.entities {
                 pages.get_mut().queue(id);
             }
@@ -938,13 +888,6 @@ fn place_tile(
 ) -> (FaceTile, f32) {
     let (page, x, y, inverse_side) = compact
         .and_then(|s| {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if s.compact.is_none()
-                && s.locations[id].is_none()
-                && image.placement(s.slots, s.side)?.0 != 0
-            {
-                return None;
-            }
             s.place(image, id)
                 .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.inverse_side))
         })
@@ -977,8 +920,6 @@ mod tests {
             height: 8,
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
@@ -1073,8 +1014,6 @@ mod tests {
             height: 8,
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: None,
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
@@ -1145,17 +1084,13 @@ mod tests {
         assert_eq!((stats.probes, stats.hits), (3, 1));
     }
 
-    #[test]
-    fn face_runs_preserve_live_positions_and_stop_at_the_first_changed_face() {
-        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+    fn face_run_fixture() -> (Pixels, [Vertex; 4]) {
         let image = dx::TileImage::new(&[255; 32 * 8 * 4], 32, 8, 8, 1).unwrap();
-        let mut pixels = Pixels {
+        let pixels = Pixels {
             width: 32,
             height: 8,
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
@@ -1170,6 +1105,108 @@ mod tests {
             layer: 0,
             glint_uv: [0.; 2],
         });
+        (pixels, quad)
+    }
+
+    #[cfg(feature = "legacy-d3d9-dev")]
+    #[test]
+    fn face_blocks_require_exact_geometry_state_and_current_tile() {
+        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        let (mut pixels, quad) = face_run_fixture();
+        let view = pixels.entity_view().unwrap();
+        let mut cache = FaceCache::default();
+        let mut stats = HistoryStats::default();
+        let len = cache.prepare_history(24);
+        cache.prepare_blocks(len, pixels.revision());
+        view.polygon_tiles(&quad.each_ref().map(vertex), |_, poly, tile| {
+            for i in 0..len {
+                cache.slots(&quad, i, len).store(Face::new(
+                    &quad,
+                    false,
+                    tile.unwrap(),
+                    poly.try_into().unwrap(),
+                ));
+            }
+        });
+        let mut live = [quad; 24];
+        for (i, face) in live.iter_mut().enumerate() {
+            for v in face {
+                v.pos[0] = i as f32;
+            }
+        }
+        let mut batches = Vec::new();
+        let batch = frame::material_batch(&mut batches, ENTITY_PAGE, Default::default());
+        assert_eq!(
+            cache.append_run(1, &live[1..], &quad[0], false, view, batch, &mut stats),
+            23
+        );
+        let mut expected = batch.vertices.clone();
+        for hits in [0, 16] {
+            batch.vertices.clear();
+            assert_eq!(
+                cache.append_blocks(1, &live[1..], &quad[0], false, view, batch, &mut stats),
+                23
+            );
+            assert_eq!(stats.block_faces, hits);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&batch.vertices),
+                bytemuck::cast_slice::<_, u8>(&expected)
+            );
+        }
+        // A change in a single corner of an otherwise static block must go live.
+        live[9][2].pos[0] = -0.;
+        expected[(9 - 1) * 4 + 2].pos[0] = -0.;
+        batch.vertices.clear();
+        assert_eq!(
+            cache.append_blocks(1, &live[1..], &quad[0], false, view, batch, &mut stats),
+            23
+        );
+        assert_eq!(stats.block_faces, 24);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&batch.vertices),
+            bytemuck::cast_slice::<_, u8>(&expected)
+        );
+        let mut lead = quad[0];
+        lead.layer = 36;
+        assert_eq!(
+            cache.append_blocks(16, &live[16..], &lead, false, view, batch, &mut stats),
+            0
+        );
+        assert_eq!(
+            cache.append_blocks(16, &live[16..], &quad[0], true, view, batch, &mut stats),
+            0
+        );
+        live[19][0].normal[3] = 1;
+        assert_eq!(
+            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch, &mut stats),
+            3
+        );
+        live[19][0].normal[3] = quad[0].normal[3];
+        // Recycle the sole compact slot. Its previous physical coordinates can
+        // now show a different texture, even though every input byte is equal.
+        for _ in 0..2 {
+            pixels.begin_entity_frame();
+        }
+        let view = pixels.entity_view().unwrap();
+        let other = quad.map(|mut v| {
+            v.uv[0] += 0.25;
+            vertex(&v)
+        });
+        view.polygon(&other, |page, _| assert_eq!(page, ENTITY_PAGE));
+        assert_eq!(
+            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch, &mut stats),
+            0
+        );
+        assert_eq!(stats.block_faces, 24);
+        let bytes = cache.bytes();
+        cache.release_blocks();
+        assert!(cache.bytes() < bytes);
+    }
+
+    #[test]
+    fn face_runs_preserve_live_positions_and_stop_at_the_first_changed_face() {
+        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        let (mut pixels, quad) = face_run_fixture();
         let mut cache = FaceCache::default();
         let len = cache.prepare_history(3);
         let view = pixels.entity_view().unwrap();
@@ -1271,8 +1308,6 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             // One tile fits. A seam uses both the compact and main layout.
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
@@ -1323,8 +1358,6 @@ mod tests {
             height: 13,
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
@@ -1368,93 +1401,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
-    #[test]
-    fn static_page_batches_alternating_main_pages_and_never_recycles() {
-        let image = dx::TileImage::new(&[255; 128 * 8 * 4], 128, 8, 8, 1).unwrap();
-        let mut pixels = Pixels {
-            width: 128,
-            height: 8,
-            main: RefCell::new(PixelPages::new(&image, 32, false).unwrap()),
-            entities: None,
-            static_page: None,
-            beams: Default::default(),
-            entity_faces: Default::default(),
-            entity_uv: Default::default(),
-            image,
-        };
-        assert!(!pixels.enable_static_page(32, 4095).unwrap());
-        assert!(pixels.enable_static_page(32, 4096).unwrap());
-        // Make tiles 0 and 9 land in different main pages. The secondary
-        // layout first encounters these two next to one another.
-        for id in 0..16 {
-            pixels.main.borrow_mut().place(&pixels.image, id).unwrap();
-        }
-        let materials = |view: PixelView<'_>| {
-            let mut batches = Vec::new();
-            for id in [0, 9, 0, 9] {
-                let quad = [[1., 1.], [7., 1.], [7., 7.], [1., 7.]].map(|[x, y]| dx::Vertex {
-                    pos: [x, y, id as f32],
-                    uv: [(id as f32 * 8. + x) / 128., y / 8.],
-                    color: 0x12345678,
-                    light: [1., 0.],
-                });
-                view.polygon_tiles(&quad, |page, vertices, tile| {
-                    let tile = tile.unwrap();
-                    assert_eq!(tile.id, id);
-                    for (v, src) in vertices.iter().zip(&quad) {
-                        assert_eq!(
-                            [
-                                v.uv[0] * 32. - tile.x as f32 - 1.,
-                                v.uv[1] * 32. - tile.y as f32 - 1.
-                            ],
-                            [src.pos[0], src.pos[1]]
-                        );
-                        assert_eq!(v.pos, src.pos);
-                        assert_eq!(v.color, src.color);
-                        assert_eq!(v.light, src.light);
-                    }
-                    frame::material_batch(&mut batches, page, dx::DrawState::default())
-                        .vertices
-                        .extend_from_slice(vertices);
-                });
-            }
-            batches
-        };
-        let main = materials(pixels.view());
-        let alt = materials(pixels.static_page_view().unwrap());
-        assert_eq!(main.len(), 4);
-        assert_eq!(alt.len(), 1);
-        assert_eq!(alt[0].vertices.len(), 16);
-        assert_eq!(alt[0].page, ENTITY_PAGE);
-        let before = pixels.static_page.as_ref().unwrap().borrow().locations[9];
-        for id in 0..16 {
-            let (tile, _) = place_tile(
-                &pixels.image,
-                id,
-                &mut pixels.main.borrow_mut(),
-                Some(&mut pixels.static_page.as_ref().unwrap().borrow_mut()),
-            );
-            if id >= 10 {
-                assert_ne!(tile.page, ENTITY_PAGE);
-            }
-        }
-        assert_eq!(
-            pixels.static_page.as_ref().unwrap().borrow().locations[9],
-            before
-        );
-        for page in [&pixels.main, pixels.static_page.as_ref().unwrap()] {
-            let mut s = page.borrow_mut();
-            s.pending.clear();
-            s.dirty.fill(false);
-        }
-        pixels.patch(74, 3, 1, 1, &[11, 22, 33, 255]).unwrap();
-        for page in [&pixels.main, pixels.static_page.as_ref().unwrap()] {
-            assert!(page.borrow().pending.contains(&9));
-        }
-        assert_eq!(materials(pixels.static_page_view().unwrap()).len(), 1);
-    }
-
     #[test]
     fn compact_page_keeps_seam_texels_and_falls_back_when_full() {
         // Nine padded 8px tiles fit in the compact page and one in each
@@ -1465,8 +1411,6 @@ mod tests {
             height: 8,
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
-            #[cfg(feature = "legacy-d3d9-dev")]
-            static_page: None,
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),

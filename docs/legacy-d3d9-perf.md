@@ -4654,3 +4654,48 @@ fallbacks, full static pass time and paired FPS. The native StaticEntities
 records independently report actual DrawIndexedPrimitive and SetTexture calls.
 If a session already starts with one material range per section, the extra
 layout has no ranges to combine. A separate A/A or turned run is optional.
+
+### ee8 on Atom N455 and GMA3150
+
+All three x64 captures from `e9f259a64b` stopped normally after 900 seconds.
+Each contained 18 A/B pairs at the same warehouse viewpoint. The second
+capture started with B. The interval and result marks match the client log.
+
+| Capture | FPS A | FPS B | B change | FPS pairs won by B |
+| --- | ---: | ---: | ---: | ---: |
+| ee8_1 | 17.820 | 17.793 | −0.15% | 9/18 |
+| ee8_2 | 17.898 | 17.758 | −0.78% | 10/18 |
+| ee8_3 | 17.796 | 17.845 | +0.27% | 8/18 |
+
+Pooled FPS was 17.838 → 17.798 (−0.22%). The CPU wall time for the
+static pass was 3.046 → 3.058 ms/frame. Every measured interval in
+both arms had five resident draws, 8,784 submitted vertices, zero
+saved draws and zero fallback vertices per frame. Steady native windows
+likewise had five DrawIndexedPrimitive and two SetTexture calls per frame.
+With one ordinary draw per visible section, the layout eligibility check
+stopped before creating an alternate mesh. The earlier ee7 session had
+49 draws at the warehouse. Main-atlas tile allocation depends on access
+order. The three ee8 runs characterize the five-draw layout. Retire the
+unproven extra page and its duplicate section meshes. Keep ee6 as A.
+
+### ee9: reuse exact blocks of dynamic entity faces
+
+Dynamic entity conversion took 2.23–2.25 ms/frame in ee8. Ordinary face
+runs covered about 2,520 adjacent faces/frame. In the base dynamic pass
+B (`face_blocks`) checks groups of eight faces from those runs for
+byte-identical source vertices, including current positions. A single
+atlas tile must supply the whole block. A matching tile placement,
+dimension lighting and the enclosing live material state allow a bulk
+copy of the converted vertices. Changed groups use the accepted ordinary
+face history. The cache retains at most 4,096 faces, checks presence
+revision, and releases its storage at the end of the experiment. Foil,
+special overlays and static sections keep their existing paths.
+
+Use the x64 Win7 dev package at the usual warehouse spot facing the
+chests. Run `/profiler start client experiment` three times in one
+client, waiting for `Saved` each time. Each 15-minute capture covers 18
+pairs and approximately 360 measured seconds per arm. For each interval
+the profile reports populated-block probes, faces actually replayed and
+blocks stored, alongside conversion time and FPS. Compare these with
+ordinary run faces, draw counts and slow frames. Return all three
+`.hzperf` files and the matching log.

@@ -11,6 +11,8 @@ const MAX_HISTORY: usize = 4096;
 pub(in crate::renderer::legacy) struct FaceCache {
     entries: Vec<Option<Face>>,
     history: Vec<Option<Face>>,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    blocks: Blocks,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,7 +44,11 @@ pub(in crate::renderer::legacy) struct Face {
 
 impl FaceCache {
     pub fn bytes(&self) -> usize {
-        (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let extra = self.blocks.slots.capacity() * size_of::<Option<Block>>();
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let extra = 0;
+        extra + (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
     }
 
     /// Called once per pass. Limit optional storage even for unusually large crowds.
@@ -74,9 +80,23 @@ impl FaceCache {
         batch: &mut Batch,
         stats: &mut HistoryStats,
     ) -> usize {
+        let count = self.append_history(ordinal, tail, lead, nether, pixels, batch, stats);
+        stats.finish_run(count);
+        count
+    }
+
+    fn append_history(
+        &self,
+        ordinal: usize,
+        tail: &[[Vertex; 4]],
+        lead: &Vertex,
+        nether: bool,
+        pixels: atlas::PixelView<'_>,
+        batch: &mut Batch,
+        stats: &mut HistoryStats,
+    ) -> usize {
         let mut pinned = None;
         let mut count = 0;
-        stats.run_attempts += 1;
         for (entry, quad) in self
             .history
             .get(ordinal..)
@@ -116,9 +136,6 @@ impl FaceCache {
             batch.vertices.extend_from_slice(&face.live_vertices(quad));
             count += 1;
         }
-        stats.hits += count as u64;
-        stats.run_faces += count as u64;
-        stats.runs += u64::from(count != 0);
         count
     }
 
@@ -161,7 +178,28 @@ pub(in crate::renderer::legacy) struct HistoryStats {
     pub empty_stops: u64,
     pub attribute_stops: u64,
     pub tile_stops: u64,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub block_probes: u64,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub block_faces: u64,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub block_stores: u64,
 }
+
+impl HistoryStats {
+    fn finish_run(&mut self, count: usize) {
+        self.run_attempts += 1;
+        self.hits += count as u64;
+        self.run_faces += count as u64;
+        self.runs += u64::from(count != 0);
+    }
+}
+
+#[cfg(feature = "legacy-d3d9-dev")]
+#[path = "face_blocks.rs"]
+mod face_blocks;
+#[cfg(feature = "legacy-d3d9-dev")]
+use face_blocks::{Block, Blocks};
 
 impl FaceSlots<'_> {
     pub(in crate::renderer::legacy) fn replay(
@@ -276,6 +314,27 @@ pub(super) fn record(counts: [u64; 21]) {
     });
     for (counter, n) in counters.iter().zip(counts) {
         counter.add(n);
+    }
+}
+
+#[cfg(feature = "legacy-d3d9-dev")]
+pub(super) fn record_blocks(stats: &HistoryStats) {
+    use horizon_perf_format::{Counter, counter};
+    static COUNTERS: std::sync::OnceLock<[Counter; 3]> = std::sync::OnceLock::new();
+    let counters = COUNTERS.get_or_init(|| {
+        [
+            "dx9.entity.block_probes",
+            "dx9.entity.block_faces",
+            "dx9.entity.block_stores",
+        ]
+        .map(|name| counter(name, &[]))
+    });
+    for (counter, count) in
+        counters
+            .iter()
+            .zip([stats.block_probes, stats.block_faces, stats.block_stores])
+    {
+        counter.add(count);
     }
 }
 

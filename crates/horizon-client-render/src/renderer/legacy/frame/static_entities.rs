@@ -12,24 +12,10 @@ struct Context {
     nether_lighting: bool,
 }
 
-#[derive(Default)]
 struct Section {
     revision: u64,
     // None records an unsupported section or a failed optional allocation.
     buffer: Option<Buffer>,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    page_mesh: Option<Buffer>,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    page_tried: bool,
-}
-
-impl Section {
-    fn buffers(&self) -> impl Iterator<Item = &Buffer> {
-        let buffers = self.buffer.iter();
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let buffers = buffers.chain(&self.page_mesh);
-        buffers
-    }
 }
 
 struct Buffer {
@@ -47,33 +33,6 @@ struct DrawRange {
 impl Buffer {
     fn bytes(&self) -> usize {
         self.mesh.bytes() as usize + std::mem::size_of_val(self.ranges.as_ref())
-    }
-
-    fn upload(
-        device: &mut dx::Device,
-        staging: &mut Vec<dx::Vertex>,
-        batches: &[Batch],
-    ) -> Result<Self> {
-        staging.clear();
-        let mut ranges = Vec::with_capacity(batches.len());
-        for batch in batches {
-            ranges.push(DrawRange {
-                page: batch.page,
-                state: DrawState {
-                    fog: None,
-                    ..batch.state
-                },
-                first: staging.len() as u32,
-                count: batch.vertices.len() as u32,
-            });
-            staging.extend_from_slice(&batch.vertices);
-        }
-        let mesh = device.mesh(staging);
-        staging.clear();
-        Ok(Self {
-            mesh: mesh?,
-            ranges: ranges.into_boxed_slice(),
-        })
     }
 }
 
@@ -93,8 +52,6 @@ pub(in crate::renderer::legacy) struct Cache {
     warned: bool,
     #[cfg(feature = "legacy-d3d9-dev")]
     work: StaticWork,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    page_disabled: bool,
 }
 
 #[cfg(feature = "legacy-d3d9-dev")]
@@ -102,7 +59,6 @@ pub(in crate::renderer::legacy) struct Cache {
 struct StaticWork {
     resident_vertices: u64,
     submitted_vertices: u64,
-    draws_saved: u64,
     fallback_source_vertices: u64,
     draws: u64,
 }
@@ -125,20 +81,17 @@ impl Cache {
             warned: false,
             #[cfg(feature = "legacy-d3d9-dev")]
             work: StaticWork::default(),
-            #[cfg(feature = "legacy-d3d9-dev")]
-            page_disabled: false,
         }
     }
 
     #[cfg(feature = "legacy-d3d9-dev")]
     pub(super) fn record_frame(&mut self, frame: &Frame) {
         use horizon_perf_format::{Counter, counter};
-        static COUNTERS: std::sync::OnceLock<[Counter; 7]> = std::sync::OnceLock::new();
+        static COUNTERS: std::sync::OnceLock<[Counter; 6]> = std::sync::OnceLock::new();
         let counters = COUNTERS.get_or_init(|| {
             [
                 "dx9.entity.static_resident_vertices",
                 "dx9.entity.static_sent_vertices",
-                "dx9.entity.static_draws_saved",
                 "dx9.entity.static_fallback_source_vertices",
                 "dx9.entity.static_resident_draws",
                 "dx9.entity.static_catalog_sections",
@@ -150,7 +103,6 @@ impl Cache {
         for (counter, delta) in counters.iter().zip([
             work.resident_vertices,
             work.submitted_vertices,
-            work.draws_saved,
             work.fallback_source_vertices,
             work.draws,
             frame.static_block_entities.len() as u64,
@@ -203,7 +155,7 @@ impl Cache {
         self.bytes = self
             .sections
             .values()
-            .flat_map(Section::buffers)
+            .filter_map(|s| s.buffer.as_ref())
             .map(Buffer::bytes)
             .sum();
         self.catalog = Some(revision);
@@ -222,7 +174,7 @@ impl Cache {
     pub fn vertex_bytes(&self) -> u64 {
         self.sections
             .values()
-            .flat_map(Section::buffers)
+            .filter_map(|s| s.buffer.as_ref())
             .map(|b| b.mesh.bytes())
             .sum()
     }
@@ -260,7 +212,6 @@ mod tests {
                 Section {
                     revision: 1,
                     buffer: None,
-                    ..Default::default()
                 },
             );
         }
@@ -296,10 +247,6 @@ impl Renderer {
             return self.draw_entities(frame, &section.vertices, fog, 2);
         }
 
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if !self.static_entities.sections.contains_key(&section.section) {
-            self.prioritize_ordinary_mesh(section.vertices.len() * size_of::<dx::Vertex>());
-        }
         let build = self
             .static_entities
             .can_build(section, self.device.max_vertices());
@@ -315,8 +262,7 @@ impl Renderer {
                 .chunks_exact(4)
                 .all(|quad| quad[0].layer & 0xffff == 0)
             {
-                let batches =
-                    self.entity_batches(frame, &section.vertices, fog, 2, EntityLayout::Main)?;
+                let batches = self.entity_batches(frame, &section.vertices, fog, 2, false)?;
                 debug_assert!(batches.sprites.is_empty() && batches.glints.is_empty());
                 self.retain_static_entity_buffer(section, &batches.pixels)?;
                 uncached = Some(batches.pixels);
@@ -326,15 +272,11 @@ impl Renderer {
                     Section {
                         revision: section.revision,
                         buffer: None,
-                        ..Default::default()
                     },
                 );
             }
         }
 
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let use_page = arm == Some(dx::benchmark::EntityArm::StaticTexturePage)
-            && self.prepare_static_page_mesh(frame, section, fog)?;
         let Some(buffer) = self
             .static_entities
             .sections
@@ -363,24 +305,11 @@ impl Renderer {
 
         let _span = crate::spans::guard("d3d9_static_entity_submit");
         self.static_entities.hits += u64::from(!build);
-        let pixels = self.hud.atlas.view();
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let (buffer, pixels) = if use_page {
-            let alternate = self.static_entities.sections[&section.section]
-                .page_mesh
-                .as_ref()
-                .unwrap();
-            self.static_entities.work.draws_saved +=
-                (buffer.ranges.len() - alternate.ranges.len()) as u64;
-            (alternate, self.hud.atlas.static_page_view().unwrap())
-        } else {
-            (buffer, pixels)
-        };
-        pixels.prepare(&mut self.device)?;
-        let textures = pixels.draw_textures();
+        self.hud.atlas.prepare(&mut self.device)?;
+        let textures = self.hud.atlas.textures();
         let before = self.device.draws;
         for range in &buffer.ranges {
-            let Some(texture) = textures.get(range.page) else {
+            let Some(texture) = &textures[range.page] else {
                 continue;
             };
             #[cfg(feature = "legacy-d3d9-dev")]
@@ -407,144 +336,6 @@ impl Renderer {
         Ok(())
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
-    fn prioritize_ordinary_mesh(&mut self, bytes: usize) {
-        let cache = &self.static_entities;
-        if bytes <= cache.budget
-            && bytes > cache.budget - cache.bytes
-            && self.hud.atlas.static_page_view().is_some()
-        {
-            self.discard_static_page();
-            log::info!("D3D9 static entity page released for ordinary section residency");
-        }
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub(in crate::renderer::legacy) fn end_static_page_trial(&mut self) {
-        self.discard_static_page();
-        self.static_entities.page_disabled = false;
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub(super) fn discard_static_page(&mut self) {
-        self.hud.atlas.drop_static_page();
-        let cache = &mut self.static_entities;
-        for section in cache.sections.values_mut() {
-            if let Some(mesh) = section.page_mesh.take() {
-                cache.bytes -= mesh.bytes();
-            }
-            section.page_tried = false;
-        }
-        cache.page_disabled = true;
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    fn prepare_static_page_mesh(
-        &mut self,
-        frame: &Frame,
-        section: &StaticSectionSnapshot,
-        fog: Option<dx::Fog>,
-    ) -> Result<bool> {
-        let key = section.section;
-        let cache = &self.static_entities;
-        let Some(entry) = cache
-            .sections
-            .get(&key)
-            .filter(|e| e.revision == section.revision)
-        else {
-            return Ok(false);
-        };
-        let Some(ordinary) = entry.buffer.as_ref() else {
-            return Ok(false);
-        };
-        if cache.page_disabled || !ordinary.mesh.resident() || ordinary.ranges.len() < 2 {
-            return Ok(false);
-        }
-
-        if entry.page_mesh.is_none() {
-            let ranges = ordinary.ranges.len();
-            let vertices = ordinary.mesh.vertices as usize;
-            let bytes = vertices * size_of::<dx::Vertex>();
-            if entry.page_tried
-                || cache.builds_left == 0
-                || bytes > cache.uploads_left
-                || ordinary.bytes() > cache.budget - cache.bytes
-            {
-                return Ok(false);
-            }
-            let _span = crate::spans::guard("d3d9_static_entity_page_build");
-            if self.hud.atlas.static_page_view().is_none() {
-                let room = self.texture_budget.saturating_sub(self.texture_bytes());
-                match self
-                    .hud
-                    .atlas
-                    .enable_static_page(self.device.caps.max_texture, room)
-                {
-                    Ok(true) => {}
-                    result => {
-                        log::info!("D3D9 static entity page unavailable: {result:?}");
-                        self.static_entities.page_disabled = true;
-                        return Ok(false);
-                    }
-                }
-            }
-            self.static_entities.builds_left -= 1;
-            self.static_entities
-                .sections
-                .get_mut(&key)
-                .unwrap()
-                .page_tried = true;
-            let batches =
-                self.entity_batches(frame, &section.vertices, fog, 2, EntityLayout::Static)?;
-            let batches = &batches.pixels;
-            log::info!(
-                "D3D9 static entity page section={key:?} revision={} main_ranges={ranges} page_ranges={} vertices={vertices}",
-                section.revision,
-                batches.len()
-            );
-            // Only a lossless reduction in contiguous material ranges can pay
-            // for an extra resident mesh. Leave the ordinary mesh available.
-            if batches.len() >= ranges
-                || batches.iter().map(|b| b.vertices.len()).sum::<usize>() != vertices
-            {
-                return Ok(false);
-            }
-            match Buffer::upload(&mut self.device, &mut self.entity_stage_vertices, batches) {
-                Ok(mesh) => {
-                    let cache = &mut self.static_entities;
-                    cache.bytes += mesh.bytes();
-                    cache.uploads_left -= bytes;
-                    cache.uploaded_bytes += bytes as u64;
-                    cache.sections.get_mut(&key).unwrap().page_mesh = Some(mesh);
-                }
-                Err(e) if dx::is_device_lost(e.as_ref()) => return Err(e),
-                Err(e) => {
-                    log::info!("D3D9 static entity page mesh unavailable: {e}");
-                    return Ok(false);
-                }
-            }
-        }
-        let view = self
-            .hud
-            .atlas
-            .static_page_view()
-            .expect("mesh owns stable page coordinates");
-        match view.prepare_compact(&mut self.device) {
-            Ok(()) => Ok(self.static_entities.sections[&key]
-                .page_mesh
-                .as_ref()
-                .unwrap()
-                .mesh
-                .resident()),
-            Err(e) if dx::is_device_lost(e.as_ref()) => Err(e),
-            Err(e) => {
-                log::info!("D3D9 static entity page upload unavailable: {e}");
-                self.discard_static_page();
-                Ok(false)
-            }
-        }
-    }
-
     fn retain_static_entity_buffer(
         &mut self,
         section: &StaticSectionSnapshot,
@@ -558,33 +349,50 @@ impl Renderer {
             n.checked_add(batch.vertices.len())
                 .filter(|&count| count <= limit)
         });
+        let cache = &mut self.static_entities;
         let Some(vertices) = vertices else {
-            self.static_entities.sections.insert(
+            cache.sections.insert(
                 section.section,
                 Section {
                     revision: section.revision,
                     buffer: None,
-                    ..Default::default()
                 },
             );
             return Ok(());
         };
         let bytes = vertices * size_of::<dx::Vertex>();
         let retained = bytes + batches.len() * size_of::<DrawRange>();
-        #[cfg(feature = "legacy-d3d9-dev")]
-        self.prioritize_ordinary_mesh(retained);
-        let cache = &mut self.static_entities;
         if bytes > cache.uploads_left || retained > cache.budget - cache.bytes {
             return Ok(());
         }
         let mut buffer = None;
         if vertices != 0 {
-            match Buffer::upload(&mut self.device, &mut self.entity_stage_vertices, batches) {
+            self.entity_stage_vertices.clear();
+            let mut ranges = Vec::with_capacity(batches.len());
+            for batch in batches {
+                ranges.push(DrawRange {
+                    page: batch.page,
+                    state: DrawState {
+                        fog: None,
+                        ..batch.state
+                    },
+                    first: self.entity_stage_vertices.len() as u32,
+                    count: batch.vertices.len() as u32,
+                });
+                self.entity_stage_vertices
+                    .extend_from_slice(&batch.vertices);
+            }
+            let mesh = self.device.mesh(&self.entity_stage_vertices);
+            self.entity_stage_vertices.clear();
+            match mesh {
                 Ok(mesh) => {
                     cache.bytes += retained;
                     cache.uploaded_bytes += bytes as u64;
                     cache.uploads_left -= bytes;
-                    buffer = Some(mesh);
+                    buffer = Some(Buffer {
+                        mesh,
+                        ranges: ranges.into_boxed_slice(),
+                    });
                 }
                 Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
                 Err(error) if !cache.warned => {
@@ -601,7 +409,6 @@ impl Renderer {
             Section {
                 revision: section.revision,
                 buffer,
-                ..Default::default()
             },
         );
         Ok(())
