@@ -133,6 +133,13 @@ impl Renderer {
         Ok(Self::D3d9(Box::new(renderer)))
     }
 
+    pub fn dx9_vertex_processing(&self) -> Option<&'static str> {
+        match self {
+            Self::D3d9(renderer) => Some(renderer.vertex_processing()),
+            Self::Wgpu(_) => None,
+        }
+    }
+
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }

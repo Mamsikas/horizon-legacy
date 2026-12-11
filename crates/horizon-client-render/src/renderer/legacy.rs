@@ -180,6 +180,10 @@ impl Renderer {
     }
 
 
+    pub(super) fn vertex_processing(&self) -> &'static str {
+        if self.device.caps.software_vertices { "swvp" } else { "hwvp" }
+    }
+
     pub async fn new(
         window: Arc<Window>,
         _offscreen: bool,

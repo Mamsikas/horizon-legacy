@@ -1,4 +1,8 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[path = "profile_capture/regression.rs"]
+pub(super) mod regression;
+
 use super::Game;
 use super::integrated::{
     NO_ANSWER,
@@ -1097,6 +1101,12 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            regression::commands(tree)
+        } else {
+            tree
+        };
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             with_dx9_route_commands(tree)
@@ -1146,6 +1156,14 @@ impl Game<'_> {
         } {
             self.profiler_job(job, id.as_deref());
             return;
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let [_, action, side, mode] = literals.as_slice()
+            && action == "start"
+            && side == "client"
+            && regression::SCENES.contains(&mode.as_str())
+        {
+            return self.start_dx9_regression(mode);
         }
         let owned = profiler_words(&literals, name.as_deref());
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
