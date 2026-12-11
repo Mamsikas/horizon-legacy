@@ -77,6 +77,7 @@ pub enum Blend {
     Invert,
     Multiply,
     Cracks,
+    DepthOnly,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawState {
@@ -470,9 +471,16 @@ impl Device {
     pub fn cache_entity_faces(&self) -> bool {
         #[cfg(feature = "dev-diagnostics")]
         if let Some(slot) = self.benchmark_slot {
-            return self.caps.software_vertices && slot.entity_arm().is_some();
+            return slot.entity_arm().is_some();
         }
-        self.caps.software_vertices
+        true
+    }
+    pub fn reuse_entity_storage(&self) -> bool {
+        #[cfg(feature = "dev-diagnostics")]
+        if let Some(slot) = self.benchmark_slot {
+            return slot.entity_arm() == Some(crate::benchmark::EntityArm::BatchStorage);
+        }
+        true
     }
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
@@ -2259,6 +2267,7 @@ impl Device {
                 Blend::Additive => (D3DBLEND_SRCALPHA, D3DBLEND_ONE),
                 Blend::Invert => (D3DBLEND_INVDESTCOLOR, D3DBLEND_INVSRCCOLOR),
                 Blend::Multiply => (D3DBLEND_ZERO, D3DBLEND_INVSRCCOLOR),
+                Blend::DepthOnly => (D3DBLEND_ZERO, D3DBLEND_ONE),
                 Blend::Cracks => (D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR),
             };
             cache.render(
@@ -2509,6 +2518,38 @@ impl Device {
         self.record_draw();
         Ok(())
     }
+    /// Preserve every color channel while the boat patch writes depth. Scope
+    /// the write mask to this draw, including the error path and an empty scene
+    /// after it. Older HALs without color masks use destination-preserving blend.
+    pub fn draw_water_mask(&mut self, vertices: &[Vertex], white: &Texture) -> Result<()> {
+        let native = self.caps.raw.PrimitiveMiscCaps & D3DPMISCCAPS_COLORWRITEENABLE as u32 != 0;
+        self.state(
+            DrawState {
+                blend: if native {
+                    Blend::Opaque
+                } else {
+                    Blend::DepthOnly
+                },
+                cull: false,
+                alpha_test: false,
+                lightmap: false,
+                ..Default::default()
+            },
+            white,
+            None,
+        )?;
+        if !native {
+            return self.draw_transient(vertices);
+        }
+        self.state_cache
+            .render(&self.inner, D3DRS_COLORWRITEENABLE, 0)?;
+        let draw = self.draw_transient(vertices);
+        const RGBA_CHANNELS: u32 = 0x0f; // D3DCOLORWRITEENABLE_{RED,GREEN,BLUE,ALPHA}
+        self.state_cache
+            .render(&self.inner, D3DRS_COLORWRITEENABLE, RGBA_CHANNELS)?;
+        draw
+    }
+
     pub fn draw_transient(&mut self, vertices: &[Vertex]) -> Result<()> {
         self.transient(vertices, 0)
     }

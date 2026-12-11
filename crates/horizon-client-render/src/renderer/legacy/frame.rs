@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "legacy-d3d9-control")]
+mod control_0_1;
 use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
@@ -16,6 +18,7 @@ impl Batch {
         self.page == page && self.state == state && self.beam_v.is_none()
     }
 }
+#[derive(Default)]
 struct EntityBatches {
     #[cfg(feature = "legacy-d3d9-dev")]
     output_counts: [u64; 3],
@@ -910,6 +913,16 @@ impl Renderer {
                 self.static_entities.record_frame(frame);
                 drop(static_pass);
             }
+            // The hull mask is in camera-relative world space. Write only depth
+            // before water, after all opaque models (including translated sections).
+            if !self.water_mask.is_empty() {
+                self.device.transform(
+                    Mat4::IDENTITY.to_cols_array(),
+                    view.view.to_cols_array(),
+                    projection.to_cols_array(),
+                )?;
+                self.device.draw_water_mask(&self.water_mask, &self.white)?;
+            }
             self.stamp("entities", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
@@ -1031,17 +1044,19 @@ impl Renderer {
         phase: u8,
         compact: bool,
     ) -> Result<EntityBatches> {
+        #[cfg(feature = "legacy-d3d9-control")]
+        if self.reference_entities {
+            return self.reference_entity_batches(frame, input, fog, phase, compact);
+        }
         let pixels = self.hud.atlas.entity_or_main(compact);
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let scratch = if phase == 0
-            && self.device.entity_experiment() == Some(dx::benchmark::EntityArm::BatchStorage)
-        {
+        if phase == 0 {
+            self.water_mask.clear();
+        }
+        let scratch = if phase == 0 && self.device.reuse_entity_storage() {
             std::mem::take(&mut self.entity_scratch)
         } else {
             entity_output::EntityScratch::default()
         };
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let scratch = entity_output::EntityScratch::default();
         let [mut batches, mut sprite_batches, mut glints] =
             scratch.lists.map(entity_output::Output::new);
         let mut armor_glint = None;
@@ -1069,7 +1084,10 @@ impl Renderer {
             let ordinal = quads.len() - remaining.len();
             remaining = tail;
             let overlay = quad[0].layer & 0xffff;
-            if overlay == 13 {
+            if overlay == crate::gfx::WATER_MASK_OVERLAY {
+                if phase == 0 {
+                    self.water_mask.extend(quad.iter().map(vertex));
+                }
                 continue;
             }
             // OIT_ENTITY only selects the modern optional OIT path. Classic
@@ -1331,6 +1349,10 @@ impl Renderer {
         fog: Option<dx::Fog>,
         phase: u8,
     ) -> Result<()> {
+        #[cfg(feature = "legacy-d3d9-control")]
+        if self.reference_entities {
+            return self.reference_draw_entities(frame, input, fog, phase);
+        }
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);
         let mut compact = dynamic && self.hud.atlas.entity_view().is_some();
@@ -1378,7 +1400,7 @@ impl Renderer {
             self.device.stream_uploads,
             self.device.stream_locks,
         );
-        if dynamic && self.entity_staging {
+        if dynamic && (self.entity_page_pending || self.diagnostics) {
             let page_breaks = if !compact && (self.entity_page_pending || self.diagnostics) {
                 batches
                     .windows(2)
@@ -1483,15 +1505,13 @@ impl Renderer {
             ]);
         }
         #[cfg(feature = "legacy-d3d9-dev")]
-        if profile && phase == 0 {
+        let _finish = (profile && phase == 0).then(|| {
             entity_output::record(output_counts);
-            let _finish = crate::spans::guard("d3d9_entity_output_finish");
-            let lists = [batches, sprite_batches, glints];
-            if self.device.entity_experiment() == Some(dx::benchmark::EntityArm::BatchStorage) {
-                self.entity_scratch.retain(lists);
-            } else {
-                drop(lists);
-            }
+            crate::spans::guard("d3d9_entity_output_finish")
+        });
+        if phase == 0 && self.device.reuse_entity_storage() {
+            self.entity_scratch
+                .retain([batches, sprite_batches, glints]);
         }
         Ok(())
     }

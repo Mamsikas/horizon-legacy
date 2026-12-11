@@ -66,6 +66,7 @@ impl Renderer {
         request: output::FrameRequest,
         display: output::DisplayReading,
         sprite_layers: Option<&BTreeMap<String, u32>>,
+        model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let api = if api == GraphicsApi::LegacyD3d9 {
             api
@@ -128,9 +129,17 @@ impl Renderer {
             request,
             display,
             sprite_layers,
+            model_atlas,
         )
         .await?;
         Ok(Self::D3d9(Box::new(renderer)))
+    }
+
+    #[cfg(feature = "legacy-d3d9-control")]
+    pub fn set_reference_entities(&mut self, active: bool) {
+        if let Self::D3d9(renderer) = self {
+            renderer.set_reference_entities(active);
+        }
     }
 
     pub fn dx9_vertex_processing(&self) -> Option<&'static str> {

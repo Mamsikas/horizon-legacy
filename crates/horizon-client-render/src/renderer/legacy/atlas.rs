@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "legacy-d3d9-control")]
+mod control_0_1;
 use std::cell::{Ref, RefCell};
 mod beam;
 mod entity_uv;
@@ -517,8 +519,44 @@ impl Pixels {
         height: u32,
         page_budget: u64,
     ) -> Result<Self> {
+        Self::with_model_windows(device, pixels, width, height, page_budget, None)
+    }
+
+    pub(super) fn with_model_windows(
+        device: &mut dx::Device,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        page_budget: u64,
+        atlas: Option<&crate::hud::HudAtlas>,
+    ) -> Result<Self> {
         let tile = width.max(height).min(128).next_power_of_two();
-        let image = dx::TileImage::new(pixels, width, height, tile, 1)?;
+        let mut image = dx::TileImage::new(pixels, width, height, tile, 1)?;
+        if let Some(atlas) = atlas {
+            for (name, rect) in &atlas.sprites {
+                if !(name.starts_with("entity/banner/")
+                    || name.starts_with("entity/villager/")
+                    || name.starts_with("entity/zombie_villager/"))
+                {
+                    continue;
+                }
+                let x = (rect.u0 * width as f32).round() as u32;
+                let y = (rect.v0 * height as f32).round() as u32;
+                let (w, h) = rect.texels((width, height));
+                // Large pack textures keep native resolution. Register windows
+                // in model UV space for each portion that fits one hardware tile.
+                for dy in (0..h).step_by(tile as usize) {
+                    for dx in (0..w).step_by(tile as usize) {
+                        image.register_window([
+                            x + dx,
+                            y + dy,
+                            (w - dx).min(tile),
+                            (h - dy).min(tile),
+                        ]);
+                    }
+                }
+            }
+        }
         let mut side =
             device
                 .caps
@@ -802,6 +840,17 @@ impl<'a> PixelView<'a> {
         let mut compact = self.compact.map(RefCell::borrow_mut);
         let image = self.image;
         let (start, end) = tile_bounds(image, input);
+        if start != end
+            && let Some((id, origin)) = model_window(image, start, input)
+        {
+            let (placement, scale) = place_tile(image, id, &mut main, compact.as_deref_mut());
+            let mut polygon = smallvec::SmallVec::<[dx::Vertex; 8]>::from_slice(input);
+            for v in &mut polygon {
+                v.uv = placement.map_uv(window_uv(image, origin, v.uv), image.padding, scale);
+            }
+            emit(placement.page, &polygon, Some(placement));
+            return;
+        }
         for y in start[1]..=end[1] {
             for x in start[0]..=end[0] {
                 let id = (y * image.columns + x) as usize;
@@ -832,6 +881,29 @@ impl<'a> PixelView<'a> {
             }
         }
     }
+}
+
+fn model_window(
+    image: &dx::TileImage,
+    first: [u32; 2],
+    input: &[dx::Vertex],
+) -> Option<(usize, [u32; 2])> {
+    image.window_for(
+        (first[1] * image.columns + first[0]) as usize,
+        |[x, y, w, h]| {
+            input.iter().all(|v| {
+                let [u, v] = window_uv(image, [x, y], v.uv);
+                u >= 0.0 && u <= w as f32 && v >= 0.0 && v <= h as f32
+            })
+        },
+    )
+}
+
+fn window_uv(image: &dx::TileImage, origin: [u32; 2], uv: [f32; 2]) -> [f32; 2] {
+    [
+        uv[0] * image.width as f32 - origin[0] as f32,
+        uv[1] * image.height as f32 - origin[1] as f32,
+    ]
 }
 
 fn tile_bounds(image: &dx::TileImage, input: &[dx::Vertex]) -> ([u32; 2], [u32; 2]) {

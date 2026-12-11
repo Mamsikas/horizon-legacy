@@ -86,11 +86,8 @@ impl Renderer {
             ),
             ("D3D9 retained CPU geometry", self.mesh_bytes as usize),
             ("D3D9 entity staging scratch and quad indices", {
-                #[cfg(feature = "legacy-d3d9-dev")]
-                let retained = self.entity_scratch.bytes();
-                #[cfg(not(feature = "legacy-d3d9-dev"))]
-                let retained = 0;
-                retained
+                self.entity_scratch.bytes()
+                    + self.water_mask.capacity() * size_of::<dx::Vertex>()
                     + self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>()
                     + self.device.user_index_bytes()
             }),

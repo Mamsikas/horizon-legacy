@@ -7,7 +7,6 @@ pub(in crate::renderer::legacy) struct EntityScratch {
 }
 
 impl EntityScratch {
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub(in crate::renderer::legacy) fn bytes(&self) -> usize {
         self.lists
             .iter()
@@ -21,7 +20,6 @@ impl EntityScratch {
             .sum()
     }
 
-    #[cfg(feature = "legacy-d3d9-dev")]
     pub(super) fn retain(&mut self, lists: [Vec<Batch>; 3]) {
         // Keep a typical SWVP base pass. An unusually large scene is still
         // drawn in full and its temporary storage is released after submission.

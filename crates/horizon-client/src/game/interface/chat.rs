@@ -195,7 +195,7 @@ impl Game<'_> {
         );
         let tree = with_studio_commands(&with_native_commands(&tree_with_mods, &["studio"]))
             .with_profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        #[cfg(all(windows, feature = "legacy-d3d9-control"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             super::profile_capture::regression::commands(tree)
         } else {

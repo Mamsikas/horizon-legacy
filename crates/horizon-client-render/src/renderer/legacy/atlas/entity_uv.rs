@@ -143,6 +143,12 @@ impl Plan {
                 local: quad.each_ref().map(|v| local_uv(image, lo[0], lo[1], v.uv)),
             };
         }
+        if let Some((id, origin)) = model_window(image, lo, quad) {
+            return Self::Whole {
+                id,
+                local: quad.each_ref().map(|v| window_uv(image, origin, v.uv)),
+            };
+        }
         let count = (u64::from(hi[0] - lo[0]) + 1) * (u64::from(hi[1] - lo[1]) + 1);
         if count > MAX_TILES {
             return Self::Live;
@@ -184,12 +190,15 @@ impl Plan {
 mod tests {
     use super::*;
 
-    fn atlas() -> Pixels {
+    fn atlas_with(window: Option<[u32; 4]>) -> Pixels {
         let mut rgba = vec![255; 40 * 24 * 4];
         for row in rgba.chunks_exact_mut(40 * 4) {
             row[15 * 4..26 * 4].fill(0);
         }
-        let image = dx::TileImage::new(&rgba, 40, 24, 8, 1).unwrap();
+        let mut image = dx::TileImage::new(&rgba, 40, 24, 8, 1).unwrap();
+        if let Some(rect) = window {
+            image.register_window(rect);
+        }
         Pixels {
             width: 40,
             height: 24,
@@ -203,9 +212,39 @@ mod tests {
     }
 
     #[test]
+    fn layered_faces_keep_the_same_four_corners_in_hand_and_cached_world_paths() {
+        let atlas = atlas_with(Some([5, 5, 8, 8]));
+        let mut cache = UvCache::default();
+        for compact in [false, true] {
+            let pixels = atlas.entity_or_main(compact);
+            let mut depths = Vec::new();
+            for (x, y) in [(0., 0.), (5., 5.)] {
+                let quad = [(0., 0.), (6., 0.), (6., 6.), (0., 6.)].map(|(u, v)| dx::Vertex {
+                    pos: [u, v, u * 0.234 + v * 0.763],
+                    color: 0xffff_ffff,
+                    uv: [(x + u) / 40., (y + v) / 24.],
+                    light: [1.; 2],
+                });
+                let mut check = |_: usize, mapped: &[dx::Vertex], tile: Option<FaceTile>| {
+                    assert!(tile.is_some());
+                    assert_eq!(mapped.len(), 4);
+                    for (src, dst) in quad.iter().zip(mapped) {
+                        assert_eq!(src.pos, dst.pos);
+                    }
+                    depths.push(mapped.iter().map(|v| v.pos).collect::<Vec<_>>());
+                };
+                pixels.polygon_tiles(&quad, &mut check);
+                cache.polygon(pixels, &quad, &mut check, &mut [0; 3]);
+            }
+            assert_eq!(depths.len(), 4);
+            assert!(depths.windows(2).all(|p| p[0] == p[1]));
+        }
+    }
+
+    #[test]
     fn reused_uv_plans_emit_the_same_live_vertices_pages_and_order() {
-        let mut reference = atlas();
-        let mut candidate = atlas();
+        let mut reference = atlas_with(None);
+        let mut candidate = atlas_with(None);
         let mut cache = UvCache::default();
         let mut stats = [0; 3];
         let mut check =

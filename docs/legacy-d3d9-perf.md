@@ -4746,3 +4746,58 @@ and the same settings. Run `/profiler start client experiment` three times
 in one client, waiting for `Saved` after each 15-minute run. Return the three
 captures and the matching log. This is the last optimization experiment
 before bug fixes and final performance validation.
+
+## ee10 decision and the same-session regression build
+
+All three 900-second recordings used the same stationary view, with no missing
+world frames. All 54 paired measurement windows favored B for conversion. Across
+the measured frames conversion fell from 2.2511 to 1.8827 ms. Previous allocations
+fit 244,366,576 of 244,634,464 output vertices. The 48 ranges that grew all occurred
+in the second capture. Whole-frame throughput rose from 17.689 to 17.738 FPS.
+The mean of the slowest 1% worsened in all three runs.
+
+| Run | FPS A / B | Conversion ms A / B | Slowest 1% ms A / B |
+| --- | --- | --- | --- |
+| 1 | 17.528 / 17.518 | 2.2419 / 1.8821 | 75.183 / 92.067 |
+| 2 | 17.688 / 17.716 | 2.2436 / 1.8937 | 71.190 / 87.810 |
+| 3 | 17.850 / 17.980 | 2.2676 / 1.8727 | 66.986 / 74.605 |
+
+Retain ee10 in the candidate on the strength of the repeatable conversion
+savings. Carry frame pacing into the merge decision. These data do not identify
+the source of the tail stalls.
+
+The control feature embeds the 0.1 DX9 entity conversion, UV mapping, foil and
+submission paths from e976bb861b. A and B share the running game, world,
+terrain renderer, graphics device, settings and physical texture resources.
+The baseline uses its original VP-specific submission policy. The candidate
+also uses exact face/UV caches, ordered face runs/blocks and reusable CPU output
+on HWVP. User-memory quad submission remains specific to SWVP.
+
+Use the same bitness and graphics settings for the entire comparison on each
+machine. Use the usual warehouse camera for server standing, an entity-free
+solid-bound view for single standing, and the same start, route and end landmark
+for both walks. Wait for the initial chunk loads to settle.
+
+| Scene | Chat command | End |
+| --- | --- | --- |
+| Warehouse | `/profiler start client server_standing` | Automatic |
+| Single-player solid | `/profiler start client single_standing` | Automatic |
+| Walk with A | `/profiler start client server_walk_a` | `/profiler stop client` |
+| Walk with B | `/profiler start client server_walk_b` | `/profiler stop client` |
+
+Standing uses eight blocks in ABBAABBA order or its reverse, alternating the
+first variant on successive standing captures. Each block settles for 3 seconds
+then measures 75 seconds, for 300 measured seconds per arm and about 10m24s per
+file. The completed frame is attributed before switching. The marks store the
+actual measured duration, per-arm FPS, mean conversion and submission times,
+camera changes, missing-world frames and the mean of the slowest 1% and 0.1%.
+The full-file FPS mixes both variants. Walk for about 150 seconds per capture.
+The stop command closes each walk and restores the ordinary EE renderer.
+The capture header mark identifies the benchmark, actual VP and both revisions.
+
+Outside a capture, check a boat afloat and submerged, both sides of a patterned
+banner in the world and in hand, and a villager's folded arms beside a wandering
+trader. The candidate consumes the boat depth mask before translucent terrain.
+Layered banner and villager textures can preserve original quad corners across
+virtual atlas seams. Verify the visual results and performance on the target
+HALs before merging.

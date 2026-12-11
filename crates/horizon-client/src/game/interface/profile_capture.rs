@@ -1,5 +1,5 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
-#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[cfg(all(windows, feature = "legacy-d3d9-control"))]
 #[path = "profile_capture/regression.rs"]
 pub(super) mod regression;
 
@@ -408,6 +408,10 @@ pub(super) struct Profile {
     chat_answer: Option<Receiver<String>>,
     jobs: VecDeque<(PathBuf, Job)>,
     job: Option<(PathBuf, Job, Receiver<std::result::Result<String, String>>)>,
+    #[cfg(all(windows, feature = "legacy-d3d9-control"))]
+    regression: Option<regression::Run>,
+    #[cfg(all(windows, feature = "legacy-d3d9-control"))]
+    reverse_regression: bool,
     last_capture: Option<PathBuf>,
     /// How long the capture had run when its stop was asked, for the saved line.
     stopped_after: Option<f64>,
@@ -455,6 +459,10 @@ impl Profile {
             chat_answer: None,
             jobs: VecDeque::new(),
             job: None,
+            #[cfg(all(windows, feature = "legacy-d3d9-control"))]
+            regression: None,
+            #[cfg(all(windows, feature = "legacy-d3d9-control"))]
+            reverse_regression: false,
             last_capture: None,
             stopped_after: None,
             progress: None,
@@ -966,6 +974,8 @@ impl Game<'_> {
         if let Some(report) = self.profile.entity_report.take() {
             report.finish(t, &mut self.profile.perf);
         }
+        #[cfg(all(windows, feature = "legacy-d3d9-control"))]
+        self.finish_regression(t);
         let gpu = self.gpu_readout();
         let server = self.profile.server_live();
         if !self.profile.perf.stop_with(t, reason, gpu, bench) {
@@ -1101,7 +1111,7 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        #[cfg(all(windows, feature = "legacy-d3d9-control"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             regression::commands(tree)
         } else {
@@ -1157,7 +1167,7 @@ impl Game<'_> {
             self.profiler_job(job, id.as_deref());
             return;
         }
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        #[cfg(all(windows, feature = "legacy-d3d9-control"))]
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
             && side == "client"
@@ -1473,6 +1483,8 @@ impl Game<'_> {
             },
             || gpu_readout(wanted, renderer),
         );
+        #[cfg(all(windows, feature = "legacy-d3d9-control"))]
+        self.advance_regression(t, wall_ms, frame_spans);
         if !self.profile.perf.capturing() {
             self.profile.gpu = GpuSwitch::Off;
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]

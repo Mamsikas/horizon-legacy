@@ -110,7 +110,9 @@ pub struct Renderer {
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
-    #[cfg(feature = "legacy-d3d9-dev")]
+    #[cfg(feature = "legacy-d3d9-control")]
+    reference_entities: bool,
+    water_mask: Vec<dx::Vertex>,
     entity_scratch: frame::entity_output::EntityScratch,
     entity_stage_stats: [u64; 2],
     entity_stage_warned: bool,
@@ -179,9 +181,21 @@ impl Renderer {
         true
     }
 
+    #[cfg(feature = "legacy-d3d9-control")]
+    pub(super) fn set_reference_entities(&mut self, active: bool) {
+        if self.reference_entities != active {
+            self.reference_entities = active;
+            self.water_mask.clear();
+            self.static_entities.clear();
+        }
+    }
 
     pub(super) fn vertex_processing(&self) -> &'static str {
-        if self.device.caps.software_vertices { "swvp" } else { "hwvp" }
+        if self.device.caps.software_vertices {
+            "swvp"
+        } else {
+            "hwvp"
+        }
     }
 
     pub async fn new(
@@ -207,6 +221,7 @@ impl Renderer {
         _request: output::FrameRequest,
         _display: output::DisplayReading,
         sprite_layers: Option<&BTreeMap<String, u32>>,
+        model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let size = window.inner_size();
         let mut device = match previous {
@@ -232,12 +247,13 @@ impl Renderer {
             sprite_mips,
             animations,
         )?;
-        let atlas = Pixels::new(
+        let atlas = Pixels::with_model_windows(
             &mut device,
             hud_atlas.0,
             hud_atlas.1,
             hud_atlas.2,
             texture_budget / 4,
+            model_atlas,
         )?;
         let white = device.texture(1, 1, 1, &[255; 4])?;
         let forcefield = device.texture(forcefield.1, forcefield.1, 1, forcefield.0)?;
@@ -302,7 +318,7 @@ impl Renderer {
         } else {
             0
         };
-        let entity_page_pending = entity_staging && atlas.supports_entity_page(&device);
+        let entity_page_pending = atlas.supports_entity_page(&device);
         if dx::development_build() {
             log::info!(
                 "D3D9 entity quad staging enabled={entity_staging} software_vertices={} capacity_vertices={}",
@@ -411,7 +427,9 @@ impl Renderer {
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,
-            #[cfg(feature = "legacy-d3d9-dev")]
+            #[cfg(feature = "legacy-d3d9-control")]
+            reference_entities: previous.is_some_and(|r| r.reference_entities),
+            water_mask: Vec::new(),
             entity_scratch: Default::default(),
             entity_stage_stats: [0; 2],
             entity_stage_warned: false,

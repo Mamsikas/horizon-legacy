@@ -7,7 +7,7 @@ toolchain=${WIN7_TOOLCHAIN:-nightly-2026-11-11}
 # EXE supports HORIZON_D3D9_LOG_STATS=0 for an instrumentation-overhead pair.
 default_dev=0
 build_branch=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-$(git -C "$repo" branch --show-current)}}
-if [[ $build_branch == dx9-dev || $build_branch == dx9-optimize-entity ]]; then default_dev=1; fi
+if [[ $build_branch == dx9-dev ]]; then default_dev=1; fi
 dev_build=${WIN7_D3D9_DEV:-$default_dev}
 metadata_features=horizon-game/win7-wgpu,horizon-game/audio
 game_features=win7-wgpu,audio
@@ -19,6 +19,10 @@ case "$dev_build" in
     0) ;;
     *) echo 'WIN7_D3D9_DEV must be 0 or 1.' >&2; exit 2 ;;
 esac
+if [[ $build_branch == dx9-optimize-entity ]]; then
+    metadata_features+=,horizon-game/legacy-d3d9-control
+    game_features+=,legacy-d3d9-control
+fi
 architecture=${WIN7_ARCH:-x64}
 case "$architecture" in
     x64)
