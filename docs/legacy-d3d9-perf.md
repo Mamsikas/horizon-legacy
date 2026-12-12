@@ -4125,3 +4125,42 @@ its local bounds and a vertex template per facing. The cache holds up to
 1024 item IDs and 4 MiB of vertices. A different item renderer, atlas
 revision or dimension lighting mode invalidates the entries. Visibility,
 placement, view translation and light stay live, including emission.
+
+### Shelf and moving-camera decisions for 0.2
+
+Client `c4fe922d52` on the GMA3150 recorded six complete captures. Each
+used four windows, each with 0.5 s of warmup and at least 7 s of measurement.
+The two shelf comparisons kept EE9 enabled in both arms. These are
+within-build comparisons, separate from the earlier 0.1 controls.
+
+| Scene | Order | FPS | Shelf preparation (ms/frame) | Shelf vertices/frame |
+| --- | --- | ---: | ---: | ---: |
+| Roof, looking straight up | ABBA | 12.182 → 73.375 | 28.010 → 2.221 | 64,832 → 864 |
+| Shopping centre, run 1 | BCCB | 7.376 → 8.309 | 20.156 → 6.222 | 43,952 → 43,952 |
+| Shopping centre, run 2 | CBBC | 6.799 → 7.584 | 20.010 → 6.204 | 43,952 → 43,952 |
+
+A drew shelf contents within the original distance. B added column and
+frustum tests. On the roof, the frustum rejected 243 of 252 items per
+frame, including 231 before model resolution. C also reused template
+vertices. Inside, 60 items were outside active columns and 30 more missed
+the frustum. C reused 141 of the 162 remaining items (36,104 vertices)
+and resolved 21 live. Pooled preparation fell from 20.086 to 6.213 ms
+per frame. Both checks and the template cache stay enabled.
+
+The shopping-centre captures still averaged 46.2–46.4 ms per frame for
+the DX9 `entities` pass and 32.5–35.1 ms for `terrain solid`. The first
+includes both entity types. Its conversion and submission spans include
+the shelf draws along with other models. These captures cannot isolate
+the GPU time of shelf draws. The two runs also differed in GUI and HUD
+work, so compare variants within each run.
+
+EE9 copied groups of eight converted faces only when the full input,
+including camera-relative positions, matched. The old stationary warehouse
+runs saved 0.083 ms/frame in conversion. In three later warehouse runs the
+render eye moved laterally by ±0.18 blocks, twice per measured window.
+The orders were ABBA, BAAB and ABBA, with EE9 enabled only in B. None of
+1,902,712 tested faces could be copied across the 726 measured B frames.
+The conversion cost increased by 0.1931, 0.1923 and 0.1952 ms/frame.
+Pooled FPS moved from 17.245 to 17.196. The consistent cost and zero hits
+on translation outweigh the small stationary saving. Remove the exact
+block cache and keep ordered face runs that read live positions.

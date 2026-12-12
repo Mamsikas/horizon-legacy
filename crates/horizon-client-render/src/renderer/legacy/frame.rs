@@ -1055,12 +1055,6 @@ impl Renderer {
         let history_len = caches
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
-        let use_blocks = phase == 0;
-        #[cfg(feature = "legacy-d3d9-shelf-test")]
-        let use_blocks = use_blocks && !self.skip_ee9;
-        if use_blocks && let Some((faces, _)) = &mut caches {
-            faces.prepare_blocks(history_len, self.hud.atlas.revision());
-        }
         let quads = input.as_chunks::<4>().0;
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
@@ -1141,13 +1135,14 @@ impl Renderer {
                     let batch = batches.material(page, state);
                     batch.vertices.extend_from_slice(&vertices);
                     if let Some((faces, _)) = &mut caches {
-                        let start = ordinal + 1;
-                        let nether = frame.nether_lighting;
-                        let count = if use_blocks {
-                            faces.append_blocks(start, tail, &quad[0], nether, pixels, batch)
-                        } else {
-                            faces.append_run(start, tail, &quad[0], nether, pixels, batch)
-                        };
+                        let count = faces.append_run(
+                            ordinal + 1,
+                            tail,
+                            &quad[0],
+                            frame.nether_lighting,
+                            pixels,
+                            batch,
+                        );
                         remaining = &tail[count..];
                     }
                     continue;

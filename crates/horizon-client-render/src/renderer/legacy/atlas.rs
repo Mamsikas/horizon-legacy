@@ -1177,13 +1177,12 @@ mod tests {
     }
 
     #[test]
-    fn face_blocks_require_exact_geometry_state_and_current_tile() {
+    fn long_face_runs_follow_a_translating_camera() {
         use frame::entity_faces::{Face, FaceCache};
-        let (mut pixels, quad) = face_run_fixture();
+        let (pixels, quad) = face_run_fixture();
         let view = pixels.entity_view().unwrap();
         let mut cache = FaceCache::default();
         let len = cache.prepare_history(24);
-        cache.prepare_blocks(len, pixels.revision());
         view.polygon_tiles(&quad.each_ref().map(vertex), |_, poly, tile| {
             for i in 0..len {
                 cache.slots(&quad, i, len).store(Face::new(
@@ -1194,73 +1193,29 @@ mod tests {
                 ));
             }
         });
-        let mut live = [quad; 24];
-        for (i, face) in live.iter_mut().enumerate() {
-            for v in face {
-                v.pos[0] = i as f32;
-            }
-        }
         let mut batches = Vec::new();
         let batch = frame::material_batch(&mut batches, ENTITY_PAGE, Default::default());
-        assert_eq!(
-            cache.append_run(1, &live[1..], &quad[0], false, view, batch),
-            23
-        );
-        let mut expected = batch.vertices.clone();
-        for _ in 0..2 {
+        for eye_x in [0.0, 0.18, -0.18, 2.5] {
+            let mut live = [quad; 24];
+            let mut expected = Vec::new();
+            for (i, face) in live.iter_mut().enumerate().skip(1) {
+                for v in &mut *face {
+                    v.pos[0] += i as f32 - eye_x;
+                }
+                view.polygon(&face.each_ref().map(vertex), |_, poly| {
+                    expected.extend_from_slice(poly)
+                });
+            }
             batch.vertices.clear();
             assert_eq!(
-                cache.append_blocks(1, &live[1..], &quad[0], false, view, batch),
-                23
+                cache.append_run(1, &live[1..], &quad[0], false, view, batch),
+                len - 1
             );
             assert_eq!(
                 bytemuck::cast_slice::<_, u8>(&batch.vertices),
                 bytemuck::cast_slice::<_, u8>(&expected)
             );
         }
-        // A change in a single corner of an otherwise static block must go live.
-        live[9][2].pos[0] = -0.;
-        expected[(9 - 1) * 4 + 2].pos[0] = -0.;
-        batch.vertices.clear();
-        assert_eq!(
-            cache.append_blocks(1, &live[1..], &quad[0], false, view, batch),
-            23
-        );
-        assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&batch.vertices),
-            bytemuck::cast_slice::<_, u8>(&expected)
-        );
-        let mut lead = quad[0];
-        lead.layer = 36;
-        assert_eq!(
-            cache.append_blocks(16, &live[16..], &lead, false, view, batch),
-            0
-        );
-        assert_eq!(
-            cache.append_blocks(16, &live[16..], &quad[0], true, view, batch),
-            0
-        );
-        live[19][0].normal[3] = 1;
-        assert_eq!(
-            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch),
-            3
-        );
-        live[19][0].normal[3] = quad[0].normal[3];
-        // Recycle the sole compact slot. Its previous physical coordinates can
-        // now show a different texture, even though every input byte is equal.
-        for _ in 0..2 {
-            pixels.begin_entity_frame();
-        }
-        let view = pixels.entity_view().unwrap();
-        let other = quad.map(|mut v| {
-            v.uv[0] += 0.25;
-            vertex(&v)
-        });
-        view.polygon(&other, |page, _| assert_eq!(page, ENTITY_PAGE));
-        assert_eq!(
-            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch),
-            0
-        );
     }
 
     #[test]

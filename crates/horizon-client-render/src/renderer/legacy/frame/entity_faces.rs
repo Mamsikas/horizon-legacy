@@ -11,9 +11,6 @@ const MAX_HISTORY: usize = 4096;
 pub(in crate::renderer::legacy) struct FaceCache {
     entries: Vec<Option<Face>>,
     history: Vec<Option<Face>>,
-    blocks: Blocks,
-    #[cfg(feature = "legacy-d3d9-shelf-test")]
-    pub(in crate::renderer::legacy) ee9: [u64; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,8 +42,7 @@ pub(in crate::renderer::legacy) struct Face {
 
 impl FaceCache {
     pub fn bytes(&self) -> usize {
-        let extra = self.blocks.slots.capacity() * size_of::<Option<Block>>();
-        extra + (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
+        (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
     }
 
     /// Called once per pass. Limit optional storage even for unusually large crowds.
@@ -140,10 +136,6 @@ pub(in crate::renderer::legacy) struct FaceSlots<'a> {
     shared: &'a mut Option<Face>,
     previous: Option<&'a mut Option<Face>>,
 }
-
-#[path = "face_blocks.rs"]
-mod face_blocks;
-use face_blocks::{Block, Blocks};
 
 impl FaceSlots<'_> {
     pub(in crate::renderer::legacy) fn replay(
