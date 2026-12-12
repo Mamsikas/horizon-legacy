@@ -12,6 +12,8 @@ pub(in crate::renderer::legacy) struct FaceCache {
     entries: Vec<Option<Face>>,
     history: Vec<Option<Face>>,
     blocks: Blocks,
+    #[cfg(feature = "legacy-d3d9-shelf-test")]
+    pub(in crate::renderer::legacy) ee9: [u64; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

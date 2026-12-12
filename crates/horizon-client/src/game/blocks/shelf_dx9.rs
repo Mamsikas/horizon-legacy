@@ -31,6 +31,8 @@ pub(super) enum Variant {
 #[cfg(feature = "legacy-d3d9-shelf-test")]
 #[derive(Clone, Copy, Default)]
 pub(super) struct Work {
+    pub ee9: [u64; 2],
+    pub translated: bool,
     pub shelves: u64,
     pub columns: u64,
     pub items: u64,

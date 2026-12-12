@@ -128,6 +128,8 @@ pub struct Renderer {
     gui_commands: Vec<frame::GuiCommand>,
     gui_stats: [u64; 4],
     upload_cpu: Duration,
+    #[cfg(feature = "legacy-d3d9-shelf-test")]
+    skip_ee9: bool,
     entity_timing: Option<EntityTiming>,
     timings: Vec<(&'static str, f32)>,
     profile_laps: crate::spans::Laps,
@@ -147,6 +149,14 @@ pub struct Renderer {
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
+    #[cfg(feature = "legacy-d3d9-shelf-test")]
+    pub(super) fn ee9_trial(&mut self, enable: Option<bool>) -> [u64; 2] {
+        if let Some(enable) = enable {
+            self.skip_ee9 = !enable;
+        }
+        std::mem::take(&mut self.hud.atlas.entity_faces.get_mut().ee9)
+    }
+
     pub(super) fn set_block_entity_ranges(&mut self, vertices: Option<[Range<usize>; 2]>) {
         self.entity_timing = vertices.map(EntityTiming::new);
     }
@@ -427,6 +437,8 @@ impl Renderer {
             gui_commands: Vec::new(),
             gui_stats: [0; 4],
             upload_cpu: Duration::ZERO,
+            #[cfg(feature = "legacy-d3d9-shelf-test")]
+            skip_ee9: false,
             entity_timing: None,
             timings: Vec::new(),
             profile_laps: crate::spans::laps(),

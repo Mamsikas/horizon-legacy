@@ -61,6 +61,10 @@ impl FaceCache {
             if n == FACES
                 && let Some(saved) = &self.blocks.slots[index]
             {
+                #[cfg(feature = "legacy-d3d9-shelf-test")]
+                {
+                    self.ee9[0] += FACES as u64;
+                }
                 if saved.nether == nether
                     && saved.tile.page == batch.page
                     && chunk[0][0].layer as u16 == lead.layer as u16
@@ -68,6 +72,10 @@ impl FaceCache {
                     && bytemuck::cast_slice::<_, u8>(chunk) == bytemuck::bytes_of(&saved.input)
                     && pixels.touch_face_tile(saved.tile)
                 {
+                    #[cfg(feature = "legacy-d3d9-shelf-test")]
+                    {
+                        self.ee9[1] += FACES as u64;
+                    }
                     batch.vertices.extend_from_slice(&saved.output);
                     total += FACES;
                     continue;

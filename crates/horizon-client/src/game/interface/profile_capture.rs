@@ -192,7 +192,7 @@ pub(super) struct Profile {
     #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
     shelf_trial: Option<shelves::Run>,
     #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
-    reverse_shelf: [bool; 2],
+    reverse_shelf: [bool; shelves::SCENES.len()],
     last_capture: Option<PathBuf>,
     /// How long the capture had run when its stop was asked, for the saved line.
     stopped_after: Option<f64>,
@@ -239,7 +239,7 @@ impl Profile {
             #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
             shelf_trial: None,
             #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
-            reverse_shelf: [false; 2],
+            reverse_shelf: [false; shelves::SCENES.len()],
             last_capture: None,
             stopped_after: None,
             progress: None,

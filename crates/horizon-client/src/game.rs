@@ -8133,6 +8133,10 @@ impl Game<'_> {
                 view
             }
         });
+        // Only the EE9 trial changes the local render pose, before frustum
+        // extraction and all camera-relative entity geometry.
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        let view = view.map(|pose| self.ee9_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))

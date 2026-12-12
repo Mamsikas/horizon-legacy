@@ -1056,6 +1056,8 @@ impl Renderer {
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
         let use_blocks = phase == 0;
+        #[cfg(feature = "legacy-d3d9-shelf-test")]
+        let use_blocks = use_blocks && !self.skip_ee9;
         if use_blocks && let Some((faces, _)) = &mut caches {
             faces.prepare_blocks(history_len, self.hud.atlas.revision());
         }
