@@ -464,8 +464,7 @@ impl Renderer {
     pub fn cpu_pass_times(&self) -> Vec<(String, f32)> {
         self.stage_times
             .iter()
-            .filter(|(name, _)| name != "D3D9 CPU frame")
-            .cloned()
+            .map(|(name, ms)| (format!("D3D9 {name}"), *ms))
             .collect()
     }
     pub fn define_pack_macros(&self, macros: &mut horizon_shaders::Macros) {}

@@ -143,7 +143,7 @@ pub struct Renderer {
     frames: u64,
     profile_window: (u64, f64, f64),
     worst_stages: Vec<(&'static str, f32)>,
-    stage_times: Vec<(String, f32)>,
+    stage_times: Vec<(&'static str, f32)>,
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {

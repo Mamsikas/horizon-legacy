@@ -126,7 +126,7 @@ pub fn shader_pass_lines(passes: &[(String, f32)]) -> Vec<String> {
     labelled_pass_lines("Shader pack GPU", passes)
 }
 
-/// `label` and the passes' total, then the costliest passes by GPU time.
+/// `label` and the passes' total, then the costliest passes by elapsed time.
 pub fn labelled_pass_lines(label: &str, passes: &[(String, f32)]) -> Vec<String> {
     const SHOWN: usize = 8;
     if passes.is_empty() {
@@ -136,15 +136,6 @@ pub fn labelled_pass_lines(label: &str, passes: &[(String, f32)]) -> Vec<String>
     let mut lines = vec![format!("{label}: {total:.2} ms in {} passes", passes.len())];
     let mut costliest: Vec<&(String, f32)> = passes.iter().collect();
     costliest.sort_by(|a, b| b.1.total_cmp(&a.1));
-    // Keep both sides of the DX9 comparison visible even in a quiet scene.
-    if label == "D3D9 CPU" {
-        costliest.sort_by_key(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                "D3D9 entities" | "D3D9 block entities" | "D3D9 shared entity submit"
-            )
-        });
-    }
     lines.extend(
         costliest
             .iter()
@@ -977,19 +968,20 @@ mod tests {
     }
 
     #[test]
-    fn d3d9_entity_rows_stay_visible_without_counting_shared_draws_twice() {
-        let mut passes: Vec<_> = (0..10).map(|i| (format!("p{i}"), 10.)).collect();
+    fn d3d9_entity_rows_follow_pass_cost_and_count_once_in_the_total() {
+        let mut passes: Vec<_> = (1..=8).map(|i| (format!("p{i}"), i as f32)).collect();
         passes.extend([
-            ("D3D9 entities".into(), 1.),
-            ("D3D9 block entities".into(), 0.),
-            ("D3D9 shared entity submit".into(), 2.),
+            ("D3D9 entities".into(), 6.5),
+            ("D3D9 block entities".into(), 1.5),
+            ("D3D9 shared entity submit".into(), 0.5),
         ]);
         let lines = labelled_pass_lines("D3D9 CPU", &passes);
-        assert_eq!(lines[0], "D3D9 CPU: 103.00 ms in 13 passes");
-        assert_eq!(lines[1], "D3D9 shared entity submit: 2.00 ms");
-        assert_eq!(lines[2], "D3D9 entities: 1.00 ms");
-        assert_eq!(lines[3], "D3D9 block entities: 0.00 ms");
-        assert_eq!(lines[9], "5 more: 50.00 ms");
+        assert_eq!(lines[0], "D3D9 CPU: 44.50 ms in 11 passes");
+        assert_eq!(lines[1], "p8: 8.00 ms");
+        assert_eq!(lines[2], "p7: 7.00 ms");
+        assert_eq!(lines[3], "D3D9 entities: 6.50 ms");
+        assert_eq!(lines[8], "p2: 2.00 ms");
+        assert_eq!(lines[9], "3 more: 3.00 ms");
     }
 
     #[test]

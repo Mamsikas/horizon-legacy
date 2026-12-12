@@ -303,22 +303,15 @@ impl Renderer {
         self.last_wait = wait.elapsed();
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;
-        self.stage_times.clear();
+        // F3 sums these disjoint intervals. last_encode already covers the
+        // draw passes, so keep it out of the snapshot.
+        self.stage_times.clone_from(&self.timings);
         self.stage_times.push((
-            "D3D9 CPU frame".into(),
-            self.last_encode.as_secs_f32() * 1000.0,
-        ));
-        self.stage_times.extend(
-            self.timings
-                .iter()
-                .map(|(name, ms)| (format!("D3D9 {name}"), *ms)),
-        );
-        self.stage_times.push((
-            "D3D9 section uploads (outside frame)".into(),
+            "section uploads (outside frame)",
             self.upload_cpu.as_secs_f32() * 1000.0,
         ));
         self.stage_times
-            .push(("D3D9 Present".into(), self.last_wait.as_secs_f32() * 1000.0));
+            .push(("Present", self.last_wait.as_secs_f32() * 1000.0));
         if self.diagnostics {
             let cpu_ms = self.last_encode.as_secs_f64() * 1000.0;
             self.profile_window.0 += 1;
