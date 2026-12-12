@@ -23,7 +23,7 @@ mod atlas;
 mod compat;
 mod entity_timing;
 mod frame;
-pub use frame::shelf_buffers::{ShelfDraw, ShelfTemplate};
+pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
 mod resident;
@@ -149,8 +149,15 @@ pub struct Renderer {
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
-    pub fn stage_dx9_shelves(&mut self, items: &mut Vec<ShelfDraw>) {
-        self.shelf_buffers.stage(items);
+    pub fn stage_dx9_shelves(
+        &mut self,
+        items: &mut Vec<ShelfDraw>,
+        profile: Option<[Range<usize>; 5]>,
+    ) {
+        self.shelf_buffers.stage(items, profile);
+    }
+    pub fn dx9_item_stats(&self) -> ItemBufferStats {
+        self.shelf_buffers.stats
     }
 
     pub(super) fn set_block_entity_ranges(&mut self, vertices: Option<[Range<usize>; 2]>) {

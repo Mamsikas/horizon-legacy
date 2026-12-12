@@ -6,6 +6,19 @@ pub(super) mod gui_cache;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
 
+// Shared by live quads and the immutable, double-sided frame model.
+#[inline]
+fn shade_normal(mut color: u32, normal: Vec3, nether: bool) -> u32 {
+    let a = Vec3::new(0.2, 1.0, -0.7).normalize();
+    let b = Vec3::new(-0.2, if nether { -1.0 } else { 1.0 }, 0.7).normalize();
+    let shade = ((normal.dot(a).max(0.0) + normal.dot(b).max(0.0)) * 0.6 + 0.4).min(1.0);
+    for shift in [0, 8, 16] {
+        let channel = (color >> shift & 255) as f32 * shade;
+        color = color & !(255 << shift) | (channel as u32) << shift;
+    }
+    color
+}
+
 pub(super) struct Batch {
     pub(super) page: usize,
     pub(super) state: DrawState,
@@ -1071,7 +1084,8 @@ impl Renderer {
             if range.is_empty() {
                 continue;
             }
-            let started = timing.as_ref().map(|_| Instant::now());
+            let category = self.shelf_buffers.category(&range, phase);
+            let started = (category.is_some() || timing.is_some()).then(Instant::now);
             let mut remaining = &quads[range.clone()];
             while let Some((quad, tail)) = remaining.split_first() {
                 let ordinal = range.end - remaining.len();
@@ -1174,16 +1188,7 @@ impl Renderer {
                     if (native_model && normal != Vec3::ZERO)
                         || (!native_model && quad[i].normal[3] != 0 && quad[i].normal[3] != 1)
                     {
-                        let a = Vec3::new(0.2, 1.0, -0.7).normalize();
-                        let b =
-                            Vec3::new(-0.2, if frame.nether_lighting { -1.0 } else { 1.0 }, 0.7)
-                                .normalize();
-                        let shade = ((normal.dot(a).max(0.0) + normal.dot(b).max(0.0)) * 0.6 + 0.4)
-                            .min(1.0);
-                        for shift in [0, 8, 16] {
-                            let channel = (v.color >> shift & 255) as f32 * shade;
-                            v.color = v.color & !(255 << shift) | (channel as u32) << shift;
-                        }
+                        v.color = shade_normal(v.color, normal, frame.nether_lighting);
                     }
                     v
                 });
@@ -1307,11 +1312,17 @@ impl Renderer {
                     }
                 }
             }
-            if let (Some(start), Some(t)) = (started, timing.as_mut()) {
-                if part == 1 || part == 3 {
-                    t.block_cpu += start.elapsed();
-                } else {
-                    t.entity_cpu += start.elapsed();
+            if let Some(start) = started {
+                let elapsed = start.elapsed();
+                if let Some(i) = category {
+                    self.shelf_buffers.stats.convert_ns[i] += elapsed.as_nanos() as u64;
+                }
+                if let Some(t) = timing.as_mut() {
+                    if part == 1 || part == 3 {
+                        t.block_cpu += elapsed;
+                    } else {
+                        t.entity_cpu += elapsed;
+                    }
                 }
             }
         }
@@ -1338,7 +1349,8 @@ impl Renderer {
             self.shelf_buffers
                 .prepare(&mut self.device, &self.hud.atlas, input.len())?;
             if let (Some(start), Some(t)) = (start, self.entity_timing.as_mut()) {
-                t.block_cpu += start.elapsed();
+                // Mixed setup stays in shared submit, counted exactly once.
+                self.shelf_buffers.charge_setup(t, start.elapsed());
             }
         }
         let mut batches = self.entity_batches(frame, input, fog, phase, compact)?;

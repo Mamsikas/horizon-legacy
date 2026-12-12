@@ -221,6 +221,8 @@ impl Game<'_> {
             cache.begin(self);
             cache
         });
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let initial = out.len();
         for (key, entity) in self
             .world
             .block_entities
@@ -319,6 +321,10 @@ impl Game<'_> {
                     self.submit_item_world(&item, place(item.bounding_box(), relative), light, out);
                 }
             }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if cache.is_some() {
+            self.dx9_scene.borrow_mut().ranges[0] = initial..out.len();
         }
     }
 }

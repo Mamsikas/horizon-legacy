@@ -138,9 +138,17 @@ impl Renderer {
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }
-    pub fn stage_dx9_shelves(&mut self, items: &mut Vec<legacy::ShelfDraw>) {
+    pub fn dx9_item_stats(&self) -> legacy::ItemBufferStats {
+        self.as_d3d9()
+            .map_or_else(Default::default, legacy::Renderer::dx9_item_stats)
+    }
+    pub fn stage_dx9_shelves(
+        &mut self,
+        items: &mut Vec<legacy::ShelfDraw>,
+        profile: Option<[std::ops::Range<usize>; 5]>,
+    ) {
         if let Self::D3d9(renderer) = self {
-            renderer.stage_dx9_shelves(items);
+            renderer.stage_dx9_shelves(items, profile);
         }
     }
     pub fn set_d3d9_block_entity_ranges(&mut self, vertices: Option<[std::ops::Range<usize>; 2]>) {

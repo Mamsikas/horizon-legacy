@@ -1,4 +1,4 @@
-//! Retain plain shelf items in local coordinates. Rebuild the ordered draw
+//! Retain shelf items, frame bodies and framed items in local coordinates. Rebuild the ordered draw
 //! list from this frame's visible slots, never from a saved camera pose.
 use super::*;
 use smallvec::SmallVec;
@@ -8,7 +8,28 @@ const UPLOAD_BYTES: usize = 512 << 10;
 const MAX_PAGES: usize = 64;
 const MAX_ITEMS: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Kind {
+    Shelf,
+    Body,
+    Item,
+}
+
+// Source ranges use the original vertex stream. The last two sources
+// (painting and armour stand) have no resident buffer path.
+#[derive(Clone, Copy, Default)]
+pub struct ItemBufferStats {
+    pub eligible: [u64; 3],
+    pub resident: [u64; 3],
+    pub uploaded: [u64; 3],
+    pub draws: [u64; 3],
+    pub submit_ns: [u64; 3],
+    pub convert_ns: [u64; 5],
+}
+
 pub struct ShelfTemplate {
+    kind: Kind,
     id: u64,
     pub vertices: Box<[Vertex]>,
     pub eligible: bool,
@@ -16,15 +37,42 @@ pub struct ShelfTemplate {
 
 impl ShelfTemplate {
     pub fn new(vertices: Vec<Vertex>) -> Self {
+        Self::build(vertices, Kind::Shelf)
+    }
+
+    pub fn framed_item(vertices: Vec<Vertex>) -> Self {
+        Self::build(vertices, Kind::Item)
+    }
+
+    pub fn frame_body(mut vertices: Vec<Vertex>, nether: bool) -> Self {
+        // The frame model always uses white vertices, with signed-byte
+        // normals and no backface culling. Bake the same DX9 diffuse term.
+        for v in &mut vertices {
+            let [x, y, z, _] = v.normal;
+            let n = Vec3::new(x as f32, y as f32, z as f32) / 127.;
+            v.color = shade_normal(v.color, n, nether);
+            v.normal = [0; 4];
+        }
+        Self::build(vertices, Kind::Body)
+    }
+
+    fn build(vertices: Vec<Vertex>, kind: Kind) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         // WorldSink has already shaded these faces. Anything requiring a
         // different state, glint, a late pass or special normals stays live.
         let eligible = !vertices.is_empty()
             && vertices.len().is_multiple_of(4)
-            && vertices
-                .iter()
-                .all(|v| v.layer & 0xffff == 0 && v.normal == crate::mesher::CULL_BACK);
+            && vertices.iter().all(|v| {
+                v.layer & 0xffff == 0
+                    && v.normal
+                        == if kind == Kind::Body {
+                            [0; 4]
+                        } else {
+                            crate::mesher::CULL_BACK
+                        }
+            });
         Self {
+            kind,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             vertices: vertices.into_boxed_slice(),
             eligible,
@@ -78,6 +126,7 @@ struct Slot {
 }
 
 struct Packet {
+    kind: Kind,
     quads: Range<usize>,
     calls: Range<usize>,
     before: usize,
@@ -88,6 +137,8 @@ type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
+    profile: Option<[Range<usize>; 5]>,
+    pub(in crate::renderer::legacy) stats: ItemBufferStats,
     context: Option<(u64, u64)>,
     pages: Vec<Page>,
     slots: HashMap<Key, Slot>,
@@ -108,9 +159,27 @@ impl Cache {
         }
     }
 
-    pub(in crate::renderer::legacy) fn stage(&mut self, items: &mut Vec<ShelfDraw>) {
+    pub(in crate::renderer::legacy) fn stage(
+        &mut self,
+        items: &mut Vec<ShelfDraw>,
+        profile: Option<[Range<usize>; 5]>,
+    ) {
+        self.profile = profile.map(|ranges| ranges.map(|r| r.start / 4..r.end / 4));
+        if self.profile.is_some() {
+            self.stats = ItemBufferStats::default();
+        }
         self.input.clear();
         std::mem::swap(items, &mut self.input);
+    }
+
+    pub(super) fn charge_setup(&self, t: &mut EntityTiming, elapsed: Duration) {
+        if let (Some(first), Some(last)) = (self.input.first(), self.input.last()) {
+            if last.template.kind == Kind::Shelf {
+                t.block_cpu += elapsed;
+            } else if first.template.kind != Kind::Shelf {
+                t.entity_cpu += elapsed;
+            }
+        }
     }
 
     pub(in crate::renderer::legacy) fn bytes(&self) -> usize {
@@ -226,7 +295,12 @@ impl Cache {
                 continue;
             }
             if runs.len() > start {
-                slots.push((item.key(), start..runs.len()));
+                slots.push((
+                    item.key(),
+                    start..runs.len(),
+                    item.template.kind,
+                    vertices.len() - first,
+                ));
             }
         }
         self.scratch = vertices;
@@ -250,7 +324,10 @@ impl Cache {
             }
         };
         let page = self.pages.len();
-        for (key, runs) in slots {
+        for (key, runs, kind, uploaded) in slots {
+            if self.profile.is_some() {
+                self.stats.uploaded[kind as usize] += uploaded as u64;
+            }
             self.slots.insert(key, Slot { page, runs });
         }
         self.pages.push(Page {
@@ -293,6 +370,10 @@ impl Cache {
                 return Ok(());
             }
             end = item.first + item.template.vertices.len();
+            if self.profile.is_some() {
+                self.stats.eligible[item.template.kind as usize] +=
+                    item.template.vertices.len() as u64;
+            }
             if let Some(s) = self.slots.get(&item.key()) {
                 self.pages[s.page].last = self.frame;
             } else {
@@ -307,9 +388,13 @@ impl Cache {
                 continue;
             };
             let count = item.template.vertices.len();
+            if self.profile.is_some() {
+                self.stats.resident[item.template.kind as usize] += count as u64;
+            }
             append(
                 &mut self.packets,
                 &mut self.calls,
+                item.template.kind,
                 item.first / 4..(item.first + count) / 4,
                 slot.page,
                 &self.pages[slot.page].runs[slot.runs.clone()],
@@ -325,8 +410,48 @@ impl Cache {
         self.packets[index].before = before;
     }
     pub(super) fn segments(&self, ranges: [Range<usize>; 5], phase: u8) -> Segments {
-        split(ranges, if phase <= 1 { &self.packets } else { &[] })
+        let segments = split(ranges, if phase <= 1 { &self.packets } else { &[] });
+        if phase <= 1
+            && let Some(sources) = &self.profile
+        {
+            return profile_segments(segments, sources);
+        }
+        segments
     }
+    pub(super) fn category(&self, range: &Range<usize>, phase: u8) -> Option<usize> {
+        if phase > 1 {
+            return None;
+        }
+        self.profile
+            .as_ref()?
+            .iter()
+            .position(|r| r.contains(&range.start))
+    }
+}
+
+// Only during capture, stop the face converter at each source boundary.
+// Leave Output intact so this cannot split draw calls or change order.
+fn profile_segments(segments: Segments, sources: &[Range<usize>; 5]) -> Segments {
+    let mut result = Segments::new();
+    for (part, range, packet) in segments {
+        if packet.is_some() {
+            result.push((part, range, packet));
+            continue;
+        }
+        let mut start = range.start;
+        while start < range.end {
+            let end = sources
+                .iter()
+                .filter(|r| !r.is_empty())
+                .flat_map(|r| [r.start, r.end])
+                .filter(|&x| x > start && x < range.end)
+                .min()
+                .unwrap_or(range.end);
+            result.push((part, start..end, None));
+            start = end;
+        }
+    }
+    result
 }
 
 // Adjacent slots can share a draw only when their output is contiguous on
@@ -334,12 +459,17 @@ impl Cache {
 fn append(
     packets: &mut Vec<Packet>,
     calls: &mut Vec<(usize, Run)>,
+    kind: Kind,
     quads: Range<usize>,
     page: usize,
     runs: &[Run],
 ) {
-    if packets.last().is_none_or(|p| p.quads.end != quads.start) {
+    if packets
+        .last()
+        .is_none_or(|p| p.quads.end != quads.start || p.kind != kind)
+    {
         packets.push(Packet {
+            kind,
             quads: quads.clone(),
             calls: calls.len()..calls.len(),
             before: 0,
@@ -431,9 +561,15 @@ impl Renderer {
             let before = self.shelf_buffers.packets[i].before;
             self.draw_live_pixels(&batches[first..before], compact)?;
             first = before;
-            let start = self.entity_timing.as_ref().map(|_| Instant::now());
+            let start = (self.entity_timing.is_some() || self.shelf_buffers.profile.is_some())
+                .then(Instant::now);
             let textures = self.hud.atlas.textures();
             let cache = &mut self.shelf_buffers;
+            let kind = cache.packets[i].kind;
+            let state = DrawState {
+                cull: kind != Kind::Body,
+                ..state
+            };
             let mut active = None;
             for &(page, run) in &cache.calls[cache.packets[i].calls.clone()] {
                 let buffer = &cache.pages[page];
@@ -450,6 +586,9 @@ impl Renderer {
                 if let Some(texture) = &textures[run.texture] {
                     self.device.state(state, texture, Some(&self.lightmap))?;
                     self.device.draw(&buffer.mesh, run.first, run.count)?;
+                    if cache.profile.is_some() {
+                        cache.stats.draws[kind as usize] += 1;
+                    }
                 }
             }
             self.device.transform(
@@ -457,8 +596,18 @@ impl Renderer {
                 view.to_cols_array(),
                 projection.to_cols_array(),
             )?;
-            if let (Some(start), Some(t)) = (start, self.entity_timing.as_mut()) {
-                t.block_cpu += start.elapsed();
+            if let Some(start) = start {
+                let elapsed = start.elapsed();
+                if cache.profile.is_some() {
+                    cache.stats.submit_ns[kind as usize] += elapsed.as_nanos() as u64;
+                }
+                if let Some(t) = self.entity_timing.as_mut() {
+                    if kind == Kind::Shelf {
+                        t.block_cpu += elapsed;
+                    } else {
+                        t.entity_cpu += elapsed;
+                    }
+                }
             }
         }
         self.draw_live_pixels(&batches[first..], compact)?;
@@ -494,6 +643,7 @@ mod tests {
             append(
                 &mut packets,
                 &mut calls,
+                Kind::Shelf,
                 quad..quad + 1,
                 page,
                 &[Run {
@@ -520,6 +670,66 @@ mod tests {
                     .filter_map(|(_, r, p)| p.map(|n| (r.clone(), n)))
                     .eq([(2..7, 0), (8..9, 1)])
             );
+        }
+    }
+
+    #[test]
+    fn frame_bodies_do_not_merge_with_items_and_profile_keeps_live_order() {
+        let mut packets = vec![];
+        let mut calls = vec![];
+        for (q, kind) in [Kind::Shelf, Kind::Body, Kind::Item]
+            .into_iter()
+            .enumerate()
+        {
+            append(
+                &mut packets,
+                &mut calls,
+                kind,
+                q..q + 1,
+                0,
+                &[Run {
+                    texture: 1,
+                    first: 4 * q as u32,
+                    count: 4,
+                }],
+            );
+        }
+        assert_eq!((packets.len(), calls.len()), (3, 3));
+        let original = split([0..0, 0..1, 1..13, 13..13, 13..13], &packets);
+        let segments = profile_segments(original, &[0..1, 1..2, 2..6, 9..11, 6..8]);
+        assert!(segments.iter().flat_map(|(_, r, _)| r.clone()).eq(0..13));
+        assert!(segments.iter().filter_map(|(_, _, p)| *p).eq(0..3));
+        assert!(
+            segments
+                .iter()
+                .filter(|(_, _, p)| p.is_none())
+                .map(|(_, r, _)| r.clone())
+                .eq([3..6, 6..8, 8..9, 9..11, 11..13])
+        );
+    }
+
+    #[test]
+    fn body_bakes_live_diffuse_once_and_retains_glow_flags() {
+        let v = Vertex {
+            pos: [0.; 3],
+            uv: [0.; 2],
+            layer: 1 << 16,
+            color: u32::MAX,
+            light: 0,
+            normal: [0, 127, 0, -127],
+            glint_uv: [0.; 2],
+        };
+        for nether in [true, false] {
+            let body = ShelfTemplate::frame_body(vec![v; 4], nether);
+            assert!(body.eligible);
+            assert_eq!(body.kind, Kind::Body);
+            assert_eq!(
+                body.vertices[0].color,
+                shade_normal(v.color, Vec3::Y, nether)
+            );
+            assert_eq!(body.vertices[0].normal, [0; 4]);
+            assert_eq!(body.vertices[0].layer, v.layer);
+            assert!(!ShelfTemplate::framed_item(vec![v; 4]).eligible);
         }
     }
 

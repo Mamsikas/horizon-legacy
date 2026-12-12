@@ -112,9 +112,30 @@ pub(super) fn hanging_drop_position(center: [f64; 3], step: [i32; 3]) -> [f64; 3
         center[2] + f64::from(step[2]) * 0.15,
     ]
 }
+// The content still needs the frame's pose, visibility and item hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramePass {
+    Standard,
+    ContentOnly,
+    Skip,
+}
+fn frame_pass(dx9: bool, invisible: bool, occupied: bool) -> FramePass {
+    if !dx9 || !invisible {
+        FramePass::Standard
+    } else if occupied {
+        FramePass::ContentOnly
+    } else {
+        FramePass::Skip
+    }
+}
+
 /// A frame's item, waiting for its model: the frames' borrow of `self` ends
 /// before `resolve_item` reads the pack.
 struct FramedItem {
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    placement: Option<([i32; 3], glam::Vec3)>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    invisible: bool,
     stack: ItemStack,
     id: u32,
     matrix: glam::Mat4,
@@ -702,14 +723,48 @@ impl Game<'_> {
         let sprites = &self.gui.atlas.sprites;
         // Each with its frame's type: a pack tells a glow frame and what it holds apart by its
         // `entityId` (`glow_item_frame` in entity.properties), the item drawn within its frame.
-        let mut maps: Vec<(i32, glam::Mat4, u32, bool, &'static str)> = Vec::new();
+        let mut maps: Vec<(i32, glam::Mat4, u32, bool, &'static str, bool)> = Vec::new();
         let mut items: Vec<FramedItem> = Vec::new();
         // ItemFrame.shouldRenderAtSqrDistance: 1024 blocks at a view scale
         // of 1.
         let range = 16.0 * 64.0 * self.view_scale();
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let block_model_columns = self.dx9_block_model_columns(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let dx9 = block_model_columns.is_some();
+        #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+        let dx9 = false;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut profile = self.dx9_scene.borrow_mut();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut counts = profile.active.then_some(&mut *profile);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let scan = counts
+            .as_ref()
+            .map(|_| (out.len(), horizon_client::spans::guard("eg_frame_scan")));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some(stats) = counts.as_mut() {
+            stats.current.loaded_frames = self.item_frames.len() as u64;
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let (bodies, buffer_items) = if dx9 {
+            let cache = self.dx9_shelves.borrow();
+            (cache.bodies_enabled(), cache.items_enabled())
+        } else {
+            (false, false)
+        };
         for f in &self.item_frames {
+            let pass = frame_pass(dx9, f.invisible, f.item.is_some());
+            if pass != FramePass::Standard {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if let Some(stats) = counts.as_mut() {
+                    stats.current.invisible += 1;
+                    stats.current.empty_invisible += u64::from(f.item.is_none());
+                }
+                if pass == FramePass::Skip {
+                    continue;
+                }
+            }
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if block_model_columns.is_some_and(|keep| !keep(f.pos)) {
                 continue;
@@ -718,8 +773,9 @@ impl Game<'_> {
             if self.hides_as_camera(f.id) {
                 continue;
             }
-            let entity_start = out.len();
-            self.mark_entity(entity_start, f.kind());
+            if pass == FramePass::Standard {
+                self.mark_entity(out.len(), f.kind());
+            }
             let map = f.item.as_ref().and_then(super::maps::map_id);
             // EntityRenderer.shouldRender: its box (a block wide with a map),
             // measured from the box's centre.
@@ -742,7 +798,9 @@ impl Game<'_> {
                 continue;
             }
             let entity_start = out.len();
-            self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(f.id));
+            if pass == FramePass::Standard {
+                self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(f.id));
+            }
             let s = f.step();
             // Pose: to the block centre, then X/Y rotation by facing.
             let (x_rot, y_rot) = if s[1] == 0 {
@@ -766,72 +824,128 @@ impl Game<'_> {
                 * glam::DMat4::from_rotation_y(y_rot.to_radians());
             let light = self.world.light(f.pos[0], f.pos[1], f.pos[2]);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-            // ItemFrameRenderer.getBlockLightLevel: a glow frame's model is at least 5 bright.
-            let frame_light = if f.glow {
-                (light & 0xF0) | (light & 15).max(5)
-            } else {
-                light
-            };
-            let frame_packed =
-                (u32::from(frame_light >> 4) * 16) | ((u32::from(frame_light & 15) * 16) << 8);
-            let frame_start = out.len();
-            let mut quad =
-                |m: &glam::DMat4, corners: [[f64; 3]; 4], uv: [[f32; 2]; 4], light: u32| {
-                    // The frame model is drawn with the entity shader, lit by its face normal.
-                    let at = corners.map(|c| m.transform_point3(glam::DVec3::from_array(c)));
-                    let n = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
-                    let normal = [0, 1, 2].map(|k| (n[k].clamp(-1.0, 1.0) * 127.0) as i8);
-                    for (p, uv) in at.into_iter().zip(uv) {
-                        out.push(Vertex {
-                            normal: [normal[0], normal[1], normal[2], -127],
-                            pos: p.as_vec3().to_array(),
-                            uv,
-                            layer: 0,
-                            color: 0xFFFF_FFFF,
-                            light,
+            if pass == FramePass::Standard {
+                // ItemFrameRenderer.getBlockLightLevel: a glow frame's model is at least 5 bright.
+                let frame_light = if f.glow {
+                    (light & 0xF0) | (light & 15).max(5)
+                } else {
+                    light
+                };
+                let frame_packed =
+                    (u32::from(frame_light >> 4) * 16) | ((u32::from(frame_light & 15) * 16) << 8);
+                let frame_start = out.len();
 
-                            glint_uv: [0.0, 0.0],
-                        });
-                    }
-                };
-            let map_uv = |r: &horizon_client::hud::Rect, uv: [[f32; 2]; 4]| {
-                uv.map(|[u, v]| [r.u0 + u * (r.u1 - r.u0), r.v0 + v * (r.v1 - r.v0)])
-            };
-            if !f.invisible {
-                let model = match (f.glow, map.is_some()) {
-                    (true, true) => &self.glow_map_frame_model,
-                    (false, true) => &self.map_frame_model,
-                    (true, false) => &self.glow_frame_model,
-                    (false, false) => &self.frame_model,
-                };
-                for (corners, uv, sprite) in model {
-                    let Some(r) = sprites.get(sprite) else {
-                        continue;
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                let mut resident = None;
+                if !f.invisible {
+                    let model = match (f.glow, map.is_some()) {
+                        (true, true) => &self.glow_map_frame_model,
+                        (false, true) => &self.map_frame_model,
+                        (true, false) => &self.glow_frame_model,
+                        (false, false) => &self.frame_model,
                     };
-                    quad(
-                        &pose,
-                        corners.map(|c| {
-                            [
-                                f64::from(c[0]) - 0.5,
-                                f64::from(c[1]) - 0.5,
-                                f64::from(c[2]) - 0.5,
-                            ]
-                        }),
-                        map_uv(r, *uv),
-                        frame_packed,
-                    );
+
+                    let emit = |pose: glam::DMat4, frame_packed: u32, out: &mut Vec<Vertex>| {
+                        let frame_start = out.len();
+                        let mut quad = |m: &glam::DMat4,
+                                        corners: [[f64; 3]; 4],
+                                        uv: [[f32; 2]; 4],
+                                        light: u32| {
+                            // The frame model is drawn with the entity shader, lit by its face normal.
+                            let at =
+                                corners.map(|c| m.transform_point3(glam::DVec3::from_array(c)));
+                            let n = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
+                            let normal = [0, 1, 2].map(|k| (n[k].clamp(-1.0, 1.0) * 127.0) as i8);
+                            for (p, uv) in at.into_iter().zip(uv) {
+                                out.push(Vertex {
+                                    normal: [normal[0], normal[1], normal[2], -127],
+                                    pos: p.as_vec3().to_array(),
+                                    uv,
+                                    layer: 0,
+                                    color: 0xFFFF_FFFF,
+                                    light,
+
+                                    glint_uv: [0.0, 0.0],
+                                });
+                            }
+                        };
+                        let map_uv = |r: &horizon_client::hud::Rect, uv: [[f32; 2]; 4]| {
+                            uv.map(|[u, v]| [r.u0 + u * (r.u1 - r.u0), r.v0 + v * (r.v1 - r.v0)])
+                        };
+                        for (corners, uv, sprite) in model {
+                            let Some(r) = sprites.get(sprite) else {
+                                continue;
+                            };
+                            quad(
+                                &pose,
+                                corners.map(|c| {
+                                    [
+                                        f64::from(c[0]) - 0.5,
+                                        f64::from(c[1]) - 0.5,
+                                        f64::from(c[2]) - 0.5,
+                                    ]
+                                }),
+                                map_uv(r, *uv),
+                                frame_packed,
+                            );
+                        }
+                        // HDR output: a glow frame shines softly (entity.wgsl hdr_entity_mark); the item in it
+                        // is only lit, as vanilla draws it.
+                        if f.glow {
+                            for v in &mut out[frame_start..] {
+                                v.layer |= u32::from(horizon_client::mesher::INCANDESCENT) << 16;
+                            }
+                        }
+                    };
+                    #[cfg(all(windows, feature = "legacy-d3d9"))]
+                    if bodies && f.facing < 6 {
+                        let index = usize::from(f.facing)
+                            + 6 * (usize::from(f.glow) + 2 * usize::from(map.is_some()));
+                        let mut local = pose;
+                        local.w_axis = glam::DVec4::W;
+                        resident = self.dx9_shelves.borrow_mut().body(
+                            index,
+                            model.len(),
+                            pose.w_axis.truncate().as_vec3(),
+                            frame_packed,
+                            |v| emit(local, 0, v),
+                            out,
+                        );
+                    }
+                    if out.len() == frame_start {
+                        emit(pose, frame_packed, out);
+                    }
+                }
+                self.finish_lit_entity(culling, f, out, entity_start);
+                // The frame; what it shows is an item or a map, Horizon's to light: not the layer's.
+                self.lit_entity(entity_start..out.len());
+
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if let Some(template) = resident
+                    && template.eligible
+                    && out.len() - entity_start == template.vertices.len()
+                {
+                    self.dx9_shelves
+                        .borrow_mut()
+                        .draws
+                        .push(horizon_client::renderer::ShelfDraw {
+                            first: entity_start,
+                            at: f.pos,
+                            offset: glam::Vec3::splat(0.5),
+                            light: frame_packed,
+                            template,
+                        });
                 }
             }
-            // HDR output: a glow frame shines softly (entity.wgsl hdr_entity_mark); the item in it
-            // is only lit, as vanilla draws it.
-            if f.glow {
-                for v in &mut out[frame_start..] {
-                    v.layer |= u32::from(horizon_client::mesher::INCANDESCENT) << 16;
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some(stats) = counts.as_mut() {
+                let n = (out.len() - entity_start) as u64;
+                stats.current.bodies += u64::from(n > 0);
+                stats.current.body_vertices += n;
+                if f.invisible {
+                    stats.current.invisible_body_vertices += n;
                 }
             }
-            self.finish_lit_entity(culling, f, out, entity_start);
-            // The frame; what it shows is an item or a map, Horizon's to light: not the layer's.
-            self.lit_entity(entity_start..out.len());
             if culling.rays_only() {
                 continue;
             }
@@ -857,7 +971,14 @@ impl Game<'_> {
                     * glam::DMat4::from_rotation_z(std::f64::consts::PI)
                     * glam::DMat4::from_scale(glam::DVec3::splat(0.0078125))
                     * glam::DMat4::from_translation(glam::DVec3::new(-64.0, -64.0, -1.0));
-                maps.push((id, m.as_mat4(), item_light, cull_contents, f.kind()));
+                maps.push((
+                    id,
+                    m.as_mat4(),
+                    item_light,
+                    cull_contents,
+                    f.kind(),
+                    f.invisible,
+                ));
                 continue;
             }
             let Some(stack) = f.item.clone() else {
@@ -871,6 +992,16 @@ impl Game<'_> {
                 * glam::DMat4::from_rotation_z((f64::from(f.rotation) * 45.0).to_radians())
                 * glam::DMat4::from_scale(glam::DVec3::splat(0.5));
             items.push(FramedItem {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                invisible: f.invisible,
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                placement: buffer_items.then(|| {
+                    (
+                        f.pos,
+                        glam::Vec3::splat(0.5)
+                            + pose.transform_vector3(glam::DVec3::Z * depth).as_vec3(),
+                    )
+                }),
                 stack,
                 id: f.id,
                 matrix: m.as_mat4(),
@@ -883,6 +1014,14 @@ impl Game<'_> {
                 owner: frame_owner(f),
             });
         }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((first, _guard)) = scan
+            && let Some(stats) = counts.as_mut()
+        {
+            stats.ranges[1] = first..out.len();
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let items_first = out.len();
         // `extractRenderState`: FIXED, seeded by the frame entity.
         let skinning = self.skinning();
         let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
@@ -908,11 +1047,35 @@ impl Game<'_> {
             let light = horizon_client::block_entity_render::vertex_light(item.light);
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if let Some(cache) = dx9_frames.as_mut() {
-                cache
-                    .frames
-                    .draw(self, &item.stack, item.matrix, light, resolve, out);
+                let result = cache.frames.draw(
+                    self,
+                    &item.stack,
+                    item.matrix,
+                    light,
+                    resolve,
+                    out,
+                    item.placement,
+                );
                 if item.cull {
                     self.cull_skinned(out, entity_start, None);
+                }
+                let vertices = out.len() - entity_start;
+                if let Some(stats) = counts.as_mut() {
+                    stats.current.items += u64::from(vertices > 0);
+                    stats.current.items_invisible += u64::from(item.invisible && vertices > 0);
+                    stats.current.item_vertices += vertices as u64;
+                    match &result {
+                        Ok(_) => {
+                            stats.current.hits += 1;
+                            stats.current.reused += vertices as u64;
+                        }
+                        Err(reason) => stats.miss(&item.stack.item, reason, vertices),
+                    }
+                }
+                if let Ok(Some(draw)) = result
+                    && vertices == draw.template.vertices.len()
+                {
+                    cache.draws.push(draw);
                 }
                 continue;
             }
@@ -930,6 +1093,12 @@ impl Game<'_> {
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         drop((_frame_items, dx9_frames));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some(stats) = counts.as_mut() {
+            stats.ranges[2] = items_first..out.len();
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        drop(profile);
         // Maps: keyed by their map id, which several frames can show, so they stay unmarked.
         self.mark_motion(out.len(), 0);
         // Nearest first: past the atlas's map slots, the far ones go without.
@@ -940,7 +1109,7 @@ impl Game<'_> {
             };
             d(&a.1).total_cmp(&d(&b.1))
         });
-        for (id, m, light, cull, kind) in maps {
+        for (id, m, light, cull, kind, _invisible) in maps {
             let entity_start = out.len();
             self.mark_entity(entity_start, kind);
             // Its outline first: a map out of sight takes no slot in the atlas, or with
@@ -964,12 +1133,31 @@ impl Game<'_> {
             if cull {
                 self.cull_entity_vertices(out, entity_start);
             }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if self.dx9_scene.get_mut().active {
+                let stats = self.dx9_scene.get_mut();
+                let count = out.len() - entity_start;
+                stats.current.maps += u64::from(count > 0);
+                stats.current.maps_invisible += u64::from(_invisible && count > 0);
+                stats.current.map_vertices += count as u64;
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod source_tests {
+    #[test]
+    fn invisible_frames_keep_only_their_contents_on_dx9() {
+        use super::{FramePass::*, frame_pass};
+        for occupied in [true, false] {
+            assert_eq!(frame_pass(false, true, occupied), Standard);
+            assert_eq!(frame_pass(true, false, occupied), Standard);
+        }
+        assert_eq!(frame_pass(true, true, false), Skip);
+        assert_eq!(frame_pass(true, true, true), ContentOnly);
+    }
+
     #[test]
     fn frame_model_reads_resolved_resources_without_files() {
         use horizon_assets::resource_source::{Resource, ResourceSource};

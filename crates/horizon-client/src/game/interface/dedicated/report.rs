@@ -341,6 +341,41 @@ impl Game<'_> {
         }
     }
 
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub(in crate::game) fn dx9_loaded_counts(&self) -> LevelCounts {
+        let mut view = self.active_perf_view();
+        // Resolve the three grouped families only at capture boundaries.
+        for (name, n) in &mut view.fixed {
+            if matches!(
+                *name,
+                "minecraft:boat" | "minecraft:minecart" | "minecraft:item_frame"
+            ) {
+                *n = 0;
+            }
+        }
+        let mut entities: std::collections::BTreeMap<_, _> =
+            view.registry_counts().into_iter().collect();
+        for frame in &self.item_frames {
+            *entities.entry(frame.kind().to_owned()).or_default() += 1;
+        }
+        for cart in &self.carts {
+            *entities.entry(cart.kind.id().to_owned()).or_default() += 1;
+        }
+        for boat in &self.boats {
+            *entities.entry(boat.entity_type()).or_default() += 1;
+        }
+        let mut block_entities = std::collections::BTreeMap::<String, u32>::new();
+        for entity in self.world.block_entities.values() {
+            *block_entities.entry(entity.id().to_owned()).or_default() += 1;
+        }
+        LevelCounts {
+            dimension: self.dim.id().to_owned(),
+            chunks: self.world.chunks.len() as u32,
+            entities: entities.into_iter().collect(),
+            block_entities: block_entities.into_iter().collect(),
+        }
+    }
+
     /// Capture snapshots resolve registry labels; gauges use the same view without labels.
     pub(in crate::game) fn level_counts(&self) -> Vec<LevelCounts> {
         let level = |dim: Dim,

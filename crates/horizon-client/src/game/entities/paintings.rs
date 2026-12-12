@@ -456,6 +456,14 @@ impl Game<'_> {
     /// PaintingRenderer: the variant on the front, the back texture behind and
     /// on the edges.
     pub(super) fn painting_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut stat = self.dx9_scene.borrow().active.then(|| {
+            (
+                out.len(),
+                0u64,
+                horizon_client::spans::guard("eg_paintings"),
+            )
+        });
         let sprites = &self.gui.atlas.sprites;
         let Some(back) = sprites.get("painting/back").copied() else {
             return;
@@ -608,6 +616,17 @@ impl Game<'_> {
                 0.6,
             );
             self.finish_lit_entity(culling, p, out, entity_start);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some((_, count, _)) = &mut stat {
+                *count += u64::from(out.len() > entity_start);
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((first, count, _guard)) = stat {
+            let mut scene = self.dx9_scene.borrow_mut();
+            scene.current.paintings = count;
+            scene.current.painting_vertices = (out.len() - first) as u64;
+            scene.ranges[3] = first..out.len();
         }
     }
 }

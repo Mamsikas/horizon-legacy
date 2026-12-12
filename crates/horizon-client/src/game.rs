@@ -1176,6 +1176,8 @@ struct Game<'a> {
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     dx9_shelves: std::cell::RefCell<shelf_dx9::Cache>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    dx9_scene: std::cell::RefCell<dx9_scene::Scene>,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
         Option<(
@@ -8557,7 +8559,14 @@ impl Game<'_> {
         };
         // Keep the buffer local while builders need mutable access to the game.
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.dx9_shelves.get_mut().draws.clear();
+        {
+            self.dx9_shelves.get_mut().draws.clear();
+            self.dx9_scene.get_mut().begin_frame(
+                !title
+                    && self.profile.perf.capturing()
+                    && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()),
+            );
+        }
         let mut entities = std::mem::take(&mut self.entity_vertices);
         entities.clear();
         let mut static_block_entities = std::sync::Arc::from([]);
@@ -8883,7 +8892,13 @@ impl Game<'_> {
                 self.native_shaders.hand_over(renderer);
                 renderer.stage_prepared_draws(&prepared_draws);
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                renderer.stage_dx9_shelves(&mut self.dx9_shelves.get_mut().draws);
+                {
+                    let scene = self.dx9_scene.get_mut();
+                    renderer.stage_dx9_shelves(
+                        &mut self.dx9_shelves.get_mut().draws,
+                        scene.active.then(|| scene.ranges.clone()),
+                    );
+                }
                 consume(renderer, &frame)
             }
             None => Err("renderer".into()),
@@ -10740,6 +10755,8 @@ impl<'a> Game<'a> {
             mod_view_distances: Default::default(),
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             dx9_shelves: Default::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            dx9_scene: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
             fps: 0.0,

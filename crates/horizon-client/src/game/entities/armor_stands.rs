@@ -1664,6 +1664,14 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         // The stands' models posed on the GPU path (`mobs::skin`), when it runs this frame.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut stat = self.dx9_scene.borrow().active.then(|| {
+            (
+                out.len(),
+                0u64,
+                horizon_client::spans::guard("eg_armor_stands"),
+            )
+        });
         let skinning = self.skinning();
         for a in self
             .armor_stands
@@ -1744,6 +1752,17 @@ impl Game<'_> {
             } else if !self.tracked_entity_glowing(a.id) {
                 self.culled_for_rays(|| self.cull_skinned(out, entity_start, skinned));
             }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some((_, count, _)) = &mut stat {
+                *count += u64::from(out.len() > entity_start);
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((first, count, _guard)) = stat {
+            let mut scene = self.dx9_scene.borrow_mut();
+            scene.current.stands = count;
+            scene.current.stand_vertices = (out.len() - first) as u64;
+            scene.ranges[4] = first..out.len();
         }
     }
     /// `ArmorStandRenderer.submit` for stand `a` under `base` (its

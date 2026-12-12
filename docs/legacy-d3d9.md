@@ -219,6 +219,28 @@ Fog Off and RGB565 on GMA; compare 75/50% separately for pixel-cost sensitivity.
 Benchmark loading and steady scenes separately, including p99/slow frames and memory.
 A host CPU microbenchmark can validate a kernel, not establish GMA gameplay FPS.
 
+### DX9 client entity counts
+
+A client capture stores `world` snapshots for the active dimension at start and
+stop. Read `dims[].entities` and `dims[].block_entities` by registry ID. The
+snapshots include off-camera objects. They use the client's existing entity
+families, excluding removed mobs, separate player tracking and parked dimensions.
+The per-frame health gauge still uses collection lengths.
+
+During capture, `DX9 scene` marks sum roughly one second of frames. Divide by
+`frames` for a per-frame average. `loaded_frames` includes invisible frames,
+`empty_invisible` is the subset without contents. `bodies`, `items`, `maps`,
+`paintings` and `stands` count sources with surviving geometry before atlas
+clipping. A frame can supply both a body and contents. These counts do not
+measure pixel visibility. `invisible_body_vertices` should always be zero.
+`DX9 frame_miss` groups item template misses by registry ID and reason.
+
+For each buffer path, `eligible` and `resident` count source vertices,
+`uploaded` counts vertices after atlas clipping and `draws` counts buffered
+calls. Conversion time covers the live opaque and translucent scans.
+`vb_ns` covers buffered submission on the CPU. Mixed live draws and common
+setup stay shared. Do not add nested timers to their parents.
+
 ## Build, CI and validation
 
 `tools/build_win7_client.sh` pins nightly-2026-11-11, uses rust-src/build-std and the

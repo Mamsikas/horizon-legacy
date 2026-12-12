@@ -29,6 +29,8 @@ pub(super) struct Cache {
     vertices: usize,
     pub(super) draws: Vec<ShelfDraw>,
     pub(super) frames: FrameTemplates,
+    bodies: [Option<Arc<ShelfTemplate>>; 24],
+    body_vertices: usize,
 }
 
 struct Model {
@@ -48,26 +50,37 @@ fn static_matrix(
     renderer: &ItemRenderer,
     stack: &ItemStack,
     item: &ItemRenderState,
-) -> Option<Mat4> {
+) -> Result<Mat4, &'static str> {
     let [layer] = item.layers.as_slice() else {
-        return None;
+        return Err("layers");
     };
-    if item.animated
-        || item.hdr_light != 0
-        || !matches!(layer.geometry, LayerGeometry::Quads(_))
-        || !layer.matrix.is_finite()
-        || layer.matrix.row(3) != Vec4::W
-    {
-        return None;
+    if item.animated {
+        return Err("animated_or_foil");
+    }
+    if item.hdr_light != 0 {
+        return Err("hdr");
+    }
+    if !matches!(layer.geometry, LayerGeometry::Quads(_)) {
+        return Err("special");
+    }
+    if !layer.matrix.is_finite() || layer.matrix.row(3) != Vec4::W {
+        return Err("matrix");
     }
     let view = item_render::stack_view(stack);
     let components = renderer.models.components_view(&view);
-    let id = identifier(components.get("minecraft:item_model")?.as_str()?).ok()?;
-    let definition = renderer.models.definitions.get(&id)?;
-    if !matches!(&definition.model, ItemModelNode::Model(model) if model.tints.is_empty()) {
-        return None;
+    let name = components
+        .get("minecraft:item_model")
+        .and_then(|v| v.as_str())
+        .ok_or("no_model")?;
+    let id = identifier(name).map_err(|_| "no_model")?;
+    let definition = renderer.models.definitions.get(&id).ok_or("no_model")?;
+    let ItemModelNode::Model(model) = &definition.model else {
+        return Err("conditional_or_composite");
+    };
+    if !model.tints.is_empty() {
+        return Err("tint");
     }
-    Some(layer.matrix)
+    Ok(layer.matrix)
 }
 
 fn static_model(
@@ -81,7 +94,7 @@ fn static_model(
     }
     Some(Model {
         bounds,
-        matrix: static_matrix(renderer, stack, item)?,
+        matrix: static_matrix(renderer, stack, item).ok()?,
         templates: Default::default(),
     })
 }
@@ -137,6 +150,44 @@ fn bake(
 }
 
 impl Cache {
+    pub(super) fn bodies_enabled(&self) -> bool {
+        true
+    }
+    pub(super) fn items_enabled(&self) -> bool {
+        true
+    }
+
+    /// Frame models have six directions and four variants. Cache one copy
+    /// per orientation, in local coordinates. The dynamic copy still goes
+    /// through the normal vertex occlusion check before staging any draw.
+    pub(super) fn body(
+        &mut self,
+        key: usize,
+        quads: usize,
+        position: Vec3,
+        light: u32,
+        emit: impl FnOnce(&mut Vec<Vertex>),
+        out: &mut Vec<Vertex>,
+    ) -> Option<Arc<ShelfTemplate>> {
+        const LIMIT: usize = (1 << 20) / size_of::<Vertex>();
+        let slot = self.bodies.get_mut(key)?;
+        if slot.is_none() {
+            if quads > (LIMIT - self.body_vertices) / 4 {
+                return None;
+            }
+            let mut vertices = Vec::with_capacity(quads * 4);
+            emit(&mut vertices);
+            if vertices.len() != quads * 4 || vertices.is_empty() {
+                return None;
+            }
+            self.body_vertices += vertices.len();
+            *slot = Some(Arc::new(ShelfTemplate::frame_body(vertices, self.nether)));
+        }
+        let template = slot.as_ref()?;
+        replay(&template.vertices, position, light, out);
+        Some(template.clone())
+    }
+
     pub(super) fn begin(&mut self, game: &Game<'_>) {
         let renderer = &game.pack.item_renderer;
         let atlas = game.gui.atlas.revision;
@@ -147,6 +198,8 @@ impl Cache {
         {
             self.models.clear();
             self.frames = FrameTemplates::default();
+            self.bodies = Default::default();
+            self.body_vertices = 0;
             self.vertices = 0;
             self.renderer = Arc::downgrade(renderer);
             self.atlas = atlas;
@@ -243,12 +296,12 @@ impl Cache {
 // rules and vertex encoder, but never reuse one context's geometry in the other.
 #[derive(Default)]
 pub(super) struct FrameTemplates {
-    models: HashMap<Arc<str>, Option<Framed>>,
+    models: HashMap<Arc<str>, Result<Framed, &'static str>>,
     vertices: usize,
 }
 struct Framed {
     matrix: Mat4,
-    orientations: Vec<([u32; 9], Box<[Vertex]>)>,
+    orientations: Vec<([u32; 9], Arc<ShelfTemplate>)>,
 }
 
 fn orientation(pose: Mat4) -> [u32; 9] {
@@ -258,6 +311,7 @@ fn orientation(pose: Mat4) -> [u32; 9] {
 }
 
 impl FrameTemplates {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         game: &Game<'_>,
@@ -266,22 +320,32 @@ impl FrameTemplates {
         light: u32,
         resolve: impl FnOnce() -> ItemRenderState,
         out: &mut Vec<Vertex>,
-    ) {
+        placement: Option<([i32; 3], Vec3)>,
+    ) -> Result<Option<ShelfDraw>, &'static str> {
         let renderer = &game.pack.item_renderer;
         let simple = plain_stack(renderer, stack);
         let key = orientation(pose);
         if simple
-            && let Some(Some(model)) = self.models.get(&stack.item)
-            && let Some((_, vertices)) =
+            && let Some(Ok(model)) = self.models.get(&stack.item)
+            && let Some((_, template)) =
                 model.orientations.iter().find(|(cached, _)| *cached == key)
         {
+            let first = out.len();
             replay(
-                vertices,
+                &template.vertices,
                 (pose * model.matrix).w_axis.truncate(),
                 light,
                 out,
             );
-            return;
+            return Ok(placement
+                .filter(|_| template.eligible)
+                .map(|(at, origin)| ShelfDraw {
+                    first,
+                    at,
+                    offset: origin + pose.transform_vector3(model.matrix.w_axis.truncate()),
+                    light,
+                    template: template.clone(),
+                }));
         }
         let mut item = resolve();
         if simple && self.models.len() < MAX_MODELS && !self.models.contains_key(&stack.item) {
@@ -292,7 +356,7 @@ impl FrameTemplates {
             self.models.insert(stack.item.clone(), entry);
         }
         if simple
-            && let Some(Some(model)) = self.models.get_mut(&stack.item)
+            && let Some(Ok(model)) = self.models.get_mut(&stack.item)
             && model.orientations.len() < 48
             && let [layer] = item.layers.as_slice()
             && let LayerGeometry::Quads(baked) = &layer.geometry
@@ -300,10 +364,25 @@ impl FrameTemplates {
         {
             let vertices = bake(game, &mut item, pose, model.matrix, light, out);
             self.vertices += vertices.len();
-            model.orientations.push((key, vertices.into_boxed_slice()));
-            return;
+            model
+                .orientations
+                .push((key, Arc::new(ShelfTemplate::framed_item(vertices))));
+            return Err("cold");
         }
         game.submit_item_world(&item, pose, light, out);
+        Err(if stack.extra.is_some() {
+            "components"
+        } else if stack.damage != 0 {
+            "damage"
+        } else if renderer.cit.is_some() {
+            "cit"
+        } else if stack.count == 0 {
+            "empty"
+        } else if let Some(Err(reason)) = self.models.get(&stack.item) {
+            reason
+        } else {
+            "capacity"
+        })
     }
 }
 
