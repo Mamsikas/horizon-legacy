@@ -20,8 +20,20 @@ type Bounds = (Vec3, Vec3);
 const MAX_MODELS: usize = 1024;
 const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
+#[cfg(feature = "legacy-d3d9-frames-test")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum Variant {
+    A,
+    B,
+    C,
+    #[default]
+    D,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
+    #[cfg(feature = "legacy-d3d9-frames-test")]
+    pub(super) variant: Variant,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
     nether: bool,
@@ -151,10 +163,24 @@ fn bake(
 
 impl Cache {
     pub(super) fn bodies_enabled(&self) -> bool {
-        true
+        #[cfg(feature = "legacy-d3d9-frames-test")]
+        {
+            matches!(self.variant, Variant::B | Variant::D)
+        }
+        #[cfg(not(feature = "legacy-d3d9-frames-test"))]
+        {
+            true
+        }
     }
     pub(super) fn items_enabled(&self) -> bool {
-        true
+        #[cfg(feature = "legacy-d3d9-frames-test")]
+        {
+            matches!(self.variant, Variant::C | Variant::D)
+        }
+        #[cfg(not(feature = "legacy-d3d9-frames-test"))]
+        {
+            true
+        }
     }
 
     /// Frame models have six directions and four variants. Cache one copy
@@ -389,6 +415,60 @@ impl FrameTemplates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "legacy-d3d9-frames-test")]
+    #[test]
+    fn trials_only_switch_the_two_frame_paths() {
+        let mut cache = Cache::default();
+        assert_eq!(cache.variant, Variant::D);
+        for (variant, expected) in [
+            (Variant::A, (false, false)),
+            (Variant::B, (true, false)),
+            (Variant::C, (false, true)),
+            (Variant::D, (true, true)),
+        ] {
+            cache.variant = variant;
+            assert_eq!((cache.bodies_enabled(), cache.items_enabled()), expected);
+        }
+    }
+
+    #[test]
+    fn shared_frame_body_keeps_live_position_and_light() {
+        let mut cache = Cache::default();
+        let mut out = Vec::new();
+        let v = Vertex {
+            pos: [-0.5, 0.5, 0.125],
+            uv: [0.1, 0.4],
+            layer: 0,
+            color: u32::MAX,
+            light: 0,
+            normal: [0, 127, 0, -127],
+            glint_uv: [0.; 2],
+        };
+        let a = cache
+            .body(23, 1, Vec3::ZERO, 0x7030, |o| o.extend([v; 4]), &mut out)
+            .unwrap();
+        let b = cache
+            .body(
+                23,
+                1,
+                Vec3::X,
+                0x5080,
+                |_| panic!("rebuilt frame body"),
+                &mut out,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!((out.len(), cache.body_vertices), (8, 4));
+        assert_eq!((out[0].light, out[4].light), (0x7030, 0x5080));
+        assert_eq!(out[4].pos, [0.5, 0.5, 0.125]);
+        assert!(
+            cache
+                .body(0, usize::MAX, Vec3::ZERO, 0, |_| unreachable!(), &mut out)
+                .is_none()
+        );
+        assert_eq!(out.len(), 8);
+    }
 
     #[test]
     fn frame_orientation_ignores_translation_but_preserves_item_rotation_and_scale() {
