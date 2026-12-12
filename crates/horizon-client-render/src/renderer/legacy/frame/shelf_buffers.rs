@@ -58,14 +58,6 @@ impl ShelfDraw {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-pub struct ShelfStats {
-    pub eligible: u64,
-    pub resident: u64,
-    pub uploaded: u64,
-    pub draws: u64,
-}
-
 #[derive(Clone, Copy)]
 struct Run {
     texture: usize,
@@ -106,7 +98,6 @@ pub(in crate::renderer::legacy) struct Cache {
     calls: Vec<(usize, Run)>,
     packets: Vec<Packet>,
     pub(super) matrices: (Mat4, Mat4),
-    pub(in crate::renderer::legacy) stats: ShelfStats,
 }
 
 impl Cache {
@@ -120,7 +111,6 @@ impl Cache {
     pub(in crate::renderer::legacy) fn stage(&mut self, items: &mut Vec<ShelfDraw>) {
         self.input.clear();
         std::mem::swap(items, &mut self.input);
-        self.stats = ShelfStats::default();
     }
 
     pub(in crate::renderer::legacy) fn bytes(&self) -> usize {
@@ -259,7 +249,6 @@ impl Cache {
                 return Ok(());
             }
         };
-        self.stats.uploaded += self.scratch.len() as u64;
         let page = self.pages.len();
         for (key, runs) in slots {
             self.slots.insert(key, Slot { page, runs });
@@ -304,7 +293,6 @@ impl Cache {
                 return Ok(());
             }
             end = item.first + item.template.vertices.len();
-            self.stats.eligible += item.template.vertices.len() as u64;
             if let Some(s) = self.slots.get(&item.key()) {
                 self.pages[s.page].last = self.frame;
             } else {
@@ -319,7 +307,6 @@ impl Cache {
                 continue;
             };
             let count = item.template.vertices.len();
-            self.stats.resident += count as u64;
             append(
                 &mut self.packets,
                 &mut self.calls,
@@ -463,7 +450,6 @@ impl Renderer {
                 if let Some(texture) = &textures[run.texture] {
                     self.device.state(state, texture, Some(&self.lightmap))?;
                     self.device.draw(&buffer.mesh, run.first, run.count)?;
-                    cache.stats.draws += 1;
                 }
             }
             self.device.transform(

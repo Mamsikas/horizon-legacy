@@ -20,36 +20,8 @@ type Bounds = (Vec3, Vec3);
 const MAX_MODELS: usize = 1024;
 const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
-#[cfg(feature = "legacy-d3d9-market-test")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(in crate::game) enum Variant {
-    A,
-    B,
-    C,
-    #[default]
-    D,
-}
-
-#[cfg(feature = "legacy-d3d9-market-test")]
-#[derive(Clone, Copy, Default)]
-pub(in crate::game) struct Work {
-    pub shelf_vertices: u64,
-    pub frame_items: u64,
-    pub frame_vertices: u64,
-    pub hits: u64,
-    pub reused: u64,
-    pub eligible: u64,
-    pub resident: u64,
-    pub uploaded: u64,
-    pub draws: u64,
-}
-
 #[derive(Default)]
 pub(super) struct Cache {
-    #[cfg(feature = "legacy-d3d9-market-test")]
-    pub(super) variant: Variant,
-    #[cfg(feature = "legacy-d3d9-market-test")]
-    pub(super) work: Work,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
     nether: bool,
@@ -165,34 +137,7 @@ fn bake(
 }
 
 impl Cache {
-    fn buffers_enabled(&self) -> bool {
-        #[cfg(feature = "legacy-d3d9-market-test")]
-        {
-            matches!(self.variant, Variant::B | Variant::D)
-        }
-        #[cfg(not(feature = "legacy-d3d9-market-test"))]
-        {
-            true
-        }
-    }
-    pub(super) fn frames_enabled(&self) -> bool {
-        #[cfg(feature = "legacy-d3d9-market-test")]
-        {
-            matches!(self.variant, Variant::C | Variant::D)
-        }
-        #[cfg(not(feature = "legacy-d3d9-market-test"))]
-        {
-            true
-        }
-    }
-
     pub(super) fn begin(&mut self, game: &Game<'_>) {
-        #[cfg(feature = "legacy-d3d9-market-test")]
-        {
-            self.work = Work::default();
-            self.frames.hits = 0;
-            self.frames.reused = 0;
-        }
         let renderer = &game.pack.item_renderer;
         let atlas = game.gui.atlas.revision;
         let nether = game.nether_lighting();
@@ -238,7 +183,7 @@ impl Cache {
                 return;
             }
             if let Some(template) = &model.templates[facing] {
-                if self.buffers_enabled() && template.eligible {
+                if template.eligible {
                     self.draws.push(ShelfDraw {
                         first: out.len(),
                         at,
@@ -298,10 +243,6 @@ impl Cache {
 // rules and vertex encoder, but never reuse one context's geometry in the other.
 #[derive(Default)]
 pub(super) struct FrameTemplates {
-    #[cfg(feature = "legacy-d3d9-market-test")]
-    pub(super) hits: u64,
-    #[cfg(feature = "legacy-d3d9-market-test")]
-    pub(super) reused: u64,
     models: HashMap<Arc<str>, Option<Framed>>,
     vertices: usize,
 }
@@ -334,11 +275,6 @@ impl FrameTemplates {
             && let Some((_, vertices)) =
                 model.orientations.iter().find(|(cached, _)| *cached == key)
         {
-            #[cfg(feature = "legacy-d3d9-market-test")]
-            {
-                self.hits += 1;
-                self.reused += vertices.len() as u64;
-            }
             replay(
                 vertices,
                 (pose * model.matrix).w_axis.truncate(),
@@ -374,23 +310,6 @@ impl FrameTemplates {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "legacy-d3d9-market-test")]
-    #[test]
-    fn market_switches_independently_control_the_two_paths() {
-        let mut cache = Cache::default();
-        assert_eq!(cache.variant, Variant::D);
-        for (variant, buffers, frames) in [
-            (Variant::A, false, false),
-            (Variant::B, true, false),
-            (Variant::C, false, true),
-            (Variant::D, true, true),
-        ] {
-            cache.variant = variant;
-            assert_eq!(cache.buffers_enabled(), buffers);
-            assert_eq!(cache.frames_enabled(), frames);
-        }
-    }
 
     #[test]
     fn frame_orientation_ignores_translation_but_preserves_item_rotation_and_scale() {

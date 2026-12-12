@@ -4164,3 +4164,75 @@ The conversion cost increased by 0.1931, 0.1923 and 0.1952 ms/frame.
 Pooled FPS moved from 17.245 to 17.196. The consistent cost and zero hits
 on translation outweigh the small stationary saving. Remove the exact
 block cache and keep ordered face runs that read live positions.
+
+### DX9 shelf buffers and framed items in the shopping centre
+
+Build `b2f545a995` recorded three complete client captures on the GMA3150
+with software VP at 1024×600. The player reconnected between captures.
+The same starting pose, ±0.18-block lateral motion and ±6° yaw sweep
+were used in each window. All 2,679 measured frames changed eye position.
+Each run included four rounds of four variants, with 0.5 s of warmup
+and at least 7 s measured per window. Rounds were ABDC, BCAD, CDBA, DACB.
+The second run reversed the entire sequence.
+
+A included the accepted shelf culling and shared CPU templates from
+`f1a4f0209a`. B added shelf vertex buffers, C added item frame templates,
+and D added both. All arms kept EE9 off. FPS uses total measured frames
+divided by elapsed time between the measurement and end marks. The pooled
+row weights by measured duration. These results compare against A in the
+same executable. They do not measure the change since 0.1.
+
+| Capture UTC on 2026-12-12 | A FPS | B FPS | C FPS | D FPS | D vs A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 15:55:42 | 7.218 | 8.290 | 7.410 | 8.495 | +17.69% |
+| 15:59:38 | 7.405 | 8.340 | 7.526 | 8.535 | +15.26% |
+| 16:03:38 | 7.365 | 8.279 | 7.506 | 8.505 | +15.48% |
+| Pooled | 7.329 | 8.303 | 7.481 | 8.512 | +16.13% |
+
+| Mean ms/frame unless noted | A | B | C | D |
+| --- | ---: | ---: | ---: | ---: |
+| Measured frames | 620 | 704 | 634 | 721 |
+| Elapsed time per frame | 136.44 | 120.44 | 133.68 | 117.49 |
+| p99 frame duration | 148.84 | 129.28 | 144.68 | 128.62 |
+| Entity geometry | 18.41 | 18.37 | 15.82 | 15.84 |
+| Framed items within geometry | 5.21 | 5.19 | 2.61 | 2.64 |
+| DX9 entities pass including block entities | 54.21 | 39.92 | 54.14 | 40.00 |
+| Dynamic entity conversion | 26.04 | 13.49 | 25.97 | 13.55 |
+| Dynamic entity submission | 26.57 | 25.01 | 26.60 | 25.02 |
+| Terrain solid | 32.47 | 32.53 | 32.51 | 32.48 |
+
+Each client frame appeared in the slow-frame records at this frame rate.
+The p99 uses nearest rank over frame wall times in the measured windows,
+excluding warmups. The DX9 spans include time spent waiting in the driver.
+Nested timings overlap. There were no per-pass GPU timestamps.
+
+Keep both changes. B beat A by 13.28% overall. C beat A by 2.07% and
+D beat B by 2.51%. Both additions improved FPS in each of the 12 rounds,
+including when combined. Inside D, 22,051 of 30,703 framed item draws
+reused CPU templates, representing 57.61% of their source vertices.
+The FIXED context has its own cache of up to 1024 models and 4 MiB of
+vertices. The key includes orientation and scale. Translation and light
+are applied on replay. Animated, foil, special and conditional models
+stay live. Maps keep their separate renderer.
+
+All variants prepared 43,952 shelf vertices per frame. B and D used
+resident buffers for 36,104 (82.14%) with zero new uploads in measured
+windows. This tests warm reuse. The fallback CPU stream is still built.
+The buffer lookup and draw-list span within conversion averaged 0.068 ms.
+The shelf buffers took 13, 43 and 44 draws per frame respectively, stable
+within each connection. The stream order and buffer layout determine
+which adjacent ranges can merge. The captures do not identify individual
+batch breaks. Avoid reordering live items to chase a lower draw count.
+
+Both VP modes use full-precision shelf buffers capped at the smaller of
+4 MiB and 1/16 of the mesh budget. A frame can upload up to 512 KiB.
+Slots depend on the template, block, placement and light. Visibility
+and the world transform are recomputed every frame. On misses, capacity
+pressure or allocation failure the dynamic path draws the missing items.
+Device resets, atlas presence changes and world clears invalidate buffers.
+
+Process resident memory at the end of the three captures was 497.2,
+527.0 and 549.7 MiB. The growth between connections is unattributed.
+A through D shared one process with retained caches, so these samples
+cannot measure memory per variant or establish a leak. These captures
+also do not establish HWVP speed, cold upload cost or visual correctness.

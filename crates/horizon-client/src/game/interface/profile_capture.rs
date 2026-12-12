@@ -1,8 +1,4 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
-#[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-#[path = "profile_capture/market.rs"]
-pub(super) mod market;
-
 use super::Game;
 use super::integrated::{
     NO_ANSWER,
@@ -189,10 +185,6 @@ pub(super) struct Profile {
     chat_answer: Option<Receiver<String>>,
     jobs: VecDeque<(PathBuf, Job)>,
     job: Option<(PathBuf, Job, Receiver<std::result::Result<String, String>>)>,
-    #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-    market_trial: Option<market::Run>,
-    #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-    reverse_market: [bool; market::SCENES.len()],
     last_capture: Option<PathBuf>,
     /// How long the capture had run when its stop was asked, for the saved line.
     stopped_after: Option<f64>,
@@ -236,10 +228,6 @@ impl Profile {
             chat_answer: None,
             jobs: VecDeque::new(),
             job: None,
-            #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-            market_trial: None,
-            #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-            reverse_market: [false; market::SCENES.len()],
             last_capture: None,
             stopped_after: None,
             progress: None,
@@ -770,8 +758,6 @@ impl Game<'_> {
         if self.profile.stopped_after.is_none() {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
         }
-        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-        self.finish_market_trial(t);
         let gpu = self.gpu_readout();
         let server = self.profile.server_live();
         if !self.profile.perf.stop_with(t, reason, gpu, bench) {
@@ -871,12 +857,6 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-        let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
-            market::commands(tree)
-        } else {
-            tree
-        };
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             with_dx9_route_commands(tree)
@@ -917,14 +897,6 @@ impl Game<'_> {
         } {
             self.profiler_job(job, id.as_deref());
             return;
-        }
-        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-        if let [_, action, side, mode] = literals.as_slice()
-            && action == "start"
-            && side == "client"
-            && let Some(scene) = market::SCENES.iter().position(|&s| s == mode)
-        {
-            return self.start_market_trial(scene);
         }
         let owned = profiler_words(&literals, name.as_deref());
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -1220,8 +1192,6 @@ impl Game<'_> {
             },
             || gpu_readout(wanted, renderer),
         );
-        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-        self.advance_market_trial(t, frame_spans);
         if !self.profile.perf.capturing() {
             self.profile.gpu = GpuSwitch::Off;
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]

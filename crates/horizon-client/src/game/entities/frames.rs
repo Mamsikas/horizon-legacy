@@ -893,8 +893,6 @@ impl Game<'_> {
         let _frame_items = dx9_frames
             .as_ref()
             .map(|_| horizon_client::spans::guard("eg_frame_items"));
-        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-        let counts = (items.len(), out.len());
         for item in items {
             let entity_start = out.len();
             self.mark_entity(entity_start, item.kind);
@@ -909,9 +907,7 @@ impl Game<'_> {
             };
             let light = horizon_client::block_entity_render::vertex_light(item.light);
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if let Some(cache) = dx9_frames.as_mut()
-                && cache.frames_enabled()
-            {
+            if let Some(cache) = dx9_frames.as_mut() {
                 cache
                     .frames
                     .draw(self, &item.stack, item.matrix, light, resolve, out);
@@ -931,13 +927,6 @@ impl Game<'_> {
             if item.cull {
                 self.cull_skinned(out, entity_start, skinned);
             }
-        }
-        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
-        if let Some(cache) = dx9_frames.as_mut() {
-            cache.work.frame_items = counts.0 as u64;
-            cache.work.frame_vertices = (out.len() - counts.1) as u64;
-            cache.work.hits = cache.frames.hits;
-            cache.work.reused = cache.frames.reused;
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         drop((_frame_items, dx9_frames));

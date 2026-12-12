@@ -143,10 +143,6 @@ impl Renderer {
             renderer.stage_dx9_shelves(items);
         }
     }
-    pub fn dx9_shelf_stats(&self) -> legacy::ShelfStats {
-        self.as_d3d9()
-            .map_or_else(Default::default, legacy::Renderer::dx9_shelf_stats)
-    }
     pub fn set_d3d9_block_entity_ranges(&mut self, vertices: Option<[std::ops::Range<usize>; 2]>) {
         if let Self::D3d9(renderer) = self {
             renderer.set_block_entity_ranges(vertices);
