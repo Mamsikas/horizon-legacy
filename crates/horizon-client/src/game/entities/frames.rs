@@ -746,13 +746,6 @@ impl Game<'_> {
         if let Some(stats) = counts.as_mut() {
             stats.current.loaded_frames = self.item_frames.len() as u64;
         }
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let (bodies, buffer_items) = if dx9 {
-            let cache = self.dx9_shelves.borrow();
-            (cache.bodies_enabled(), cache.items_enabled())
-        } else {
-            (false, false)
-        };
         for f in &self.item_frames {
             let pass = frame_pass(dx9, f.invisible, f.item.is_some());
             if pass != FramePass::Standard {
@@ -898,7 +891,7 @@ impl Game<'_> {
                         }
                     };
                     #[cfg(all(windows, feature = "legacy-d3d9"))]
-                    if bodies && f.facing < 6 {
+                    if dx9 && f.facing < 6 {
                         let index = usize::from(f.facing)
                             + 6 * (usize::from(f.glow) + 2 * usize::from(map.is_some()));
                         let mut local = pose;
@@ -995,7 +988,7 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 invisible: f.invisible,
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                placement: buffer_items.then(|| {
+                placement: dx9.then(|| {
                     (
                         f.pos,
                         glam::Vec3::splat(0.5)

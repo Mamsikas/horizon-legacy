@@ -4236,3 +4236,47 @@ Process resident memory at the end of the three captures was 497.2,
 A through D shared one process with retained caches, so these samples
 cannot measure memory per variant or establish a leak. These captures
 also do not establish HWVP speed, cold upload cost or visual correctness.
+
+### DX9 frame bodies and framed item buffers in the shopping centre
+
+Three complete GMA3150 SWVP captures on `45590e3585` used the same initial
+pose and repeated the lateral motion and turn. All 162 trial marks matched
+the log, including 48 measured windows. The camera moved in all 2,862
+measured frames. Each arm had four seven-second windows per run. The
+half-second warmups are excluded. FPS is frames divided by elapsed time.
+
+| Variant | Run 1 | Run 2 | Run 3 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, previous caches with the invisible frame skip | 8.368 | 8.358 | 8.248 | 8.325 | — | 140.11 |
+| B, frame body templates and buffers | 8.585 | 8.546 | 7.801 | 8.311 | −0.16% | 198.99 |
+| C, framed item buffers | 8.559 | 8.507 | 8.413 | 8.493 | +2.02% | 135.23 |
+| D, both | 8.759 | 8.784 | 8.548 | 8.697 | +4.47% | 137.22 |
+
+Keep both. D beat A, B and C in each of the 12 rounds. D versus C
+isolates the body path with item buffers active and gained 2.40%.
+B beat A in 11 rounds. The second window of run 3 (B) fell to 5.971 FPS.
+At 9.6–14.6 seconds the system CPU gauge exceeded the process gauge by
+0.92–0.99 logical cores. Solid terrain averaged 51.0 ms in the window
+against 35.3–35.8 ms in the other B windows of that run. The capture
+cannot identify which other process was busy. The table retains all data.
+Excluding that entire four-arm round as a sensitivity check gives B +2.24%,
+C +1.98% and D +4.62% versus A.
+
+A to D reduced elapsed time from 120.12 to 114.98 ms/frame, frame scan
+from 1.53 to 0.68 ms and dynamic conversion from 13.77 to 9.53 ms.
+Dynamic submission rose from 25.12 to 25.49 ms. Nested timers overlap.
+D used resident buffers for 3,407,800 body vertices (100%) and 4,842,624
+of 8,404,864 item vertices (57.62%), without new uploads in these windows.
+This measures warm reuse on SWVP. Hardware VP and visible output need
+separate checks.
+
+All six world snapshots contain 434 frames, 42 armour stands, 20 hopper
+minecarts, 17 paintings and 1,032 block entities including 267 shelves.
+Across 3,101 frames including warmup, all 73 invisible frames were occupied.
+Their bodies contributed zero vertices and their contents produced 93,362
+nonempty item draws before DX9 batching. There were no maps or empty
+invisible frames to test. In D, 6.57 stands and 11 paintings on average
+survived culling. Their CPU preparation plus live conversion averaged 0.99
+and 0.20 ms respectively, excluding shared submission. Twelve uncached
+framed items contributed 4,840 vertices per measured frame. Across the
+full files, potion items accounted for 71.2% of uncached item vertices.

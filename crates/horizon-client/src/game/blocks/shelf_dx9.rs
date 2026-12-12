@@ -20,20 +20,8 @@ type Bounds = (Vec3, Vec3);
 const MAX_MODELS: usize = 1024;
 const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
-#[cfg(feature = "legacy-d3d9-frames-test")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(super) enum Variant {
-    A,
-    B,
-    C,
-    #[default]
-    D,
-}
-
 #[derive(Default)]
 pub(super) struct Cache {
-    #[cfg(feature = "legacy-d3d9-frames-test")]
-    pub(super) variant: Variant,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
     nether: bool,
@@ -162,27 +150,6 @@ fn bake(
 }
 
 impl Cache {
-    pub(super) fn bodies_enabled(&self) -> bool {
-        #[cfg(feature = "legacy-d3d9-frames-test")]
-        {
-            matches!(self.variant, Variant::B | Variant::D)
-        }
-        #[cfg(not(feature = "legacy-d3d9-frames-test"))]
-        {
-            true
-        }
-    }
-    pub(super) fn items_enabled(&self) -> bool {
-        #[cfg(feature = "legacy-d3d9-frames-test")]
-        {
-            matches!(self.variant, Variant::C | Variant::D)
-        }
-        #[cfg(not(feature = "legacy-d3d9-frames-test"))]
-        {
-            true
-        }
-    }
-
     /// Frame models have six directions and four variants. Cache one copy
     /// per orientation, in local coordinates. The dynamic copy still goes
     /// through the normal vertex occlusion check before staging any draw.
@@ -415,22 +382,6 @@ impl FrameTemplates {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "legacy-d3d9-frames-test")]
-    #[test]
-    fn trials_only_switch_the_two_frame_paths() {
-        let mut cache = Cache::default();
-        assert_eq!(cache.variant, Variant::D);
-        for (variant, expected) in [
-            (Variant::A, (false, false)),
-            (Variant::B, (true, false)),
-            (Variant::C, (false, true)),
-            (Variant::D, (true, true)),
-        ] {
-            cache.variant = variant;
-            assert_eq!((cache.bodies_enabled(), cache.items_enabled()), expected);
-        }
-    }
 
     #[test]
     fn shared_frame_body_keeps_live_position_and_light() {
