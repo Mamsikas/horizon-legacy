@@ -658,6 +658,7 @@ impl Renderer {
                 .software_vertices
                 .then_some(solid_cache::Clip {
                     frustum: &frustum,
+                    view_projection: &view_projection,
                     camera: frame.camera,
                     layout: self.layout,
                     fine_clusters: self.device.fine_solid_clusters(),

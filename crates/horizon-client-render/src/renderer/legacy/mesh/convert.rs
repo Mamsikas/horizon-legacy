@@ -203,8 +203,10 @@ impl Scratch {
             let _span = crate::spans::guard("d3d9_solid_edge_index");
             for packet in &mut solid {
                 let first = packet.first as usize;
-                packet.edge_groups =
-                    edge_boxes.append(&vertices[first..first + packet.count as usize]);
+                packet.edge_groups = edge_boxes.append_groups(
+                    &vertices[first..first + packet.count as usize],
+                    solid_mode.builds_detail(),
+                );
             }
         }
         if self.software_vertices {

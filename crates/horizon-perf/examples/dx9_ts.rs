@@ -14,6 +14,27 @@ fn field_value<'a>(message: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|(k, v)| (k == key).then_some(v))
 }
 
+#[derive(Default)]
+struct SolidTriplet {
+    costs: [Option<(f64, f64)>; 3],
+}
+
+impl SolidTriplet {
+    fn print(&self, phase: &str, group: usize) {
+        for (label, left, right) in [("B-A", 1, 0), ("C-B", 2, 1), ("C-A", 2, 0)] {
+            if let (Some((x, px)), Some((y, py))) = (self.costs[left], self.costs[right]) {
+                println!(
+                    "{phase} triplet {group} {label}  Solid + plan {:+.3} ms/frame  plan {:+.3} ms/frame",
+                    x - y,
+                    px - py
+                );
+            } else {
+                println!("{phase} triplet {group} {label}  missing measured arm");
+            }
+        }
+    }
+}
+
 const TIMING_FIELDS: [&str; 9] = [
     "frames",
     "pass_ns",
@@ -144,8 +165,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     println!("experiment {experiment}");
     let solid_trial = matches!(
         experiment,
-        "solid1_ab" | "solid2_abc" | "solid3_ab" | "solid4_ab" | "solid5_ab"
+        "solid1_ab" | "solid2_abc" | "solid3_ab" | "solid4_ab" | "solid5_ab" | "solid6_abc"
     );
+    let mut triplets = BTreeMap::<(&str, usize), SolidTriplet>::new();
     let mut solid_pairs: BTreeMap<usize, [Option<(f64, f64)>; 2]> = BTreeMap::new();
     let plan = ids.get("terrain indices/cold draws").copied();
     let entities = ids.get("entities").copied();
@@ -160,7 +182,8 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             .collect();
         let arm = *fields.get("arm").ok_or("missing arm")?;
         let slot = *fields.get("slot").ok_or("missing slot")?;
-        if fields.get("phase") != Some(&"measure") {
+        let turn = experiment == "solid6_abc" && fields.get("phase") == Some(&"turn");
+        if fields.get("phase") != Some(&"measure") && !turn {
             if fields.get("phase") == Some(&"warmup")
                 && !marks[i + 1..]
                     .iter()
@@ -206,8 +229,65 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             continue;
         }
         let [alpha, solid, planning, entity_ms] = sums.map(|s| s / frames as f64);
+        if experiment == "solid6_abc" {
+            let phase = if turn { "turn" } else { "standing" };
+            let group = slot
+                .parse::<usize>()?
+                .checked_sub(1)
+                .ok_or("invalid Solid slot")?
+                / 3
+                + 1;
+            let index = match arm {
+                "A" => 0,
+                "B" => 1,
+                "C" => 2,
+                _ => return Err("unexpected Solid6 arm".into()),
+            };
+            let mut counts = [0u64; 5];
+            for m in capture.marks.iter().filter(|m| {
+                m.side() == Side::Client
+                    && m.name.starts_with("DX9 Solid view ")
+                    && field_value(&m.name, "slot") == Some(slot)
+                    && field_value(&m.name, "arm") == Some(arm)
+                    && field_value(&m.name, "phase") == Some(phase)
+            }) {
+                for (sum, key) in counts.iter_mut().zip([
+                    "frames",
+                    "hits",
+                    "detail_tests",
+                    "detail_removed",
+                    "cold_frames",
+                ]) {
+                    *sum += field_value(&m.name, key)
+                        .ok_or("incomplete Solid6 view counters")?
+                        .parse::<u64>()?;
+                }
+            }
+            let [sampled, hits, tests, removed, cold] = counts;
+            let divisor = sampled.max(1) as f64;
+            println!(
+                "  {phase} slot {slot} {arm}  {hits}/{sampled} view hits, {:.1} detail tests/frame, {:.0} detail vertices trimmed before coalescing, {cold} cold frames",
+                tests as f64 / divisor,
+                removed as f64 / divisor
+            );
+            // Only compare the same full ten-second arc across all arms.
+            if !turn
+                || (seconds == 10.
+                    && cold == 0
+                    && sampled != 0
+                    && marks
+                        .get(i + 1)
+                        .is_some_and(|m| field_value(&m.name, "phase") == Some("settle")))
+            {
+                triplets.entry((phase, group)).or_default().costs[index] =
+                    Some((solid + planning, planning));
+            } else {
+                println!("  incomplete or cold turn excluded");
+            }
+        }
+        let label = if turn { "turn slot" } else { "slot" };
         println!(
-            "slot {slot} {arm}  {seconds:.0} s  {frames} frames  {:.2} FPS  TS {alpha:.3} ms/frame  Solid {solid:.3} ms/frame",
+            "{label} {slot} {arm}  {seconds:.0} s  {frames} frames  {:.2} FPS  TS {alpha:.3} ms/frame  Solid {solid:.3} ms/frame",
             frames as f64 / seconds
         );
         if solid_trial {
@@ -242,6 +322,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 }
                 if let Some(bytes) = field_value(&index.name, "edge_bytes") {
                     println!("  resident edge index: {bytes} bytes");
+                }
+                if let Some(bytes) = field_value(&index.name, "detail_bytes") {
+                    println!("  detail bytes included in edge index: {bytes}");
                 }
             }
             let mut fog_samples = 0u32;
@@ -360,6 +443,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 (p95[(p95.len() - 1) / 2] + p95[p95.len() / 2]) * 0.5
             );
         }
+        if turn {
+            continue;
+        }
         let mut work = [0u64; 4];
         let mut samples = 0u64;
         for sample in capture.marks.iter().filter(|m| {
@@ -427,6 +513,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         let total = totals.entry(arm).or_default();
         total.0 += frames;
         total.1 += seconds;
+    }
+    for ((phase, group), costs) in triplets {
+        costs.print(phase, group);
     }
     for (pair, costs) in solid_pairs {
         if let [Some((a, plan_a)), Some((b, plan_b))] = costs {

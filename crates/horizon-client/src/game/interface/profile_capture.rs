@@ -170,6 +170,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "solid3_ab",
             "solid4_ab",
             "solid5_ab",
+            "solid6_abc",
         ] {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);

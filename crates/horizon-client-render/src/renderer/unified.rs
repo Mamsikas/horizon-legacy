@@ -258,6 +258,15 @@ impl Renderer {
     pub fn solid_edge_bytes(&self) -> usize {
         self.as_d3d9().map_or(0, legacy::Renderer::solid_edge_bytes)
     }
+    pub fn solid_detail_bytes(&self) -> usize {
+        self.as_d3d9()
+            .map_or(0, legacy::Renderer::solid_detail_bytes)
+    }
+    pub fn solid_view_workload(&self) -> (bool, u64, u64, bool) {
+        self.as_d3d9()
+            .map(legacy::Renderer::solid_view_workload)
+            .unwrap_or_default()
+    }
     pub fn solid_fog_workload(&self) -> [u64; 5] {
         self.as_d3d9()
             .map_or([0; 5], legacy::Renderer::solid_fog_workload)

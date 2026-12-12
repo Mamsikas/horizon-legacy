@@ -129,6 +129,22 @@ impl Renderer {
         self.sections.values().map(|s| s.edge_boxes.bytes()).sum()
     }
 
+    pub fn solid_detail_bytes(&self) -> usize {
+        self.sections
+            .values()
+            .map(|s| s.edge_boxes.detail_bytes())
+            .sum()
+    }
+
+    pub fn solid_view_workload(&self) -> (bool, u64, u64, bool) {
+        (
+            self.solid_cache.view_hit,
+            self.solid_cache.detail_tests,
+            self.solid_cache.detail_trimmed,
+            self.uncached_mesh_bytes != 0,
+        )
+    }
+
     pub fn solid_fog_workload(&self) -> [u64; 5] {
         let mut eligible = [0, 0];
         let mut bytes = 0;

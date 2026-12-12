@@ -245,3 +245,58 @@ same resident geometry, compare submitted draws and vertices as a control.
 The report shows how many eligible draws and vertices used a simpler shader
 and how many bytes the draw bounds and their cache occupied. These counts
 distinguish low coverage from a saving offset by setup and shader switches.
+
+## Solid5 measurements on GMA3150
+
+All four 720 s captures finished on HAL software VP at 1024×600. Each of the
+32 slots had 60 s of complete timing blocks and 13 resident snapshots.
+All 416 snapshots recorded zero eligible draws, zero specialized draws and
+zero plan bytes. The driver initialized PS 2.0 fog, but the section programs
+at these viewpoints already required no position input. The captures cannot
+distinguish disabled fog from sections outside the varying part of the curves.
+
+| Scene | Solid + plan A / B (ms/frame) | Median paired B minus A (ms/frame) | FPS A / B |
+| --- | ---: | ---: | ---: |
+| Test world 1 | 7.328 / 7.333 | +0.010 | 50.09 / 50.09 |
+| Test world 2 | 7.253 / 7.332 | +0.087 | 50.58 / 50.00 |
+| Test world 3 | 7.461 / 7.465 | +0.000 | 49.86 / 49.98 |
+| Three world captures | 7.328 / 7.398 | +0.017 | 50.18 / 50.02 |
+| Server control | 16.983 / 17.036 | +0.032 | 17.84 / 17.79 |
+
+The table uses medians of slot means, medians of adjacent pair differences
+and measured frames divided by measured seconds. The timing differences
+cannot establish the cost of switching shaders with zero observed switches.
+Keep Solid3 B. The Solid5 command now reports eligible draws after warmup.
+
+## Solid6 experiment
+
+Run `/profiler start client solid6_abc` at each of the previous viewpoints,
+three captures in the test world and one on the control server. Keep the
+player still and leave the mouse alone. The twelve one-minute slots follow
+CBA, ABC, ACB, BCA. Each pair of arms occurs twice in each relative order.
+The first slot rebuilds the mesh. All arms share the same arena placement
+and edge tables across switches, subject to ordinary world edits.
+
+* A uses the Solid3 B planner.
+* B checks the exact camera, view-projection matrix, clipping options,
+  layout, fog classification inputs, ordered visible slots, section revisions,
+  residency, arena generation and device reset generation before reusing
+  the whole plan. A miss runs the original planner.
+* C adds a second level of bounding boxes at both ends of the surviving
+  ranges. Each parent holds up to four children, each covering at least two
+  quads except for short tails. The bounds use the same outward rounding
+  and padded frustum as A. The normal gap rule still applies.
+
+The camera turns for ten seconds per slot, from second 10 to 20, then returns
+to the original view. The offset is render-only. The standing interval begins
+after at least 25 s and upload drain. The first C slot reports cache hits
+and extra vertices trimmed during settling. The analyzer compares complete
+ten-second turns separately from standing blocks and excludes incomplete turns
+and turns with cold geometry from matched comparisons.
+
+Read B minus A for cache benefit and C minus B for finer clipping. Check the
+hit rate, child tests, trimmed vertices before coalescing, final vertices and
+draws, and full-frame timing. The trial builds the extra table for every arm,
+so conversion cost is outside the comparison. Its resident allocation is
+reported separately within edge bytes and bounded at 24 KiB per indexed
+section. Completion and cancellation restore the ordinary Solid3 B layout.

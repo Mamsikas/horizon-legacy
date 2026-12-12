@@ -6,6 +6,8 @@ use std::ops::Range;
 const SECTION_LIMIT: usize = 1024;
 const PACKET_LIMIT: usize = 128;
 const MIN_WIDTH: usize = 32;
+type Bounds = [[u8; 3]; 2];
+const UNKNOWN: Bounds = [[255; 3], [0; 3]];
 
 #[derive(Clone, Copy, Default)]
 pub struct EdgeGroups {
@@ -22,17 +24,17 @@ impl EdgeGroups {
 
 #[derive(Default)]
 pub struct SolidEdges {
-    boxes: Vec<[[u8; 3]; 2]>,
+    boxes: Vec<Bounds>,
+    children: Vec<[Bounds; 4]>,
 }
 
-fn quantize(vertices: &[Vertex]) -> [[u8; 3]; 2] {
-    let unknown = [[255; 3], [0; 3]];
+fn quantize(vertices: &[Vertex]) -> Bounds {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     for vertex in vertices {
         let p = Vec3::from_array(vertex.pos);
         if !p.is_finite() {
-            return unknown;
+            return UNKNOWN;
         }
         lo = lo.min(p);
         hi = hi.max(p);
@@ -42,17 +44,25 @@ fn quantize(vertices: &[Vertex]) -> [[u8; 3]; 2] {
     let lo = (lo * 8.).floor();
     let hi = (hi * 8.).ceil();
     if lo.min_element() < -64. || hi.max_element() > 191. {
-        return unknown;
+        return UNKNOWN;
     }
     [lo, hi].map(|p| p.to_array().map(|v| (v as i16 + 64) as u8))
 }
 
 impl SolidEdges {
     pub fn bytes(&self) -> usize {
-        self.boxes.capacity() * size_of::<[[u8; 3]; 2]>()
+        self.boxes.capacity() * size_of::<Bounds>() + self.detail_bytes()
+    }
+
+    pub fn detail_bytes(&self) -> usize {
+        self.children.capacity() * size_of::<[Bounds; 4]>()
     }
 
     pub fn append(&mut self, vertices: &[Vertex]) -> EdgeGroups {
+        self.append_groups(vertices, false)
+    }
+
+    pub fn append_groups(&mut self, vertices: &[Vertex], detail: bool) -> EdgeGroups {
         if vertices.len() < 2 * MIN_WIDTH || !vertices.len().is_multiple_of(4) {
             return EdgeGroups::default();
         }
@@ -67,7 +77,26 @@ impl SolidEdges {
             return EdgeGroups::default();
         }
         for group in vertices.chunks(width) {
-            self.boxes.push(quantize(group));
+            if detail {
+                self.children.resize(self.boxes.len(), [UNKNOWN; 4]);
+                let mut children = [UNKNOWN; 4];
+                // Take the union of the rounded children so conversion reads
+                // the source vertices only once. Unknown poisons the parent.
+                let mut parent = [[255; 3], [0; 3]];
+                let mut valid = true;
+                for (child, part) in children.iter_mut().zip(group.chunks(width / 4)) {
+                    *child = quantize(part);
+                    valid &= *child != UNKNOWN;
+                    for axis in 0..3 {
+                        parent[0][axis] = parent[0][axis].min(child[0][axis]);
+                        parent[1][axis] = parent[1][axis].max(child[1][axis]);
+                    }
+                }
+                self.children.push(children);
+                self.boxes.push(if valid { parent } else { UNKNOWN });
+            } else {
+                self.boxes.push(quantize(group));
+            }
         }
         EdgeGroups {
             first: first as u16,
@@ -82,20 +111,48 @@ impl SolidEdges {
         &self,
         groups: EdgeGroups,
         range: Range<u32>,
-        mut outside: impl FnMut([Vec3; 2]) -> bool,
+        outside: impl FnMut([Vec3; 2]) -> bool,
     ) -> (Range<u32>, u32) {
         if range.is_empty() || groups.is_empty() {
             return (range, 0);
         }
-        let shift = groups.shift;
+        let start = usize::from(groups.first);
+        let boxes = &self.boxes[start..start + usize::from(groups.count)];
+        Self::refine_boxes(boxes, groups.shift, range, outside)
+    }
+
+    /// The parent and leaf tables share packet boundaries, including the
+    /// short last group. Older resident meshes can lack this optional level.
+    pub fn refine_detail(
+        &self,
+        groups: EdgeGroups,
+        range: Range<u32>,
+        outside: impl FnMut([Vec3; 2]) -> bool,
+    ) -> (Range<u32>, u32) {
+        if range.is_empty() || groups.is_empty() {
+            return (range, 0);
+        }
+        let start = usize::from(groups.first);
+        let Some(rows) = self.children.get(start..start + usize::from(groups.count)) else {
+            return (range, 0);
+        };
+        Self::refine_boxes(rows.as_flattened(), groups.shift - 2, range, outside)
+    }
+
+    fn refine_boxes(
+        boxes: &[Bounds],
+        shift: u8,
+        range: Range<u32>,
+        mut outside: impl FnMut([Vec3; 2]) -> bool,
+    ) -> (Range<u32>, u32) {
         let mut left = range.start >> shift;
         let last = (range.end - 1) >> shift;
         let mut right = last;
-        debug_assert!(right < u32::from(groups.count));
+        debug_assert!((right as usize) < boxes.len());
         let mut tests = 0;
         let mut rejected = |index: u32| {
             tests += 1;
-            let bounds = self.boxes[usize::from(groups.first) + index as usize];
+            let bounds = boxes[index as usize];
             bounds[0][0] <= bounds[1][0]
                 && outside(bounds.map(|p| Vec3::from_array(p.map(|v| f32::from(v) * 0.125 - 8.))))
         };
@@ -127,6 +184,52 @@ mod tests {
             light: [0.; 2],
             uv: [0.; 2],
         }
+    }
+
+    #[test]
+    fn detail_preserves_parent_boxes_and_every_intersecting_quad() {
+        let mut baseline = SolidEdges::default();
+        let mut detailed = SolidEdges::default();
+        for n in [16, 17, 31, 96, 1025, 3011] {
+            let mut vertices: Vec<_> = (0..n)
+                .flat_map(|i| [vertex(i as f32 * 16. / n as f32); 4])
+                .collect();
+            vertices[15].pos[1] = f32::NAN;
+            let old = baseline.append(&vertices);
+            let new = detailed.append_groups(&vertices, true);
+            assert_eq!(baseline.boxes, detailed.boxes);
+            let end = vertices.len() as u32;
+            for plane in 0..=16 {
+                let x = plane as f32;
+                let outside = |[lo, hi]: [Vec3; 2]| hi.x < x || lo.x > x + 0.5;
+                let full = 4..end - 4;
+                let (kept, _) = detailed.refine(new, full.clone(), outside);
+                assert_eq!(baseline.refine(old, full.clone(), outside).0, kept);
+                assert_eq!(
+                    baseline.refine_detail(old, kept.clone(), outside),
+                    (kept.clone(), 0)
+                );
+                let (fine, _) = detailed.refine_detail(new, kept.clone(), outside);
+                assert!(fine.is_empty() || (kept.start <= fine.start && fine.end <= kept.end));
+                for i in full.step_by(4) {
+                    if i == 12 || (x..=x + 0.5).contains(&vertices[i as usize].pos[0]) {
+                        assert!(fine.contains(&i) && fine.contains(&(i + 3)));
+                    }
+                }
+            }
+        }
+        assert!(detailed.detail_bytes() <= SECTION_LIMIT * 24);
+    }
+
+    #[test]
+    fn detail_refines_both_ends_in_a_partial_last_row() {
+        let mut edges = SolidEdges::default();
+        let vertices: Vec<_> = (0..19).flat_map(|i| [vertex(i as f32); 4]).collect();
+        let groups = edges.append_groups(&vertices, true);
+        let outside = |[lo, hi]: [Vec3; 2]| hi.x < 5. || lo.x > 16.;
+        let (coarse, _) = edges.refine(groups, 4..76, outside);
+        assert_eq!(coarse, 4..76);
+        assert_eq!(edges.refine_detail(groups, coarse, outside).0, 16..72);
     }
 
     #[test]
