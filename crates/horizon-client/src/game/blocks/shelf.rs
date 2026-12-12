@@ -221,6 +221,8 @@ impl Game<'_> {
             cache.begin(self);
             cache
         });
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        let start = out.len();
         for (key, entity) in self
             .world
             .block_entities
@@ -234,8 +236,18 @@ impl Game<'_> {
                 continue;
             }
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if columns.is_some_and(|keep| !keep([key.0, key.1, key.2])) {
-                continue;
+            if let Some(dx9) = cache.as_mut() {
+                #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+                {
+                    dx9.work.shelves += 1;
+                }
+                if dx9.culling() && columns.is_some_and(|keep| !keep([key.0, key.1, key.2])) {
+                    #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+                    {
+                        dx9.work.columns += shelf.items.iter().flatten().count() as u64;
+                    }
+                    continue;
+                }
             }
             let block = self.world.block(key.0, key.1, key.2);
             let facing = self
@@ -308,6 +320,10 @@ impl Game<'_> {
                     self.submit_item_world(&item, place(item.bounding_box()), light, out);
                 }
             }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        if let Some(dx9) = cache.as_mut() {
+            dx9.work.vertices = (out.len() - start) as u64;
         }
     }
 }

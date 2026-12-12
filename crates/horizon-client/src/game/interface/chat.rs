@@ -195,6 +195,12 @@ impl Game<'_> {
         );
         let tree = with_studio_commands(&with_native_commands(&tree_with_mods, &["studio"]))
             .with_profiler();
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            super::profile_capture::shelves::commands(tree)
+        } else {
+            tree
+        };
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             super::profile_capture::with_dx9_route_commands(tree)

@@ -19,8 +19,36 @@ type Bounds = (Vec3, Vec3);
 const MAX_MODELS: usize = 1024;
 const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
+#[cfg(feature = "legacy-d3d9-shelf-test")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum Variant {
+    A,
+    B,
+    #[default]
+    C,
+}
+
+#[cfg(feature = "legacy-d3d9-shelf-test")]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Work {
+    pub shelves: u64,
+    pub columns: u64,
+    pub items: u64,
+    pub culled: u64,
+    pub early: u64,
+    pub resolved: u64,
+    pub built: u64,
+    pub hits: u64,
+    pub reused_vertices: u64,
+    pub vertices: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
+    #[cfg(feature = "legacy-d3d9-shelf-test")]
+    pub(super) variant: Variant,
+    #[cfg(feature = "legacy-d3d9-shelf-test")]
+    pub(super) work: Work,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
     nether: bool,
@@ -102,7 +130,18 @@ fn replay(template: &[Vertex], translation: Vec3, light: u32, out: &mut Vec<Vert
 }
 
 impl Cache {
+    pub(super) fn culling(&self) -> bool {
+        #[cfg(feature = "legacy-d3d9-shelf-test")]
+        return self.variant != Variant::A;
+        #[cfg(not(feature = "legacy-d3d9-shelf-test"))]
+        true
+    }
+
     pub(super) fn begin(&mut self, game: &Game<'_>) {
+        #[cfg(feature = "legacy-d3d9-shelf-test")]
+        {
+            self.work = Work::default();
+        }
         let renderer = &game.pack.item_renderer;
         let atlas = game.gui.atlas.revision;
         let nether = game.nether_lighting();
@@ -129,6 +168,18 @@ impl Cache {
         place: impl Fn(Bounds) -> Mat4,
         out: &mut Vec<Vertex>,
     ) {
+        #[cfg(feature = "legacy-d3d9-shelf-test")]
+        {
+            self.work.items += 1;
+            if self.variant == Variant::A {
+                self.work.resolved += 1;
+                let item = resolve();
+                if !item.is_empty() {
+                    game.submit_item_world(&item, place(item.bounding_box()), light, out);
+                }
+                return;
+            }
+        }
         let view = game.view_frustum.as_ref();
         let renderer = &game.pack.item_renderer;
         let simple =
@@ -143,9 +194,26 @@ impl Cache {
         if simple && let Some(Some(model)) = self.models.get(&stack.item) {
             let pose = place(model.bounds);
             if outside(view, pose, model.bounds) {
+                #[cfg(feature = "legacy-d3d9-shelf-test")]
+                {
+                    self.work.culled += 1;
+                    self.work.early += 1;
+                }
+                return;
+            }
+            #[cfg(feature = "legacy-d3d9-shelf-test")]
+            if self.variant == Variant::B {
+                self.work.resolved += 1;
+                let item = resolve();
+                game.submit_item_world(&item, place(item.bounding_box()), light, out);
                 return;
             }
             if let Some(template) = &model.templates[facing] {
+                #[cfg(feature = "legacy-d3d9-shelf-test")]
+                {
+                    self.work.hits += 1;
+                    self.work.reused_vertices += template.len() as u64;
+                }
                 replay(
                     template,
                     (pose * model.matrix).w_axis.truncate(),
@@ -154,6 +222,10 @@ impl Cache {
                 );
                 return;
             }
+        }
+        #[cfg(feature = "legacy-d3d9-shelf-test")]
+        {
+            self.work.resolved += 1;
         }
         let mut item = resolve();
         if item.is_empty() {
@@ -174,6 +246,15 @@ impl Cache {
             .all(|l| matches!(l.geometry, LayerGeometry::Quads(_)))
             && outside(view, pose, bounds)
         {
+            #[cfg(feature = "legacy-d3d9-shelf-test")]
+            {
+                self.work.culled += 1;
+            }
+            return;
+        }
+        #[cfg(feature = "legacy-d3d9-shelf-test")]
+        if self.variant == Variant::B {
+            game.submit_item_world(&item, pose, light, out);
             return;
         }
         if simple
@@ -189,6 +270,10 @@ impl Cache {
             item.layers[0].matrix.w_axis = Vec4::W;
             let mut vertices = Vec::new();
             game.submit_item_world(&item, linear, 0, &mut vertices);
+            #[cfg(feature = "legacy-d3d9-shelf-test")]
+            {
+                self.work.built += 1;
+            }
             self.vertices += vertices.len();
             replay(
                 &vertices,

@@ -130,6 +130,7 @@ wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 [features]
 # A separate executable build: DX9 is its default, without rewriting graphics settings.
 legacy-d3d9 = ["horizon-client-render/legacy-d3d9", "horizon-client-lib/legacy-d3d9"]
+legacy-d3d9-shelf-test = ["legacy-d3d9"]
 legacy-d3d9-dev = ["legacy-d3d9", "horizon-client-render/legacy-d3d9-dev"]
 win7-wgpu = ["legacy-d3d9", "horizon-client-render/win7-wgpu"]
 # Source retention only: not compiled/tested on the fork; incompatible with typed residency.
