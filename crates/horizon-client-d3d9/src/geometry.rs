@@ -1,4 +1,5 @@
 //! Lossless CPU shadows and quad index batches, independent of COM/Windows.
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
@@ -19,6 +20,16 @@ pub(crate) fn staged_quad_count(slices: &[&[Vertex]], limit: usize) -> Option<us
         count.checked_add(vertices.len()).filter(|&n| n <= limit)
     })?;
     (count != 0).then_some(count)
+}
+
+/// A user-memory draw starts at vertex zero and consumes the same INDEX16
+/// prefix as the shared IB. Its backing table already reflects the HAL caps.
+#[cfg(any(windows, test))]
+pub(crate) fn quad_index_prefix(indices: &[u16], vertices: usize) -> Option<&[u16]> {
+    if !vertices.is_multiple_of(4) {
+        return None;
+    }
+    indices.get(..(vertices / 4).checked_mul(6)?)
 }
 
 /// The shared quad IB starts at zero; its base must include the ring offset,
@@ -451,6 +462,17 @@ pub fn fog_interval(environment: (f32, f32), distance: (f32, f32)) -> (f32, f32)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_quads_restart_at_zero_and_require_a_complete_index_prefix() {
+        let indices = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        assert_eq!(quad_index_prefix(&indices, 8), Some(indices.as_slice()));
+        assert_eq!(quad_index_prefix(&indices, 4), Some(&indices[..6]));
+        assert_eq!(quad_index_prefix(&indices, 0), Some(&indices[..0]));
+        assert_eq!(quad_index_prefix(&indices, 6), None);
+        assert_eq!(quad_index_prefix(&indices, 12), None);
+        assert_eq!(quad_index_prefix(&indices, usize::MAX - 3), None);
+    }
+
     #[test]
     fn staged_quad_slices_require_complete_draws_within_the_ring_limit() {
         use bytemuck::Zeroable;

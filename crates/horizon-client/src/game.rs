@@ -1174,6 +1174,8 @@ struct Game<'a> {
     hud_layer_next: Option<usize>,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    dx9_shelves: std::cell::RefCell<shelf_dx9::Cache>,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
         Option<(
@@ -5336,6 +5338,10 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:item");
         self.dropped_item_geometry(camera, alpha, &mut out);
         self.mark_motion(out.len(), 0);
+        // These four renderers append block-owned items before ordinary
+        // block models. Keep the two spans separate without moving any draw.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let block_items = out.len();
         // `VaultRenderer`.
         self.mark_entity(out.len(), "");
         self.vault_geometry(camera, alpha, &mut out);
@@ -5344,6 +5350,8 @@ impl Game<'_> {
         self.campfire_geometry(camera, &mut out);
         self.brushable_geometry(camera, &mut out);
         self.shelf_geometry(camera, &mut out);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let block_items = block_items..out.len();
         self.mark_entity(out.len(), "minecraft:ominous_item_spawner");
         self.ominous_item_spawner_geometry(camera, alpha, &mut out);
         laps.lap("eg_items_misc");
@@ -5706,6 +5714,16 @@ impl Game<'_> {
                 self.res
                     .block_entity_render()
                     .render_breaking(&scene, pos, state.0, stage, &mut out);
+            }
+            // Keep F3 attribution out of the vertex format and the batching key.
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if r.is_d3d9() {
+                let ranges = self
+                    .debug_lists_gpu_passes()
+                    .then_some([block_items, block_entities..out.len()]);
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_d3d9_block_entity_ranges(ranges);
+                }
             }
         }
         laps.lap("eg_block_entities");
@@ -8115,6 +8133,10 @@ impl Game<'_> {
                 view
             }
         });
+        // Only the EE9 trial changes the local render pose, before frustum
+        // extraction and all camera-relative entity geometry.
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        let view = view.map(|pose| self.ee9_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
@@ -10716,6 +10738,8 @@ impl<'a> Game<'a> {
             debug_renderers_version: None,
             hud_layer_next: None,
             mod_view_distances: Default::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            dx9_shelves: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
             fps: 0.0,

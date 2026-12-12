@@ -77,6 +77,7 @@ pub enum Blend {
     Invert,
     Multiply,
     Cracks,
+    DepthOnly,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawState {
@@ -355,6 +356,7 @@ pub struct Device {
     pub caps: Caps,
     present: D3DPRESENT_PARAMETERS,
     indices: Option<IDirect3DIndexBuffer9>,
+    user_quad_indices: Option<Rc<Vec<u16>>>,
     transient: Option<IDirect3DVertexBuffer9>,
     transient_capacity: usize,
     transient_ring: Ring,
@@ -442,7 +444,10 @@ impl Device {
     pub fn solid_gap_min_vertices(&self) -> Option<u32> {
         #[cfg(feature = "dev-diagnostics")]
         {
-            crate::benchmark::solid_gap_min_vertices(self.caps.software_vertices, self.benchmark_slot)
+            crate::benchmark::solid_gap_min_vertices(
+                self.caps.software_vertices,
+                self.benchmark_slot,
+            )
         }
         #[cfg(not(feature = "dev-diagnostics"))]
         {
@@ -730,6 +735,7 @@ impl Device {
             caps,
             present,
             indices: None,
+            user_quad_indices: None,
             transient: None,
             transient_capacity: 0,
             transient_ring: Ring::default(),
@@ -902,6 +908,7 @@ impl Device {
             caps: self.caps.clone(),
             present: self.present,
             indices: self.indices.clone(),
+            user_quad_indices: self.user_quad_indices.clone(),
             transient: None,
             transient_capacity: 0,
             transient_ring: Ring::default(),
@@ -1057,6 +1064,9 @@ impl Device {
             self.indices = Some(buffer);
             profile_count!(self.inner, |c| c.upload_bytes[2] +=
                 (indices.len() * 2) as u64);
+        }
+        if self.caps.software_vertices {
+            self.user_quad_indices = Some(Rc::new(indices));
         }
         Ok(())
     }
@@ -2238,6 +2248,7 @@ impl Device {
                 Blend::Additive => (D3DBLEND_SRCALPHA, D3DBLEND_ONE),
                 Blend::Invert => (D3DBLEND_INVDESTCOLOR, D3DBLEND_INVSRCCOLOR),
                 Blend::Multiply => (D3DBLEND_ZERO, D3DBLEND_INVSRCCOLOR),
+                Blend::DepthOnly => (D3DBLEND_ZERO, D3DBLEND_ONE),
                 Blend::Cracks => (D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR),
             };
             cache.render(
@@ -2488,6 +2499,38 @@ impl Device {
         self.record_draw();
         Ok(())
     }
+    /// Preserve every color channel while the boat patch writes depth. Scope
+    /// the write mask to this draw, including the error path and an empty scene
+    /// after it. Older HALs without color masks use destination-preserving blend.
+    pub fn draw_water_mask(&mut self, vertices: &[Vertex], white: &Texture) -> Result<()> {
+        let native = self.caps.raw.PrimitiveMiscCaps & D3DPMISCCAPS_COLORWRITEENABLE as u32 != 0;
+        self.state(
+            DrawState {
+                blend: if native {
+                    Blend::Opaque
+                } else {
+                    Blend::DepthOnly
+                },
+                cull: false,
+                alpha_test: false,
+                lightmap: false,
+                ..Default::default()
+            },
+            white,
+            None,
+        )?;
+        if !native {
+            return self.draw_transient(vertices);
+        }
+        self.state_cache
+            .render(&self.inner, D3DRS_COLORWRITEENABLE, 0)?;
+        let draw = self.draw_transient(vertices);
+        const RGBA_CHANNELS: u32 = 0x0f; // D3DCOLORWRITEENABLE_{RED,GREEN,BLUE,ALPHA}
+        self.state_cache
+            .render(&self.inner, D3DRS_COLORWRITEENABLE, RGBA_CHANNELS)?;
+        draw
+    }
+
     pub fn draw_transient(&mut self, vertices: &[Vertex]) -> Result<()> {
         self.transient(vertices, 0)
     }
@@ -2605,6 +2648,61 @@ impl Device {
             first,
             count: count as u32,
         })
+    }
+    pub fn user_index_bytes(&self) -> usize {
+        self.user_quad_indices
+            .as_ref()
+            .map_or(0, |table| table.capacity() * size_of::<u16>())
+    }
+    pub fn has_user_quad_indices(&self) -> bool {
+        self.user_quad_indices.is_some()
+    }
+    /// Return false if this adapter rejects user-memory draws. The caller can
+    /// then submit just this range through the normal transient stream.
+    pub fn try_draw_user_quads(&mut self, vertices: &[Vertex]) -> Result<bool> {
+        if vertices.is_empty() {
+            return Ok(true);
+        }
+        self.vertex_pipeline(VertexEncoding::Full)?;
+        let Some(table) = &self.user_quad_indices else {
+            return Ok(false);
+        };
+        let indices = crate::geometry::quad_index_prefix(table, vertices.len())
+            .ok_or("D3D9 invalid user-memory quad range")?;
+        let count = vertices.len() as u32;
+        // SAFETY: each INDEX16 refers to a complete quad in this live slice.
+        // DX9 consumes both arrays before returning from the call.
+        let result = unsafe {
+            self.inner.device.DrawIndexedPrimitiveUP(
+                D3DPT_TRIANGLELIST,
+                0,
+                count,
+                count / 2,
+                indices.as_ptr().cast(),
+                D3DFMT_INDEX16,
+                vertices.as_ptr().cast(),
+                size_of::<Vertex>() as u32,
+            )
+        };
+        // DX9 clears stream zero and the IB after DrawIndexedPrimitiveUP.
+        // Force both bindings to be restored by the next buffered draw.
+        self.state_cache.stream.invalidate();
+        self.using_dynamic_indices = true;
+        if let Err(error) = result {
+            const INVALID_CALL: HRESULT = HRESULT(0x8876086cu32 as i32);
+            const NOT_AVAILABLE: HRESULT = HRESULT(0x8876086au32 as i32);
+            if matches!(error.code(), INVALID_CALL | NOT_AVAILABLE) {
+                log::warn!(
+                    "D3D9 entity user-memory draw unavailable ({error}), restoring buffered draws"
+                );
+                self.user_quad_indices = None;
+                return Ok(false);
+            }
+            return Err(error.into());
+        }
+        profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
+        self.record_draw();
+        Ok(true)
     }
     pub fn draw_staged_quads(
         &mut self,

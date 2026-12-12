@@ -79,6 +79,7 @@ wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 
 [features]
 legacy-d3d9 = ["dep:horizon-client-d3d9"]
+legacy-d3d9-shelf-test = ["legacy-d3d9"]
 legacy-d3d9-dev = ["legacy-d3d9", "horizon-client-d3d9/dev-diagnostics"]
 win7-wgpu = ["legacy-d3d9", "wgpu/vulkan", "wgpu/dx12", "wgpu/gles", "horizon-hdr/win7-vulkan"]
 # Sound output: horizon-client's `audio` feature.

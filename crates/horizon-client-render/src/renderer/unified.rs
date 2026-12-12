@@ -66,6 +66,7 @@ impl Renderer {
         request: output::FrameRequest,
         display: output::DisplayReading,
         sprite_layers: Option<&BTreeMap<String, u32>>,
+        model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let api = if api == GraphicsApi::LegacyD3d9 {
             api
@@ -128,6 +129,7 @@ impl Renderer {
             request,
             display,
             sprite_layers,
+            model_atlas,
         )
         .await?;
         Ok(Self::D3d9(Box::new(renderer)))
@@ -135,6 +137,18 @@ impl Renderer {
 
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
+    }
+    #[cfg(feature = "legacy-d3d9-shelf-test")]
+    pub fn dx9_ee9_trial(&mut self, enable: Option<bool>) -> [u64; 2] {
+        match self {
+            Self::D3d9(r) => r.ee9_trial(enable),
+            _ => [0; 2],
+        }
+    }
+    pub fn set_d3d9_block_entity_ranges(&mut self, vertices: Option<[std::ops::Range<usize>; 2]>) {
+        if let Self::D3d9(renderer) = self {
+            renderer.set_block_entity_ranges(vertices);
+        }
     }
     pub fn as_wgpu(&self) -> Option<&gfx::Renderer> {
         match self {

@@ -126,7 +126,7 @@ pub fn shader_pass_lines(passes: &[(String, f32)]) -> Vec<String> {
     labelled_pass_lines("Shader pack GPU", passes)
 }
 
-/// `label` and the passes' total, then the costliest passes by GPU time.
+/// `label` and the passes' total, then the costliest passes by elapsed time.
 pub fn labelled_pass_lines(label: &str, passes: &[(String, f32)]) -> Vec<String> {
     const SHOWN: usize = 8;
     if passes.is_empty() {
@@ -965,6 +965,23 @@ mod tests {
             scale([1920, 1080], 3, -1, false, [640, 360]),
             (1.0, [640, 360])
         );
+    }
+
+    #[test]
+    fn d3d9_entity_rows_follow_pass_cost_and_count_once_in_the_total() {
+        let mut passes: Vec<_> = (1..=8).map(|i| (format!("p{i}"), i as f32)).collect();
+        passes.extend([
+            ("D3D9 entities".into(), 6.5),
+            ("D3D9 block entities".into(), 1.5),
+            ("D3D9 shared entity submit".into(), 0.5),
+        ]);
+        let lines = labelled_pass_lines("D3D9 CPU", &passes);
+        assert_eq!(lines[0], "D3D9 CPU: 44.50 ms in 11 passes");
+        assert_eq!(lines[1], "p8: 8.00 ms");
+        assert_eq!(lines[2], "p7: 7.00 ms");
+        assert_eq!(lines[3], "D3D9 entities: 6.50 ms");
+        assert_eq!(lines[8], "p2: 2.00 ms");
+        assert_eq!(lines[9], "3 more: 3.00 ms");
     }
 
     #[test]

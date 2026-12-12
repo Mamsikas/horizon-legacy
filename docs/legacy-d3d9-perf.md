@@ -4077,3 +4077,51 @@ was verified on the recovered dev build. The distribution candidate's
 startup, visual checks and movement performance require a native run.
 These captures quantify steady rendering. They contain little mesh arrival
 work for evaluating the port of upstream `96d758bf25`.
+
+### DX9 entity rendering for 0.2
+
+Control client `819189ca67` compared the 0.1 renderer (`e976bb861b`) with
+the selected entity changes in one executable. These measurements precede
+the removal of the control code and the F3 split. Standing used four pairs
+of 75-second samples with three seconds of warmup per sample. The walk
+used one manually driven pair per machine, about 150 seconds per variant.
+
+| CPU / GPU | VP | Warehouse FPS | Walk FPS | Warehouse dynamic conversion (ms/frame) |
+| --- | --- | ---: | ---: | ---: |
+| N455 / GMA3150 | SWVP | 15.986 → 17.651 (+10.42%) | 16.171 → 16.896 (+4.48%) | 5.614 → 1.843 |
+| 640M / GeForce 310M | HWVP | 83.908 → 84.092 (+0.22%) | 84.009 → 87.358 (+3.99%) | 1.855 → 1.505 |
+| M320 / Mobility Radeon 4570 | HWVP | 67.476 → 70.491 (+4.47%) | 61.195 → 64.909 (+6.07%) | 2.668 → 1.344 |
+
+All four warehouse pairs favored the new path on the GMA and Radeon.
+Excluding the Radeon pair with camera movement gives +4.61%. The GeForce
+warehouse result and the GMA solid-only control (44.932 → 45.094 FPS)
+were within the variation between pairs. Mean time for the slowest 0.1%
+of warehouse frames increased on all three machines. The slowest 1% of
+walk frames improved on all three, though route and server load can vary.
+
+Both VP modes reuse face attributes, UV mappings and batch storage.
+SWVP additionally submits eligible dynamic quads from user memory with a
+buffered fallback. HWVP keeps its vertex buffer path. F3 breaks down the
+previous DX9 entities CPU time by source, including cached sections under
+block entities. In mixed frames, setup and submission of shared batches
+appear once on a separate line. Late effects and hand rendering retain
+their existing timing scope.
+
+### DX9 shelf contents
+
+Shelves, vaults, campfires and brushable blocks append item geometry
+between dropped items and ominous item spawners. F3 attributes the first
+four to block entities without moving any draws. F3 measures DX9 pass CPU
+time. The nested profile span `eg_shelves` measures preparation inside
+`eg_items_misc`. Adding the child to its parent would count that work twice.
+
+Shelf contents use the same loaded columns as DX9 block models and keep
+the existing 64-block limit. Only quad models with known bounds can fail
+the camera test. Special models still render normally. This does not test
+occlusion by walls. Both VP modes use the same CPU path.
+
+A plain, unmodified stack with one unconditional, untinted model can reuse
+its local bounds and a vertex template per facing. The cache holds up to
+1024 item IDs and 4 MiB of vertices. A different item renderer, atlas
+revision or dimension lighting mode invalidates the entries. Visibility,
+placement, view translation and light stay live, including emission.

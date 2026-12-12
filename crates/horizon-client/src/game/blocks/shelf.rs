@@ -209,6 +209,20 @@ impl Game<'_> {
 
     /// `ShelfRenderer`: three items face out, aligned to the bottom or centre.
     pub(super) fn shelf_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let columns = self.dx9_block_model_columns(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let _shelf_span = columns
+            .as_ref()
+            .map(|_| horizon_client::spans::guard("eg_shelves"));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut cache = columns.as_ref().map(|_| {
+            let mut cache = self.dx9_shelves.borrow_mut();
+            cache.begin(self);
+            cache
+        });
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        let start = out.len();
         for (key, entity) in self
             .world
             .block_entities
@@ -220,6 +234,20 @@ impl Game<'_> {
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));
             if at.distance_squared(camera) >= 64.0 * 64.0 {
                 continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some(dx9) = cache.as_mut() {
+                #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+                {
+                    dx9.work.shelves += 1;
+                }
+                if dx9.culling() && columns.is_some_and(|keep| !keep([key.0, key.1, key.2])) {
+                    #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+                    {
+                        dx9.work.columns += shelf.items.iter().flatten().count() as u64;
+                    }
+                    continue;
+                }
             }
             let block = self.world.block(key.0, key.1, key.2);
             let facing = self
@@ -256,23 +284,22 @@ impl Game<'_> {
             );
             for (slot, stack) in shelf.items.iter().enumerate() {
                 let Some(stack) = stack else { continue };
-                let item = self.resolve_item(
-                    stack,
-                    DisplayContext::OnShelf,
-                    Some(&owner),
-                    seed.wrapping_add(slot as i32),
-                );
-                if item.is_empty() {
-                    continue;
-                }
-                let (lo, hi) = item.bounding_box();
-                let offset_y = -lo.y
-                    - if shelf.align_to_bottom {
-                        0.0
-                    } else {
-                        (hi.y - lo.y) / 2.0
-                    };
-                let pose =
+                let resolve = || {
+                    self.resolve_item(
+                        stack,
+                        DisplayContext::OnShelf,
+                        Some(&owner),
+                        seed.wrapping_add(slot as i32),
+                    )
+                };
+                let place = |(lo, hi): (glam::Vec3, glam::Vec3)| {
+                    let offset_y = -lo.y
+                        - if shelf.align_to_bottom {
+                            0.0
+                        } else {
+                            (hi.y - lo.y) / 2.0
+                        };
+
                     glam::Mat4::from_translation((at - camera).as_vec3() + glam::Vec3::splat(0.5))
                         * glam::Mat4::from_rotation_y(yaw.to_radians())
                         * glam::Mat4::from_translation(glam::Vec3::new(
@@ -281,9 +308,22 @@ impl Game<'_> {
                             -0.25,
                         ))
                         * glam::Mat4::from_scale(glam::Vec3::splat(0.25))
-                        * glam::Mat4::from_translation(glam::Vec3::new(0.0, offset_y, 0.0));
-                self.submit_item_world(&item, pose, light, out);
+                        * glam::Mat4::from_translation(glam::Vec3::new(0.0, offset_y, 0.0))
+                };
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if let Some(cache) = cache.as_mut() {
+                    cache.draw(self, stack, yaw, light, resolve, place, out);
+                    continue;
+                }
+                let item = resolve();
+                if !item.is_empty() {
+                    self.submit_item_world(&item, place(item.bounding_box()), light, out);
+                }
             }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9-shelf-test"))]
+        if let Some(dx9) = cache.as_mut() {
+            dx9.work.vertices = (out.len() - start) as u64;
         }
     }
 }

@@ -85,10 +85,12 @@ impl Renderer {
                     + self.gui_depth.bytes(),
             ),
             ("D3D9 retained CPU geometry", self.mesh_bytes as usize),
-            (
-                "D3D9 entity staging scratch",
-                self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>(),
-            ),
+            ("D3D9 entity staging scratch and quad indices", {
+                self.entity_scratch.bytes()
+                    + self.water_mask.capacity() * size_of::<dx::Vertex>()
+                    + self.entity_stage_vertices.capacity() * size_of::<dx::Vertex>()
+                    + self.device.user_index_bytes()
+            }),
             (
                 "D3D9 static block entity buffers and ranges",
                 self.static_entities.cpu_bytes(),
@@ -462,8 +464,7 @@ impl Renderer {
     pub fn cpu_pass_times(&self) -> Vec<(String, f32)> {
         self.stage_times
             .iter()
-            .filter(|(name, _)| name != "D3D9 CPU frame")
-            .cloned()
+            .map(|(name, ms)| (format!("D3D9 {name}"), *ms))
             .collect()
     }
     pub fn define_pack_macros(&self, macros: &mut horizon_shaders::Macros) {}
