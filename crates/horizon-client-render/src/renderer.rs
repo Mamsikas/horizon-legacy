@@ -3,6 +3,8 @@
 pub use crate::gfx::Frame;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 mod legacy;
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub use legacy::{ShelfDraw, ShelfTemplate, ShelfStats};
 #[cfg(not(all(windows, feature = "legacy-d3d9")))]
 pub use crate::gfx::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]

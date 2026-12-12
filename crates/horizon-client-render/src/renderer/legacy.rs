@@ -23,6 +23,7 @@ mod atlas;
 mod compat;
 mod entity_timing;
 mod frame;
+pub use frame::shelf_buffers::{ShelfDraw, ShelfStats, ShelfTemplate};
 mod glint;
 mod mesh;
 mod resident;
@@ -119,6 +120,7 @@ pub struct Renderer {
     entity_page_pending: bool,
     entity_ranges: [u64; 5],
     static_entities: frame::static_entities::Cache,
+    shelf_buffers: frame::shelf_buffers::Cache,
     gui_batches: frame::GuiBatches,
     gui_cache: frame::gui_cache::GuiCache,
     gui_vertices: Vec<dx::Vertex>,
@@ -147,6 +149,14 @@ pub struct Renderer {
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
+    pub fn stage_dx9_shelves(&mut self, items: &mut Vec<ShelfDraw>) {
+        self.shelf_buffers.stage(items);
+    }
+
+    pub fn dx9_shelf_stats(&self) -> ShelfStats {
+        self.shelf_buffers.stats
+    }
+
     pub(super) fn set_block_entity_ranges(&mut self, vertices: Option<[Range<usize>; 2]>) {
         self.entity_timing = vertices.map(EntityTiming::new);
     }
@@ -418,6 +428,9 @@ impl Renderer {
             entity_page_pending,
             entity_ranges: [0; 5],
             static_entities: frame::static_entities::Cache::new(static_entity_budget),
+            shelf_buffers: frame::shelf_buffers::Cache::new(
+                (mesh_budget / 16).min(4 << 20) as usize
+            ),
             gui_batches: frame::GuiBatches::new(dx::DrawState::default()),
             gui_cache: frame::gui_cache::GuiCache::default(),
             gui_vertices: Vec::new(),

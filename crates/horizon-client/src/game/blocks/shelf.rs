@@ -280,7 +280,8 @@ impl Game<'_> {
                         seed.wrapping_add(slot as i32),
                     )
                 };
-                let place = |(lo, hi): (glam::Vec3, glam::Vec3)| {
+                let relative = (at - camera).as_vec3();
+                let place = |(lo, hi): (glam::Vec3, glam::Vec3), relative: glam::Vec3| {
                     let offset_y = -lo.y
                         - if shelf.align_to_bottom {
                             0.0
@@ -288,7 +289,7 @@ impl Game<'_> {
                             (hi.y - lo.y) / 2.0
                         };
 
-                    glam::Mat4::from_translation((at - camera).as_vec3() + glam::Vec3::splat(0.5))
+                    glam::Mat4::from_translation(relative + glam::Vec3::splat(0.5))
                         * glam::Mat4::from_rotation_y(yaw.to_radians())
                         * glam::Mat4::from_translation(glam::Vec3::new(
                             (slot as f32 - 1.0) * 0.3125,
@@ -300,12 +301,22 @@ impl Game<'_> {
                 };
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if let Some(cache) = cache.as_mut() {
-                    cache.draw(self, stack, yaw, light, resolve, place, out);
+                    cache.draw(
+                        self,
+                        stack,
+                        yaw,
+                        light,
+                        [key.0, key.1, key.2],
+                        relative,
+                        resolve,
+                        place,
+                        out,
+                    );
                     continue;
                 }
                 let item = resolve();
                 if !item.is_empty() {
-                    self.submit_item_world(&item, place(item.bounding_box()), light, out);
+                    self.submit_item_world(&item, place(item.bounding_box(), relative), light, out);
                 }
             }
         }

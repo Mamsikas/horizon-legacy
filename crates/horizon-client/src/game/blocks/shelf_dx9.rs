@@ -1,5 +1,5 @@
 // game-module-cfg: all(windows, feature = "legacy-d3d9")
-//! DX9 shelf contents. Cache by model input, never by world position. Slots,
+//! DX9 shelf and frame models. CPU templates are shared by model and pose. Slots,
 //! alignment, facing, camera translation and light remain live every frame.
 use super::Game;
 use glam::{Mat4, Vec3, Vec4};
@@ -9,6 +9,7 @@ use horizon_client::{
     item_render::{self, ItemRenderState, ItemRenderer, LayerGeometry},
     items::ItemStack,
     mesher::Vertex,
+    renderer::{ShelfDraw, ShelfTemplate},
 };
 use std::{
     collections::HashMap,
@@ -26,23 +27,28 @@ pub(super) struct Cache {
     nether: bool,
     models: HashMap<Arc<str>, Option<Model>>,
     vertices: usize,
+    pub(super) draws: Vec<ShelfDraw>,
+    pub(super) frames: FrameTemplates,
 }
 
 struct Model {
     bounds: Bounds,
     matrix: Mat4,
     // The original facing angles are distinct even for +180 and -180.
-    templates: [Option<Box<[Vertex]>>; 5],
+    templates: [Option<Arc<ShelfTemplate>>; 5],
 }
 
 // A resolved layer alone cannot establish that its model is constant: a
 // compass or a clock could resolve to a different layer on the next frame.
-fn static_model(
+fn plain_stack(renderer: &ItemRenderer, stack: &ItemStack) -> bool {
+    stack.extra.is_none() && stack.damage == 0 && stack.count > 0 && renderer.cit.is_none()
+}
+
+fn static_matrix(
     renderer: &ItemRenderer,
     stack: &ItemStack,
     item: &ItemRenderState,
-    bounds: Bounds,
-) -> Option<Model> {
+) -> Option<Mat4> {
     let [layer] = item.layers.as_slice() else {
         return None;
     };
@@ -51,8 +57,6 @@ fn static_model(
         || !matches!(layer.geometry, LayerGeometry::Quads(_))
         || !layer.matrix.is_finite()
         || layer.matrix.row(3) != Vec4::W
-        || !bounds.0.is_finite()
-        || !bounds.1.is_finite()
     {
         return None;
     }
@@ -63,9 +67,21 @@ fn static_model(
     if !matches!(&definition.model, ItemModelNode::Model(model) if model.tints.is_empty()) {
         return None;
     }
+    Some(layer.matrix)
+}
+
+fn static_model(
+    renderer: &ItemRenderer,
+    stack: &ItemStack,
+    item: &ItemRenderState,
+    bounds: Bounds,
+) -> Option<Model> {
+    if !bounds.0.is_finite() || !bounds.1.is_finite() {
+        return None;
+    }
     Some(Model {
         bounds,
-        matrix: layer.matrix,
+        matrix: static_matrix(renderer, stack, item)?,
         templates: Default::default(),
     })
 }
@@ -101,7 +117,33 @@ fn replay(template: &[Vertex], translation: Vec3, light: u32, out: &mut Vec<Vert
     }));
 }
 
+// transform_point3 adds the combined translation last. Subtracting the camera
+// from already rounded vertices would make the template view-dependent.
+fn bake(
+    game: &Game<'_>,
+    item: &mut ItemRenderState,
+    pose: Mat4,
+    matrix: Mat4,
+    light: u32,
+    out: &mut Vec<Vertex>,
+) -> Vec<Vertex> {
+    let mut linear = pose;
+    linear.w_axis = Vec4::W;
+    item.layers[0].matrix.w_axis = Vec4::W;
+    let mut vertices = Vec::new();
+    game.submit_item_world(item, linear, 0, &mut vertices);
+    replay(&vertices, (pose * matrix).w_axis.truncate(), light, out);
+    vertices
+}
+
 impl Cache {
+    fn buffers_enabled(&self) -> bool {
+        true
+    }
+    pub(super) fn frames_enabled(&self) -> bool {
+        true
+    }
+
     pub(super) fn begin(&mut self, game: &Game<'_>) {
         let renderer = &game.pack.item_renderer;
         let atlas = game.gui.atlas.revision;
@@ -111,6 +153,7 @@ impl Cache {
             || self.nether != nether
         {
             self.models.clear();
+            self.frames = FrameTemplates::default();
             self.vertices = 0;
             self.renderer = Arc::downgrade(renderer);
             self.atlas = atlas;
@@ -125,14 +168,15 @@ impl Cache {
         stack: &ItemStack,
         yaw: f32,
         light: u32,
+        at: [i32; 3],
+        relative: Vec3,
         resolve: impl FnOnce() -> ItemRenderState,
-        place: impl Fn(Bounds) -> Mat4,
+        place: impl Fn(Bounds, Vec3) -> Mat4,
         out: &mut Vec<Vertex>,
     ) {
         let view = game.view_frustum.as_ref();
         let renderer = &game.pack.item_renderer;
-        let simple =
-            stack.extra.is_none() && stack.damage == 0 && stack.count > 0 && renderer.cit.is_none();
+        let simple = plain_stack(renderer, stack);
         let facing = match yaw {
             0.0 => 0,
             -90.0 => 1,
@@ -141,13 +185,25 @@ impl Cache {
             _ => 4,
         };
         if simple && let Some(Some(model)) = self.models.get(&stack.item) {
-            let pose = place(model.bounds);
+            let pose = place(model.bounds, relative);
             if outside(view, pose, model.bounds) {
                 return;
             }
             if let Some(template) = &model.templates[facing] {
+                if self.buffers_enabled() && template.eligible {
+                    self.draws.push(ShelfDraw {
+                        first: out.len(),
+                        at,
+                        offset: (place(model.bounds, Vec3::ZERO) * model.matrix)
+                            .w_axis
+                            .truncate(),
+                        light,
+                        template: template.clone(),
+                    });
+                }
+                // Keep the original stream for reset, capacity and allocation fallback.
                 replay(
-                    template,
+                    &template.vertices,
                     (pose * model.matrix).w_axis.truncate(),
                     light,
                     out,
@@ -160,7 +216,7 @@ impl Cache {
             return;
         }
         let bounds = item.bounding_box();
-        let pose = place(bounds);
+        let pose = place(bounds, relative);
         if simple && self.models.len() < MAX_MODELS && !self.models.contains_key(&stack.item) {
             self.models.insert(
                 stack.item.clone(),
@@ -181,22 +237,77 @@ impl Cache {
             && let LayerGeometry::Quads(baked) = &item.layers[0].geometry
             && baked.quads.len() <= (MAX_VERTICES - self.vertices) / 4
         {
-            // glam's transform_point3 adds the combined translation last.
-            // Bake only the linear part. Subtracting a camera origin from
-            // already rounded positions would make the result camera-dependent.
-            let mut linear = pose;
-            linear.w_axis = Vec4::W;
-            item.layers[0].matrix.w_axis = Vec4::W;
-            let mut vertices = Vec::new();
-            game.submit_item_world(&item, linear, 0, &mut vertices);
+            let vertices = bake(game, &mut item, pose, model.matrix, light, out);
             self.vertices += vertices.len();
+            model.templates[facing] = Some(Arc::new(ShelfTemplate::new(vertices)));
+            return;
+        }
+        game.submit_item_world(&item, pose, light, out);
+    }
+}
+
+// FIXED and ON_SHELF have different display transforms. Share the eligibility
+// rules and vertex encoder, but never reuse one context's geometry in the other.
+#[derive(Default)]
+pub(super) struct FrameTemplates {
+    models: HashMap<Arc<str>, Option<Framed>>,
+    vertices: usize,
+}
+struct Framed {
+    matrix: Mat4,
+    orientations: Vec<([u32; 9], Box<[Vertex]>)>,
+}
+
+fn orientation(pose: Mat4) -> [u32; 9] {
+    glam::Mat3::from_mat4(pose)
+        .to_cols_array()
+        .map(f32::to_bits)
+}
+
+impl FrameTemplates {
+    pub(super) fn draw(
+        &mut self,
+        game: &Game<'_>,
+        stack: &ItemStack,
+        pose: Mat4,
+        light: u32,
+        resolve: impl FnOnce() -> ItemRenderState,
+        out: &mut Vec<Vertex>,
+    ) {
+        let renderer = &game.pack.item_renderer;
+        let simple = plain_stack(renderer, stack);
+        let key = orientation(pose);
+        if simple
+            && let Some(Some(model)) = self.models.get(&stack.item)
+            && let Some((_, vertices)) =
+                model.orientations.iter().find(|(cached, _)| *cached == key)
+        {
             replay(
-                &vertices,
+                vertices,
                 (pose * model.matrix).w_axis.truncate(),
                 light,
                 out,
             );
-            model.templates[facing] = Some(vertices.into_boxed_slice());
+            return;
+        }
+        let mut item = resolve();
+        if simple && self.models.len() < MAX_MODELS && !self.models.contains_key(&stack.item) {
+            let entry = static_matrix(renderer, stack, &item).map(|matrix| Framed {
+                matrix,
+                orientations: Vec::new(),
+            });
+            self.models.insert(stack.item.clone(), entry);
+        }
+        if simple
+            && let Some(Some(model)) = self.models.get_mut(&stack.item)
+            && model.orientations.len() < 48
+            && let [layer] = item.layers.as_slice()
+            && let LayerGeometry::Quads(baked) = &layer.geometry
+            && baked.quads.len() <= (MAX_VERTICES - self.vertices) / 4
+        {
+            let vertices = bake(game, &mut item, pose, model.matrix, light, out);
+            self.vertices += vertices.len();
+            model.orientations.push((key, vertices.into_boxed_slice()));
             return;
         }
         game.submit_item_world(&item, pose, light, out);
@@ -206,6 +317,23 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_orientation_ignores_translation_but_preserves_item_rotation_and_scale() {
+        let pose = Mat4::from_rotation_y(1.2) * Mat4::from_rotation_x(0.7);
+        for p in [Vec3::ZERO, Vec3::splat(40.), Vec3::new(-11.45, 3.2, 0.53)] {
+            let moved = Mat4::from_translation(p) * pose;
+            assert_eq!(orientation(pose), orientation(moved));
+            assert_ne!(
+                orientation(pose),
+                orientation(moved * Mat4::from_rotation_z(0.785))
+            );
+            assert_ne!(
+                orientation(pose),
+                orientation(moved * Mat4::from_scale(Vec3::splat(0.5)))
+            );
+        }
+    }
 
     #[test]
     fn projected_box_keeps_overhanging_corners_for_every_facing() {

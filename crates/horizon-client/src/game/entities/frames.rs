@@ -498,9 +498,7 @@ impl Game<'_> {
             self.frame_output_changed(f.pos);
         }
         self.drop_frame_items(&mut f, with_frame, by_player, creative);
-        if !with_frame
-            && let Some(now) = self.item_frames.iter().position(|g| g.id == entity_id)
-        {
+        if !with_frame && let Some(now) = self.item_frames.iter().position(|g| g.id == entity_id) {
             self.item_frames[now].random = f.random.clone();
         }
         // BLOCK_CHANGE by the attacker after the drops: ItemFrame.hurtServer
@@ -888,17 +886,39 @@ impl Game<'_> {
         // `extractRenderState`: FIXED, seeded by the frame entity.
         let skinning = self.skinning();
         let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut dx9_frames =
+            (!skinning && block_model_columns.is_some()).then(|| self.dx9_shelves.borrow_mut());
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let _frame_items = dx9_frames
+            .as_ref()
+            .map(|_| horizon_client::spans::guard("eg_frame_items"));
         for item in items {
             let entity_start = out.len();
             self.mark_entity(entity_start, item.kind);
             self.mark_motion(entity_start, Self::MOTION_FRAME_ITEM | u64::from(item.id));
-            let state = self.resolve_item(
-                &item.stack,
-                horizon_assets::item_model::DisplayContext::Fixed,
-                Some(&item.owner),
-                item.id as i32,
-            );
+            let resolve = || {
+                self.resolve_item(
+                    &item.stack,
+                    horizon_assets::item_model::DisplayContext::Fixed,
+                    Some(&item.owner),
+                    item.id as i32,
+                )
+            };
             let light = horizon_client::block_entity_render::vertex_light(item.light);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some(cache) = dx9_frames.as_mut()
+                && cache.frames_enabled()
+            {
+                cache
+                    .frames
+                    .draw(self, &item.stack, item.matrix, light, resolve, out);
+                if item.cull {
+                    self.cull_skinned(out, entity_start, None);
+                }
+                continue;
+            }
+            let state = resolve();
             // Posed on the GPU when every layer can be.
             let skinned = skinning
                 .then(|| self.submit_item_skinned(&state, &[item.matrix], light, lights))
@@ -910,6 +930,8 @@ impl Game<'_> {
                 self.cull_skinned(out, entity_start, skinned);
             }
         }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        drop((_frame_items, dx9_frames));
         // Maps: keyed by their map id, which several frames can show, so they stay unmarked.
         self.mark_motion(out.len(), 0);
         // Nearest first: past the atlas's map slots, the far ones go without.

@@ -33,11 +33,16 @@ impl EntityScratch {
 pub(super) struct Output {
     list: Vec<Batch>,
     used: usize,
+    barrier: bool,
 }
 
 impl Output {
     pub(super) fn new(list: Vec<Batch>) -> Self {
-        Self { list, used: 0 }
+        Self {
+            list,
+            used: 0,
+            barrier: false,
+        }
     }
 
     fn start(&mut self, page: usize, state: DrawState, beam_v: Option<[f32; 2]>) -> &mut Batch {
@@ -57,11 +62,18 @@ impl Output {
         }
         let batch = &mut self.list[self.used];
         self.used += 1;
+        self.barrier = false;
         batch
     }
 
+    // A resident draw will appear between these two dynamic runs.
+    pub(super) fn boundary(&mut self) -> usize {
+        self.barrier = true;
+        self.used
+    }
+
     pub(super) fn material(&mut self, page: usize, state: DrawState) -> &mut Batch {
-        if self.used != 0 && self.list[self.used - 1].continues(page, state) {
+        if !self.barrier && self.used != 0 && self.list[self.used - 1].continues(page, state) {
             return &mut self.list[self.used - 1];
         }
         self.start(page, state, None)
@@ -86,6 +98,17 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserted_buffer_splits_even_equal_materials() {
+        let mut out = Output::new(Vec::new());
+        assert_eq!(out.boundary(), 0);
+        out.material(1, DrawState::default());
+        assert_eq!(out.boundary(), 1);
+        out.material(1, DrawState::default());
+        out.material(1, DrawState::default());
+        assert_eq!(out.finish().len(), 2);
+    }
 
     #[test]
     fn reused_lists_emit_only_current_vertices_and_materials() {

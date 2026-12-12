@@ -8556,6 +8556,8 @@ impl Game<'_> {
             self.view_frustum
         };
         // Keep the buffer local while builders need mutable access to the game.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.dx9_shelves.get_mut().draws.clear();
         let mut entities = std::mem::take(&mut self.entity_vertices);
         entities.clear();
         let mut static_block_entities = std::sync::Arc::from([]);
@@ -8880,6 +8882,8 @@ impl Game<'_> {
                 });
                 self.native_shaders.hand_over(renderer);
                 renderer.stage_prepared_draws(&prepared_draws);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                renderer.stage_dx9_shelves(&mut self.dx9_shelves.get_mut().draws);
                 consume(renderer, &frame)
             }
             None => Err("renderer".into()),

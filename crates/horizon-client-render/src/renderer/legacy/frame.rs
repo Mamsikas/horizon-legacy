@@ -3,6 +3,7 @@ use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
 pub(super) mod gui_cache;
+pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
 
 pub(super) struct Batch {
@@ -865,6 +866,7 @@ impl Renderer {
                 projection.to_cols_array(),
             )?;
             self.stamp("terrain solid", &mut clock);
+            self.shelf_buffers.matrices = (view.view, projection);
             self.draw_entities(frame, frame.entities, fog, 0)?;
             if let Some(timing) = &mut self.entity_timing {
                 timing.finish_dynamic(frame.entities.len() / 4, clock.elapsed());
@@ -1059,7 +1061,13 @@ impl Renderer {
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
         let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());
-        for (part, range) in ranges.into_iter().enumerate() {
+        for (part, range, packet) in self.shelf_buffers.segments(ranges, phase) {
+            if let Some(index) = packet {
+                if phase == 0 {
+                    self.shelf_buffers.insert_before(index, batches.boundary());
+                }
+                continue;
+            }
             if range.is_empty() {
                 continue;
             }
@@ -1325,6 +1333,14 @@ impl Renderer {
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);
         let mut compact = dynamic && self.hud.atlas.entity_view().is_some();
+        if phase == 0 {
+            let start = self.entity_timing.as_ref().map(|_| Instant::now());
+            self.shelf_buffers
+                .prepare(&mut self.device, &self.hud.atlas, input.len())?;
+            if let (Some(start), Some(t)) = (start, self.entity_timing.as_mut()) {
+                t.block_cpu += start.elapsed();
+            }
+        }
         let mut batches = self.entity_batches(frame, input, fog, phase, compact)?;
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_convert");
@@ -1394,9 +1410,14 @@ impl Renderer {
                 }
             }
         }
-        let staged = self.entity_staging
-            && dynamic
-            && self.try_stage_entity_batches(&batches, &sprite_batches, compact)?;
+        let staged = if phase == 0 && self.shelf_buffers.has_packets() {
+            self.draw_with_shelves(frame.camera, fog, &batches, &sprite_batches, compact)?;
+            true
+        } else {
+            self.entity_staging
+                && dynamic
+                && self.try_stage_entity_batches(&batches, &sprite_batches, compact)?
+        };
         if !staged {
             draw_pixels(
                 &mut self.device,

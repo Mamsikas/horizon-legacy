@@ -33,7 +33,7 @@ impl Renderer {
             ),
             (
                 "D3D9 static block entity VB (system memory)",
-                self.static_entities.vertex_bytes(),
+                self.static_entities.vertex_bytes() + self.shelf_buffers.bytes() as u64,
             ),
             (
                 "D3D9 cached visibility indices (caps-selected pool)",
