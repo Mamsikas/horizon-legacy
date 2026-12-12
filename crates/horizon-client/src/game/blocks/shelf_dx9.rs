@@ -3,7 +3,10 @@
 //! alignment, facing, camera translation and light remain live every frame.
 use super::Game;
 use glam::{Mat4, Vec3, Vec4};
-use horizon_assets::item_model::{ItemModelNode, identifier};
+use horizon_assets::{
+    item_bake::BakedItemModel,
+    item_model::{FoilType, ItemModelNode, identifier},
+};
 use horizon_client::{
     gfx::JoinedFrusta,
     item_render::{self, ItemRenderState, ItemRenderer, LayerGeometry},
@@ -20,8 +23,21 @@ type Bounds = (Vec3, Vec3);
 const MAX_MODELS: usize = 1024;
 const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
+#[cfg(feature = "legacy-d3d9-models-test")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum Variant {
+    A,
+    B,
+    C,
+    #[default]
+    D,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
+    #[cfg(feature = "legacy-d3d9-models-test")]
+    pub(super) variant: Variant,
+    resolved: ResolvedTemplates,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
     nether: bool,
@@ -140,16 +156,42 @@ fn bake(
     light: u32,
     out: &mut Vec<Vertex>,
 ) -> Vec<Vertex> {
+    let vertices = local_vertices(game, item, pose);
+    replay(&vertices, (pose * matrix).w_axis.truncate(), light, out);
+    vertices
+}
+
+fn local_vertices(game: &Game<'_>, item: &mut ItemRenderState, pose: Mat4) -> Vec<Vertex> {
     let mut linear = pose;
     linear.w_axis = Vec4::W;
     item.layers[0].matrix.w_axis = Vec4::W;
     let mut vertices = Vec::new();
     game.submit_item_world(item, linear, 0, &mut vertices);
-    replay(&vertices, (pose * matrix).w_axis.truncate(), light, out);
     vertices
 }
 
 impl Cache {
+    pub(super) fn frame_models_enabled(&self) -> bool {
+        #[cfg(feature = "legacy-d3d9-models-test")]
+        {
+            matches!(self.variant, Variant::B | Variant::D)
+        }
+        #[cfg(not(feature = "legacy-d3d9-models-test"))]
+        {
+            true
+        }
+    }
+    pub(super) fn shelf_models_enabled(&self) -> bool {
+        #[cfg(feature = "legacy-d3d9-models-test")]
+        {
+            matches!(self.variant, Variant::C | Variant::D)
+        }
+        #[cfg(not(feature = "legacy-d3d9-models-test"))]
+        {
+            true
+        }
+    }
+
     /// Frame models have six directions and four variants. Cache one copy
     /// per orientation, in local coordinates. The dynamic copy still goes
     /// through the normal vertex occlusion check before staging any draw.
@@ -191,6 +233,7 @@ impl Cache {
         {
             self.models.clear();
             self.frames = FrameTemplates::default();
+            self.resolved = Default::default();
             self.bodies = Default::default();
             self.body_vertices = 0;
             self.vertices = 0;
@@ -212,7 +255,7 @@ impl Cache {
         resolve: impl FnOnce() -> ItemRenderState,
         place: impl Fn(Bounds, Vec3) -> Mat4,
         out: &mut Vec<Vertex>,
-    ) {
+    ) -> Result<bool, &'static str> {
         let view = game.view_frustum.as_ref();
         let renderer = &game.pack.item_renderer;
         let simple = plain_stack(renderer, stack);
@@ -226,7 +269,7 @@ impl Cache {
         if simple && let Some(Some(model)) = self.models.get(&stack.item) {
             let pose = place(model.bounds, relative);
             if outside(view, pose, model.bounds) {
-                return;
+                return Ok(false);
             }
             if let Some(template) = &model.templates[facing] {
                 if template.eligible {
@@ -247,12 +290,12 @@ impl Cache {
                     light,
                     out,
                 );
-                return;
+                return Ok(false);
             }
         }
         let mut item = resolve();
         if item.is_empty() {
-            return;
+            return Ok(false);
         }
         let bounds = item.bounding_box();
         let pose = place(bounds, relative);
@@ -269,7 +312,7 @@ impl Cache {
             .all(|l| matches!(l.geometry, LayerGeometry::Quads(_)))
             && outside(view, pose, bounds)
         {
-            return;
+            return Ok(false);
         }
         if simple
             && let Some(Some(model)) = self.models.get_mut(&stack.item)
@@ -279,9 +322,173 @@ impl Cache {
             let vertices = bake(game, &mut item, pose, model.matrix, light, out);
             self.vertices += vertices.len();
             model.templates[facing] = Some(Arc::new(ShelfTemplate::new(vertices)));
-            return;
+            return Err("cold");
+        }
+        if self.shelf_models_enabled() {
+            let placement = Some((at, place(bounds, Vec3::ZERO).w_axis.truncate()));
+            let hit = self.resolved.draw(
+                game,
+                &mut item,
+                pose,
+                light,
+                out,
+                placement,
+                ShelfTemplate::new,
+            )?;
+            if let Some(draw) = hit.draw {
+                self.draws.push(draw);
+            }
+            return Ok(true);
         }
         game.submit_item_world(&item, pose, light, out);
+        Err("live")
+    }
+}
+
+// The old cache skips resolution only for context-independent models. The
+// second cache runs *after* live resolution, so clocks, changed components,
+// tints and model overrides all get to select their geometry every frame.
+#[derive(Hash, PartialEq, Eq)]
+struct ResolvedKey {
+    model: usize,
+    matrix: [u32; 16],
+    orientation: [u32; 9],
+    colors: [i32; 4],
+    tier: u8,
+}
+
+impl ResolvedKey {
+    fn new(model: usize, matrix: Mat4, pose: Mat4, tints: &[i32], tier: u8) -> Option<Self> {
+        if tints.len() > 4 || !matrix.is_finite() || matrix.row(3) != Vec4::W {
+            return None;
+        }
+        // submit_quads fills missing tint indices with opaque white.
+        let mut colors = [-1; 4];
+        colors[..tints.len()].copy_from_slice(tints);
+        Some(Self {
+            model,
+            matrix: matrix.to_cols_array().map(f32::to_bits),
+            orientation: orientation(pose),
+            colors,
+            tier,
+        })
+    }
+}
+
+struct ResolvedEntry {
+    // Reserve the Arc allocation while its address is a key. This prevents
+    // pointer reuse after eviction without keeping the mesh payload alive.
+    _identity: Weak<BakedItemModel>,
+    template: Arc<ShelfTemplate>,
+}
+
+#[derive(Default)]
+struct ResolvedTemplates {
+    entries: HashMap<ResolvedKey, ResolvedEntry>,
+    vertices: usize,
+}
+
+pub(super) struct Reuse {
+    pub(super) draw: Option<ShelfDraw>,
+    pub(super) resolved: bool,
+}
+
+impl ResolvedTemplates {
+    // Each display context has its own bounded pool. Do not evict the
+    // existing static CPU templates when a selector cycles through models.
+    fn lookup(
+        &mut self,
+        game: &Game<'_>,
+        item: &mut ItemRenderState,
+        pose: Mat4,
+        make: fn(Vec<Vertex>) -> ShelfTemplate,
+    ) -> Result<(Arc<ShelfTemplate>, bool), &'static str> {
+        let [layer] = item.layers.as_slice() else {
+            return Err("layers");
+        };
+        if item.animated || layer.foil != FoilType::None {
+            return Err("animated_or_foil");
+        }
+        if item.hdr_light != 0 {
+            return Err("hdr");
+        }
+        let LayerGeometry::Quads(baked) = &layer.geometry else {
+            return Err("special");
+        };
+        let key = ResolvedKey::new(
+            Arc::as_ptr(baked) as usize,
+            layer.matrix,
+            pose,
+            &layer.tints,
+            item.hdr_tier,
+        )
+        .ok_or("matrix_or_tints")?;
+        if let Some(entry) = self.entries.get(&key) {
+            return Ok((entry.template.clone(), true));
+        }
+        const LIMIT: usize = (2 << 20) / size_of::<Vertex>();
+        if self.entries.len() >= 256 || baked.quads.len() > (LIMIT - self.vertices) / 4 {
+            return Err("resolved_capacity");
+        }
+        let identity = Arc::downgrade(baked);
+        let template = Arc::new(make(local_vertices(game, item, pose)));
+        self.vertices += template.vertices.len();
+        self.entries.insert(
+            key,
+            ResolvedEntry {
+                _identity: identity,
+                template: template.clone(),
+            },
+        );
+        Ok((template, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        game: &Game<'_>,
+        item: &mut ItemRenderState,
+        pose: Mat4,
+        light: u32,
+        out: &mut Vec<Vertex>,
+        placement: Option<([i32; 3], Vec3)>,
+        make: fn(Vec<Vertex>) -> ShelfTemplate,
+    ) -> Result<Reuse, &'static str> {
+        let matrix = item
+            .layers
+            .first()
+            .map(|l| l.matrix)
+            .unwrap_or(Mat4::IDENTITY);
+        let (template, hit) = match self.lookup(game, item, pose, make) {
+            Ok(entry) => entry,
+            Err(reason) => {
+                game.submit_item_world(item, pose, light, out);
+                return Err(reason);
+            }
+        };
+        let first = out.len();
+        replay(
+            &template.vertices,
+            (pose * matrix).w_axis.truncate(),
+            light,
+            out,
+        );
+        if !hit {
+            return Err("resolved_cold");
+        }
+        let draw = placement
+            .filter(|_| template.eligible)
+            .map(|(at, origin)| ShelfDraw {
+                first,
+                at,
+                offset: origin + pose.transform_vector3(matrix.w_axis.truncate()),
+                light,
+                template,
+            });
+        Ok(Reuse {
+            draw,
+            resolved: true,
+        })
     }
 }
 
@@ -289,6 +496,7 @@ impl Cache {
 // rules and vertex encoder, but never reuse one context's geometry in the other.
 #[derive(Default)]
 pub(super) struct FrameTemplates {
+    resolved: ResolvedTemplates,
     models: HashMap<Arc<str>, Result<Framed, &'static str>>,
     vertices: usize,
 }
@@ -314,7 +522,8 @@ impl FrameTemplates {
         resolve: impl FnOnce() -> ItemRenderState,
         out: &mut Vec<Vertex>,
         placement: Option<([i32; 3], Vec3)>,
-    ) -> Result<Option<ShelfDraw>, &'static str> {
+        use_resolved: bool,
+    ) -> Result<Reuse, &'static str> {
         let renderer = &game.pack.item_renderer;
         let simple = plain_stack(renderer, stack);
         let key = orientation(pose);
@@ -330,7 +539,7 @@ impl FrameTemplates {
                 light,
                 out,
             );
-            return Ok(placement
+            let draw = placement
                 .filter(|_| template.eligible)
                 .map(|(at, origin)| ShelfDraw {
                     first,
@@ -338,7 +547,11 @@ impl FrameTemplates {
                     offset: origin + pose.transform_vector3(model.matrix.w_axis.truncate()),
                     light,
                     template: template.clone(),
-                }));
+                });
+            return Ok(Reuse {
+                draw,
+                resolved: false,
+            });
         }
         let mut item = resolve();
         if simple && self.models.len() < MAX_MODELS && !self.models.contains_key(&stack.item) {
@@ -362,6 +575,17 @@ impl FrameTemplates {
                 .push((key, Arc::new(ShelfTemplate::framed_item(vertices))));
             return Err("cold");
         }
+        if use_resolved {
+            return self.resolved.draw(
+                game,
+                &mut item,
+                pose,
+                light,
+                out,
+                placement,
+                ShelfTemplate::framed_item,
+            );
+        }
         game.submit_item_world(&item, pose, light, out);
         Err(if stack.extra.is_some() {
             "components"
@@ -382,6 +606,43 @@ impl FrameTemplates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "legacy-d3d9-models-test")]
+    #[test]
+    fn trials_switch_only_resolved_models() {
+        let mut cache = Cache::default();
+        assert_eq!(cache.variant, Variant::D);
+        for (variant, expected) in [
+            (Variant::A, (false, false)),
+            (Variant::B, (true, false)),
+            (Variant::C, (false, true)),
+            (Variant::D, (true, true)),
+        ] {
+            cache.variant = variant;
+            assert_eq!(
+                (cache.frame_models_enabled(), cache.shelf_models_enabled()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_identity_tracks_the_selected_asset_colors_and_transform() {
+        let key = |id, matrix, pose, colors: &[i32], tier| {
+            ResolvedKey::new(id, matrix, pose, colors, tier).unwrap()
+        };
+        let i = Mat4::IDENTITY;
+        let a = key(1, i, i, &[0x11], 0);
+        let moved = Mat4::from_translation(Vec3::X);
+        assert!(a == key(1, i, moved, &[0x11], 0));
+        assert!(a != key(2, i, i, &[0x11], 0));
+        assert!(a != key(1, i, i, &[0x22], 0));
+        assert!(a != key(1, moved, i, &[0x11], 0));
+        assert!(a != key(1, i, Mat4::from_rotation_z(1.), &[0x11], 0));
+        assert!(a != key(1, i, i, &[0x11], 1));
+        assert!(ResolvedKey::new(1, i, i, &[0; 5], 0).is_none());
+        assert!(ResolvedKey::new(1, Mat4::NAN, i, &[], 0).is_none());
+    }
 
     #[test]
     fn shared_frame_body_keeps_live_position_and_light() {

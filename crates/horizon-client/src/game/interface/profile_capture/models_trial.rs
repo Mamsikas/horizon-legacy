@@ -1,0 +1,438 @@
+//! Temporary DX9 trials. Frame work is charged before switching the renderer.
+use super::*;
+use crate::game::{dx9_scene::Work, shelf_dx9::Variant};
+
+pub(super) const SCENES: [&str; 1] = ["models"];
+const AMPLITUDE: f64 = 0.18;
+const CYCLES: f64 = 2.0;
+const TURN: f32 = 6.;
+type Pose = ([f64; 3], f32, f32);
+const VARIANTS: [Variant; 4] = [Variant::A, Variant::B, Variant::C, Variant::D];
+// Each arm occupies each position once. Within the four rounds, every
+// ordered pair of different arms occurs once as a transition.
+const ORDER: [usize; 16] = [0, 1, 3, 2, 1, 2, 0, 3, 2, 3, 1, 0, 3, 0, 2, 1];
+const WARMUP: f64 = 0.5;
+const MEASURE: f64 = 7.0;
+type View = ([f64; 3], f32, f32, f32);
+
+pub(crate) fn commands(mut tree: Dispatcher) -> Dispatcher {
+    if tree.has_horizon_profiler() {
+        let profiler = tree.find("profiler").unwrap();
+        let start = tree.literal(profiler, "start");
+        let client = tree.literal(start, "client");
+        for scene in SCENES {
+            let node = tree.literal(client, scene);
+            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        }
+    }
+    tree
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    frames: u64,
+    seconds: f64,
+    moving: u64,
+    translated: u64,
+    translated_frames_reused: u64,
+    translated_shelves_reused: u64,
+    geometry: f64,
+    prep: f64,
+    scan: f64,
+    items: f64,
+    stands: f64,
+    paintings: f64,
+    convert: f64,
+    buffers: f64,
+    submit: f64,
+    hud: f64,
+    work: Work,
+}
+impl Counts {
+    fn record(&mut self, seconds: f64, spans: &[Span], work: Work, moving: bool, translated: bool) {
+        self.frames += 1;
+        self.seconds += seconds;
+        self.moving += u64::from(moving);
+        if translated {
+            self.translated += 1;
+            self.translated_frames_reused += work.frame_resolved_vertices;
+            self.translated_shelves_reused += work.shelf_resolved_vertices;
+        }
+        self.work.add(work);
+        for span in spans {
+            let ms = f64::from(span.ms);
+            match span.name {
+                "entity_geometry" => self.geometry += ms,
+                "eg_shelves" => self.prep += ms,
+                "eg_frame_scan" => self.scan += ms,
+                "eg_armor_stands" => self.stands += ms,
+                "eg_paintings" => self.paintings += ms,
+                "eg_frame_items" => self.items += ms,
+                "d3d9_dynamic_entity_convert" => self.convert += ms,
+                "d3d9_shelf_buffers" => self.buffers += ms,
+                "d3d9_dynamic_entity_submit" => self.submit += ms,
+                "hud" => self.hud += ms,
+                _ => {}
+            }
+        }
+    }
+    fn report(&self) -> String {
+        let n = self.frames.max(1) as f64;
+        format!(
+            "frames={} measured_s={:.3} fps={:.3} geometry_ms={:.4} shelves_ms={:.4} frame_scan_ms={:.4} frame_items_ms={:.4} stands_ms={:.4} paintings_ms={:.4} convert_ms={:.4} buffers_ms={:.4} submit_ms={:.4} hud_ms={:.4} moving_frames={} translated_frames={} translated_frame_resolved_vertices={} translated_shelf_resolved_vertices={}{}",
+            self.frames,
+            self.seconds,
+            self.frames as f64 / self.seconds.max(1e-6),
+            self.geometry / n,
+            self.prep / n,
+            self.scan / n,
+            self.items / n,
+            self.stands / n,
+            self.paintings / n,
+            self.convert / n,
+            self.buffers / n,
+            self.submit / n,
+            self.hud / n,
+            self.moving,
+            self.translated,
+            self.translated_frames_reused,
+            self.translated_shelves_reused,
+            self.work.report()
+        )
+    }
+}
+pub(super) struct Run {
+    scene: usize,
+    reverse: bool,
+    block: usize,
+    started: f64,
+    measuring: bool,
+    previous: f64,
+    anchor: Option<Pose>,
+    interrupted: bool,
+    first: Option<View>,
+    last: Option<View>,
+    slot: Counts,
+    totals: [Counts; 4],
+}
+
+impl Run {
+    fn new(scene: usize, reverse: bool, now: f64) -> Self {
+        Self {
+            scene,
+            reverse,
+            block: 0,
+            started: now,
+            measuring: false,
+            previous: now,
+            anchor: None,
+            interrupted: false,
+            first: None,
+            last: None,
+            slot: Counts::default(),
+            totals: [Counts::default(); 4],
+        }
+    }
+
+    fn arm(&self) -> usize {
+        ORDER[if self.reverse {
+            ORDER.len() - 1 - self.block
+        } else {
+            self.block
+        }]
+    }
+    fn variant(&self) -> Variant {
+        VARIANTS[self.arm()]
+    }
+
+    // Move the render eye across the player's width. Each measured block
+    // starts from the same pose and repeats the same time-based path.
+    fn camera(&mut self, live: Pose, now: f64) -> Pose {
+        if self.interrupted {
+            return live;
+        }
+        let ([x, y, z], yaw, pitch) = *self.anchor.get_or_insert(live);
+        let [cx, cy, cz] = live.0;
+        if (cx - x).abs().max((cy - y).abs()).max((cz - z).abs()) > 0.05 {
+            // Do not leave a fixed eye behind when the player moves or teleports.
+            self.interrupted = true;
+            return live;
+        }
+        let t = if self.measuring {
+            ((now - self.started) / MEASURE).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let shift = AMPLITUDE * (std::f64::consts::TAU * CYCLES * t).sin();
+        let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
+        let turn = TURN * (std::f64::consts::TAU * t).sin() as f32;
+        ([x + cos * shift, y, z + sin * shift], yaw + turn, pitch)
+    }
+
+    fn phase(&self, phase: &str) -> String {
+        format!(
+            "DX9 models scene={} block={} variant={:?} phase={phase}",
+            SCENES[self.scene],
+            self.block + 1,
+            self.variant()
+        )
+    }
+
+    fn frame(
+        &mut self,
+        now: f64,
+        view: View,
+        spans: &[Span],
+        work: Work,
+        mut mark: impl FnMut(String),
+    ) -> bool {
+        let elapsed = now - std::mem::replace(&mut self.previous, now);
+        let translated = self.last.is_some_and(|last| last.0 != view.0);
+        let moving = self.last.replace(view).is_some_and(|last| last != view);
+        if !self.measuring {
+            if now - self.started >= WARMUP {
+                self.measuring = true;
+                self.started = now;
+                mark(self.phase("measure"));
+            }
+            return false;
+        }
+        self.first.get_or_insert(view);
+        let arm = self.arm();
+        for counts in [&mut self.slot, &mut self.totals[arm]] {
+            counts.record(elapsed, spans, work, moving, translated);
+        }
+        if now - self.started < MEASURE {
+            return false;
+        }
+        mark(format!("{} {}", self.phase("end"), self.slot.report()));
+        self.block += 1;
+        if self.block == ORDER.len() {
+            return true;
+        }
+        self.slot = Counts::default();
+        self.measuring = false;
+        self.started = now;
+        mark(self.phase("warmup"));
+        false
+    }
+}
+
+fn mark(perf: &mut ClientPerf, t: f64, message: String) {
+    log::info!("{message}");
+    perf.mark(t, &message);
+}
+
+impl Game<'_> {
+    pub(in crate::game) fn models_camera(
+        &mut self,
+        pose: (glam::DVec3, f32, f32),
+    ) -> (glam::DVec3, f32, f32) {
+        let Some(run) = self.profile.models_trial.as_mut() else {
+            return pose;
+        };
+        let (xyz, yaw, pitch) =
+            run.camera((pose.0.to_array(), pose.1, pose.2), self.profile.perf.now());
+        (glam::DVec3::from_array(xyz), yaw, pitch)
+    }
+
+    pub(super) fn start_models_trial(&mut self, scene: usize) {
+        if self.profile_busy()
+            || self.player.is_none()
+            || !self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
+        {
+            return self.profiler_status();
+        }
+        let options = StartOptions {
+            samples: false,
+            gpu: GpuSwitch::Off,
+            ..StartOptions::default()
+        };
+        if let Err(err) = self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command)
+        {
+            return self.notify(lines::error(&err.to_string()));
+        }
+        let now = self.profile.perf.now();
+        let run = Run::new(scene, self.profile.reverse_models[scene], now);
+        self.profile.reverse_models[scene] = !run.reverse;
+        self.dx9_shelves.get_mut().variant = run.variant();
+        let sha = option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown");
+        mark(
+            &mut self.profile.perf,
+            now,
+            format!(
+                "DX9 models scene={} sha={sha} warmup_s={WARMUP} measure_s={MEASURE} blocks={} camera=lateral_yaw amplitude={AMPLITUDE} cycles={CYCLES} yaw_deg={TURN} A=2fab12d4e4 B=resolved_frames C=resolved_shelves D=both adapter={}",
+                SCENES[scene],
+                ORDER.len(),
+                self.renderer.as_ref().unwrap().export_adapter_name()
+            ),
+        );
+        mark(&mut self.profile.perf, now, run.phase("warmup"));
+        self.profile.models_trial = Some(run);
+        self.notify(lines::started(Some(ProfileSide::Client)));
+        self.notify(lines::marked(SCENES[scene]));
+    }
+
+    pub(super) fn advance_models_trial(&mut self, now: f64, spans: &[Span]) {
+        let Some(run) = &mut self.profile.models_trial else {
+            return;
+        };
+        if !self.profile.perf.capturing() {
+            return self.finish_models_trial(now);
+        }
+        if let Some(view) = self.locator_camera
+            && !run.interrupted
+            && self.player.is_some()
+            && self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
+        {
+            let cache = self.dx9_shelves.get_mut();
+            let work = self.dx9_scene.get_mut().current;
+            if !run.frame(now, view, spans, work, |s| {
+                mark(&mut self.profile.perf, now, s)
+            }) {
+                cache.variant = run.variant();
+                return;
+            }
+        }
+        if let Err(err) = self.stop_profile(StopReason::Normal) {
+            self.notify(lines::error(&err.to_string()));
+        }
+    }
+
+    pub(super) fn finish_models_trial(&mut self, now: f64) {
+        let Some(run) = self.profile.models_trial.take() else {
+            return;
+        };
+        self.dx9_shelves.get_mut().variant = Variant::D;
+        let scene = SCENES[run.scene];
+        let complete = run.block == ORDER.len() && !run.interrupted;
+        mark(
+            &mut self.profile.perf,
+            now,
+            format!(
+                "DX9 models camera scene={scene} anchor={:?} player_moved={} first={:?} last={:?}",
+                run.anchor, run.interrupted, run.first, run.last
+            ),
+        );
+        for (variant, total) in VARIANTS.into_iter().zip(run.totals) {
+            mark(
+                &mut self.profile.perf,
+                now,
+                format!(
+                    "DX9 models result scene={scene} variant={variant:?} complete={complete} {}",
+                    total.report()
+                ),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn balanced_trials_include_the_last_frame_exclude_warmup_and_measure_each_arm() {
+        for reverse in [false, true] {
+            let mut run = Run::new(0, reverse, 0.);
+            let mut positions = [[0; 4]; 4];
+            let mut pairs = [[0; 4]; 4];
+            let mut last = 0;
+            for n in 1..=1200 {
+                let arm = run.arm();
+                if n % 75 == 1 {
+                    positions[arm][run.block % 4] += 1;
+                    if run.block % 4 != 0 {
+                        pairs[last][arm] += 1;
+                    }
+                    last = arm;
+                }
+                let work = Work {
+                    shelf_resolved_vertices: if arm >= 2 { 3 } else { 0 },
+                    frame_resolved_vertices: if arm % 2 == 1 { 16 } else { 0 },
+                    ..Work::default()
+                };
+                let done = run.frame(
+                    f64::from(n) / 10.,
+                    ([f64::from(n); 3], 0., 0., 70.),
+                    &[],
+                    work,
+                    |_| {},
+                );
+                assert_eq!(done, n == 1200);
+            }
+            assert_eq!(positions, [[1; 4]; 4]);
+            for (i, row) in pairs.iter().enumerate() {
+                for (j, v) in row.iter().enumerate() {
+                    assert_eq!(*v, i32::from(i != j));
+                }
+            }
+            for (arm, total) in run.totals.iter().enumerate() {
+                assert_eq!(total.frames, 280);
+                assert!((total.seconds - 28.).abs() < 1e-6);
+                assert_eq!(total.translated, 280);
+                assert_eq!(
+                    total.work.shelf_resolved_vertices,
+                    if arm >= 2 { 840 } else { 0 }
+                );
+                assert_eq!(
+                    total.work.frame_resolved_vertices,
+                    if arm % 2 == 1 { 4480 } else { 0 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lateral_path_is_identical_across_blocks_orders_and_frame_rates() {
+        let start = ([-697.5, 74.404, -3486.260], 37., 15.);
+        for reverse in [false, true] {
+            let mut run = Run::new(0, reverse, 0.);
+            assert_eq!(run.camera(start, 0.), start);
+            for block in 0..ORDER.len() {
+                run.block = block;
+                run.measuring = true;
+                run.started = 100. + block as f64 * 8.;
+                for step in 0..=56 {
+                    let time = step as f64 * 0.125;
+                    let (p, yaw, pitch) = run.camera(start, run.started + time);
+                    let dx = p[0] - start.0[0];
+                    let dz = p[2] - start.0[2];
+                    assert_eq!((p[1], pitch), (start.0[1], start.2));
+                    let expected =
+                        start.1 + TURN * (std::f64::consts::TAU * time / MEASURE).sin() as f32;
+                    assert!((yaw - expected).abs() < 1e-5);
+                    assert!(dx.hypot(dz) <= AMPLITUDE + 1e-10);
+                    let (s, c) = 37_f64.to_radians().sin_cos();
+                    assert!((dz * c - dx * s).abs() < 1e-10);
+                    if step % 14 == 7 {
+                        assert!((dx.hypot(dz) - AMPLITUDE).abs() < 1e-10);
+                    }
+                    if step % 14 == 0 {
+                        assert!(dx.hypot(dz) < 1e-10);
+                    }
+                    if block % 2 == 1 {
+                        run.camera(start, run.started + time + 0.01);
+                    }
+                }
+            }
+            let teleported = ([11., 22., 33.], 0., 0.);
+            assert_eq!(run.camera(teleported, 133.), teleported);
+            assert!(run.interrupted);
+        }
+    }
+    #[test]
+    fn variable_frames_never_shorten_a_measurement() {
+        let mut run = Run::new(0, false, 0.);
+        let mut time = 0.;
+        let view = ([0.; 3], 0., -90., 70.);
+        for i in 0..3000 {
+            time += if i % 6 == 0 { 0.110 } else { 0.042 };
+            if run.frame(time, view, &[], Work::default(), |_| {}) {
+                break;
+            }
+        }
+        assert_eq!(run.block, ORDER.len());
+        assert!((120.0..124.).contains(&time));
+        assert!(run.totals.iter().all(|t| t.seconds >= 28. && t.moving == 0));
+    }
+}

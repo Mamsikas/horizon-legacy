@@ -1040,6 +1040,7 @@ impl Game<'_> {
             let light = horizon_client::block_entity_render::vertex_light(item.light);
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if let Some(cache) = dx9_frames.as_mut() {
+                let use_resolved = cache.frame_models_enabled();
                 let result = cache.frames.draw(
                     self,
                     &item.stack,
@@ -1048,6 +1049,7 @@ impl Game<'_> {
                     resolve,
                     out,
                     item.placement,
+                    use_resolved,
                 );
                 if item.cull {
                     self.cull_skinned(out, entity_start, None);
@@ -1058,14 +1060,19 @@ impl Game<'_> {
                     stats.current.items_invisible += u64::from(item.invisible && vertices > 0);
                     stats.current.item_vertices += vertices as u64;
                     match &result {
-                        Ok(_) => {
+                        Ok(hit) => {
+                            if hit.resolved {
+                                stats.current.frame_resolved_hits += 1;
+                                stats.current.frame_resolved_vertices += vertices as u64;
+                            }
                             stats.current.hits += 1;
                             stats.current.reused += vertices as u64;
                         }
                         Err(reason) => stats.miss(&item.stack.item, reason, vertices),
                     }
                 }
-                if let Ok(Some(draw)) = result
+                if let Ok(hit) = result
+                    && let Some(draw) = hit.draw
                     && vertices == draw.template.vertices.len()
                 {
                     cache.draws.push(draw);

@@ -223,6 +223,8 @@ impl Game<'_> {
         });
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let initial = out.len();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut scene = self.dx9_scene.borrow_mut();
         for (key, entity) in self
             .world
             .block_entities
@@ -303,7 +305,8 @@ impl Game<'_> {
                 };
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if let Some(cache) = cache.as_mut() {
-                    cache.draw(
+                    let first = out.len();
+                    let result = cache.draw(
                         self,
                         stack,
                         yaw,
@@ -314,6 +317,19 @@ impl Game<'_> {
                         place,
                         out,
                     );
+                    if scene.active && out.len() > first {
+                        let n = out.len() - first;
+                        scene.current.shelf_items += 1;
+                        scene.current.shelf_vertices += n as u64;
+                        match result {
+                            Ok(true) => {
+                                scene.current.shelf_resolved_hits += 1;
+                                scene.current.shelf_resolved_vertices += n as u64;
+                            }
+                            Ok(false) => {}
+                            Err(reason) => scene.shelf_miss(&stack.item, reason, n),
+                        }
+                    }
                     continue;
                 }
                 let item = resolve();
@@ -323,8 +339,8 @@ impl Game<'_> {
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if cache.is_some() {
-            self.dx9_scene.borrow_mut().ranges[0] = initial..out.len();
+        if scene.active {
+            scene.ranges[0] = initial..out.len();
         }
     }
 }
