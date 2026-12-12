@@ -44,7 +44,6 @@ impl FaceCache {
         nether: bool,
         pixels: atlas::PixelView<'_>,
         batch: &mut Batch,
-        stats: &mut HistoryStats,
     ) -> usize {
         let mut total = 0;
         while total < tail.len() {
@@ -52,7 +51,7 @@ impl FaceCache {
             let index = ordinal / FACES;
             let rest = &tail[total..];
             if index >= self.blocks.slots.len() {
-                total += self.append_history(ordinal, rest, lead, nether, pixels, batch, stats);
+                total += self.append_run(ordinal, rest, lead, nether, pixels, batch);
                 break;
             }
             // The prefix up to the next boundary and any short suffix use
@@ -62,7 +61,6 @@ impl FaceCache {
             if n == FACES
                 && let Some(saved) = &self.blocks.slots[index]
             {
-                stats.block_probes += 1;
                 if saved.nether == nether
                     && saved.tile.page == batch.page
                     && chunk[0][0].layer as u16 == lead.layer as u16
@@ -71,14 +69,13 @@ impl FaceCache {
                     && pixels.touch_face_tile(saved.tile)
                 {
                     batch.vertices.extend_from_slice(&saved.output);
-                    stats.block_faces += FACES as u64;
                     total += FACES;
                     continue;
                 }
             }
 
             let offset = batch.vertices.len();
-            let count = self.append_history(ordinal, chunk, lead, nether, pixels, batch, stats);
+            let count = self.append_run(ordinal, chunk, lead, nether, pixels, batch);
             total += count;
             if count != n {
                 break;
@@ -100,11 +97,9 @@ impl FaceCache {
                         nether,
                         tile,
                     });
-                    stats.block_stores += 1;
                 }
             }
         }
-        stats.finish_run(total);
         total
     }
 }

@@ -1,7 +1,5 @@
 //! A masked additive pass only for enchanted geometry, using FFP on SWVP too.
 use super::*;
-#[cfg(feature = "legacy-d3d9-control")]
-mod control_0_1;
 pub(super) struct Glint {
     item: [dx::Texture; 2],
     armor: [dx::Texture; 2],

@@ -463,25 +463,6 @@ impl Device {
         }
         self.caps.software_vertices
     }
-    #[cfg(feature = "dev-diagnostics")]
-    pub fn entity_experiment(&self) -> Option<crate::benchmark::EntityArm> {
-        self.benchmark_slot
-            .and_then(crate::benchmark::Slot::entity_arm)
-    }
-    pub fn cache_entity_faces(&self) -> bool {
-        #[cfg(feature = "dev-diagnostics")]
-        if let Some(slot) = self.benchmark_slot {
-            return slot.entity_arm().is_some();
-        }
-        true
-    }
-    pub fn reuse_entity_storage(&self) -> bool {
-        #[cfg(feature = "dev-diagnostics")]
-        if let Some(slot) = self.benchmark_slot {
-            return slot.entity_arm() == Some(crate::benchmark::EntityArm::BatchStorage);
-        }
-        true
-    }
     pub fn direct_entity_slices(&self) -> bool {
         self.caps.software_vertices
     }
@@ -2689,28 +2670,19 @@ impl Device {
         let indices = crate::geometry::quad_index_prefix(table, vertices.len())
             .ok_or("D3D9 invalid user-memory quad range")?;
         let count = vertices.len() as u32;
-        let result = {
-            #[cfg(feature = "dev-diagnostics")]
-            let _timer = self.entity_timer(EntityStep::FirstDraw);
-            // SAFETY: the table is the shared IB's original INDEX16 data.
-            // Each index is relative to this slice, which lives through the
-            // synchronous call. Vertex has the full stream-zero FVF layout.
-            unsafe {
-                profile_call!(
-                    self.inner,
-                    DrawIndexedPrimitiveUP,
-                    self.inner.device.DrawIndexedPrimitiveUP(
-                        D3DPT_TRIANGLELIST,
-                        0,
-                        count,
-                        count / 2,
-                        indices.as_ptr().cast(),
-                        D3DFMT_INDEX16,
-                        vertices.as_ptr().cast(),
-                        size_of::<Vertex>() as u32,
-                    )
-                )
-            }
+        // SAFETY: each INDEX16 refers to a complete quad in this live slice.
+        // DX9 consumes both arrays before returning from the call.
+        let result = unsafe {
+            self.inner.device.DrawIndexedPrimitiveUP(
+                D3DPT_TRIANGLELIST,
+                0,
+                count,
+                count / 2,
+                indices.as_ptr().cast(),
+                D3DFMT_INDEX16,
+                vertices.as_ptr().cast(),
+                size_of::<Vertex>() as u32,
+            )
         };
         // DX9 clears stream zero and the IB after DrawIndexedPrimitiveUP.
         // Force both bindings to be restored by the next buffered draw.

@@ -19,10 +19,6 @@ case "$dev_build" in
     0) ;;
     *) echo 'WIN7_D3D9_DEV must be 0 or 1.' >&2; exit 2 ;;
 esac
-if [[ $build_branch == dx9-optimize-entity ]]; then
-    metadata_features+=,horizon-game/legacy-d3d9-control
-    game_features+=,legacy-d3d9-control
-fi
 architecture=${WIN7_ARCH:-x64}
 case "$architecture" in
     x64)

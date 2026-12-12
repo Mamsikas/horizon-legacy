@@ -21,12 +21,14 @@ use std::{
 use winit::window::Window;
 mod atlas;
 mod compat;
+mod entity_timing;
 mod frame;
 mod glint;
 mod mesh;
 mod resident;
 mod solid_cache;
 use atlas::{Pixels, Sprites};
+use entity_timing::EntityTiming;
 use mesh::{Arena, Section};
 
 pub struct Hud {
@@ -110,8 +112,6 @@ pub struct Renderer {
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
-    #[cfg(feature = "legacy-d3d9-control")]
-    reference_entities: bool,
     water_mask: Vec<dx::Vertex>,
     entity_scratch: frame::entity_output::EntityScratch,
     entity_stage_stats: [u64; 2],
@@ -128,6 +128,7 @@ pub struct Renderer {
     gui_commands: Vec<frame::GuiCommand>,
     gui_stats: [u64; 4],
     upload_cpu: Duration,
+    entity_timing: Option<EntityTiming>,
     timings: Vec<(&'static str, f32)>,
     profile_laps: crate::spans::Laps,
     texture_target_warned: bool,
@@ -146,6 +147,10 @@ pub struct Renderer {
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
+    pub(super) fn set_block_entity_range(&mut self, vertices: Option<Range<usize>>) {
+        self.entity_timing = vertices.map(EntityTiming::new);
+    }
+
     #[cfg(feature = "legacy-d3d9-dev")]
     pub fn supports_benchmark(&self) -> bool {
         self.diagnostics && self.device.caps.software_vertices && !self.suspended
@@ -158,12 +163,8 @@ impl Renderer {
         let previous_gap = self.device.solid_gap_min_vertices();
         let was_fine = self.device.fine_solid_clusters();
         let was_packing = self.device.pack_visible_solid();
-        let was_entity = self.device.entity_experiment().is_some();
         if !self.device.set_benchmark_slot(slot) {
             return false;
-        }
-        if was_entity && slot.and_then(|s| s.entity_arm()).is_none() {
-            self.entity_scratch = Default::default();
         }
         let gap_changed = previous_gap != self.device.solid_gap_min_vertices();
         let packing = self.device.pack_visible_solid();
@@ -179,23 +180,6 @@ impl Renderer {
             }
         }
         true
-    }
-
-    #[cfg(feature = "legacy-d3d9-control")]
-    pub(super) fn set_reference_entities(&mut self, active: bool) {
-        if self.reference_entities != active {
-            self.reference_entities = active;
-            self.water_mask.clear();
-            self.static_entities.clear();
-        }
-    }
-
-    pub(super) fn vertex_processing(&self) -> &'static str {
-        if self.device.caps.software_vertices {
-            "swvp"
-        } else {
-            "hwvp"
-        }
     }
 
     pub async fn new(
@@ -427,8 +411,6 @@ impl Renderer {
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,
-            #[cfg(feature = "legacy-d3d9-control")]
-            reference_entities: previous.is_some_and(|r| r.reference_entities),
             water_mask: Vec::new(),
             entity_scratch: Default::default(),
             entity_stage_stats: [0; 2],
@@ -445,6 +427,7 @@ impl Renderer {
             gui_commands: Vec::new(),
             gui_stats: [0; 4],
             upload_cpu: Duration::ZERO,
+            entity_timing: None,
             timings: Vec::new(),
             profile_laps: crate::spans::laps(),
             texture_target_warned: false,

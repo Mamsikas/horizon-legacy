@@ -60,7 +60,6 @@ impl UvCache {
         pixels: PixelView<'_>,
         quad: &[dx::Vertex; 4],
         mut emit: impl FnMut(usize, &[dx::Vertex], Option<FaceTile>),
-        stats: &mut [u64; 3],
     ) {
         if self.slots.is_empty() {
             self.slots.resize_with(ENTRIES, || None);
@@ -72,21 +71,18 @@ impl UvCache {
             ^ uv[2][1].rotate_left(19);
         let slot =
             &mut self.slots[(hash.wrapping_mul(0x9e37_79b9) >> (32 - ENTRIES.ilog2())) as usize];
-        let hit = slot.as_ref().is_some_and(|entry| entry.uv == uv);
-        if !hit {
+        if slot.as_ref().is_none_or(|entry| entry.uv != uv) {
             *slot = Some(Entry {
                 uv,
                 plan: Plan::build(pixels.image, quad),
             });
         }
-        stats[0] += 1;
         let image = pixels.image;
         let plan = &slot.as_ref().unwrap().plan;
         if matches!(plan, Plan::Live) {
             pixels.polygon_tiles(quad, emit);
             return;
         }
-        stats[1] += u64::from(hit);
         let mut main = pixels.layout.borrow_mut();
         let mut compact = pixels.compact.map(RefCell::borrow_mut);
         let mut place = |id| place_tile(image, id, &mut main, compact.as_deref_mut());
@@ -102,7 +98,6 @@ impl UvCache {
                 }
             }
             Plan::Split(pieces) => {
-                stats[2] += u64::from(hit);
                 for p in pieces {
                     if image.present(p.id) {
                         let (tile, scale) = place(p.id);
@@ -234,7 +229,7 @@ mod tests {
                     depths.push(mapped.iter().map(|v| v.pos).collect::<Vec<_>>());
                 };
                 pixels.polygon_tiles(&quad, &mut check);
-                cache.polygon(pixels, &quad, &mut check, &mut [0; 3]);
+                cache.polygon(pixels, &quad, &mut check);
             }
             assert_eq!(depths.len(), 4);
             assert!(depths.windows(2).all(|p| p[0] == p[1]));
@@ -246,7 +241,6 @@ mod tests {
         let mut reference = atlas_with(None);
         let mut candidate = atlas_with(None);
         let mut cache = UvCache::default();
-        let mut stats = [0; 3];
         let mut check =
             |reference: &Pixels, candidate: &Pixels, coords: [[f32; 2]; 4], seed: u32, compact| {
                 let q = std::array::from_fn(|k| {
@@ -270,12 +264,9 @@ mod tests {
                     .entity_or_main(compact)
                     .polygon_tiles(&q, |page, p, t| expected.push(bytes(page, p, t)));
                 let mut actual = Vec::new();
-                cache.polygon(
-                    candidate.entity_or_main(compact),
-                    &q,
-                    |page, p, t| actual.push(bytes(page, p, t)),
-                    &mut stats,
-                );
+                cache.polygon(candidate.entity_or_main(compact), &q, |page, p, t| {
+                    actual.push(bytes(page, p, t))
+                });
                 assert_eq!(actual, expected);
             };
         let single = [[1., 1.], [6., 2.], [7., 7.], [2., 6.]];
@@ -300,6 +291,5 @@ mod tests {
         for coords in [empty, empty, single, seam] {
             check(&reference, &candidate, coords, 71, true);
         }
-        assert!(stats[1] > stats[2] && stats[2] > 0);
     }
 }

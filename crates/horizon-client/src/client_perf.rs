@@ -276,12 +276,6 @@ impl ClientPerf {
         self.perf.status(t)
     }
 
-    /// The DX9 walking route ends at the player's chosen landmark.
-    #[cfg(any(test, all(windows, feature = "legacy-d3d9")))]
-    pub fn use_manual_stop(&mut self) {
-        self.window = None;
-    }
-
     /// The seconds left in the running capture's window.
     pub fn remaining_s(&self, t: f64) -> Option<f64> {
         self.window.map(|(end, _)| (end - t).max(0.0))

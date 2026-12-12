@@ -5707,6 +5707,16 @@ impl Game<'_> {
                     .block_entity_render()
                     .render_breaking(&scene, pos, state.0, stage, &mut out);
             }
+            // Keep F3 attribution out of the vertex format and the batching key.
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if r.is_d3d9() {
+                let range = self
+                    .debug_lists_gpu_passes()
+                    .then_some(block_entities..out.len());
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_d3d9_block_entity_range(range);
+                }
+            }
         }
         laps.lap("eg_block_entities");
         self.mark_entity(out.len(), "minecraft:experience_orb");

@@ -65,10 +65,9 @@ mod enabled {
         LockTexture,
         UnlockTexture,
         Clear,
-        DrawIndexedPrimitiveUP,
     }
-    pub(crate) const API_COUNT: usize = Api::DrawIndexedPrimitiveUP as usize + 1;
-    pub(crate) const API_NAMES: &str = "DrawIndexedPrimitive,DrawPrimitive,SetStreamSource,SetIndices,SetTexture,SetTransform,SetVertexShader,SetPixelShader,SetRenderState,SetSamplerState,SetTextureStageState,LockVertex,UnlockVertex,LockIndex,UnlockIndex,CreateVertexBuffer,CreateIndexBuffer,LockTexture,UnlockTexture,Clear,DrawIndexedPrimitiveUP";
+    pub(crate) const API_COUNT: usize = Api::Clear as usize + 1;
+    pub(crate) const API_NAMES: &str = "DrawIndexedPrimitive,DrawPrimitive,SetStreamSource,SetIndices,SetTexture,SetTransform,SetVertexShader,SetPixelShader,SetRenderState,SetSamplerState,SetTextureStageState,LockVertex,UnlockVertex,LockIndex,UnlockIndex,CreateVertexBuffer,CreateIndexBuffer,LockTexture,UnlockTexture,Clear";
 
     /// Power-of-two upper bounds (1, 2, 4, ... 65536, ... 2^32); zero shares bin 0.
     /// Quantiles are bucket bounds, never advertised as exact percentiles.

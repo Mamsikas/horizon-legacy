@@ -135,22 +135,13 @@ impl Renderer {
         Ok(Self::D3d9(Box::new(renderer)))
     }
 
-    #[cfg(feature = "legacy-d3d9-control")]
-    pub fn set_reference_entities(&mut self, active: bool) {
-        if let Self::D3d9(renderer) = self {
-            renderer.set_reference_entities(active);
-        }
-    }
-
-    pub fn dx9_vertex_processing(&self) -> Option<&'static str> {
-        match self {
-            Self::D3d9(renderer) => Some(renderer.vertex_processing()),
-            Self::Wgpu(_) => None,
-        }
-    }
-
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
+    }
+    pub fn set_d3d9_block_entity_range(&mut self, vertices: Option<std::ops::Range<usize>>) {
+        if let Self::D3d9(renderer) = self {
+            renderer.set_block_entity_range(vertices);
+        }
     }
     pub fn as_wgpu(&self) -> Option<&gfx::Renderer> {
         match self {

@@ -74,22 +74,6 @@ impl FaceCache {
         nether: bool,
         pixels: atlas::PixelView<'_>,
         batch: &mut Batch,
-        stats: &mut HistoryStats,
-    ) -> usize {
-        let count = self.append_history(ordinal, tail, lead, nether, pixels, batch, stats);
-        stats.finish_run(count);
-        count
-    }
-
-    fn append_history(
-        &self,
-        ordinal: usize,
-        tail: &[[Vertex; 4]],
-        lead: &Vertex,
-        nether: bool,
-        pixels: atlas::PixelView<'_>,
-        batch: &mut Batch,
-        stats: &mut HistoryStats,
     ) -> usize {
         let mut pinned = None;
         let mut count = 0;
@@ -103,26 +87,19 @@ impl FaceCache {
             // The leading face already selected an ordinary overlay. Its low
             // layer bits and culling flag determine every per-quad state input.
             if quad[0].layer as u16 != lead.layer as u16 || quad[0].normal[3] != lead.normal[3] {
-                stats.state_stops += 1;
                 break;
             }
-            stats.probes += 1;
             let Some(face) = entry else {
-                stats.empty_stops += 1;
                 break;
             };
             if !face.matches(quad, nether) {
-                stats.attribute_stops += 1;
                 break;
             }
             if face.tile.page != batch.page {
-                stats.tile_stops += 1;
                 break;
             }
             if pinned != Some(face.tile) {
-                stats.run_tile_checks += 1;
                 if !pixels.touch_face_tile(face.tile) {
-                    stats.tile_stops += 1;
                     break;
                 }
                 // A run only reads history and appends vertices. No atlas
@@ -162,32 +139,6 @@ pub(in crate::renderer::legacy) struct FaceSlots<'a> {
     previous: Option<&'a mut Option<Face>>,
 }
 
-#[derive(Default)]
-pub(in crate::renderer::legacy) struct HistoryStats {
-    pub probes: u64,
-    pub hits: u64,
-    pub run_attempts: u64,
-    pub runs: u64,
-    pub run_faces: u64,
-    pub run_tile_checks: u64,
-    pub state_stops: u64,
-    pub empty_stops: u64,
-    pub attribute_stops: u64,
-    pub tile_stops: u64,
-    pub block_probes: u64,
-    pub block_faces: u64,
-    pub block_stores: u64,
-}
-
-impl HistoryStats {
-    fn finish_run(&mut self, count: usize) {
-        self.run_attempts += 1;
-        self.hits += count as u64;
-        self.run_faces += count as u64;
-        self.runs += u64::from(count != 0);
-    }
-}
-
 #[path = "face_blocks.rs"]
 mod face_blocks;
 use face_blocks::{Block, Blocks};
@@ -198,7 +149,6 @@ impl FaceSlots<'_> {
         quad: &[Vertex; 4],
         nether: bool,
         pixels: atlas::PixelView<'_>,
-        stats: &mut HistoryStats,
     ) -> Option<(usize, [dx::Vertex; 4])> {
         if let Some(hit) = self
             .shared
@@ -210,13 +160,12 @@ impl FaceSlots<'_> {
             }
             return Some(hit);
         }
-        let previous = self.previous.as_deref()?;
-        stats.probes += 1;
         // The ordinal is only a lookup hint. Reordering entities, changing a pose,
         // or recycling an atlas slot must pass the same checks as a shared hit.
-        let hit = previous.as_ref()?.replay(quad, nether, pixels)?;
-        stats.hits += 1;
-        Some(hit)
+        self.previous
+            .as_deref()?
+            .as_ref()?
+            .replay(quad, nether, pixels)
     }
 
     pub(in crate::renderer::legacy) fn store(&mut self, face: Face) {
@@ -269,79 +218,5 @@ impl Face {
             dst.pos = src.pos;
         }
         vertices
-    }
-}
-
-/// Record per-pass deltas once, outside the face loop. The standard client
-/// capture samples these totals alongside process/system CPU and frame times.
-pub(super) fn record(counts: [u64; 21]) {
-    use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 21]> = std::sync::OnceLock::new();
-    let counters = COUNTERS.get_or_init(|| {
-        [
-            "dx9.entity.input_quads",
-            "dx9.entity.face_cache_hits",
-            "dx9.entity.draws",
-            "dx9.entity.texture_binds",
-            "dx9.entity.stream_bytes",
-            "dx9.entity.stream_locks",
-            "dx9.entity.foil_ranges",
-            "dx9.entity.foil_vertices",
-            "dx9.entity.uv_plan_lookups",
-            "dx9.entity.uv_plan_hits",
-            "dx9.entity.uv_split_hits",
-            "dx9.entity.history_probes",
-            "dx9.entity.history_hits",
-            "dx9.entity.run_attempts",
-            "dx9.entity.runs",
-            "dx9.entity.run_faces",
-            "dx9.entity.run_tile_checks",
-            "dx9.entity.run_state_stops",
-            "dx9.entity.run_empty_stops",
-            "dx9.entity.run_attribute_stops",
-            "dx9.entity.run_tile_stops",
-        ]
-        .map(|name| counter(name, &[]))
-    });
-    for (counter, n) in counters.iter().zip(counts) {
-        counter.add(n);
-    }
-}
-
-#[cfg(feature = "legacy-d3d9-dev")]
-pub(super) fn record_blocks(stats: &HistoryStats) {
-    use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 3]> = std::sync::OnceLock::new();
-    let counters = COUNTERS.get_or_init(|| {
-        [
-            "dx9.entity.block_probes",
-            "dx9.entity.block_faces",
-            "dx9.entity.block_stores",
-        ]
-        .map(|name| counter(name, &[]))
-    });
-    for (counter, count) in
-        counters
-            .iter()
-            .zip([stats.block_probes, stats.block_faces, stats.block_stores])
-    {
-        counter.add(count);
-    }
-}
-
-#[cfg(feature = "legacy-d3d9-dev")]
-pub(super) fn record_user_memory(counts: [u64; 3]) {
-    use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 3]> = std::sync::OnceLock::new();
-    let counters = COUNTERS.get_or_init(|| {
-        [
-            "dx9.entity.user_memory_draws",
-            "dx9.entity.user_memory_vertices",
-            "dx9.entity.user_memory_fallback_draws",
-        ]
-        .map(|name| counter(name, &[]))
-    });
-    for (counter, n) in counters.iter().zip(counts) {
-        counter.add(n);
     }
 }

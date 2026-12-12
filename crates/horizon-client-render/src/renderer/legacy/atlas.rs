@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(feature = "legacy-d3d9-control")]
-mod control_0_1;
 use std::cell::{Ref, RefCell};
 mod beam;
 mod entity_uv;
@@ -1079,7 +1077,7 @@ mod tests {
 
     #[test]
     fn face_history_reuses_evicted_attributes_with_live_positions() {
-        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        use frame::entity_faces::{Face, FaceCache};
         let image = dx::TileImage::new(&[255; 8 * 8 * 4], 8, 8, 8, 1).unwrap();
         let pixels = Pixels {
             width: 8,
@@ -1105,7 +1103,6 @@ mod tests {
         other[0].color ^= 0xff;
         let mut cache = FaceCache::default();
         let len = cache.prepare_history(2);
-        let mut stats = HistoryStats::default();
         for (i, source) in [&quad, &other].into_iter().enumerate() {
             view.polygon_tiles(&source.each_ref().map(vertex), |_, poly, tile| {
                 cache.slots(source, i, len).store(Face::new(
@@ -1121,30 +1118,30 @@ mod tests {
         assert!(
             cache
                 .slots(&moved, 0, 0)
-                .replay(&moved, false, view, &mut stats)
+                .replay(&moved, false, view)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 1, len)
-                .replay(&moved, false, view, &mut stats)
+                .replay(&moved, false, view)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 2, len)
-                .replay(&moved, false, view, &mut stats)
+                .replay(&moved, false, view)
                 .is_none()
         );
         assert!(
             cache
                 .slots(&moved, 0, len)
-                .replay(&moved, true, view, &mut stats)
+                .replay(&moved, true, view)
                 .is_none()
         );
         let (page, cached) = cache
             .slots(&moved, 0, len)
-            .replay(&moved, false, view, &mut stats)
+            .replay(&moved, false, view)
             .unwrap();
         view.polygon(&moved.each_ref().map(vertex), |live_page, poly| {
             assert_eq!(page, live_page);
@@ -1153,7 +1150,6 @@ mod tests {
                 bytemuck::cast_slice::<_, u8>(poly)
             );
         });
-        assert_eq!((stats.probes, stats.hits), (3, 1));
     }
 
     fn face_run_fixture() -> (Pixels, [Vertex; 4]) {
@@ -1182,11 +1178,10 @@ mod tests {
 
     #[test]
     fn face_blocks_require_exact_geometry_state_and_current_tile() {
-        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        use frame::entity_faces::{Face, FaceCache};
         let (mut pixels, quad) = face_run_fixture();
         let view = pixels.entity_view().unwrap();
         let mut cache = FaceCache::default();
-        let mut stats = HistoryStats::default();
         let len = cache.prepare_history(24);
         cache.prepare_blocks(len, pixels.revision());
         view.polygon_tiles(&quad.each_ref().map(vertex), |_, poly, tile| {
@@ -1208,17 +1203,16 @@ mod tests {
         let mut batches = Vec::new();
         let batch = frame::material_batch(&mut batches, ENTITY_PAGE, Default::default());
         assert_eq!(
-            cache.append_run(1, &live[1..], &quad[0], false, view, batch, &mut stats),
+            cache.append_run(1, &live[1..], &quad[0], false, view, batch),
             23
         );
         let mut expected = batch.vertices.clone();
-        for hits in [0, 16] {
+        for _ in 0..2 {
             batch.vertices.clear();
             assert_eq!(
-                cache.append_blocks(1, &live[1..], &quad[0], false, view, batch, &mut stats),
+                cache.append_blocks(1, &live[1..], &quad[0], false, view, batch),
                 23
             );
-            assert_eq!(stats.block_faces, hits);
             assert_eq!(
                 bytemuck::cast_slice::<_, u8>(&batch.vertices),
                 bytemuck::cast_slice::<_, u8>(&expected)
@@ -1229,10 +1223,9 @@ mod tests {
         expected[(9 - 1) * 4 + 2].pos[0] = -0.;
         batch.vertices.clear();
         assert_eq!(
-            cache.append_blocks(1, &live[1..], &quad[0], false, view, batch, &mut stats),
+            cache.append_blocks(1, &live[1..], &quad[0], false, view, batch),
             23
         );
-        assert_eq!(stats.block_faces, 24);
         assert_eq!(
             bytemuck::cast_slice::<_, u8>(&batch.vertices),
             bytemuck::cast_slice::<_, u8>(&expected)
@@ -1240,16 +1233,16 @@ mod tests {
         let mut lead = quad[0];
         lead.layer = 36;
         assert_eq!(
-            cache.append_blocks(16, &live[16..], &lead, false, view, batch, &mut stats),
+            cache.append_blocks(16, &live[16..], &lead, false, view, batch),
             0
         );
         assert_eq!(
-            cache.append_blocks(16, &live[16..], &quad[0], true, view, batch, &mut stats),
+            cache.append_blocks(16, &live[16..], &quad[0], true, view, batch),
             0
         );
         live[19][0].normal[3] = 1;
         assert_eq!(
-            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch, &mut stats),
+            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch),
             3
         );
         live[19][0].normal[3] = quad[0].normal[3];
@@ -1265,15 +1258,14 @@ mod tests {
         });
         view.polygon(&other, |page, _| assert_eq!(page, ENTITY_PAGE));
         assert_eq!(
-            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch, &mut stats),
+            cache.append_blocks(16, &live[16..], &quad[0], false, view, batch),
             0
         );
-        assert_eq!(stats.block_faces, 24);
     }
 
     #[test]
     fn face_runs_preserve_live_positions_and_stop_at_the_first_changed_face() {
-        use frame::entity_faces::{Face, FaceCache, HistoryStats};
+        use frame::entity_faces::{Face, FaceCache};
         let (mut pixels, quad) = face_run_fixture();
         let mut cache = FaceCache::default();
         let len = cache.prepare_history(3);
@@ -1286,12 +1278,11 @@ mod tests {
                 poly.try_into().unwrap(),
             ));
         });
-        let mut stats = HistoryStats::default();
         for i in 1..3 {
             // Other instances can populate adjacent history slots via the shared cache.
             cache
                 .slots(&quad, i, len)
-                .replay(&quad, false, view, &mut stats)
+                .replay(&quad, false, view)
                 .unwrap();
         }
         let mut live = [quad; 3];
@@ -1307,17 +1298,10 @@ mod tests {
         }
         let mut batches = Vec::new();
         let batch = frame::material_batch(&mut batches, ENTITY_PAGE, Default::default());
-        assert_eq!(
-            cache.append_run(0, &live, &quad[0], false, view, batch, &mut stats),
-            3
-        );
+        assert_eq!(cache.append_run(0, &live, &quad[0], false, view, batch), 3);
         assert_eq!(
             bytemuck::cast_slice::<_, u8>(&batch.vertices),
             bytemuck::cast_slice::<_, u8>(&expected)
-        );
-        assert_eq!(
-            (stats.runs, stats.run_faces, stats.run_tile_checks),
-            (1, 3, 1)
         );
         for field in 0..4 {
             let mut changed = live;
@@ -1329,7 +1313,7 @@ mod tests {
             }
             batch.vertices.clear();
             assert_eq!(
-                cache.append_run(0, &changed, &quad[0], false, view, batch, &mut stats),
+                cache.append_run(0, &changed, &quad[0], false, view, batch),
                 1
             );
             assert_eq!(
@@ -1337,14 +1321,8 @@ mod tests {
                 bytemuck::cast_slice::<_, u8>(&expected[..4])
             );
         }
-        assert_eq!(
-            cache.append_run(0, &live, &quad[0], true, view, batch, &mut stats),
-            0
-        );
-        assert_eq!(
-            cache.append_run(2, &live, &quad[0], false, view, batch, &mut stats),
-            1
-        );
+        assert_eq!(cache.append_run(0, &live, &quad[0], true, view, batch), 0);
+        assert_eq!(cache.append_run(2, &live, &quad[0], false, view, batch), 1);
         for _ in 0..2 {
             pixels.begin_entity_frame();
         }
@@ -1354,13 +1332,7 @@ mod tests {
             vertex(&v)
         });
         view.polygon(&other, |page, _| assert_eq!(page, ENTITY_PAGE));
-        assert_eq!(
-            cache.append_run(0, &live, &quad[0], false, view, batch, &mut stats),
-            0
-        );
-        assert_eq!(stats.state_stops, 2);
-        assert_eq!(stats.attribute_stops, 3);
-        assert_eq!(stats.tile_stops, 1);
+        assert_eq!(cache.append_run(0, &live, &quad[0], false, view, batch), 0);
     }
 
     #[test]

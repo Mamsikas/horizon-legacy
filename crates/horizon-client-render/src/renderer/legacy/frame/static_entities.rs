@@ -50,17 +50,6 @@ pub(in crate::renderer::legacy) struct Cache {
     draws: u64,
     uploaded_bytes: u64,
     warned: bool,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    work: StaticWork,
-}
-
-#[cfg(feature = "legacy-d3d9-dev")]
-#[derive(Default)]
-struct StaticWork {
-    resident_vertices: u64,
-    submitted_vertices: u64,
-    fallback_source_vertices: u64,
-    draws: u64,
 }
 
 impl Cache {
@@ -79,36 +68,6 @@ impl Cache {
             draws: 0,
             uploaded_bytes: 0,
             warned: false,
-            #[cfg(feature = "legacy-d3d9-dev")]
-            work: StaticWork::default(),
-        }
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    pub(super) fn record_frame(&mut self, frame: &Frame) {
-        use horizon_perf_format::{Counter, counter};
-        static COUNTERS: std::sync::OnceLock<[Counter; 6]> = std::sync::OnceLock::new();
-        let counters = COUNTERS.get_or_init(|| {
-            [
-                "dx9.entity.static_resident_vertices",
-                "dx9.entity.static_sent_vertices",
-                "dx9.entity.static_fallback_source_vertices",
-                "dx9.entity.static_resident_draws",
-                "dx9.entity.static_catalog_sections",
-                "dx9.entity.static_visible_sections",
-            ]
-            .map(|name| counter(name, &[]))
-        });
-        let work = std::mem::take(&mut self.work);
-        for (counter, delta) in counters.iter().zip([
-            work.resident_vertices,
-            work.submitted_vertices,
-            work.fallback_source_vertices,
-            work.draws,
-            frame.static_block_entities.len() as u64,
-            frame.visible_static_block_entity_sections.len() as u64,
-        ]) {
-            counter.add(delta);
         }
     }
 
@@ -237,13 +196,7 @@ impl Renderer {
         section: &StaticSectionSnapshot,
         fog: Option<dx::Fog>,
     ) -> Result<()> {
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let arm = self.device.entity_experiment();
         if !self.static_entities.enabled() {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if arm.is_some() {
-                self.static_entities.work.fallback_source_vertices += section.vertices.len() as u64;
-            }
             return self.draw_entities(frame, &section.vertices, fog, 2);
         }
 
@@ -285,10 +238,6 @@ impl Renderer {
             .and_then(|entry| entry.buffer.as_ref())
             .filter(|buffer| buffer.mesh.resident())
         else {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if arm.is_some() {
-                self.static_entities.work.fallback_source_vertices += section.vertices.len() as u64;
-            }
             self.static_entities.fallbacks += 1;
             let _span = crate::spans::guard("d3d9_static_entity_fallback");
             if let Some(batches) = uncached {
@@ -312,11 +261,6 @@ impl Renderer {
             let Some(texture) = &textures[range.page] else {
                 continue;
             };
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if arm.is_some() {
-                self.static_entities.work.resident_vertices += u64::from(range.count);
-                self.static_entities.work.submitted_vertices += u64::from(range.count);
-            }
             self.device.state(
                 DrawState {
                     fog,
@@ -327,10 +271,6 @@ impl Renderer {
                 Some(&self.lightmap),
             )?;
             self.device.draw(&buffer.mesh, range.first, range.count)?;
-        }
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if arm.is_some() {
-            self.static_entities.work.draws += self.device.draws - before;
         }
         self.static_entities.draws += self.device.draws - before;
         Ok(())

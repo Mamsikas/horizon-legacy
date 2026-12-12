@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(feature = "legacy-d3d9-control")]
-mod control_0_1;
 use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
@@ -18,16 +16,10 @@ impl Batch {
         self.page == page && self.state == state && self.beam_v.is_none()
     }
 }
-#[derive(Default)]
 struct EntityBatches {
-    #[cfg(feature = "legacy-d3d9-dev")]
-    output_counts: [u64; 3],
     pixels: Vec<Batch>,
     sprites: Vec<Batch>,
     glints: Vec<Batch>,
-    cache_hits: u64,
-    uv_stats: [u64; 3],
-    history_stats: entity_faces::HistoryStats,
 }
 // Wait for a pass with a material run that repeatedly crosses shared-atlas pages.
 // The cost of one extra managed page is unwarranted for a few small draws.
@@ -881,13 +873,12 @@ impl Renderer {
             )?;
             self.stamp("terrain solid", &mut clock);
             self.draw_entities(frame, frame.entities, fog, 0)?;
+            if let Some(timing) = &mut self.entity_timing {
+                timing.finish_dynamic(frame.entities.len() / 4, clock.elapsed());
+            }
             self.draw_entities(frame, frame.world_primitives.quads, fog, 2)?;
+            let static_start = self.entity_timing.as_ref().map(|_| Instant::now());
             self.device.profile_pass(dx::SubmitPass::StaticEntities);
-            #[cfg(feature = "legacy-d3d9-dev")]
-            let static_pass = self
-                .device
-                .entity_experiment()
-                .map(|_| crate::spans::guard("d3d9_static_entity_pass"));
             if self.static_entities.enabled() {
                 self.static_entities
                     .begin(frame, self.device.resets, self.hud.atlas.revision());
@@ -908,10 +899,8 @@ impl Renderer {
                 )?;
                 self.draw_static_entity_section(frame, section, fog)?;
             }
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if static_pass.is_some() {
-                self.static_entities.record_frame(frame);
-                drop(static_pass);
+            if let (Some(start), Some(timing)) = (static_start, &mut self.entity_timing) {
+                timing.block_cpu += start.elapsed();
             }
             // The hull mask is in camera-relative world space. Write only depth
             // before water, after all opaque models (including translated sections).
@@ -923,7 +912,13 @@ impl Renderer {
                 )?;
                 self.device.draw_water_mask(&self.water_mask, &self.white)?;
             }
-            self.stamp("entities", &mut clock);
+            if let Some(timing) = self.entity_timing.take() {
+                self.profile_laps.lap("entities");
+                timing.report(clock.elapsed(), &mut self.timings);
+                clock = Instant::now();
+            } else {
+                self.stamp("entities", &mut clock);
+            }
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
@@ -1044,15 +1039,11 @@ impl Renderer {
         phase: u8,
         compact: bool,
     ) -> Result<EntityBatches> {
-        #[cfg(feature = "legacy-d3d9-control")]
-        if self.reference_entities {
-            return self.reference_entity_batches(frame, input, fog, phase, compact);
-        }
         let pixels = self.hud.atlas.entity_or_main(compact);
         if phase == 0 {
             self.water_mask.clear();
         }
-        let scratch = if phase == 0 && self.device.reuse_entity_storage() {
+        let scratch = if phase == 0 {
             std::mem::take(&mut self.entity_scratch)
         } else {
             entity_output::EntityScratch::default()
@@ -1060,7 +1051,7 @@ impl Renderer {
         let [mut batches, mut sprite_batches, mut glints] =
             scratch.lists.map(entity_output::Output::new);
         let mut armor_glint = None;
-        let use_faces = matches!(phase, 0 | 1) && self.device.cache_entity_faces();
+        let use_faces = matches!(phase, 0 | 1);
         let compact_glint = compact && use_faces;
         let mut caches = use_faces.then(|| {
             (
@@ -1071,275 +1062,270 @@ impl Renderer {
         let history_len = caches
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
-        let use_blocks = phase == 0 && use_faces;
+        let use_blocks = phase == 0;
         if use_blocks && let Some((faces, _)) = &mut caches {
             faces.prepare_blocks(history_len, self.hud.atlas.revision());
         }
-        let mut history_stats = entity_faces::HistoryStats::default();
-        let mut uv_stats = [0; 3];
-        let mut cache_hits = 0;
         let quads = input.as_chunks::<4>().0;
-        let mut remaining = quads;
-        while let Some((quad, tail)) = remaining.split_first() {
-            let ordinal = quads.len() - remaining.len();
-            remaining = tail;
-            let overlay = quad[0].layer & 0xffff;
-            if overlay == crate::gfx::WATER_MASK_OVERLAY {
-                if phase == 0 {
-                    self.water_mask.extend(quad.iter().map(vertex));
-                }
+        let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
+        let blocks = timing.as_ref().map_or(0..0, |t| t.blocks.clone());
+        let mut timing = timing.filter(|_| !blocks.is_empty());
+        for (part, range) in EntityTiming::ranges(blocks, quads.len())
+            .into_iter()
+            .enumerate()
+        {
+            if range.is_empty() {
                 continue;
             }
-            // OIT_ENTITY only selects the modern optional OIT path. Classic
-            // entityTranslucent (including the player's skin) still writes Z.
-            // Translucent items/fluid also precede translucent terrain and write
-            // depth; only shadows/particles/energy are late, read-only overlays.
-            let transparent = matches!(overlay, 14 | 15 | 34 | 45);
-            if (phase == 0 && transparent) || (phase == 1 && !transparent) {
-                continue;
-            }
-            let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);
-            let additive = matches!(overlay, 2 | 3 | 4 | 37 | 45);
-            let state = DrawState {
-                blend: if matches!(overlay, 11 | 12) {
-                    Blend::Cracks
-                } else if additive {
-                    Blend::Additive
-                } else {
-                    Blend::Alpha
-                },
-                lightmap: !unlit,
-                hurt_overlay: match overlay {
-                    1 | 8 => Some(match frame.pvp.hurt_texel {
-                        0 => u32::from_le_bytes(crate::overlay::HURT_TEXEL),
-                        texel => texel,
-                    }),
-                    // Primed TNT and TNT minecarts select the last white texel.
-                    5 => Some(u32::from_le_bytes([
-                        255,
-                        255,
-                        255,
-                        crate::overlay::white_alpha(15),
-                    ])),
-                    _ => None,
-                },
-                depth_test: phase != 3,
-                depth_write: !transparent && !matches!(overlay, 2 | 3 | 4 | 11 | 12) && phase != 3,
-                cull: quad[0].normal[3] == 1 || quad[0].normal[3] == crate::mesher::SHADED_CULL_W,
-                alpha_test: true,
-                alpha_ref: 25,
-                fog,
-                linear: self.linear,
-                mipmaps: false,
-                ..Default::default()
-            };
-            // These overlays use ordinary polygon mapping and standard normals.
-            // Keep foil, beams, portals, cracks and sprite/native models on their
-            // specialized paths, even when they happen to emit just one quad.
-            let mut face_slot = caches
-                .as_mut()
-                .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
-                .map(|(shared, uv)| (shared.slots(quad, ordinal, history_len), uv));
-            if let Some((page, vertices)) = face_slot.as_mut().and_then(|(slot, _)| {
-                slot.replay(quad, frame.nether_lighting, pixels, &mut history_stats)
-            }) {
-                let batch = batches.material(page, state);
-                batch.vertices.extend_from_slice(&vertices);
-                cache_hits += 1;
-                if let Some((faces, _)) = &mut caches {
-                    let start = ordinal + 1;
-                    let nether = frame.nether_lighting;
-                    let count = if use_blocks {
-                        faces.append_blocks(
-                            start,
-                            tail,
-                            &quad[0],
-                            nether,
-                            pixels,
-                            batch,
-                            &mut history_stats,
-                        )
-                    } else {
-                        faces.append_run(
-                            start,
-                            tail,
-                            &quad[0],
-                            nether,
-                            pixels,
-                            batch,
-                            &mut history_stats,
-                        )
-                    };
-                    remaining = &tail[count..];
-                    cache_hits += count as u64;
-                }
-                continue;
-            }
-            let mut vertices: [dx::Vertex; 4] = std::array::from_fn(|i| {
-                let mut v = vertex(&quad[i]);
-                let native_model = matches!(overlay, 42..=44);
-                let normal = if native_model {
-                    Vec3::new(
-                        quad[i].glint_uv[0],
-                        quad[i].glint_uv[1],
-                        f32::from_le_bytes(quad[i].normal.map(|b| b as u8)),
-                    )
-                } else {
-                    Vec3::new(
-                        f32::from(quad[i].normal[0]),
-                        f32::from(quad[i].normal[1]),
-                        f32::from(quad[i].normal[2]),
-                    ) / 127.0
-                };
-                if (native_model && normal != Vec3::ZERO)
-                    || (!native_model && quad[i].normal[3] != 0 && quad[i].normal[3] != 1)
-                {
-                    let a = Vec3::new(0.2, 1.0, -0.7).normalize();
-                    let b = Vec3::new(-0.2, if frame.nether_lighting { -1.0 } else { 1.0 }, 0.7)
-                        .normalize();
-                    let shade =
-                        ((normal.dot(a).max(0.0) + normal.dot(b).max(0.0)) * 0.6 + 0.4).min(1.0);
-                    for shift in [0, 8, 16] {
-                        let channel = (v.color >> shift & 255) as f32 * shade;
-                        v.color = v.color & !(255 << shift) | (channel as u32) << shift;
+            let started = timing.as_ref().map(|_| Instant::now());
+            let mut remaining = &quads[range.clone()];
+            while let Some((quad, tail)) = remaining.split_first() {
+                let ordinal = range.end - remaining.len();
+                remaining = tail;
+                let overlay = quad[0].layer & 0xffff;
+                if overlay == crate::gfx::WATER_MASK_OVERLAY {
+                    if phase == 0 {
+                        self.water_mask.extend(quad.iter().map(vertex));
                     }
-                }
-                v
-            });
-            if matches!(overlay, 7 | 8 | 33 | 36) && frame.glint_alpha > 0.0 {
-                let armor = overlay == 36;
-                let transform = armor.then(|| {
-                    *armor_glint.get_or_insert_with(|| dx::ArmorGlint::new(frame.glint_ticks))
-                });
-                let mut foil = vertices;
-                for (v, source) in foil.iter_mut().zip(quad) {
-                    v.light = transform.map_or(source.glint_uv, |t| t.uv(source.glint_uv));
-                    v.color =
-                        dx::glint_color(frame.glint_alpha, frame.pvp.glint, (v.color >> 24) as u8);
-                }
-                let foil_state = DrawState {
-                    glint: if armor { 2 } else { 1 },
-                    blend: Blend::Additive,
-                    lightmap: false,
-                    hurt_overlay: None,
-                    depth_write: false,
-                    equal_depth: state.depth_test,
-                    fog: state.fog.map(|f| dx::Fog {
-                        color: [0.0, 0.0, 0.0, f.color[3]],
-                        ..f
-                    }),
-                    ..state
-                };
-                if compact_glint {
-                    pixels.entity_quad_with_foil(
-                        &vertices,
-                        foil,
-                        |page, p| batches.quad(page, state, p),
-                        |page, p| glints.quad(page, foil_state, p),
-                    );
                     continue;
                 }
-                self.hud
-                    .atlas
-                    .polygon(&foil, |page, p| glints.quad(page, foil_state, p));
-            }
-            if overlay == 6 && quad[0].normal == crate::mesher::CULL_BACK {
-                let (u0, u1) = uv_extent(&vertices, 0);
-                let rect = [
-                    u0,
-                    (quad[0].light & 0xffff) as f32 / 65535.0,
-                    u1,
-                    (quad[0].light >> 16) as f32 / 65535.0,
-                ];
-                if let Some((page, limit)) = pixels.repeat_v_texture(&mut self.device, rect)? {
-                    beam_bands(&vertices, limit as i32, |poly, band| {
-                        for v in poly.iter_mut() {
-                            v.uv = [(v.uv[0] - u0) / (u1 - u0), v.uv[1] - band];
+                // OIT_ENTITY only selects the modern optional OIT path. Classic
+                // entityTranslucent (including the player's skin) still writes Z.
+                // Translucent items/fluid also precede translucent terrain and write
+                // depth; only shadows/particles/energy are late, read-only overlays.
+                let transparent = matches!(overlay, 14 | 15 | 34 | 45);
+                if (phase == 0 && transparent) || (phase == 1 && !transparent) {
+                    continue;
+                }
+                let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);
+                let additive = matches!(overlay, 2 | 3 | 4 | 37 | 45);
+                let state = DrawState {
+                    blend: if matches!(overlay, 11 | 12) {
+                        Blend::Cracks
+                    } else if additive {
+                        Blend::Additive
+                    } else {
+                        Blend::Alpha
+                    },
+                    lightmap: !unlit,
+                    hurt_overlay: match overlay {
+                        1 | 8 => Some(match frame.pvp.hurt_texel {
+                            0 => u32::from_le_bytes(crate::overlay::HURT_TEXEL),
+                            texel => texel,
+                        }),
+                        // Primed TNT and TNT minecarts select the last white texel.
+                        5 => Some(u32::from_le_bytes([
+                            255,
+                            255,
+                            255,
+                            crate::overlay::white_alpha(15),
+                        ])),
+                        _ => None,
+                    },
+                    depth_test: phase != 3,
+                    depth_write: !transparent
+                        && !matches!(overlay, 2 | 3 | 4 | 11 | 12)
+                        && phase != 3,
+                    cull: quad[0].normal[3] == 1
+                        || quad[0].normal[3] == crate::mesher::SHADED_CULL_W,
+                    alpha_test: true,
+                    alpha_ref: 25,
+                    fog,
+                    linear: self.linear,
+                    mipmaps: false,
+                    ..Default::default()
+                };
+                // These overlays use ordinary polygon mapping and standard normals.
+                // Keep foil, beams, portals, cracks and sprite/native models on their
+                // specialized paths, even when they happen to emit just one quad.
+                let mut face_slot = caches
+                    .as_mut()
+                    .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
+                    .map(|(shared, uv)| (shared.slots(quad, ordinal, history_len), uv));
+                if let Some((page, vertices)) = face_slot
+                    .as_mut()
+                    .and_then(|(slot, _)| slot.replay(quad, frame.nether_lighting, pixels))
+                {
+                    let batch = batches.material(page, state);
+                    batch.vertices.extend_from_slice(&vertices);
+                    if let Some((faces, _)) = &mut caches {
+                        let start = ordinal + 1;
+                        let nether = frame.nether_lighting;
+                        let count = if use_blocks {
+                            faces.append_blocks(start, tail, &quad[0], nether, pixels, batch)
+                        } else {
+                            faces.append_run(start, tail, &quad[0], nether, pixels, batch)
+                        };
+                        remaining = &tail[count..];
+                    }
+                    continue;
+                }
+                let mut vertices: [dx::Vertex; 4] = std::array::from_fn(|i| {
+                    let mut v = vertex(&quad[i]);
+                    let native_model = matches!(overlay, 42..=44);
+                    let normal = if native_model {
+                        Vec3::new(
+                            quad[i].glint_uv[0],
+                            quad[i].glint_uv[1],
+                            f32::from_le_bytes(quad[i].normal.map(|b| b as u8)),
+                        )
+                    } else {
+                        Vec3::new(
+                            f32::from(quad[i].normal[0]),
+                            f32::from(quad[i].normal[1]),
+                            f32::from(quad[i].normal[2]),
+                        ) / 127.0
+                    };
+                    if (native_model && normal != Vec3::ZERO)
+                        || (!native_model && quad[i].normal[3] != 0 && quad[i].normal[3] != 1)
+                    {
+                        let a = Vec3::new(0.2, 1.0, -0.7).normalize();
+                        let b =
+                            Vec3::new(-0.2, if frame.nether_lighting { -1.0 } else { 1.0 }, 0.7)
+                                .normalize();
+                        let shade = ((normal.dot(a).max(0.0) + normal.dot(b).max(0.0)) * 0.6 + 0.4)
+                            .min(1.0);
+                        for shift in [0, 8, 16] {
+                            let channel = (v.color >> shift & 255) as f32 * shade;
+                            v.color = v.color & !(255 << shift) | (channel as u32) << shift;
                         }
-                        batches.quad(
+                    }
+                    v
+                });
+                if matches!(overlay, 7 | 8 | 33 | 36) && frame.glint_alpha > 0.0 {
+                    let armor = overlay == 36;
+                    let transform = armor.then(|| {
+                        *armor_glint.get_or_insert_with(|| dx::ArmorGlint::new(frame.glint_ticks))
+                    });
+                    let mut foil = vertices;
+                    for (v, source) in foil.iter_mut().zip(quad) {
+                        v.light = transform.map_or(source.glint_uv, |t| t.uv(source.glint_uv));
+                        v.color = dx::glint_color(
+                            frame.glint_alpha,
+                            frame.pvp.glint,
+                            (v.color >> 24) as u8,
+                        );
+                    }
+                    let foil_state = DrawState {
+                        glint: if armor { 2 } else { 1 },
+                        blend: Blend::Additive,
+                        lightmap: false,
+                        hurt_overlay: None,
+                        depth_write: false,
+                        equal_depth: state.depth_test,
+                        fog: state.fog.map(|f| dx::Fog {
+                            color: [0.0, 0.0, 0.0, f.color[3]],
+                            ..f
+                        }),
+                        ..state
+                    };
+                    if compact_glint {
+                        pixels.entity_quad_with_foil(
+                            &vertices,
+                            foil,
+                            |page, p| batches.quad(page, state, p),
+                            |page, p| glints.quad(page, foil_state, p),
+                        );
+                        continue;
+                    }
+                    self.hud
+                        .atlas
+                        .polygon(&foil, |page, p| glints.quad(page, foil_state, p));
+                }
+                if overlay == 6 && quad[0].normal == crate::mesher::CULL_BACK {
+                    let (u0, u1) = uv_extent(&vertices, 0);
+                    let rect = [
+                        u0,
+                        (quad[0].light & 0xffff) as f32 / 65535.0,
+                        u1,
+                        (quad[0].light >> 16) as f32 / 65535.0,
+                    ];
+                    if let Some((page, limit)) = pixels.repeat_v_texture(&mut self.device, rect)? {
+                        beam_bands(&vertices, limit as i32, |poly, band| {
+                            for v in poly.iter_mut() {
+                                v.uv = [(v.uv[0] - u0) / (u1 - u0), v.uv[1] - band];
+                            }
+                            batches.quad(
+                                page,
+                                DrawState {
+                                    wrap_v: true,
+                                    ..state
+                                },
+                                poly,
+                            );
+                            Ok(())
+                        })?;
+                    } else {
+                        // A fallback quad is expanded in bounded pieces at submission time.
+                        batches.beam(state, [rect[1], rect[3]], &vertices);
+                    }
+                } else if matches!(overlay, 41..=44) {
+                    let layer = if overlay == 41 {
+                        quad[0].glint_uv[0] as u32
+                    } else {
+                        quad[0].layer >> 16
+                    };
+                    self.sprites.quad(layer, &vertices, |page, p| {
+                        sprite_batches.quad(
                             page,
                             DrawState {
-                                wrap_v: true,
+                                mipmaps: self.mipmaps,
                                 ..state
                             },
-                            poly,
-                        );
-                        Ok(())
+                            p,
+                        )
                     })?;
                 } else {
-                    // A fallback quad is expanded in bounded pieces at submission time.
-                    batches.beam(state, [rect[1], rect[3]], &vertices);
-                }
-            } else if matches!(overlay, 41..=44) {
-                let layer = if overlay == 41 {
-                    quad[0].glint_uv[0] as u32
-                } else {
-                    quad[0].layer >> 16
-                };
-                self.sprites.quad(layer, &vertices, |page, p| {
-                    sprite_batches.quad(
-                        page,
-                        DrawState {
-                            mipmaps: self.mipmaps,
-                            ..state
-                        },
-                        p,
-                    )
-                })?;
-            } else {
-                if matches!(overlay, 9 | 10) {
-                    let r = frame.end_portal_sprites[1];
-                    for (i, v) in vertices.iter_mut().enumerate() {
-                        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]][i];
-                        v.uv = [r[0] + uv[0] * r[2], r[1] + uv[1] * r[3]];
+                    if matches!(overlay, 9 | 10) {
+                        let r = frame.end_portal_sprites[1];
+                        for (i, v) in vertices.iter_mut().enumerate() {
+                            let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]][i];
+                            v.uv = [r[0] + uv[0] * r[2], r[1] + uv[1] * r[3]];
+                        }
+                    }
+                    if matches!(overlay, 11 | 12) {
+                        let rect = frame.crumbling_sprite;
+                        repeat_quad(&vertices, rect, |p| {
+                            pixels.polygon(p, |page, poly| {
+                                batches.quad(page, state, poly);
+                            });
+                        });
+                    } else if let Some((mut slot, uv)) = face_slot {
+                        let emit = |page, p: &[dx::Vertex], tile| {
+                            batches.quad(page, state, p);
+                            if let Some(tile) = tile
+                                && let Ok(mapped) = p.try_into()
+                            {
+                                slot.store(entity_faces::Face::new(
+                                    quad,
+                                    frame.nether_lighting,
+                                    tile,
+                                    mapped,
+                                ));
+                            }
+                        };
+                        uv.polygon(pixels, &vertices, emit);
+                    } else {
+                        pixels.polygon(&vertices, |page, p| {
+                            batches.quad(page, state, p);
+                        });
                     }
                 }
-                if matches!(overlay, 11 | 12) {
-                    let rect = frame.crumbling_sprite;
-                    repeat_quad(&vertices, rect, |p| {
-                        pixels.polygon(p, |page, poly| {
-                            batches.quad(page, state, poly);
-                        });
-                    });
-                } else if let Some((mut slot, uv)) = face_slot {
-                    let emit = |page, p: &[dx::Vertex], tile| {
-                        batches.quad(page, state, p);
-                        if let Some(tile) = tile
-                            && let Ok(mapped) = p.try_into()
-                        {
-                            slot.store(entity_faces::Face::new(
-                                quad,
-                                frame.nether_lighting,
-                                tile,
-                                mapped,
-                            ));
-                        }
-                    };
-                    uv.polygon(pixels, &vertices, emit, &mut uv_stats);
+            }
+            if let (Some(start), Some(t)) = (started, timing.as_mut()) {
+                if part == 1 {
+                    t.block_cpu += start.elapsed();
                 } else {
-                    pixels.polygon(&vertices, |page, p| {
-                        batches.quad(page, state, p);
-                    });
+                    t.entity_cpu += start.elapsed();
                 }
             }
         }
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let mut output_counts = [0; 3];
-        let [pixels, sprites, glints] = [batches, sprite_batches, glints].map(|out| {
-            out.finish(
-                #[cfg(feature = "legacy-d3d9-dev")]
-                &mut output_counts,
-            )
-        });
+        let [pixels, sprites, glints] =
+            [batches, sprite_batches, glints].map(entity_output::Output::finish);
         Ok(EntityBatches {
             pixels,
             sprites,
             glints,
-            #[cfg(feature = "legacy-d3d9-dev")]
-            output_counts,
-            cache_hits,
-            uv_stats,
-            history_stats,
         })
     }
     fn draw_entities(
@@ -1349,10 +1335,6 @@ impl Renderer {
         fog: Option<dx::Fog>,
         phase: u8,
     ) -> Result<()> {
-        #[cfg(feature = "legacy-d3d9-control")]
-        if self.reference_entities {
-            return self.reference_draw_entities(frame, input, fog, phase);
-        }
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);
         let mut compact = dynamic && self.hud.atlas.entity_view().is_some();
@@ -1381,27 +1363,12 @@ impl Renderer {
             }
         }
         let EntityBatches {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            output_counts,
             pixels: batches,
             sprites: sprite_batches,
             glints,
-            cache_hits,
-            uv_stats,
-            history_stats,
         } = batches;
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let profile = dynamic && self.device.entity_experiment().is_some();
-        #[cfg(not(feature = "legacy-d3d9-dev"))]
-        let profile = false;
-        let before = (
-            self.device.draws,
-            self.device.binds,
-            self.device.stream_uploads,
-            self.device.stream_locks,
-        );
         if dynamic && (self.entity_page_pending || self.diagnostics) {
-            let page_breaks = if !compact && (self.entity_page_pending || self.diagnostics) {
+            let page_breaks = if !compact {
                 batches
                     .windows(2)
                     .filter(|pair| pair[0].state == pair[1].state && pair[0].page != pair[1].page)
@@ -1465,51 +1432,11 @@ impl Renderer {
                 .trial_enabled(dx::benchmark::Trial::GlintStaging);
         #[cfg(not(feature = "legacy-d3d9-dev"))]
         let stage_glint = false;
-        {
-            let _span = (profile && !glints.is_empty())
-                .then(|| crate::spans::guard("d3d9_entity_foil_submit"));
-            self.draw_glints(&glints, frame.pvp.glint, compact, stage_glint)?;
-        }
+        self.draw_glints(&glints, frame.pvp.glint, compact, stage_glint)?;
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_submit");
         }
-        if profile {
-            #[cfg(feature = "legacy-d3d9-dev")]
-            entity_faces::record_blocks(&history_stats);
-            entity_faces::record([
-                if phase == 0 {
-                    (input.len() / 4) as u64
-                } else {
-                    0
-                },
-                cache_hits,
-                self.device.draws - before.0,
-                self.device.binds - before.1,
-                self.device.stream_uploads - before.2,
-                self.device.stream_locks - before.3,
-                glints.len() as u64,
-                glints.iter().map(|b| b.vertices.len() as u64).sum(),
-                uv_stats[0],
-                uv_stats[1],
-                uv_stats[2],
-                history_stats.probes,
-                history_stats.hits,
-                history_stats.run_attempts,
-                history_stats.runs,
-                history_stats.run_faces,
-                history_stats.run_tile_checks,
-                history_stats.state_stops,
-                history_stats.empty_stops,
-                history_stats.attribute_stops,
-                history_stats.tile_stops,
-            ]);
-        }
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let _finish = (profile && phase == 0).then(|| {
-            entity_output::record(output_counts);
-            crate::spans::guard("d3d9_entity_output_finish")
-        });
-        if phase == 0 && self.device.reuse_entity_storage() {
+        if phase == 0 {
             self.entity_scratch
                 .retain([batches, sprite_batches, glints]);
         }
@@ -1543,54 +1470,21 @@ impl Renderer {
         if count == 0 {
             return Ok(false);
         }
-        #[cfg(feature = "legacy-d3d9-dev")]
-        let mut stage_laps = self
-            .device
-            .entity_experiment()
-            .map(|_| crate::spans::laps());
         let draw_batches = || {
             batches
                 .iter()
                 .filter_map(|b| textures.get(b.page).map(|texture| (b, texture)))
                 .chain(sprites.iter().map(|b| (b, &self.sprites.pages[b.page])))
         };
-        if self.device.cache_entity_faces() {
-            if self.device.has_user_quad_indices() {
-                #[cfg(feature = "legacy-d3d9-dev")]
-                let mut counts = [0; 3];
-                for (b, texture) in draw_batches() {
-                    self.device.state(b.state, texture, Some(&self.lightmap))?;
-                    if b.vertices.is_empty() {
-                        continue;
-                    }
-                    if self.device.try_draw_user_quads(&b.vertices)? {
-                        #[cfg(feature = "legacy-d3d9-dev")]
-                        {
-                            counts[0] += 1;
-                            counts[1] += b.vertices.len() as u64;
-                        }
-                    } else {
-                        self.device.draw_transient(&b.vertices)?;
-                        #[cfg(feature = "legacy-d3d9-dev")]
-                        {
-                            counts[2] += 1;
-                        }
-                    }
+        if self.device.has_user_quad_indices() {
+            for (batch, texture) in draw_batches() {
+                self.device
+                    .state(batch.state, texture, Some(&self.lightmap))?;
+                if !self.device.try_draw_user_quads(&batch.vertices)? {
+                    self.device.draw_transient(&batch.vertices)?;
                 }
-                #[cfg(feature = "legacy-d3d9-dev")]
-                if let Some(laps) = &mut stage_laps {
-                    laps.lap("d3d9_entity_user_memory_draws");
-                    entity_faces::record_user_memory(counts);
-                }
-                return Ok(true);
             }
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if stage_laps.is_some() {
-                let fallbacks = draw_batches()
-                    .filter(|(b, _)| !b.vertices.is_empty())
-                    .count();
-                entity_faces::record_user_memory([0, 0, fallbacks as u64]);
-            }
+            return Ok(true);
         }
         let direct = self.device.direct_entity_slices();
         let upload = if direct {
@@ -1634,20 +1528,12 @@ impl Renderer {
                 return Ok(false);
             }
         };
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if let Some(laps) = &mut stage_laps {
-            laps.lap("d3d9_entity_stream_upload");
-        }
         let mut first = 0;
         for (b, texture) in draw_batches() {
             self.device.state(b.state, texture, Some(&self.lightmap))?;
             let end = first + b.vertices.len() as u32;
             self.device.draw_staged_quads(&stream, first..end)?;
             first = end;
-        }
-        #[cfg(feature = "legacy-d3d9-dev")]
-        if let Some(laps) = &mut stage_laps {
-            laps.lap("d3d9_entity_staged_draws");
         }
         debug_assert_eq!(first as usize, count);
         #[cfg(feature = "legacy-d3d9-dev")]

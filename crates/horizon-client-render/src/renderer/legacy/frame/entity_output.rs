@@ -21,7 +21,7 @@ impl EntityScratch {
     }
 
     pub(super) fn retain(&mut self, lists: [Vec<Batch>; 3]) {
-        // Keep a typical SWVP base pass. An unusually large scene is still
+        // Keep a typical base pass. An unusually large scene is still
         // drawn in full and its temporary storage is released after submission.
         self.lists = lists;
         if self.bytes() > 2 << 20 {
@@ -33,41 +33,14 @@ impl EntityScratch {
 pub(super) struct Output {
     list: Vec<Batch>,
     used: usize,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    initial_capacity: usize,
-    #[cfg(feature = "legacy-d3d9-dev")]
-    counts: [u64; 3],
 }
 
 impl Output {
     pub(super) fn new(list: Vec<Batch>) -> Self {
-        Self {
-            list,
-            used: 0,
-            #[cfg(feature = "legacy-d3d9-dev")]
-            initial_capacity: 0,
-            #[cfg(feature = "legacy-d3d9-dev")]
-            counts: [0; 3],
-        }
-    }
-
-    #[cfg(feature = "legacy-d3d9-dev")]
-    fn count_last(&mut self) {
-        if self.used == 0 {
-            return;
-        }
-        let len = self.list[self.used - 1].vertices.len();
-        self.counts[0] += len as u64;
-        if len <= self.initial_capacity {
-            self.counts[1] += len as u64;
-        } else {
-            self.counts[2] += 1;
-        }
+        Self { list, used: 0 }
     }
 
     fn start(&mut self, page: usize, state: DrawState, beam_v: Option<[f32; 2]>) -> &mut Batch {
-        #[cfg(feature = "legacy-d3d9-dev")]
-        self.count_last();
         if self.used == self.list.len() {
             self.list.push(Batch {
                 page,
@@ -83,10 +56,6 @@ impl Output {
             slot.beam_v = beam_v;
         }
         let batch = &mut self.list[self.used];
-        #[cfg(feature = "legacy-d3d9-dev")]
-        {
-            self.initial_capacity = batch.vertices.capacity();
-        }
         self.used += 1;
         batch
     }
@@ -108,40 +77,13 @@ impl Output {
             .extend_from_slice(quad);
     }
 
-    pub(super) fn finish(
-        mut self,
-        #[cfg(feature = "legacy-d3d9-dev")] totals: &mut [u64; 3],
-    ) -> Vec<Batch> {
-        #[cfg(feature = "legacy-d3d9-dev")]
-        {
-            self.count_last();
-            for (sum, count) in totals.iter_mut().zip(self.counts) {
-                *sum += count;
-            }
-        }
+    pub(super) fn finish(mut self) -> Vec<Batch> {
         self.list.truncate(self.used);
         self.list
     }
 }
 
-#[cfg(feature = "legacy-d3d9-dev")]
-pub(super) fn record(counts: [u64; 3]) {
-    use horizon_perf_format::{Counter, counter};
-    static COUNTERS: std::sync::OnceLock<[Counter; 3]> = std::sync::OnceLock::new();
-    let counters = COUNTERS.get_or_init(|| {
-        [
-            "dx9.entity.output_vertices",
-            "dx9.entity.output_fit_vertices",
-            "dx9.entity.output_grown_ranges",
-        ]
-        .map(|name| counter(name, &[]))
-    });
-    for (counter, value) in counters.iter().zip(counts) {
-        counter.add(value);
-    }
-}
-
-#[cfg(all(test, feature = "legacy-d3d9-dev"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -162,10 +104,9 @@ mod tests {
                 old.quad(page, foil, &points);
             }
         }
-        let mut counts = [0; 3];
         let mut scratch = EntityScratch::default();
-        scratch.retain([old.finish(&mut counts), Vec::new(), Vec::new()]);
-        assert_eq!(counts, [6 * 4 * 12, 0, 6]);
+        scratch.retain([old.finish(), Vec::new(), Vec::new()]);
+        let first_buffer = scratch.lists[0][0].vertices.as_ptr();
 
         let [prev, _, _] = std::mem::take(&mut scratch.lists);
         let mut out = Output::new(prev);
@@ -188,9 +129,8 @@ mod tests {
         // A following ordinary range on the same page cannot merge into the beam.
         out.quad(0, state, quad);
         batch(&mut expected, 0, state, quad, false);
-        let mut counts = [0; 3];
-        let actual = out.finish(&mut counts);
-        assert_eq!(counts, [28, 28, 0]);
+        let actual = out.finish();
+        assert_eq!(actual[0].vertices.as_ptr(), first_buffer);
         assert_eq!(actual.len(), expected.len());
         for (a, b) in actual.iter().zip(&expected) {
             assert_eq!((a.page, a.state, a.beam_v), (b.page, b.state, b.beam_v));
@@ -199,14 +139,14 @@ mod tests {
                 bytemuck::cast_slice::<_, u8>(&b.vertices)
             );
         }
-        assert!(Output::new(actual).finish(&mut [0; 3]).is_empty());
+        assert!(Output::new(actual).finish().is_empty());
 
         let mut large = Output::new(Vec::new());
         large
             .material(0, state)
             .vertices
             .reserve((2 << 20) / size_of::<dx::Vertex>());
-        scratch.retain([large.finish(&mut counts), Vec::new(), Vec::new()]);
+        scratch.retain([large.finish(), Vec::new(), Vec::new()]);
         assert_eq!(scratch.bytes(), 0);
     }
 }
