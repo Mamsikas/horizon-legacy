@@ -4106,3 +4106,22 @@ previous DX9 entities CPU time by source, including cached sections under
 block entities. In mixed frames, setup and submission of shared batches
 appear once on a separate line. Late effects and hand rendering retain
 their existing timing scope.
+
+### DX9 shelf contents
+
+Shelves, vaults, campfires and brushable blocks append item geometry
+between dropped items and ominous item spawners. F3 attributes the first
+four to block entities without moving any draws. F3 measures DX9 pass CPU
+time. The nested profile span `eg_shelves` measures preparation inside
+`eg_items_misc`. Adding the child to its parent would count that work twice.
+
+Shelf contents use the same loaded columns as DX9 block models and keep
+the existing 64-block limit. Only quad models with known bounds can fail
+the camera test. Special models still render normally. This does not test
+occlusion by walls. Both VP modes use the same CPU path.
+
+A plain, unmodified stack with one unconditional, untinted model can reuse
+its local bounds and a vertex template per facing. The cache holds up to
+1024 item IDs and 4 MiB of vertices. A different item renderer, atlas
+revision or dimension lighting mode invalidates the entries. Visibility,
+placement, view translation and light stay live, including emission.

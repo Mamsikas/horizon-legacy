@@ -1174,6 +1174,8 @@ struct Game<'a> {
     hud_layer_next: Option<usize>,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    dx9_shelves: std::cell::RefCell<shelf_dx9::Cache>,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
         Option<(
@@ -10732,6 +10734,8 @@ impl<'a> Game<'a> {
             debug_renderers_version: None,
             hud_layer_next: None,
             mod_view_distances: Default::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            dx9_shelves: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
             fps: 0.0,

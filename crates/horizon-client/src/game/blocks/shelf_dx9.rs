@@ -1,0 +1,266 @@
+// game-module-cfg: all(windows, feature = "legacy-d3d9")
+//! DX9 shelf contents. Cache by model input, never by world position. Slots,
+//! alignment, facing, camera translation and light remain live every frame.
+use super::Game;
+use glam::{Mat4, Vec3, Vec4};
+use horizon_assets::item_model::{ItemModelNode, identifier};
+use horizon_client::{
+    gfx::JoinedFrusta,
+    item_render::{self, ItemRenderState, ItemRenderer, LayerGeometry},
+    items::ItemStack,
+    mesher::Vertex,
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+
+type Bounds = (Vec3, Vec3);
+const MAX_MODELS: usize = 1024;
+const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
+
+#[derive(Default)]
+pub(super) struct Cache {
+    renderer: Weak<ItemRenderer>,
+    atlas: u64,
+    nether: bool,
+    models: HashMap<Arc<str>, Option<Model>>,
+    vertices: usize,
+}
+
+struct Model {
+    bounds: Bounds,
+    matrix: Mat4,
+    // The original facing angles are distinct even for +180 and -180.
+    templates: [Option<Box<[Vertex]>>; 5],
+}
+
+// A resolved layer alone cannot establish that its model is constant: a
+// compass or a clock could resolve to a different layer on the next frame.
+fn static_model(
+    renderer: &ItemRenderer,
+    stack: &ItemStack,
+    item: &ItemRenderState,
+    bounds: Bounds,
+) -> Option<Model> {
+    let [layer] = item.layers.as_slice() else {
+        return None;
+    };
+    if item.animated
+        || item.hdr_light != 0
+        || !matches!(layer.geometry, LayerGeometry::Quads(_))
+        || !layer.matrix.is_finite()
+        || layer.matrix.row(3) != Vec4::W
+        || !bounds.0.is_finite()
+        || !bounds.1.is_finite()
+    {
+        return None;
+    }
+    let view = item_render::stack_view(stack);
+    let components = renderer.models.components_view(&view);
+    let id = identifier(components.get("minecraft:item_model")?.as_str()?).ok()?;
+    let definition = renderer.models.definitions.get(&id)?;
+    if !matches!(&definition.model, ItemModelNode::Model(model) if model.tints.is_empty()) {
+        return None;
+    }
+    Some(Model {
+        bounds,
+        matrix: layer.matrix,
+        templates: Default::default(),
+    })
+}
+
+// Project the actual model box after shelf placement. A fixed block box
+// would hide oversized pack models. Keep a margin for matrix roundoff.
+fn projected_bounds(pose: Mat4, (lo, hi): Bounds) -> Option<Bounds> {
+    if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all() {
+        return None;
+    }
+    let center = pose.transform_point3((lo + hi) * 0.5);
+    let half = (hi - lo) * 0.5;
+    let radius = pose.x_axis.truncate().abs() * half.x
+        + pose.y_axis.truncate().abs() * half.y
+        + pose.z_axis.truncate().abs() * half.z
+        + Vec3::splat(1.0 / 256.0);
+    let (min, max) = (center - radius, center + radius);
+    (min.is_finite() && max.is_finite()).then_some((min, max))
+}
+
+fn outside(view: Option<&JoinedFrusta>, pose: Mat4, bounds: Bounds) -> bool {
+    view.is_some_and(|v| {
+        projected_bounds(pose, bounds).is_some_and(|(min, max)| !v.intersects(min, max))
+    })
+}
+
+fn replay(template: &[Vertex], translation: Vec3, light: u32, out: &mut Vec<Vertex>) {
+    out.extend(template.iter().map(|&v| Vertex {
+        pos: (Vec3::from(v.pos) + translation).to_array(),
+        // At light zero WorldSink records just the quad's emission floor.
+        light: (light & 0xff) | (light & 0xff00).max(v.light),
+        ..v
+    }));
+}
+
+impl Cache {
+    pub(super) fn begin(&mut self, game: &Game<'_>) {
+        let renderer = &game.pack.item_renderer;
+        let atlas = game.gui.atlas.revision;
+        let nether = game.nether_lighting();
+        if self.renderer.as_ptr() != Arc::as_ptr(renderer)
+            || self.atlas != atlas
+            || self.nether != nether
+        {
+            self.models.clear();
+            self.vertices = 0;
+            self.renderer = Arc::downgrade(renderer);
+            self.atlas = atlas;
+            self.nether = nether;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &mut self,
+        game: &Game<'_>,
+        stack: &ItemStack,
+        yaw: f32,
+        light: u32,
+        resolve: impl FnOnce() -> ItemRenderState,
+        place: impl Fn(Bounds) -> Mat4,
+        out: &mut Vec<Vertex>,
+    ) {
+        let view = game.view_frustum.as_ref();
+        let renderer = &game.pack.item_renderer;
+        let simple =
+            stack.extra.is_none() && stack.damage == 0 && stack.count > 0 && renderer.cit.is_none();
+        let facing = match yaw {
+            0.0 => 0,
+            -90.0 => 1,
+            -180.0 => 2,
+            -270.0 => 3,
+            _ => 4,
+        };
+        if simple && let Some(Some(model)) = self.models.get(&stack.item) {
+            let pose = place(model.bounds);
+            if outside(view, pose, model.bounds) {
+                return;
+            }
+            if let Some(template) = &model.templates[facing] {
+                replay(
+                    template,
+                    (pose * model.matrix).w_axis.truncate(),
+                    light,
+                    out,
+                );
+                return;
+            }
+        }
+        let mut item = resolve();
+        if item.is_empty() {
+            return;
+        }
+        let bounds = item.bounding_box();
+        let pose = place(bounds);
+        if simple && self.models.len() < MAX_MODELS && !self.models.contains_key(&stack.item) {
+            self.models.insert(
+                stack.item.clone(),
+                static_model(renderer, stack, &item, bounds),
+            );
+        }
+        // Special renderers can emit geometry beyond their reported extents.
+        if item
+            .layers
+            .iter()
+            .all(|l| matches!(l.geometry, LayerGeometry::Quads(_)))
+            && outside(view, pose, bounds)
+        {
+            return;
+        }
+        if simple
+            && let Some(Some(model)) = self.models.get_mut(&stack.item)
+            && let LayerGeometry::Quads(baked) = &item.layers[0].geometry
+            && baked.quads.len() <= (MAX_VERTICES - self.vertices) / 4
+        {
+            // glam's transform_point3 adds the combined translation last.
+            // Bake only the linear part. Subtracting a camera origin from
+            // already rounded positions would make the result camera-dependent.
+            let mut linear = pose;
+            linear.w_axis = Vec4::W;
+            item.layers[0].matrix.w_axis = Vec4::W;
+            let mut vertices = Vec::new();
+            game.submit_item_world(&item, linear, 0, &mut vertices);
+            self.vertices += vertices.len();
+            replay(
+                &vertices,
+                (pose * model.matrix).w_axis.truncate(),
+                light,
+                out,
+            );
+            model.templates[facing] = Some(vertices.into_boxed_slice());
+            return;
+        }
+        game.submit_item_world(&item, pose, light, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_box_keeps_overhanging_corners_for_every_facing() {
+        let (lo, hi) = (Vec3::new(-7., -2., -1.), Vec3::new(4., 3., 5.));
+        for yaw in [0_f32, -90., -180., -270., 180.] {
+            let pose = Mat4::from_translation(Vec3::new(51.5, -6.75, 4.))
+                * Mat4::from_rotation_y(yaw.to_radians())
+                * Mat4::from_scale(Vec3::splat(0.25));
+            let (min, max) = projected_bounds(pose, (lo, hi)).unwrap();
+            for x in [lo.x, hi.x] {
+                for y in [lo.y, hi.y] {
+                    for z in [lo.z, hi.z] {
+                        let p = pose.transform_point3(Vec3::new(x, y, z));
+                        assert!(min.cmple(p).all() && p.cmple(max).all());
+                    }
+                }
+            }
+        }
+        assert!(projected_bounds(Mat4::IDENTITY, (Vec3::NAN, hi)).is_none());
+        assert!(projected_bounds(Mat4::IDENTITY, (hi, lo)).is_none());
+    }
+
+    #[test]
+    fn translated_templates_match_full_transform_and_keep_emission() {
+        let layer = Mat4::from_translation(Vec3::new(0.17, -0.53, 0.94))
+            * Mat4::from_rotation_z(0.74)
+            * Mat4::from_scale(Vec3::new(1.2, 0.55, 0.24));
+        let p = Vec3::new(-1.125, 0.112, 1.375);
+        for yaw in [0_f32, -90., -180., -270., 180.] {
+            let linear =
+                Mat4::from_rotation_y(yaw.to_radians()) * Mat4::from_scale(Vec3::splat(0.25));
+            let mut local = layer;
+            local.w_axis = Vec4::W;
+            let v = Vertex {
+                pos: (linear * local).transform_point3(p).to_array(),
+                uv: [0.5, 0.1],
+                layer: 2,
+                color: 0xffabcdef,
+                light: 0x7000,
+                normal: [0, 0, 0, 127],
+                glint_uv: [0., 0.],
+            };
+            for z in [-62.3, -0.02, 0.1, 59.7] {
+                let full = Mat4::from_translation(Vec3::new(-0.31, 3.17, z)) * linear * layer;
+                let mut out = Vec::new();
+                for light in [0x3040, 0xe030] {
+                    replay(&[v], full.w_axis.truncate(), light, &mut out);
+                }
+                assert_eq!(out[0].pos, full.transform_point3(p).to_array());
+                assert_eq!((out[0].light, out[1].light), (0x7040, 0xe030));
+                assert_eq!(
+                    (out[0].color, out[1].uv, out[1].layer),
+                    (v.color, v.uv, v.layer)
+                );
+            }
+        }
+    }
+}
