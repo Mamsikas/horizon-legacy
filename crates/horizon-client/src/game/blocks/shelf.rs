@@ -221,6 +221,8 @@ impl Game<'_> {
             cache.begin(self);
             cache
         });
+        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
+        let initial = out.len();
         for (key, entity) in self
             .world
             .block_entities
@@ -319,6 +321,10 @@ impl Game<'_> {
                     self.submit_item_world(&item, place(item.bounding_box(), relative), light, out);
                 }
             }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9-market-test"))]
+        if let Some(cache) = cache.as_mut() {
+            cache.work.shelf_vertices = (out.len() - initial) as u64;
         }
     }
 }
