@@ -1061,12 +1061,9 @@ impl Renderer {
         }
         let quads = input.as_chunks::<4>().0;
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
-        let blocks = timing.as_ref().map_or(0..0, |t| t.blocks.clone());
-        let mut timing = timing.filter(|_| !blocks.is_empty());
-        for (part, range) in EntityTiming::ranges(blocks, quads.len())
-            .into_iter()
-            .enumerate()
-        {
+        let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
+        let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());
+        for (part, range) in ranges.into_iter().enumerate() {
             if range.is_empty() {
                 continue;
             }
@@ -1306,7 +1303,7 @@ impl Renderer {
                 }
             }
             if let (Some(start), Some(t)) = (started, timing.as_mut()) {
-                if part == 1 {
+                if part == 1 || part == 3 {
                     t.block_cpu += start.elapsed();
                 } else {
                     t.entity_cpu += start.elapsed();

@@ -147,7 +147,7 @@ pub struct Renderer {
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
-    pub(super) fn set_block_entity_range(&mut self, vertices: Option<Range<usize>>) {
+    pub(super) fn set_block_entity_ranges(&mut self, vertices: Option<[Range<usize>; 2]>) {
         self.entity_timing = vertices.map(EntityTiming::new);
     }
 

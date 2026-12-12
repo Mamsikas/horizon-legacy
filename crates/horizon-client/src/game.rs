@@ -5336,6 +5336,10 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:item");
         self.dropped_item_geometry(camera, alpha, &mut out);
         self.mark_motion(out.len(), 0);
+        // These four renderers append block-owned items before ordinary
+        // block models. Keep the two spans separate without moving any draw.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let block_items = out.len();
         // `VaultRenderer`.
         self.mark_entity(out.len(), "");
         self.vault_geometry(camera, alpha, &mut out);
@@ -5344,6 +5348,8 @@ impl Game<'_> {
         self.campfire_geometry(camera, &mut out);
         self.brushable_geometry(camera, &mut out);
         self.shelf_geometry(camera, &mut out);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let block_items = block_items..out.len();
         self.mark_entity(out.len(), "minecraft:ominous_item_spawner");
         self.ominous_item_spawner_geometry(camera, alpha, &mut out);
         laps.lap("eg_items_misc");
@@ -5710,11 +5716,11 @@ impl Game<'_> {
             // Keep F3 attribution out of the vertex format and the batching key.
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if r.is_d3d9() {
-                let range = self
+                let ranges = self
                     .debug_lists_gpu_passes()
-                    .then_some(block_entities..out.len());
+                    .then_some([block_items, block_entities..out.len()]);
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.set_d3d9_block_entity_range(range);
+                    renderer.set_d3d9_block_entity_ranges(ranges);
                 }
             }
         }

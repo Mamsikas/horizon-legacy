@@ -138,9 +138,9 @@ impl Renderer {
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }
-    pub fn set_d3d9_block_entity_range(&mut self, vertices: Option<std::ops::Range<usize>>) {
+    pub fn set_d3d9_block_entity_ranges(&mut self, vertices: Option<[std::ops::Range<usize>; 2]>) {
         if let Self::D3d9(renderer) = self {
-            renderer.set_block_entity_range(vertices);
+            renderer.set_block_entity_ranges(vertices);
         }
     }
     pub fn as_wgpu(&self) -> Option<&gfx::Renderer> {

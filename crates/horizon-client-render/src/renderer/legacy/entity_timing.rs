@@ -4,33 +4,48 @@ use std::{ops::Range, time::Duration};
 
 #[derive(Default)]
 pub(super) struct EntityTiming {
-    pub(super) blocks: Range<usize>,
+    blocks: [Range<usize>; 2],
     pub(super) block_cpu: Duration,
     pub(super) entity_cpu: Duration,
     shared: Duration,
 }
 
 impl EntityTiming {
-    pub(super) fn new(vertices: Range<usize>) -> Self {
+    pub(super) fn new(vertices: [Range<usize>; 2]) -> Self {
         Self {
-            blocks: vertices.start / 4..vertices.end / 4,
+            blocks: vertices.map(|range| range.start / 4..range.end / 4),
             ..Default::default()
         }
     }
 
-    // Conversion can replay whole runs of faces. Bound runs at the two
-    // source transitions while timing, keeping absolute history indices.
-    pub(super) fn ranges(blocks: Range<usize>, len: usize) -> [Range<usize>; 3] {
-        if blocks.is_empty() || blocks.end > len {
-            return [0..len, 0..0, 0..0];
+    // Split only at ownership changes. Odd ranges belong to block entities.
+    // Replay runs stay inside a range and keep absolute history indices.
+    pub(super) fn ranges(timing: Option<&Self>, len: usize) -> [Range<usize>; 5] {
+        let whole = [0..len, 0..0, 0..0, 0..0, 0..0];
+        let Some(t) = timing else { return whole };
+        let [a, b] = &t.blocks;
+        if a.end > b.start || b.end > len || a.start > a.end || b.start > b.end {
+            return whole;
         }
-        [0..blocks.start, blocks.clone(), blocks.end..len]
+        let (a, b) = match (a.is_empty(), b.is_empty()) {
+            (true, true) => return whole,
+            (true, false) => (b.clone(), len..len),
+            (false, true) => (a.clone(), len..len),
+            (false, false) if a.end == b.start => (a.start..b.end, len..len),
+            _ => (a.clone(), b.clone()),
+        };
+        [0..a.start, a.clone(), a.end..b.start, b.clone(), b.end..len]
     }
 
     pub(super) fn finish_dynamic(&mut self, len: usize, elapsed: Duration) {
-        if self.blocks == (0..len) && len != 0 {
+        let [_, items, _, models, _] = Self::ranges(Some(self), len);
+        let block_quads = items.len() + models.len();
+        if block_quads == 0 {
+            return;
+        }
+        if block_quads == len {
             self.block_cpu = elapsed;
-        } else if !self.blocks.is_empty() && self.blocks.end <= len {
+        } else {
             self.shared = elapsed.saturating_sub(self.block_cpu + self.entity_cpu);
         }
     }
@@ -53,11 +68,20 @@ mod tests {
 
     #[test]
     fn ranges_preserve_every_quad_and_its_ordinal() {
-        for range in [0..0, 2..2, 0..8, 0..3, 4..8, 2..6, 4..10] {
-            let [before, blocks, after] = EntityTiming::ranges(range.clone(), 8);
-            let expected = if range.end <= 8 { range.len() } else { 0 };
-            assert_eq!(blocks.len(), expected);
-            assert!(before.chain(blocks).chain(after).eq(0..8));
+        for (spans, expected) in [
+            ([0..0, 8..8], vec![]),
+            ([0..2, 4..7], vec![0, 1, 4, 5, 6]),
+            ([1..2, 2..5], vec![1, 2, 3, 4]),
+            ([1..1, 4..8], vec![4, 5, 6, 7]),
+            ([1..3, 5..5], vec![1, 2]),
+            ([0..4, 4..8], (0..8).collect()),
+            ([0..3, 2..8], vec![]),
+            ([1..2, 4..10], vec![]),
+        ] {
+            let times = EntityTiming::new(spans.map(|r| r.start * 4..r.end * 4));
+            let ranges = EntityTiming::ranges(Some(&times), 8);
+            assert!(ranges.iter().cloned().flatten().eq(0..8));
+            assert!(ranges[1].clone().chain(ranges[3].clone()).eq(expected));
         }
     }
 
@@ -65,12 +89,12 @@ mod tests {
     fn charge_submission_once_even_with_cached_sections() {
         let ms = Duration::from_millis;
         for (vertices, entity, block, shared) in [
-            (4..12, 3., 6., 3.),
-            (0..16, 1., 11., 0.),
-            (8..8, 8., 4., 0.),
+            ([4..8, 12..16], 3., 6., 3.),
+            ([0..16, 16..16], 1., 11., 0.),
+            ([8..8, 8..8], 8., 4., 0.),
         ] {
             let mut times = EntityTiming::new(vertices);
-            if !times.blocks.is_empty() {
+            if times.blocks.iter().any(|r| !r.is_empty()) {
                 times.block_cpu = ms(2);
             }
             times.entity_cpu = ms(2);
