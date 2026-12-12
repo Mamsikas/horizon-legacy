@@ -266,7 +266,7 @@ fn folded_and_mixed_winding_quads_remain_drawable_from_both_sides() {
 }
 
 #[test]
-fn view_trim_keeps_water_at_the_boundary_and_reuses_only_the_same_view() {
+fn view_trim_keeps_water_at_the_boundary_and_refreshes_shared_scratch() {
     let mut pages = vec![vec![]];
     for x in 0..16 {
         for z in 0..16 {
@@ -289,11 +289,13 @@ fn view_trim_keeps_water_at_the_boundary_and_reuses_only_the_same_view() {
     let mut packed = vec![pages[0][0]; 20];
     let plan = AlphaPlan::build_for_view(&pages, &mut packed).unwrap();
     // The padded interval intersects four of the sixteen water strips.
-    for (view, eye_y, x0, material) in [(1, 2., 4., 1), (2, 2., 9., 1), (3, -2., 9., 2)] {
+    let mut scratch = vec![];
+    for (eye_y, x0, material) in [(2., 4., 1), (2., 9., 1), (-2., 9., 2)] {
         let eye = [8., eye_y, 8.];
         let reference = plan.draws(eye)[0];
-        let result =
-            plan.draws_for_view(eye, view, |[lo, hi]| hi.x < x0 - 0.01 || lo.x > x0 + 2.01);
+        let result = plan.draws_for_view(eye, &mut scratch, |[lo, hi]| {
+            hi.x < x0 - 0.01 || lo.x > x0 + 2.01
+        });
         assert_eq!(result.len(), 1);
         let draw = result[0];
         assert_eq!(reference.count, 1024);
@@ -304,13 +306,11 @@ fn view_trim_keeps_water_at_the_boundary_and_reuses_only_the_same_view() {
                 .iter()
                 .all(|v| v.color == material)
         );
-        drop(result);
-        assert_eq!(
-            plan.draws_for_view(eye, view, |_| panic!("retested frozen view"))[0].first,
-            draw.first
-        );
     }
-    assert!(plan.draws_for_view([8., -2., 8.], 4, |_| true).is_empty());
+    assert!(
+        plan.draws_for_view([8., -2., 8.], &mut scratch, |_| true)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn view_trim_never_splits_or_reorders_and_keeps_partial_edge_groups() {
     }
     let base = 28;
     let clip = clip::ViewClip::new(base, &seq).unwrap();
-    let source = RefCell::new(vec![
+    let source = vec![
         AlphaDraw {
             page: 2,
             first: base + 2480,
@@ -344,20 +344,14 @@ fn view_trim_never_splits_or_reorders_and_keeps_partial_edge_groups() {
             first: base + 32,
             count: 1912,
         },
-    ]);
-    for (view, active) in [
-        (0, 1u64 << 63),
-        (1, (1u64 << 3) | (1 << 25)),
-        (2, u64::MAX),
-        (3, 0),
-    ] {
-        let draws = clip.draws(
-            view,
-            || Ref::map(source.borrow(), |s| s.as_slice()),
-            |[lo, _]| active & (1u64 << lo.x as u32) == 0,
-        );
+    ];
+    let mut draws = vec![];
+    for active in [1u64 << 63, (1u64 << 3) | (1 << 25), u64::MAX, 0] {
+        clip.trim(&source, &mut draws, |[lo, _]| {
+            active & (1u64 << lo.x as u32) == 0
+        });
         let mut expected = vec![];
-        for draw in source.borrow().iter() {
+        for draw in &source {
             let mut seen = (draw.first..draw.first + draw.count)
                 .filter(|&v| active & (1u64 << ((v - base) / 64)) != 0);
             if let Some(first) = seen.next() {
@@ -408,6 +402,7 @@ fn clipped_mixed_blocks_match_the_spatial_fragment_sequence_inside_the_view() {
     };
     let mut removed = 0;
     let mut rays_with_hits = 0;
+    let mut scratch = vec![];
     for i in 0..32 {
         let angle = i as f32 * std::f32::consts::TAU / 32.;
         let eye = Vec3::new(8. + angle.cos() * 2., 1.6, 0.5 + angle.sin() * 2.);
@@ -421,7 +416,7 @@ fn clipped_mixed_blocks_match_the_spatial_fragment_sequence_inside_the_view() {
             forward * 0.45 - up,
         ];
         let da = as_ranges(&a.draws(eye.to_array()));
-        let db = as_ranges(&b.draws_for_view(eye.to_array(), i, |[lo, hi]| {
+        let db = as_ranges(&b.draws_for_view(eye.to_array(), &mut scratch, |[lo, hi]| {
             planes
                 .iter()
                 .any(|n| n.dot(Vec3::select(n.cmpge(Vec3::ZERO), hi, lo) - eye) < -0.02)
@@ -441,7 +436,7 @@ fn clipped_mixed_blocks_match_the_spatial_fragment_sequence_inside_the_view() {
 }
 
 #[test]
-fn timing_measures_only_misses_and_keeps_the_draw_sequence() {
+fn timing_counts_order_misses_and_every_trim_and_keeps_the_draw_sequence() {
     let mut pages = vec![vec![]];
     for x in 0..16 {
         cube(
@@ -458,7 +453,11 @@ fn timing_measures_only_misses_and_keeps_the_draw_sequence() {
         assert!(instrumented.build_times.is_some() && baseline.build_times.is_none());
         assert_eq!(instrumented.clip_bytes() > 0, trim);
         let mut t = TsTiming::default();
-        for (view, x) in [(1, 30.), (1, 30.), (2, 30.), (3, -10.)] {
+        let (mut a_buf, mut b_buf) = (vec![], vec![]);
+        for (frame, (view, x)) in [(1, 30.), (1, 30.), (2, 29.9), (3, -10.)]
+            .into_iter()
+            .enumerate()
+        {
             let eye = [x, 3., 3.];
             let outside = |[lo, hi]: [Vec3; 2]| {
                 if view % 2 == 0 {
@@ -467,15 +466,15 @@ fn timing_measures_only_misses_and_keeps_the_draw_sequence() {
                     lo.x > 10.0
                 }
             };
-            let a = baseline.draws_for_view(eye, view, outside);
-            let b = instrumented.sampled_draws(eye, view, outside, &mut t);
+            let a = baseline.draws_for_view(eye, &mut a_buf, outside);
+            let b = instrumented.sampled_draws(eye, &mut b_buf, outside, &mut t);
             assert!(
                 a.iter()
                     .map(|r| (r.page, r.first, r.count))
                     .eq(b.iter().map(|r| (r.page, r.first, r.count)))
             );
             assert_eq!(t.orders, if view == 3 { 2 } else { 1 });
-            assert_eq!(t.clips, if trim { view } else { 0 });
+            assert_eq!(t.clips, if trim { frame as u64 + 1 } else { 0 });
         }
     }
 }

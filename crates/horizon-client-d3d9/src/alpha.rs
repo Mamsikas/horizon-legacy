@@ -18,8 +18,8 @@ pub enum TsMode {
     Pages,
 }
 
-/// Elapsed render-thread time on the same sampled frames. Order and clip
-/// count cache misses only. Prepare includes both and cached lookups.
+/// Order counts plane crossings that rebuild ranges. Clip counts all sampled
+/// view tests. Prepare includes both and cached order lookups.
 #[derive(Default, Clone, Copy)]
 pub struct TsTiming {
     pub frames: u64,
@@ -249,6 +249,23 @@ pub struct AlphaDraw {
     pub page: usize,
     pub first: u32,
     pub count: u32,
+}
+
+/// A section either borrows its ordered ranges or uses the renderer's single
+/// scratch buffer for the current frustum. No clipped ranges survive a draw.
+pub enum AlphaDraws<'a> {
+    Ordered(Ref<'a, [AlphaDraw]>),
+    Trimmed(&'a [AlphaDraw]),
+}
+
+impl std::ops::Deref for AlphaDraws<'_> {
+    type Target = [AlphaDraw];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ordered(draws) => draws,
+            Self::Trimmed(draws) => draws,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -528,15 +545,18 @@ impl AlphaPlan {
         Ok(plan)
     }
 
-    pub fn draws_for_view(
-        &self,
+    pub fn draws_for_view<'a>(
+        &'a self,
         eye: [f32; 3],
-        generation: u64,
+        scratch: &'a mut Vec<AlphaDraw>,
         outside: impl FnMut([glam::Vec3; 2]) -> bool,
-    ) -> Ref<'_, [AlphaDraw]> {
-        match &self.view_clip {
-            Some(clip) => clip.draws(generation, || self.draws(eye), outside),
-            None => self.draws(eye),
+    ) -> AlphaDraws<'a> {
+        let ordered = self.draws(eye);
+        if let Some(clip) = &self.view_clip {
+            clip.trim(&ordered, scratch, outside);
+            AlphaDraws::Trimmed(scratch)
+        } else {
+            AlphaDraws::Ordered(ordered)
         }
     }
 
@@ -544,30 +564,28 @@ impl AlphaPlan {
         self.view_clip.as_ref().map_or(0, |clip| clip.bytes())
     }
 
-    pub fn sampled_draws(
-        &self,
+    pub fn sampled_draws<'a>(
+        &'a self,
         eye: [f32; 3],
-        generation: u64,
+        scratch: &'a mut Vec<AlphaDraw>,
         outside: impl FnMut([glam::Vec3; 2]) -> bool,
         timing: &mut TsTiming,
-    ) -> Ref<'_, [AlphaDraw]> {
+    ) -> AlphaDraws<'a> {
         let start = Instant::now();
-        let mut order = || {
-            self.draws_with(eye, |cache| {
-                let t = Instant::now();
-                self.reorder(eye, cache);
-                timing.order += t.elapsed();
-                timing.orders += 1;
-            })
-        };
-        let result = match &self.view_clip {
-            Some(clip) => clip.draws_with(generation, order, |src, dst| {
-                let t = Instant::now();
-                clip.trim(src, dst, outside);
-                timing.clip += t.elapsed();
-                timing.clips += 1;
-            }),
-            None => order(),
+        let ordered = self.draws_with(eye, |cache| {
+            let t = Instant::now();
+            self.reorder(eye, cache);
+            timing.order += t.elapsed();
+            timing.orders += 1;
+        });
+        let result = if let Some(clip) = &self.view_clip {
+            let t = Instant::now();
+            clip.trim(&ordered, scratch, outside);
+            timing.clip += t.elapsed();
+            timing.clips += 1;
+            AlphaDraws::Trimmed(scratch)
+        } else {
+            AlphaDraws::Ordered(ordered)
         };
         timing.prepare += start.elapsed();
         result

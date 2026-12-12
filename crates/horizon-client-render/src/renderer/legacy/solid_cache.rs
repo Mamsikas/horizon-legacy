@@ -7,51 +7,10 @@ const ALL_BUCKETS: u8 = (1 << 7) - 1;
 #[derive(Clone, Copy)]
 pub(super) struct Clip<'a> {
     pub frustum: &'a Frustum,
-    pub view_projection: &'a Mat4,
     pub camera: DVec3,
     pub layout: ColumnLayout,
     pub fine_clusters: bool,
     pub mode: dx::SolidMode,
-}
-
-/// Together with the resident list and arena/reset generations, these are
-/// the inputs to the visibility plan. Shader constants still update per draw.
-#[derive(PartialEq)]
-struct PlanView {
-    camera: DVec3,
-    view_projection: Mat4,
-    layout: ColumnLayout,
-    fine_clusters: bool,
-    sides: bool,
-    mode: dx::SolidMode,
-    fog: Option<dx::Fog>,
-}
-
-impl Clip<'_> {
-    fn plan_view(self, sides: bool, mut fog: Option<dx::Fog>) -> Option<PlanView> {
-        if !matches!(
-            self.mode,
-            dx::SolidMode::CachedEdges | dx::SolidMode::DetailEdges
-        ) {
-            return None;
-        }
-        if let Some(fog) = &mut fog {
-            if fog.color.iter().any(|c| !c.is_finite()) {
-                return None;
-            }
-            // Daylight changes RGB. Only alpha and the curves affect Fog::program.
-            fog.color[..3].fill(0.);
-        }
-        Some(PlanView {
-            camera: self.camera,
-            view_projection: *self.view_projection,
-            layout: self.layout,
-            fine_clusters: self.fine_clusters,
-            sides,
-            mode: self.mode,
-            fog,
-        })
-    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -82,26 +41,21 @@ pub(super) struct SolidCache {
     pub(super) interior_trimmed: u64,
     pub(super) edge_trimmed: u64,
     pub(super) edge_tests: u64,
-    pub(super) parent_tests: u64,
-    pub(super) contained_packets: u64,
-    last_view: Option<PlanView>,
-    visible_ids: Vec<(u32, u64)>,
     pub(super) detail_trimmed: u64,
     pub(super) detail_tests: u64,
-    pub(super) view_hit: bool,
+    pub(super) parent_tests: u64,
+    pub(super) contained_packets: u64,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
     pub fn invalidate(&mut self) {
         self.generation = None;
-        self.last_view = None;
     }
 
     pub fn bytes(&self) -> usize {
         (self.saved.capacity() + self.probe.capacity()) * size_of::<Stamp>()
             + (self.saved_trims.capacity() + self.probe_trims.capacity()) * size_of::<Trim>()
             + self.visible_buckets.capacity()
-            + self.visible_ids.capacity() * size_of::<(u32, u64)>()
     }
     pub fn buckets(&self, visible_index: usize) -> u8 {
         self.visible_buckets
@@ -136,31 +90,6 @@ impl SolidCache {
         fog: Option<dx::Fog>,
         clip: Option<Clip<'_>>,
     ) -> bool {
-        let view = clip.and_then(|c| c.plan_view(sides, fog));
-        self.view_hit = view.is_some()
-            && self.last_view == view
-            && self.generation == Some(generation)
-            && self.visible_ids.len() == visible.len()
-            && self
-                .visible_ids
-                .iter()
-                .zip(visible)
-                .all(|(&(slot, revision), v)| {
-                    let section = sections.at(v.slot);
-                    slot == v.slot
-                        && section.revision == revision
-                        && (section.solid.is_empty() || !section.gpu.is_empty())
-                });
-        self.edge_tests = 0;
-        self.detail_tests = 0;
-        if self.view_hit {
-            // Trimmed vertices describe the submitted plan. Tests count only
-            // this frame's work. Nothing gets reclassified on this path.
-            return true;
-        }
-        self.last_view = view;
-        self.visible_ids.clear();
-        self.detail_trimmed = 0;
         let detail = clip.is_some_and(|c| c.mode == dx::SolidMode::DetailEdges);
         let face_bands = sides && clip.is_some_and(|c| c.mode != dx::SolidMode::Fine);
         let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());
@@ -169,6 +98,9 @@ impl SolidCache {
         self.face_trimmed = 0;
         self.interior_trimmed = 0;
         self.edge_trimmed = 0;
+        self.edge_tests = 0;
+        self.detail_tests = 0;
+        self.detail_trimmed = 0;
         self.parent_tests = 0;
         self.contained_packets = 0;
         self.probe.clear();
@@ -178,9 +110,6 @@ impl SolidCache {
         let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
-            if self.last_view.is_some() {
-                self.visible_ids.push((v.slot, section.revision));
-            }
             if section.solid.is_empty() {
                 if clip.is_some() {
                     self.visible_buckets.push(ALL_BUCKETS);
@@ -196,11 +125,11 @@ impl SolidCache {
                 self.interior_trimmed = 0;
                 self.edge_trimmed = 0;
                 self.edge_tests = 0;
-                self.detail_trimmed = 0;
                 self.detail_tests = 0;
+                self.detail_trimmed = 0;
                 self.parent_tests = 0;
                 self.contained_packets = 0;
-                self.invalidate();
+                self.generation = None;
                 return false;
             }
             let clipper = clip.and_then(|clip| {
@@ -512,44 +441,6 @@ pub(super) fn section_fog(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn view_reuse_tracks_projection_fog_and_resource_changes() {
-        let sections = resident::Sections::default();
-        let mut cache = SolidCache::default();
-        let mut fog = dx::Fog {
-            color: [1.; 4],
-            environment: [2., 10.],
-            distance: [4., 16.],
-        };
-        let mut hit = |projection: Mat4, fog, generation| {
-            let frustum = Frustum::from_view_projection(projection);
-            let clip = Clip {
-                frustum: &frustum,
-                view_projection: &projection,
-                camera: DVec3::ZERO,
-                layout: ColumnLayout::VANILLA,
-                fine_clusters: true,
-                mode: dx::SolidMode::CachedEdges,
-            };
-            cache.update(&sections, &[], generation, true, Some(fog), Some(clip));
-            cache.view_hit
-        };
-        assert!(!hit(Mat4::IDENTITY, fog, (1, 0)));
-        fog.color[1] = 0.25;
-        assert!(hit(Mat4::IDENTITY, fog, (1, 0)));
-        fog.color[3] = 0.5;
-        assert!(!hit(Mat4::IDENTITY, fog, (1, 0)));
-        fog.environment[0] += 1.;
-        assert!(!hit(Mat4::IDENTITY, fog, (1, 0)));
-        let turn = Mat4::from_rotation_y(0.001);
-        assert!(!hit(turn, fog, (1, 0)));
-        assert!(!hit(turn, fog, (2, 0)));
-        assert!(!hit(turn, fog, (2, 1)));
-        assert!(hit(turn, fog, (2, 1)));
-        fog.color[0] = f32::NAN;
-        assert!(!hit(turn, fog, (2, 1)));
-    }
 
     #[test]
     fn only_fully_contained_finite_parent_boxes_skip_child_tests() {

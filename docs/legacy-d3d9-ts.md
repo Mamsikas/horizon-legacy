@@ -121,7 +121,8 @@ with `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf`.
   ordering and vertex packing at mesh conversion for the currently resident
   timed plans. View-index construction is reported separately. These build
   durations are outside the translucent draw pass. The clip-byte snapshot
-  counts the additional view-index object, group bounds and cached draw capacity.
+  counts the view-index object and group bounds. Older captures also counted
+  the clipped ranges formerly retained by each section.
 - The median of the one-second frame-time p95 readings describes typical slower
   frames during the clean phase. The whole-capture frame quantile cannot be
   reconstructed from one-second percentiles.
@@ -133,13 +134,15 @@ translation should be compared within the same machine and route.
 
 On software VP, mesh conversion indexes the exact TS1 output in up to 64
 bounding boxes per section, with at least 16 quads per full group. Small sections
-keep the TS1 path. On view changes, the renderer tests the ends of each existing
+keep the TS1 path. Each frame, the renderer tests the ends of each existing
 draw against the padded camera frustum. It shortens or omits a range only when
 the entire corresponding group is outside. An invisible hole inside a draw stays
 in the range. This preserves the order of every onscreen triangle and bounds the
-number of draws by TS1. Moving or rotating the camera or changing its projection
-invalidates cached results. Edits create a new plan with its own empty cache.
-The tradeoff is extra CPU mesh metadata and bounds tests for changing views.
+number of draws by TS1. All sections share one scratch buffer for trimmed
+ranges. The previous exact-view cache was removed. A section can still reuse
+its spatial order while the camera moves within the same plane intervals.
+Replacing its mesh also replaces its order and bounds. The measurements above
+predate this storage change.
 
 In the CPU test of a 16×16 double-sided sheet, a view covering four strips
 submits 256 vertices in one draw versus 1,024 in one draw for TS1. This

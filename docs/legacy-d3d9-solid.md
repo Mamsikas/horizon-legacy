@@ -7,6 +7,21 @@ measured 25.44 ms, 0.89 ms and 15.44 ms in the Solid draw, Solid preparation
 and entities intervals respectively. These are render-thread wall times on
 the GMA3150. Both Solid arms use the accepted TS2 translucent path.
 
+## Acceptance criteria
+
+Optimize frame time during gameplay. A fixed camera is useful for repeatability
+and checking draw counts. A gain confined to an identical view is insufficient
+to adopt a change. Check moving views, frame p95, CPU planning cost, uploads
+and the server control. Distinguish local camera motion from streaming new
+chunks. A claim about streaming needs a traversal with actual mesh arrivals.
+Keep full geometry, fog and the intended visual output in both arms.
+
+The current baseline keeps the Solid1 plane index, Solid2 gap rule and
+Solid3 edge bounds. They act on the visible ranges for the current camera.
+The renderer checks section revisions, residency, device state and resulting
+ranges before it can reuse a plan. A new view can produce the same ranges.
+The exact-view shortcut from the original Solid6 trial has been removed.
+
 ## Solid1
 
 A uses Fine plus the existing gap coalescer. B additionally clips the ends of
@@ -227,23 +242,17 @@ between slots. Solid3 B remains the baseline.
 
 ## Solid5 experiment
 
-Use `/profiler start client solid5_ab` three times at the same test-world
-viewpoint and once at the server viewpoint. Use the same DX9 settings, camera
-and fog as in Solid4. Each capture uses eight 90-second slots in four pairs
-(AB, BA, BA, AB), for twelve minutes total. The initial slot rebuilds
-the mesh. Both arms reuse its arena placement.
-
 A uses Solid3 B and its section-level fog program. On software VP, B checks
 whether a simpler supported shader gives the same fog for an entire existing
 draw. Its bounds include all vertices covered by the draw, including gaps that
-the coalescer bridges. Unknown bounds keep the section shader. Camera position
-and fog changes invalidate cached classifications. Ordinary play and stopping
+the coalescer bridges. Unknown bounds keep the section shader. B classifies draw bounds
+against the current camera and fog on every frame. Ordinary play and stopping
 the capture use A.
 
 Compare the paired Solid + plan times, planning alone, and frame p95. For the
 same resident geometry, compare submitted draws and vertices as a control.
 The report shows how many eligible draws and vertices used a simpler shader
-and how many bytes the draw bounds and their cache occupied. These counts
+and how many bytes the draw bounds and work buffers occupied. These counts
 distinguish low coverage from a saving offset by setup and shader switches.
 
 ## Solid5 measurements on GMA3150
@@ -254,6 +263,8 @@ All 416 snapshots recorded zero eligible draws, zero specialized draws and
 zero plan bytes. The driver initialized PS 2.0 fog, but the section programs
 at these viewpoints already required no position input. The captures cannot
 distinguish disabled fog from sections outside the varying part of the curves.
+The tester subsequently confirmed that the distance fog option was off.
+The old startup message recorded shader support only.
 
 | Scene | Solid + plan A / B (ms/frame) | Median paired B minus A (ms/frame) | FPS A / B |
 | --- | ---: | ---: | ---: |
@@ -266,37 +277,51 @@ distinguish disabled fog from sections outside the varying part of the curves.
 The table uses medians of slot means, medians of adjacent pair differences
 and measured frames divided by measured seconds. The timing differences
 cannot establish the cost of switching shaders with zero observed switches.
-Keep Solid3 B. The Solid5 command now reports eligible draws after warmup.
+The analyzer now flags unexercised slots in these old profiles.
 
-## Solid6 experiment
+## Moving Solid5 retest and Solid6
 
-Run `/profiler start client solid6_abc` at each of the previous viewpoints,
-three captures in the test world and one on the control server. Keep the
-player still and leave the mouse alone. The twelve one-minute slots follow
-CBA, ABC, ACB, BCA. Each pair of arms occurs twice in each relative order.
-The first slot rebuilds the mesh. All arms share the same arena placement
-and edge tables across switches, subject to ordinary world edits.
+Use `/profiler start client solid5_fog_ab` three times at the test-world
+viewpoint and once on the control server. The old `solid5_ab` spelling
+also starts this retest. The profile records the new name. Leave the player
+and mouse still with at least 1.5 blocks of clearance on each side.
+Both arms temporarily render with distance fog enabled using the regular
+world and server distances. The saved setting stays intact. Stopping with
+`/profiler stop client`, finishing or disconnecting removes both overrides.
 
-* A uses the Solid3 B planner.
-* B checks the exact camera, view-projection matrix, clipping options,
-  layout, fog classification inputs, ordered visible slots, section revisions,
-  residency, arena generation and device reset generation before reusing
-  the whole plan. A miss runs the original planner.
-* C adds a second level of bounding boxes at both ends of the surviving
-  ranges. Each parent holds up to four children, each covering at least two
-  quads except for short tails. The bounds use the same outward rounding
-  and padded frustum as A. The normal gap rule still applies.
+The first warmup runs B. Starting at ten seconds, check successful shader
+changes on ready frames and sample eligible draws once per second. After
+at least 25 seconds and ten ready samples, stop if B never used a simpler
+shader. A short profile preserves the reason (`no_eligible`, `no_switches`
+or `unready` if the scene was still not ready at 70 seconds). Send that
+profile and the log before trying additional runs at the same viewpoint.
+Every client DX9 capture records settings and device data at startup. Trial
+measurements also record the setting, temporary override, effective switch
+and latest terrain fog curves in the log and the profile.
 
-The camera turns for ten seconds per slot, from second 10 to 20, then returns
-to the original view. The offset is render-only. The standing interval begins
-after at least 25 s and upload drain. The first C slot reports cache hits
-and extra vertices trimmed during settling. The analyzer compares complete
-ten-second turns separately from standing blocks and excludes incomplete turns
-and turns with cold geometry from matched comparisons.
+Both moving commands use eight 90-second slots in BA, AB, AB, BA order.
+The initial slot rebuilds the mesh. Both arms share arena placement while
+normal mesh updates continue. The camera continuously sweeps ±55° in yaw,
+±6° in pitch and ±1.5 blocks sideways every ten seconds. The offset is
+render-only. It does not send player commands or force chunk loading.
 
-Read B minus A for cache benefit and C minus B for finer clipping. Check the
-hit rate, child tests, trimmed vertices before coalescing, final vertices and
-draws, and full-frame timing. The trial builds the extra table for every arm,
-so conversion cost is outside the comparison. Its resident allocation is
-reported separately within edge bytes and bounded at 24 KiB per indexed
-section. Completion and cancellation restore the ordinary Solid3 B layout.
+Run `cargo run -p horizon-perf --example dx9_ts -- FILE.hzperf`. The report
+uses full ten-second cycles after warmup and upload drain. It checks that
+at least 90% of frame steps include each kind of motion. It reports
+reused Solid plans, frames with uncached meshes and mesh bytes uploaded
+over the sampled intervals. Timing includes cold frames. Work snapshots
+separate cold and resident geometry. Four complete pairs are required for
+the aggregate comparison. The fog retest also requires confirmation of
+enabled fog in both arms and successful specialized draws in measured B
+intervals. Compare B minus A within the new capture.
+
+The separate `/profiler start client solid6_ab` compares the baseline
+against finer clipping with ordinary user fog settings. Both arms build
+the same index. B alone tests smaller boxes at both ends of surviving
+draw ranges. Each parent holds up to four children covering at least two
+quads each except short tails. The same outward rounding, padded frustum
+and gap rule apply. Check extra tests, removed vertices, final submitted
+vertices, draws, Solid plus planning time and frame p95. The additional
+index costs up to 24 KiB per indexed section. This comparison excludes
+its initial build cost. Only the analyzer retains support for reading
+the retired `solid6_abc` format.

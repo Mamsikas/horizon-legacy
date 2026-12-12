@@ -97,8 +97,37 @@ impl Timing {
     }
 }
 
+// Snapshot intervals can straddle the first/last measured block. Require
+// movement on both axes across the large majority of rendered frames.
+fn motion_covered([steps, shifted, turned]: [u64; 3], frames: u64) -> bool {
+    steps > 0 && shifted.min(turned) as f64 >= 0.9 * steps.max(frames) as f64
+}
+
+#[test]
+fn moving_slots_require_both_rotation_and_translation() {
+    assert!(motion_covered([999, 996, 996], 1000));
+    assert!(!motion_covered([999, 0, 999], 1000));
+    assert!(!motion_covered([999, 999, 0], 1000));
+    assert!(!motion_covered([12, 12, 12], 1000));
+    assert!(!motion_covered([0; 3], 0));
+}
+
 fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     let capture = read_capture(&std::fs::read(path)?)?;
+    println!("{}", path.display());
+    let mut fog_probe = None;
+    for m in capture.marks.iter().filter(|m| m.side() == Side::Client) {
+        if m.name.starts_with("DX9 fog probe ") {
+            fog_probe = field_value(&m.name, "status");
+            println!("{}", m.name);
+        } else if m.name.starts_with("DX9 graphics ") {
+            println!("{}", m.name);
+        }
+    }
+    if fog_probe.is_some_and(|s| s != "ok") {
+        println!("Warmup failed. Diagnostic capture only, no A/B comparison.");
+        return Ok(());
+    }
     let ids: HashMap<_, _> = capture
         .strings
         .iter()
@@ -128,7 +157,6 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 && (m.name.starts_with("DX9 TS slot=") || m.name.starts_with("DX9 Solid slot="))
         })
         .collect();
-    println!("{}", path.display());
     if marks.is_empty() {
         let summary = capture
             .spans
@@ -163,10 +191,10 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         .find_map(|s| s.strip_prefix("trial="))
         .unwrap_or("ts_ab");
     println!("experiment {experiment}");
-    let solid_trial = matches!(
-        experiment,
-        "solid1_ab" | "solid2_abc" | "solid3_ab" | "solid4_ab" | "solid5_ab" | "solid6_abc"
-    );
+    let moving = matches!(experiment, "solid5_fog_ab" | "solid6_ab");
+    let fog = matches!(experiment, "solid5_ab" | "solid5_fog_ab");
+    let matched = moving || fog || matches!(experiment, "solid3_ab" | "solid4_ab");
+    let solid_trial = matched || matches!(experiment, "solid1_ab" | "solid2_abc" | "solid6_abc");
     let mut triplets = BTreeMap::<(&str, usize), SolidTriplet>::new();
     let mut solid_pairs: BTreeMap<usize, [Option<(f64, f64)>; 2]> = BTreeMap::new();
     let plan = ids.get("terrain indices/cold draws").copied();
@@ -198,13 +226,20 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             continue;
         }
         let end = marks.get(i + 1).map_or(stop, |m| m.t);
+        // Keep only full sweeps. A delayed upload can otherwise bias one arm
+        // towards just the left or right half of a ten-second cycle.
+        let (begin, end) = if moving {
+            ((mark.t / 10.).ceil() * 10., (end / 10.).floor() * 10.)
+        } else {
+            (mark.t, end)
+        };
         let mut frames = 0u64;
         let mut seconds = 0.;
         let mut sums = [0.; 4];
         for block in capture.span_blocks.iter().filter(|b| {
             b.side() == Side::Client
                 && b.thread == thread
-                && b.t0 >= mark.t
+                && b.t0 >= begin
                 && b.t0 + f64::from(b.block_s) <= end
         }) {
             for (&id, &wall) in block.span.iter().zip(&block.wall_ms) {
@@ -298,19 +333,6 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 "  Solid plan/cold {planning:.3} ms/frame; combined {:.3} ms/frame",
                 solid + planning
             );
-            if matches!(experiment, "solid3_ab" | "solid4_ab" | "solid5_ab") {
-                let slot = slot
-                    .parse::<usize>()?
-                    .checked_sub(1)
-                    .ok_or("invalid Solid slot")?;
-                let index = match arm {
-                    "A" => 0,
-                    "B" => 1,
-                    _ => return Err("unexpected matched Solid arm".into()),
-                };
-                solid_pairs.entry(slot / 2 + 1).or_default()[index] =
-                    Some((solid + planning, planning));
-            }
             if let Some(index) = capture.marks.iter().find(|m| {
                 m.side() == Side::Client
                     && m.name.starts_with("DX9 Solid index ")
@@ -327,6 +349,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     println!("  detail bytes included in edge index: {bytes}");
                 }
             }
+            let mut motion = [0u64; 3];
+            let mut activity = [0u64; 4];
+            let mut detail = [0u64; 2];
             let mut fog_samples = 0u32;
             let mut fog_counts = [0u64; 5];
             let mut totals = [0u64; 3];
@@ -341,7 +366,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             let mut cold = 0u32;
             for m in capture.marks.iter().filter(|m| {
                 m.side() == Side::Client
-                    && m.t >= mark.t
+                    && m.t >= begin
                     && m.t < end
                     && m.name.starts_with("DX9 Solid work ")
             }) {
@@ -349,11 +374,30 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 if let [Some(draws), Some(vertices), Some(removed), Some(cold_bytes)] =
                     ["draws", "vertices", "plane_removed", "cold_bytes"].map(value)
                 {
+                    for (key, sum) in ["view_steps", "shifted", "turned"]
+                        .into_iter()
+                        .zip(&mut motion)
+                    {
+                        *sum += value(key).unwrap_or(0);
+                    }
+                    for (key, sum) in [
+                        "reused_frames",
+                        "cold_frames",
+                        "mesh_upload_bytes",
+                        "changed_draws",
+                    ]
+                    .into_iter()
+                    .zip(&mut activity)
+                    {
+                        *sum += value(key).unwrap_or(0);
+                    }
                     if cold_bytes != 0 {
                         cold += 1;
                         continue;
                     }
                     resident += 1;
+                    detail[0] += value("detail_tests").unwrap_or(0);
+                    detail[1] += value("detail_removed").unwrap_or(0);
                     if let [Some(interior), Some(bridged)] =
                         ["interior_removed", "bridged"].map(value)
                     {
@@ -428,12 +472,74 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             if cold > 0 {
                 println!("  {cold} cold snapshots excluded from work counts");
             }
+            if moving {
+                let [steps, shifted, turned] = motion;
+                let [reused, cold_frames, uploads, changed] = activity;
+                println!(
+                    "  {reused} reused plans, {cold_frames} frames with uncached mesh data, {uploads} mesh bytes uploaded"
+                );
+                if fog {
+                    println!("  {changed} specialized draws over sampled intervals");
+                }
+                println!("  camera: {steps} frame steps, {shifted} translated, {turned} rotated");
+                if experiment == "solid6_ab" && resident != 0 {
+                    let [tests, removed] = detail.map(|x| x as f64 / f64::from(resident));
+                    println!(
+                        "  {tests:.1} detail groups tested, {removed:.0} extra vertices clipped before coalescing"
+                    );
+                }
+                if !motion_covered(motion, frames) || seconds < 10. || seconds % 10. != 0. {
+                    println!("  incomplete camera motion, excluded from comparison");
+                    continue;
+                }
+                if experiment == "solid5_fog_ab"
+                    && (fog_probe != Some("ok")
+                        || !capture.marks.iter().any(|m| {
+                            m.side() == Side::Client
+                                && m.name.starts_with("DX9 graphics phase=measure ")
+                                && field_value(&m.name, "slot") == Some(slot)
+                                && field_value(&m.name, "arm") == Some(arm)
+                                && field_value(&m.name, "fog_effective") == Some("true")
+                        }))
+                {
+                    println!("  missing fog confirmation, excluded from comparison");
+                    continue;
+                }
+                if experiment == "solid6_ab" && arm == "B" && detail[0] == 0 {
+                    println!("  no detail checks, excluded from comparison");
+                    continue;
+                }
+            }
+            // For moving captures use the frame counters. An occasional switch
+            // between one-second workload snapshots must still count.
+            let inactive = if moving {
+                arm == "B" && activity[3] == 0
+            } else {
+                fog_counts[0] == 0 || arm == "B" && fog_counts[2] == 0
+            };
+            if fog && inactive {
+                println!("  fog specialization unexercised, excluded from comparison");
+                continue;
+            }
+            if matched {
+                let slot = slot
+                    .parse::<usize>()?
+                    .checked_sub(1)
+                    .ok_or("invalid Solid slot")?;
+                let index = match arm {
+                    "A" => 0,
+                    "B" => 1,
+                    _ => return Err("unexpected matched Solid arm".into()),
+                };
+                solid_pairs.entry(slot / 2 + 1).or_default()[index] =
+                    Some((solid + planning, planning));
+            }
         }
         // Captures store per-second percentiles, not all individual frame times.
         let mut p95: Vec<_> = capture
             .health
             .iter()
-            .filter(|h| h.side() == Side::Client && h.t - 1.0 >= mark.t && h.t <= end)
+            .filter(|h| h.side() == Side::Client && h.t - 1.0 >= begin && h.t <= end)
             .filter_map(|h| h.frame_ms_p95)
             .collect();
         p95.sort_unstable_by(f32::total_cmp);
@@ -517,18 +623,24 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     for ((phase, group), costs) in triplets {
         costs.print(phase, group);
     }
+    let complete =
+        solid_pairs.len() == 4 && solid_pairs.values().all(|p| p.iter().all(Option::is_some));
     for (pair, costs) in solid_pairs {
         if let [Some((a, plan_a)), Some((b, plan_b))] = costs {
             println!(
                 "pair {pair}  Solid + plan B minus A  {:+.3} ms/frame",
                 b - a
             );
-            if matches!(experiment, "solid4_ab" | "solid5_ab") {
+            if experiment == "solid4_ab" || fog || moving {
                 println!("  plan/cold B minus A  {:+.3} ms/frame", plan_b - plan_a);
             }
         } else {
             println!("pair {pair}  missing measured arm");
         }
+    }
+    if (moving || fog) && !complete {
+        println!("Incomplete A/B coverage. No overall comparison.");
+        return Ok(());
     }
     for (arm, mut values) in by_arm {
         values.sort_by(f64::total_cmp);

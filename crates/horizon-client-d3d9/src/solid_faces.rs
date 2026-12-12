@@ -20,7 +20,6 @@ pub enum SolidMode {
     Contained,
     DrawFog,
     EdgeControl,
-    CachedEdges,
     DetailEdges,
 }
 
@@ -35,7 +34,6 @@ impl SolidMode {
             x if x == Self::Contained as u8 => Self::Contained,
             x if x == Self::DrawFog as u8 => Self::DrawFog,
             x if x == Self::EdgeControl as u8 => Self::EdgeControl,
-            x if x == Self::CachedEdges as u8 => Self::CachedEdges,
             x if x == Self::DetailEdges as u8 => Self::DetailEdges,
             _ => Self::default(),
         }
@@ -45,12 +43,9 @@ impl SolidMode {
         matches!(self, Self::Edges | Self::Contained | Self::DrawFog) || self.builds_detail()
     }
 
-    /// One immutable layout throughout the three arms of Solid6.
+    /// One immutable layout throughout both arms of Solid6.
     pub fn builds_detail(self) -> bool {
-        matches!(
-            self,
-            Self::EdgeControl | Self::CachedEdges | Self::DetailEdges
-        )
+        matches!(self, Self::EdgeControl | Self::DetailEdges)
     }
 
     pub fn split_threshold(self, original: Option<u32>) -> Option<u32> {

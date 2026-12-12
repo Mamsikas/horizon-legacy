@@ -139,7 +139,7 @@ The DX9 performance work is tracked in TZ 3.
   clips back-facing packet ends using the measured Solid1 plane index and
   splits draws at culled gaps of at least 128 vertices (Solid2 B). The
   Solid3 edge index further trims off-screen runs at the ends of packets.
-  [Solid trials and results](legacy-d3d9-solid.md) describe the standing comparison. The
+  [Solid trials and results](legacy-d3d9-solid.md) cover moving trials and earlier stationary controls. The
   [performance journal](legacy-d3d9-perf.md) records the GMA measurements.
 
 ## Supported scope and explicit gaps

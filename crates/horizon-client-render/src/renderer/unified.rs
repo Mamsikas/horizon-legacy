@@ -262,10 +262,16 @@ impl Renderer {
         self.as_d3d9()
             .map_or(0, legacy::Renderer::solid_detail_bytes)
     }
-    pub fn solid_view_workload(&self) -> (bool, u64, u64, bool) {
+    pub fn solid_motion_workload(&self) -> [u64; 4] {
         self.as_d3d9()
-            .map(legacy::Renderer::solid_view_workload)
-            .unwrap_or_default()
+            .map_or([0; 4], legacy::Renderer::solid_motion_workload)
+    }
+    pub fn solid_detail_workload(&self) -> [u64; 2] {
+        self.as_d3d9()
+            .map_or([0; 2], legacy::Renderer::solid_detail_workload)
+    }
+    pub fn dx9_profile_graphics(&self) -> Option<String> {
+        self.as_d3d9().map(legacy::Renderer::dx9_profile_graphics)
     }
     pub fn solid_fog_workload(&self) -> [u64; 5] {
         self.as_d3d9()

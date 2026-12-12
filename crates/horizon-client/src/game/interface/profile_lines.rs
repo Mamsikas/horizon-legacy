@@ -238,6 +238,16 @@ pub(super) fn opened() -> Notice {
     bar("horizon.perf.opened", &[])
 }
 
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_fog_start() -> Notice {
+    say(tr("horizon.perf.dx9_fog_start", &[]))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_fog_stopped(status: &str) -> Notice {
+    fail(tr("horizon.perf.dx9_fog_stopped", &[Text::literal(status)]))
+}
+
 pub(super) fn marked(name: &str) -> Notice {
     bar("horizon.perf.marked", &[Text::literal(name)])
 }

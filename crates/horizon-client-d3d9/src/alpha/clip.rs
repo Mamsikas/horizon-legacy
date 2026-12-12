@@ -10,13 +10,6 @@ pub(super) struct ViewClip {
     first: u32,
     shift: u32,
     bounds: Box<[[Vec3; 2]]>,
-    cache: RefCell<ViewCache>,
-}
-
-#[derive(Default)]
-struct ViewCache {
-    generation: Option<u64>,
-    draws: Vec<AlphaDraw>,
 }
 
 impl ViewClip {
@@ -49,41 +42,11 @@ impl ViewClip {
             first,
             shift: width.trailing_zeros(),
             bounds,
-            cache: RefCell::default(),
         }))
     }
 
     pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + size_of_val(self.bounds.as_ref())
-            + self.cache.borrow().draws.capacity() * size_of::<AlphaDraw>()
-    }
-
-    pub(super) fn draws<'a>(
-        &self,
-        generation: u64,
-        source: impl FnOnce() -> Ref<'a, [AlphaDraw]>,
-        mut outside: impl FnMut([Vec3; 2]) -> bool,
-    ) -> Ref<'_, [AlphaDraw]> {
-        self.draws_with(generation, source, |src, dst| {
-            self.trim(src, dst, &mut outside)
-        })
-    }
-
-    pub(super) fn draws_with<'a>(
-        &self,
-        generation: u64,
-        source: impl FnOnce() -> Ref<'a, [AlphaDraw]>,
-        trim: impl FnOnce(&[AlphaDraw], &mut Vec<AlphaDraw>),
-    ) -> Ref<'_, [AlphaDraw]> {
-        let mut cache = self.cache.borrow_mut();
-        if cache.generation != Some(generation) {
-            cache.draws.clear();
-            trim(&source(), &mut cache.draws);
-            cache.generation = Some(generation);
-        }
-        drop(cache);
-        Ref::map(self.cache.borrow(), |c| c.draws.as_slice())
+        size_of::<Self>() + size_of_val(self.bounds.as_ref())
     }
 
     pub(super) fn trim(
@@ -92,6 +55,7 @@ impl ViewClip {
         draws: &mut Vec<AlphaDraw>,
         mut outside: impl FnMut([Vec3; 2]) -> bool,
     ) {
+        draws.clear();
         let mut tested = 0u64;
         let mut rejected = 0u64;
         let mut misses = |group: u32| {

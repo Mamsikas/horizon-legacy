@@ -136,13 +136,41 @@ impl Renderer {
             .sum()
     }
 
-    pub fn solid_view_workload(&self) -> (bool, u64, u64, bool) {
-        (
-            self.solid_cache.view_hit,
+    /// Counters from the just rendered frame, without walking any mesh data.
+    pub fn solid_motion_workload(&self) -> [u64; 4] {
+        [
+            u64::from(self.solid_reused),
+            u64::from(self.uncached_mesh_bytes != 0),
+            self.device.mesh_uploads,
+            self.solid_fog_changed[0],
+        ]
+    }
+
+    pub fn solid_detail_workload(&self) -> [u64; 2] {
+        [
             self.solid_cache.detail_tests,
             self.solid_cache.detail_trimmed,
-            self.uncached_mesh_bytes != 0,
-        )
+        ]
+    }
+
+    /// Capture terrain inputs before later passes can replace the device's fog state.
+    pub fn dx9_profile_graphics(&self) -> String {
+        use std::fmt::Write;
+        let mut msg = format!(
+            "size={}x{} world_scale={} color_bits={} software_vp={} sides={} fog_variants={}",
+            self.config.width,
+            self.config.height,
+            self.world_scale,
+            self.device.caps.color_bits,
+            self.device.caps.software_vertices,
+            self.sides,
+            self.device.fog_variant_mask()
+        );
+        if let Some(fog) = self.last_terrain_fog {
+            write!(msg, " fog_distance_start={} fog_distance_end={} fog_env_start={} fog_env_end={} fog_alpha={}",
+                fog.distance[0], fog.distance[1], fog.environment[0], fog.environment[1], fog.color[3]).unwrap();
+        }
+        msg
     }
 
     pub fn solid_fog_workload(&self) -> [u64; 5] {

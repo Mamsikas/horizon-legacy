@@ -12,8 +12,6 @@ pub struct SolidFogRanges {
     pieces: Vec<(Range<u32>, Bounds)>,
     draws: Vec<Bounds>,
     programs: Vec<FogProgram>,
-    key: Option<(Vec3, Fog, FogProgram, u8)>,
-    specialized: bool,
     overflow: bool,
 }
 
@@ -22,8 +20,6 @@ impl SolidFogRanges {
         self.pieces.clear();
         self.draws.clear();
         self.programs.clear();
-        self.key = None;
-        self.specialized = false;
         self.overflow = false;
     }
 
@@ -112,38 +108,25 @@ impl SolidFogRanges {
         if fog.color.iter().any(|c| !c.is_finite()) {
             return None;
         }
-        let key = (
-            origin,
-            Fog {
-                color: [0., 0., 0., fog.color[3]],
-                ..fog
-            },
-            parent,
-            supported,
-        );
-        if self.key != Some(key) {
-            self.programs.clear();
-            self.specialized = false;
-            let pad = Vec3::splat(
-                1.0 / 64.0 + 16.0 * f32::EPSILON * (origin.abs().max_element() + 128.0),
-            );
-            for &[lo, hi] in &self.draws {
-                let child = fog.program([
-                    (lo + origin - pad).to_array(),
-                    (hi + origin + pad).to_array(),
-                ]);
-                // A wide union or an unknown bound can rule out fewer curves than the section.
-                let simpler = parent.position()
-                    && child != parent
-                    && child != FogProgram::Dual
-                    && (parent == FogProgram::Dual || !child.position())
-                    && supported & (1 << child as u8) != 0;
-                self.specialized |= simpler;
-                self.programs.push(if simpler { child } else { parent });
-            }
-            self.key = Some(key);
+        self.programs.clear();
+        let mut specialized = false;
+        let pad =
+            Vec3::splat(1.0 / 64.0 + 16.0 * f32::EPSILON * (origin.abs().max_element() + 128.0));
+        for &[lo, hi] in &self.draws {
+            let child = fog.program([
+                (lo + origin - pad).to_array(),
+                (hi + origin + pad).to_array(),
+            ]);
+            // A wide union or an unknown bound can rule out fewer curves than the section.
+            let simpler = parent.position()
+                && child != parent
+                && child != FogProgram::Dual
+                && (parent == FogProgram::Dual || !child.position())
+                && supported & (1 << child as u8) != 0;
+            specialized |= simpler;
+            self.programs.push(if simpler { child } else { parent });
         }
-        self.specialized.then_some(&self.programs)
+        specialized.then_some(&self.programs)
     }
 }
 

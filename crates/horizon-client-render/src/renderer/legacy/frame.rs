@@ -579,6 +579,7 @@ impl Renderer {
         self.uncached_mesh_bytes = 0;
         self.device.profile_pass(dx::SubmitPass::Effects);
         if frame.title {
+            self.last_terrain_fog = None;
             self.draw_panorama(frame)?;
         } else {
             self.panorama = None;
@@ -612,6 +613,7 @@ impl Renderer {
                         }
                     }),
             );
+            self.last_terrain_fog = fog;
             self.stamp("sky", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Prepare);
             let mut visible = std::mem::take(&mut self.visible);
@@ -658,7 +660,6 @@ impl Renderer {
                 .software_vertices
                 .then_some(solid_cache::Clip {
                     frustum: &frustum,
-                    view_projection: &view_projection,
                     camera: frame.camera,
                     layout: self.layout,
                     fine_clusters: self.device.fine_solid_clusters(),
@@ -946,11 +947,6 @@ impl Renderer {
                 None
             };
             let ts_start = timing.as_ref().map(|_| Instant::now());
-            let view_key = (frame.camera, view_projection);
-            if self.ts_view != Some(view_key) {
-                self.ts_view = Some(view_key);
-                self.ts_view_generation = self.ts_view_generation.wrapping_add(1);
-            }
             let mut last_region = None;
             let mut last_material = None;
             for v in visible.iter().rev() {
@@ -968,9 +964,9 @@ impl Renderer {
                         };
                         let eye = v.origin.map(|p| -p);
                         let draws = if let Some(timing) = &mut timing {
-                            plan.sampled_draws(eye, self.ts_view_generation, outside, timing)
+                            plan.sampled_draws(eye, &mut self.ts_scratch, outside, timing)
                         } else {
-                            plan.draws_for_view(eye, self.ts_view_generation, outside)
+                            plan.draws_for_view(eye, &mut self.ts_scratch, outside)
                         };
                         if draws.is_empty() {
                             continue;

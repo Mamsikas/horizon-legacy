@@ -170,7 +170,8 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "solid3_ab",
             "solid4_ab",
             "solid5_ab",
-            "solid6_abc",
+            "solid5_fog_ab",
+            "solid6_ab",
         ] {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
@@ -669,6 +670,8 @@ impl Game<'_> {
             self.profile
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.record_dx9_graphics(t, "start");
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if benchmark_options.is_some() {
             self.profile.dx9_benchmark = Some(Dx9Benchmark {

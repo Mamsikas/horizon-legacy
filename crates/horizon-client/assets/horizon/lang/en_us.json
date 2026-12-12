@@ -1171,6 +1171,8 @@
   "horizon.debug.pass_detail.part": "%s › %s: %s ms",
   "horizon.debug.pass_detail.counters": "%s: %s fragments, %s per pixel, %s vertices, %s of %s triangles kept",
   "horizon.debug.pass_detail.no_counters": "GPU counters: Vulkan only",
+  "horizon.perf.dx9_fog_start": "Solid5 enables fog in both arms and moves the camera. Your settings stay unchanged.",
+  "horizon.perf.dx9_fog_stopped": "Solid5 stopped during warmup (%s). Send the short profile and log.",
   "horizon.perf.started": "Profiling the client and server. %s",
   "horizon.perf.uploading": "Uploading the profile…",
   "horizon.perf.shared": "Shared: %s %s",

@@ -1,7 +1,7 @@
 //! A client-only standing or moving-camera capture, with one active terrain layout at a time.
 use super::*;
 use horizon_client::renderer::{SolidMode, TsMode};
-use std::fmt::Write as _;
+use std::fmt::Write;
 
 #[derive(Clone, Copy)]
 pub(super) enum Experiment {
@@ -14,7 +14,7 @@ pub(super) enum Experiment {
     SolidEdges,
     SolidContained,
     SolidFog,
-    SolidView,
+    SolidDetail,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -23,8 +23,8 @@ impl Experiment {
             "ts2_ab" => Some(Self::Ts2),
             "ts2_turn" => Some(Self::Turn),
             "ts2_strafe" => Some(Self::Strafe),
-            "solid5_ab" => Some(Self::SolidFog),
-            "solid6_abc" => Some(Self::SolidView),
+            "solid5_fog_ab" | "solid5_ab" => Some(Self::SolidFog),
+            "solid6_ab" => Some(Self::SolidDetail),
             "solid4_ab" => Some(Self::SolidContained),
             "solid3_ab" => Some(Self::SolidEdges),
             "solid2_abc" => Some(Self::SolidGaps),
@@ -42,8 +42,8 @@ impl Experiment {
             Self::SolidGaps => "solid2_abc",
             Self::SolidEdges => "solid3_ab",
             Self::SolidContained => "solid4_ab",
-            Self::SolidFog => "solid5_ab",
-            Self::SolidView => "solid6_abc",
+            Self::SolidFog => "solid5_fog_ab",
+            Self::SolidDetail => "solid6_ab",
         }
     }
     fn solid(self) -> bool {
@@ -54,8 +54,12 @@ impl Experiment {
                 | Self::SolidEdges
                 | Self::SolidContained
                 | Self::SolidFog
-                | Self::SolidView
+                | Self::SolidDetail
         )
+    }
+
+    fn moving_solid(self) -> bool {
+        matches!(self, Self::SolidFog | Self::SolidDetail)
     }
 
     fn modes(self, index: usize) -> (TsMode, SolidMode) {
@@ -65,13 +69,9 @@ impl Experiment {
                 ([TsMode::Spatial, TsMode::ViewTrim][index], SolidMode::Fine)
             }
             Self::SolidFaces => (TsMode::ViewTrim, [SolidMode::Fine, SolidMode::Faces][index]),
-            Self::SolidView => (
+            Self::SolidDetail => (
                 TsMode::ViewTrim,
-                [
-                    SolidMode::EdgeControl,
-                    SolidMode::CachedEdges,
-                    SolidMode::DetailEdges,
-                ][index],
+                [SolidMode::EdgeControl, SolidMode::DetailEdges][index],
             ),
             Self::SolidFog => (
                 TsMode::ViewTrim,
@@ -94,15 +94,13 @@ impl Experiment {
 
     fn schedule(self) -> (&'static [usize], u32) {
         match self {
-            // CBA, ABC, ACB, BCA. Each comparison has both orders twice.
-            Self::SolidView => (&[2, 1, 0, 0, 1, 2, 0, 2, 1, 1, 2, 0], 60),
             // Rotate the three arms through early, middle and late positions.
             // All slots start at the same phase of the five-second profiler blocks.
             Self::SolidGaps => (&[0, 1, 2, 1, 2, 0, 2, 0, 1], 65),
             // Four matched pairs. Both arms have the same mean slot position.
-            Self::SolidEdges | Self::SolidContained | Self::SolidFog => {
-                (&[0, 1, 1, 0, 1, 0, 0, 1], 90)
-            }
+            // Start with B so that an inactive optimization is caught during warmup.
+            Self::SolidFog | Self::SolidDetail => (&[1, 0, 0, 1, 0, 1, 1, 0], 90),
+            Self::SolidEdges | Self::SolidContained => (&[0, 1, 1, 0, 1, 0, 0, 1], 90),
             _ => (&[0, 1, 1, 0, 0, 1], 100),
         }
     }
@@ -111,11 +109,10 @@ impl Experiment {
 type Pose = (glam::DVec3, f32, f32);
 
 fn route(experiment: Experiment, elapsed: f64, (mut eye, yaw, pitch): Pose) -> Pose {
-    // Ten seconds divides both the 100 s slot and each usual 70 s measured
-    // block sequence. Use wall time so different frame rates traverse the same arc.
+    // Every moving slot spans whole ten-second cycles, independent of frame rate.
     let phase = std::f64::consts::TAU * elapsed.rem_euclid(10.0) / 10.0;
     let wave = phase.sin();
-    if matches!(experiment, Experiment::Strafe) {
+    if matches!(experiment, Experiment::Strafe) || experiment.moving_solid() {
         let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
         eye += glam::DVec3::new(cos, 0.0, sin) * (1.5 * wave);
     }
@@ -129,43 +126,25 @@ fn route(experiment: Experiment, elapsed: f64, (mut eye, yaw, pitch): Pose) -> P
 #[derive(Clone, Copy)]
 enum Phase {
     Warmup,
-    Turn,
-    Settle,
     Detail(f64),
     Measure,
 }
 
 #[derive(Default)]
-struct ViewSamples {
-    frames: u64,
-    hits: u64,
-    tests: u64,
-    removed: u64,
-    cold: u64,
+struct FogProbe {
+    samples: u32,
+    eligible: u64,
+    changed: u64,
+    passed: bool,
 }
 
-impl ViewSamples {
-    fn record(&mut self, (hit, tests, removed, cold): (bool, u64, u64, bool)) {
-        self.frames += 1;
-        self.hits += u64::from(hit);
-        self.tests += tests;
-        self.removed += removed;
-        self.cold += u64::from(cold);
-    }
-
-    fn take_marker(&mut self, slot: usize, arm: char, phase: &str) -> String {
-        let Self {
-            frames,
-            hits,
-            tests,
-            removed,
-            cold,
-        } = std::mem::take(self);
-        format!(
-            "DX9 Solid view slot={} arm={arm} phase={phase} frames={frames} hits={hits} detail_tests={tests} detail_removed={removed} cold_frames={cold}",
-            slot + 1
-        )
-    }
+#[derive(Default)]
+struct Motion {
+    last: Option<Pose>,
+    frames: u32,
+    shifted: u32,
+    turned: u32,
+    work: [u64; 4],
 }
 
 pub(super) struct Trial {
@@ -174,35 +153,76 @@ pub(super) struct Trial {
     phase: Phase,
     experiment: Experiment,
     next_sample: u32,
-    view: ViewSamples,
+    probe: FogProbe,
+    motion: Motion,
 }
 
 const WARMUP: u32 = 25;
 const DETAIL_SECONDS: f64 = 20.0;
 
 impl Game<'_> {
+    // The override lives only as long as this DX9 capture. Never edit or save options.
+    pub(in crate::game) fn dx9_trial_fog(&self) -> bool {
+        self.profile
+            .ts_trial
+            .as_ref()
+            .is_some_and(|t| matches!(t.experiment, Experiment::SolidFog))
+            && self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
+    }
+
+    pub(super) fn record_dx9_graphics(&mut self, now: f64, phase: &str) {
+        let Some(device) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.dx9_profile_graphics())
+        else {
+            return;
+        };
+        let s = &self.settings;
+        let fog = s.horizon.fog;
+        let forced = !fog && self.dx9_trial_fog();
+        let msg = format!(
+            "DX9 graphics phase={phase} fog_setting={fog} fog_override={forced} fog_effective={} render_chunks={} effective_chunks={} terrain_chunks={} fov={} vsync={} max_fps={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} {device}",
+            fog || forced,
+            s.render_distance,
+            self.effective_render_distance(),
+            self.terrain_distance(),
+            s.fov,
+            s.vsync,
+            s.max_fps,
+            s.mipmap_levels,
+            s.horizon.resolution_scale,
+            s.horizon.cave_culling,
+            s.horizon.animated_textures
+        );
+        log::info!("{msg}");
+        self.profile.perf.mark(now, &msg);
+    }
+
     /// A render-only offset. Dropping the trial on completion or cancellation
     /// restores the ordinary camera without moving or rotating the player.
-    pub(in crate::game) fn ts_trial_view(&self, base: Pose) -> Pose {
-        let Some(trial) = &self.profile.ts_trial else {
-            return base;
-        };
-        if !self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
-            return base;
-        }
-        let elapsed = self.profile.perf.now() - trial.started;
-        match trial.experiment {
-            Experiment::Turn | Experiment::Strafe => route(trial.experiment, elapsed, base),
-            Experiment::SolidView => {
-                let t = elapsed.rem_euclid(f64::from(trial.experiment.schedule().1));
-                if (10.0..20.0).contains(&t) {
-                    route(Experiment::Turn, t - 10., base)
-                } else {
-                    base
+    pub(in crate::game) fn ts_trial_view(&mut self, base: Pose) -> Pose {
+        if let Some(trial) = &mut self.profile.ts_trial
+            && (matches!(trial.experiment, Experiment::Turn | Experiment::Strafe)
+                || trial.experiment.moving_solid())
+            && self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
+        {
+            let pose = route(
+                trial.experiment,
+                self.profile.perf.now() - trial.started,
+                base,
+            );
+            if trial.experiment.moving_solid() && matches!(trial.phase, Phase::Measure) {
+                let m = &mut trial.motion;
+                if let Some(prev) = m.last.replace(pose) {
+                    m.frames += 1;
+                    m.shifted += u32::from(prev.0 != pose.0);
+                    m.turned += u32::from(prev.1 != pose.1 || prev.2 != pose.2);
                 }
             }
-            _ => base,
+            return pose;
         }
+        base
     }
 
     pub(in crate::game) fn finish_ts_on_logout(&mut self) {
@@ -242,17 +262,84 @@ impl Game<'_> {
                     phase: Phase::Warmup,
                     experiment,
                     next_sample: 0,
-                    view: ViewSamples::default(),
+                    probe: FogProbe::default(),
+                    motion: Motion::default(),
                 });
                 self.advance_ts_trial(started);
                 self.notify(lines::started(Some(ProfileSide::Client)));
                 self.notify(lines::marked(experiment.command()));
+                if matches!(experiment, Experiment::SolidFog) {
+                    self.notify(lines::dx9_fog_start());
+                }
             }
             Err(error) => self.notify(lines::error(&error.to_string())),
         }
     }
 
+    // Probe the real draw path across a camera cycle, not just shader availability.
+    // Warmup runs in B. Keep a short diagnostic profile when a comparison is impossible.
+    fn check_solid_fog(&mut self, now: f64) -> bool {
+        let Some(trial) = &mut self.profile.ts_trial else {
+            return true;
+        };
+        if !matches!(trial.experiment, Experiment::SolidFog)
+            || trial.probe.passed
+            || trial.slot.is_none()
+        {
+            return true;
+        }
+        let elapsed = (now - trial.started) as u32;
+        if elapsed < 10 {
+            return false;
+        }
+        let probe = &mut trial.probe;
+        if let Some(r) = &self.renderer
+            && self.pending_uploads.is_empty()
+            && !self.streaming.busy()
+            && r.ts_uploads_ready()
+        {
+            let [_, cold, _, changed] = r.solid_motion_workload();
+            if cold == 0 {
+                probe.changed += changed;
+                if elapsed >= trial.next_sample {
+                    probe.samples += 1;
+                    probe.eligible += r.solid_fog_workload()[0];
+                    trial.next_sample = elapsed + 1;
+                }
+            }
+        }
+        if elapsed < WARMUP || (probe.samples < 10 && elapsed < 70) {
+            return false;
+        }
+        let status = if probe.samples < 10 || elapsed >= trial.experiment.schedule().1 {
+            "unready"
+        } else if probe.changed > 0 {
+            "ok"
+        } else if probe.eligible == 0 {
+            "no_eligible"
+        } else {
+            "no_switches"
+        };
+        let passed = status == "ok";
+        probe.passed = passed;
+        let msg = format!(
+            "DX9 fog probe status={status} samples={} sampled_eligible={} changed_draws={}",
+            probe.samples, probe.eligible, probe.changed
+        );
+        log::info!("{msg}");
+        self.profile.perf.mark(now, &msg);
+        self.record_dx9_graphics(now, "probe");
+        if !passed {
+            let _ = self.stop_profile(StopReason::Normal);
+            self.notify(lines::dx9_fog_stopped(status));
+        }
+        passed
+    }
+
     pub(super) fn advance_ts_trial(&mut self, now: f64) {
+        if !self.check_solid_fog(now) {
+            return;
+        }
         let Some(trial) = &mut self.profile.ts_trial else {
             return;
         };
@@ -264,53 +351,29 @@ impl Game<'_> {
             return;
         };
         let arm = ['A', 'B', 'C'][index];
-        let position = elapsed % slot_seconds;
-        let view_trial = matches!(experiment, Experiment::SolidView);
-        let mut notice = None;
-        if view_trial
-            && trial.slot == Some(slot)
-            && (!matches!(trial.phase, Phase::Turn) || (10..20).contains(&position))
-            && let Some(renderer) = &self.renderer
-        {
-            trial.view.record(renderer.solid_view_workload());
-        }
         let phase = if trial.slot != Some(slot) {
             trial.slot = Some(slot);
             trial.phase = Phase::Warmup;
-            trial.view = ViewSamples::default();
+            trial.motion = Motion::default();
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
                 let (ts, solid) = experiment.modes(index);
                 renderer.set_ts_mode(ts);
                 renderer.set_solid_mode(solid);
             }
-            // These trials share a mesh across arms. Keep arena
+            // These trials use the same mesh in both arms. Keep arena
             // placement paired after the initial load; ordinary world edits still apply.
             if slot == 0
                 || !matches!(
                     experiment,
-                    Experiment::SolidContained | Experiment::SolidFog | Experiment::SolidView
+                    Experiment::SolidContained | Experiment::SolidFog | Experiment::SolidDetail
                 )
             {
                 self.all_sections_changed();
             }
             "warmup"
-        } else if view_trial && matches!(trial.phase, Phase::Warmup) && (9..20).contains(&position)
-        {
-            // Bracket the two full 5 s blocks of rotation. The standing
-            // measurement still starts only after settling and draining uploads.
-            trial.phase = Phase::Turn;
-            trial.view = ViewSamples::default();
-            trial.next_sample = elapsed;
-            "turn"
-        } else if matches!(trial.phase, Phase::Turn) && position >= 21 {
-            let msg = trial.view.take_marker(slot, arm, "turn");
-            log::info!("{msg}");
-            self.profile.perf.mark(now, &msg);
-            trial.phase = Phase::Settle;
-            "settle"
-        } else if matches!(trial.phase, Phase::Warmup | Phase::Settle)
-            && position >= WARMUP
+        } else if matches!(trial.phase, Phase::Warmup)
+            && elapsed % slot_seconds >= WARMUP
             && self.pending_uploads.is_empty()
             && !self.streaming.busy()
             && self.renderer.as_ref().is_some_and(|r| r.ts_uploads_ready())
@@ -325,23 +388,8 @@ impl Game<'_> {
                         r.solid_face_bytes(),
                         r.solid_edge_bytes()
                     );
-                    if view_trial {
+                    if matches!(experiment, Experiment::SolidDetail) {
                         write!(msg, " detail_bytes={}", r.solid_detail_bytes()).unwrap();
-                        if slot == 0 {
-                            let v = &trial.view;
-                            notice = Some(format!(
-                                "Solid6 C | cache={}/{} | detail_removed={}",
-                                v.hits,
-                                v.frames,
-                                v.removed / v.frames.max(1)
-                            ));
-                        }
-                        trial.view = ViewSamples::default();
-                    } else if slot == 0 && matches!(experiment, Experiment::SolidFog) {
-                        notice = Some(format!(
-                            "Solid5 | fog_eligible={}",
-                            r.solid_fog_workload()[0]
-                        ));
                     }
                     log::info!("{msg}");
                     self.profile.perf.mark(now, &msg);
@@ -390,9 +438,22 @@ impl Game<'_> {
             trial.next_sample = elapsed + 1;
             "measure"
         } else {
-            let turning = matches!(trial.phase, Phase::Turn) && (10..20).contains(&position);
-            if (turning || matches!(trial.phase, Phase::Measure)) && elapsed >= trial.next_sample {
-                trial.next_sample = elapsed + if turning { 1 } else { 5 };
+            if experiment.moving_solid()
+                && matches!(trial.phase, Phase::Measure)
+                && let Some(renderer) = &self.renderer
+            {
+                for (sum, count) in trial
+                    .motion
+                    .work
+                    .iter_mut()
+                    .zip(renderer.solid_motion_workload())
+                {
+                    *sum += count;
+                }
+            }
+            if matches!(trial.phase, Phase::Measure) && elapsed >= trial.next_sample {
+                // Avoid sampling just the two centre crossings of a ten-second sweep.
+                trial.next_sample = elapsed + if experiment.moving_solid() { 1 } else { 5 };
                 if let Some(renderer) = &mut self.renderer {
                     let sample = if experiment.solid() {
                         let [
@@ -421,10 +482,23 @@ impl Game<'_> {
                             ] = renderer.solid_fog_workload();
                             write!(msg, " fog_eligible={eligible} fog_eligible_vertices={eligible_vertices} fog_changed={changed} fog_changed_vertices={changed_vertices} fog_plan_bytes={plan_bytes}").unwrap();
                         }
-                        if view_trial && !turning {
-                            let view = trial.view.take_marker(slot, arm, "standing");
-                            log::info!("{view}");
-                            self.profile.perf.mark(now, &view);
+                        if matches!(experiment, Experiment::SolidDetail) {
+                            let [tests, removed] = renderer.solid_detail_workload();
+                            write!(msg, " detail_tests={tests} detail_removed={removed}").unwrap();
+                        }
+                        if experiment.moving_solid() {
+                            let m = &mut trial.motion;
+                            write!(
+                                msg,
+                                " view_steps={} shifted={} turned={}",
+                                m.frames, m.shifted, m.turned
+                            )
+                            .unwrap();
+                            let [reused, cold, uploads, changed] = std::mem::take(&mut m.work);
+                            write!(msg, " reused_frames={reused} cold_frames={cold} mesh_upload_bytes={uploads} changed_draws={changed}").unwrap();
+                            m.frames = 0;
+                            m.shifted = 0;
+                            m.turned = 0;
                         }
                         msg
                     } else {
@@ -449,8 +523,8 @@ impl Game<'_> {
         );
         log::info!("{marker}");
         self.profile.perf.mark(now, &marker);
-        if let Some(message) = notice {
-            self.notify(lines::marked(&message));
+        if phase == "measure" {
+            self.record_dx9_graphics(now, &format!("measure slot={} arm={arm}", slot + 1));
         }
     }
 
