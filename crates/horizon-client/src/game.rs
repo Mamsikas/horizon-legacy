@@ -5709,6 +5709,14 @@ impl Game<'_> {
                 alpha as f32,
                 &mut out,
             );
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            {
+                let mut scene = self.dx9_scene.borrow_mut();
+                if scene.active {
+                    scene.current.live_block_vertices = (out.len() - block_entities) as u64;
+                    scene.ranges[6] = block_entities..out.len();
+                }
+            }
             self.lit_block_entity(block_entities..out.len());
             self.mark_stage(out.len(), "DESTROY");
             for &(pos, stage) in &cracks {
@@ -8135,6 +8143,8 @@ impl Game<'_> {
                 view
             }
         });
+        #[cfg(all(windows, feature = "legacy-d3d9-copies-test"))]
+        let view = view.map(|pose| self.copies_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))

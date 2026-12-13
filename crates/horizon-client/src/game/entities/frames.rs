@@ -746,6 +746,18 @@ impl Game<'_> {
         if let Some(stats) = counts.as_mut() {
             stats.current.loaded_frames = self.item_frames.len() as u64;
         }
+        #[cfg(all(windows, feature = "legacy-d3d9-copies-test"))]
+        if dx9 {
+            let defer = self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.dx9_direct_items_available())
+                && self.native_shaders.ray_reach.is_none()
+                && !self.occlusion.shadow_casters.0;
+            let mut cache = self.dx9_shelves.borrow_mut();
+            cache.defer_bodies = defer && self.profile.defer_bodies();
+            cache.frames.defer = defer && self.profile.defer_items();
+        }
         for f in &self.item_frames {
             let pass = frame_pass(dx9, f.invisible, f.item.is_some());
             if pass != FramePass::Standard {
@@ -899,6 +911,7 @@ impl Game<'_> {
                         resident = self.dx9_shelves.borrow_mut().body(
                             index,
                             model.len(),
+                            f.pos,
                             pose.w_axis.truncate().as_vec3(),
                             frame_packed,
                             |v| emit(local, 0, v),
@@ -909,35 +922,39 @@ impl Game<'_> {
                         emit(pose, frame_packed, out);
                     }
                 }
-                self.finish_lit_entity(culling, f, out, entity_start);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                let checked = culling.checks_vertices()
+                    && resident
+                        .as_ref()
+                        .is_some_and(|draw| self.dx9_frame_occlusion(draw, out));
+                #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+                let checked = false;
+                if !checked {
+                    self.finish_lit_entity(culling, f, out, entity_start);
+                }
                 // The frame; what it shows is an item or a map, Horizon's to light: not the layer's.
                 self.lit_entity(entity_start..out.len());
 
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                if let Some(template) = resident
-                    && template.eligible
-                    && out.len() - entity_start == template.vertices.len()
                 {
-                    self.dx9_shelves
-                        .borrow_mut()
-                        .draws
-                        .push(horizon_client::renderer::ShelfDraw {
-                            deferred: None,
-                            first: entity_start,
-                            at: f.pos,
-                            offset: glam::Vec3::splat(0.5),
-                            light: frame_packed,
-                            template,
-                        });
-                }
-            }
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if let Some(stats) = counts.as_mut() {
-                let n = (out.len() - entity_start) as u64;
-                stats.current.bodies += u64::from(n > 0);
-                stats.current.body_vertices += n;
-                if f.invisible {
-                    stats.current.invisible_body_vertices += n;
+                    let stored = out.len() - entity_start;
+                    let staged =
+                        resident.filter(|d| d.template.eligible && stored == d.source_len());
+                    if let Some(stats) = counts.as_mut() {
+                        let n = staged
+                            .as_ref()
+                            .map_or(stored, |d| d.template.vertices.len())
+                            as u64;
+                        stats.current.body_bounds_queries += u64::from(checked);
+                        stats.current.bodies += u64::from(n > 0);
+                        stats.current.body_vertices += n;
+                        if f.invisible {
+                            stats.current.invisible_body_vertices += n;
+                        }
+                    }
+                    if let Some(draw) = staged {
+                        self.dx9_shelves.borrow_mut().draws.push(draw);
+                    }
                 }
             }
             if culling.rays_only() {
@@ -1050,11 +1067,17 @@ impl Game<'_> {
                     out,
                     item.placement,
                 );
-                if item.cull {
+                let draw = result.as_ref().ok().and_then(|hit| hit.draw.as_ref());
+                let checked = item.cull && draw.is_some_and(|d| self.dx9_frame_occlusion(d, out));
+                if item.cull && !checked {
                     self.cull_skinned(out, entity_start, None);
                 }
-                let vertices = out.len() - entity_start;
+                let stored = out.len() - entity_start;
                 if let Some(stats) = counts.as_mut() {
+                    let vertices = draw
+                        .filter(|d| stored == d.source_len())
+                        .map_or(stored, |d| d.template.vertices.len());
+                    stats.current.item_bounds_queries += u64::from(checked);
                     stats.current.items += u64::from(vertices > 0);
                     stats.current.items_invisible += u64::from(item.invisible && vertices > 0);
                     stats.current.item_vertices += vertices as u64;
@@ -1072,7 +1095,7 @@ impl Game<'_> {
                 }
                 if let Ok(hit) = result
                     && let Some(draw) = hit.draw
-                    && vertices == draw.template.vertices.len()
+                    && stored == draw.source_len()
                 {
                     cache.draws.push(draw);
                 }

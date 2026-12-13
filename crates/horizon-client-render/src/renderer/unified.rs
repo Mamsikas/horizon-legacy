@@ -149,7 +149,7 @@ impl Renderer {
     pub fn stage_dx9_shelves(
         &mut self,
         items: &mut Vec<legacy::ShelfDraw>,
-        profile: Option<[std::ops::Range<usize>; 5]>,
+        profile: Option<[std::ops::Range<usize>; 7]>,
     ) {
         if let Self::D3d9(renderer) = self {
             renderer.stage_dx9_shelves(items, profile);

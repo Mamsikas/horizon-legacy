@@ -83,17 +83,28 @@ metrics!(
     item_joined,
     shelf_deferred,
     shelf_restored,
+    body_deferred,
+    body_restored,
+    item_deferred,
+    item_restored,
+    body_bounds_queries,
+    item_bounds_queries,
+    carts,
+    cart_vertices,
+    live_block_vertices,
     shelf_convert_ns,
     body_convert_ns,
     item_convert_ns,
     painting_convert_ns,
     stand_convert_ns,
+    cart_convert_ns,
+    live_block_convert_ns,
 );
 
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) active: bool,
-    pub(super) ranges: [Range<usize>; 5],
+    pub(super) ranges: [Range<usize>; 7],
     pub(super) current: Work,
     sum: Work,
     frames: u64,
@@ -149,14 +160,16 @@ impl Scene {
         [w.shelf_filter_ns, _, w.item_filter_ns] = stats.filter_ns;
         [w.shelf_fallbacks, _, w.item_fallbacks] = stats.fallbacks;
         [w.shelf_joined, _, w.item_joined] = stats.joined;
-        w.shelf_deferred = stats.deferred;
-        w.shelf_restored = stats.restored;
+        [w.shelf_deferred, w.body_deferred, w.item_deferred] = stats.deferred;
+        [w.shelf_restored, w.body_restored, w.item_restored] = stats.restored;
         [
             w.shelf_convert_ns,
             w.body_convert_ns,
             w.item_convert_ns,
             w.painting_convert_ns,
             w.stand_convert_ns,
+            w.cart_convert_ns,
+            w.live_block_convert_ns,
         ] = stats.convert_ns;
         self.sum.add(*w);
         self.frames += 1;
@@ -233,9 +246,9 @@ mod tests {
             fallbacks: [0, 0, 1],
             filter_ns: [5, 0, 9],
             joined: [2, 0, 4],
-            deferred: 36,
-            restored: 8,
-            convert_ns: [1, 2, 3, 4, 5],
+            deferred: [36, 20, 28],
+            restored: [8, 0, 12],
+            convert_ns: [1, 2, 3, 4, 5, 6, 7],
             ..Default::default()
         });
         scene.begin_frame(true);
@@ -273,6 +286,9 @@ mod tests {
         assert_eq!((s.shelf_filter_ns, s.item_filter_ns), (5, 9));
         assert_eq!((s.shelf_joined, s.item_joined), (2, 4));
         assert_eq!((s.shelf_deferred, s.shelf_restored), (36, 8));
+        assert_eq!((s.body_deferred, s.body_restored), (20, 0));
+        assert_eq!((s.item_deferred, s.item_restored), (28, 12));
+        assert_eq!((s.cart_convert_ns, s.live_block_convert_ns), (6, 7));
         assert!(s.report().contains(" invisible_body_vertices=0 "));
     }
 }

@@ -17,8 +17,8 @@ enum Kind {
     Item,
 }
 
-// Source ranges use the original vertex stream. The last two sources
-// (painting and armour stand) have no resident buffer path.
+// Source ranges use the original vertex stream. Only the first three sources
+// (shelves, frame bodies and framed items) can use a resident buffer.
 #[derive(Clone, Copy, Default)]
 pub struct ItemBufferStats {
     pub eligible: [u64; 3],
@@ -35,9 +35,9 @@ pub struct ItemBufferStats {
     pub filter_ns: [u64; 3],
     pub fallbacks: [u64; 3],
     pub joined: [u64; 3],
-    pub deferred: u64,
-    pub restored: u64,
-    pub convert_ns: [u64; 5],
+    pub deferred: [u64; 3],
+    pub restored: [u64; 3],
+    pub convert_ns: [u64; 7],
 }
 
 impl ItemBufferStats {
@@ -56,6 +56,8 @@ pub struct ShelfTemplate {
     id: u64,
     pub vertices: Box<[Vertex]>,
     pub eligible: bool,
+    // Extrema in the exact orientation used by replay, before camera translation.
+    bounds: Option<[Vec3; 2]>,
 }
 
 impl ShelfTemplate {
@@ -66,6 +68,12 @@ impl ShelfTemplate {
             light: (light & 0xff) | (light & 0xff00).max(v.light),
             ..v
         }));
+    }
+
+    pub fn can_defer(&self) -> bool {
+        self.eligible
+            && self.vertices.len() > 4
+            && (self.kind == Kind::Shelf || self.bounds.is_some())
     }
 
     pub fn new(vertices: Vec<Vertex>) -> Self {
@@ -103,8 +111,19 @@ impl ShelfTemplate {
                             crate::mesher::CULL_BACK
                         }
             });
+        let bounds = if kind != Kind::Shelf && eligible && vertices.len() > 4 {
+            vertices
+                .iter()
+                .try_fold([Vec3::MAX, Vec3::MIN], |[lo, hi], v| {
+                    let p = Vec3::from(v.pos);
+                    p.is_finite().then(|| [lo.min(p), hi.max(p)])
+                })
+        } else {
+            None
+        };
         Self {
             kind,
+            bounds,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             vertices: vertices.into_boxed_slice(),
             eligible,
@@ -113,8 +132,7 @@ impl ShelfTemplate {
 }
 
 pub struct ShelfDraw {
-    /// Translation for delayed expansion of single-sided shelf geometry.
-    /// Frames always supply all vertices for their occlusion checks.
+    /// Exact camera-relative translation to replay a deferred model on a miss.
     pub deferred: Option<Vec3>,
     pub first: usize,
     pub at: [i32; 3],
@@ -131,12 +149,23 @@ struct Key {
     light: u32,
 }
 impl ShelfDraw {
-    fn source_len(&self) -> usize {
+    pub fn source_len(&self) -> usize {
         if self.deferred.is_some() {
             4
         } else {
             self.template.vertices.len()
         }
+    }
+
+    /// Query the same mesh culler as a full replay. Translation by a fixed
+    /// f32 is monotonic on each axis, including its rounding. Keep the f32
+    /// addition here, before the culler adds the camera in f64.
+    pub fn occlusion_vertices(&self) -> Option<[Vertex; 2]> {
+        let delta = self.deferred?;
+        Some(self.template.bounds?.map(|p| Vertex {
+            pos: (p + delta).to_array(),
+            ..self.template.vertices[0]
+        }))
     }
 
     pub fn emit_source(&self, translation: Vec3, out: &mut Vec<Vertex>) {
@@ -179,7 +208,7 @@ struct Slot {
 }
 
 struct Packet {
-    // An unbuffered delayed shelf occupies one quad in the source. Expand
+    // An unbuffered delayed model occupies one quad in the source. Expand
     // the full template in its original position in the live converter.
     restore: Option<usize>,
     kind: Kind,
@@ -189,10 +218,10 @@ struct Packet {
 }
 
 impl Packet {
-    fn live(index: usize, first: usize, current: usize) -> Self {
+    fn live(index: usize, kind: Kind, first: usize, current: usize) -> Self {
         Self {
             restore: Some(index),
-            kind: Kind::Shelf,
+            kind,
             quads: first..first + 1,
             calls: current..current,
             before: 0,
@@ -205,7 +234,7 @@ type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
-    profile: Option<[Range<usize>; 5]>,
+    profile: Option<[Range<usize>; 7]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
     context: Option<(u64, u64)>,
     pages: Vec<Page>,
@@ -230,7 +259,7 @@ impl Cache {
     pub(in crate::renderer::legacy) fn stage(
         &mut self,
         items: &mut Vec<ShelfDraw>,
-        profile: Option<[Range<usize>; 5]>,
+        profile: Option<[Range<usize>; 7]>,
     ) {
         self.profile = profile.map(|ranges| ranges.map(|r| r.start / 4..r.end / 4));
         if self.profile.is_some() {
@@ -446,7 +475,7 @@ impl Cache {
                 || item.first.saturating_add(item.source_len()) > len
             {
                 // An invalid ordinary range already has all its live
-                // vertices. Keep every delayed shelf independently.
+                // vertices. Keep every delayed model independently.
                 self.restore_all(len);
                 return Ok(());
             }
@@ -468,14 +497,18 @@ impl Cache {
             let count = item.template.vertices.len();
             let saved = (count - item.source_len()) as u64;
             if self.profile.is_some() {
-                self.stats.deferred += saved;
+                self.stats.deferred[item.template.kind as usize] += saved;
             }
             let Some(slot) = self.slots.get(&item.key()) else {
                 if item.deferred.is_some() {
-                    self.packets
-                        .push(Packet::live(index, item.first / 4, self.calls.len()));
+                    self.packets.push(Packet::live(
+                        index,
+                        item.template.kind,
+                        item.first / 4,
+                        self.calls.len(),
+                    ));
                     if self.profile.is_some() {
-                        self.stats.restored += saved;
+                        self.stats.restored[item.template.kind as usize] += saved;
                     }
                 }
                 continue;
@@ -501,11 +534,12 @@ impl Cache {
                 && item.first.is_multiple_of(4)
                 && item.first.saturating_add(4) <= len
             {
-                self.packets.push(Packet::live(index, item.first / 4, 0));
+                self.packets
+                    .push(Packet::live(index, item.template.kind, item.first / 4, 0));
                 if self.profile.is_some() {
                     let saved = item.template.vertices.len().saturating_sub(4) as u64;
-                    self.stats.deferred += saved;
-                    self.stats.restored += saved;
+                    self.stats.deferred[item.template.kind as usize] += saved;
+                    self.stats.restored[item.template.kind as usize] += saved;
                 }
             }
         }
@@ -520,11 +554,11 @@ impl Cache {
     pub(super) fn restore(&self, index: usize, out: &mut Vec<Vertex>) {
         let slot = self.packets[index]
             .restore
-            .expect("expected a live shelf packet");
+            .expect("expected a live model packet");
         let item = &self.input[slot];
         let translation = item
             .deferred
-            .expect("live shelf packet without a translation");
+            .expect("live model packet without a translation");
         out.clear();
         ShelfTemplate::replay(&item.template.vertices, translation, item.light, out);
     }
@@ -557,7 +591,7 @@ impl Cache {
 
 // Only during capture, stop the face converter at each source boundary.
 // Leave Output intact so this cannot split draw calls or change order.
-fn profile_segments(segments: Segments, sources: &[Range<usize>; 5]) -> Segments {
+fn profile_segments(segments: Segments, sources: &[Range<usize>]) -> Segments {
     let mut result = Segments::new();
     for (part, range, packet) in segments {
         if packet.is_some() {
@@ -938,7 +972,7 @@ mod tests {
             0,
             &[run],
         );
-        cache.packets.push(Packet::live(0, 1, 1));
+        cache.packets.push(Packet::live(0, Kind::Shelf, 1, 1));
         append(
             &mut cache.packets,
             &mut cache.calls,
@@ -962,7 +996,78 @@ mod tests {
         cache.calls.clear();
         cache.restore_all(12);
         assert!(!cache.has_packets() && cache.delayed(0));
-        assert_eq!((cache.stats.deferred, cache.stats.restored), (8, 8));
+        assert_eq!((cache.stats.deferred[0], cache.stats.restored[0]), (8, 8));
+    }
+
+    #[test]
+    fn deferred_frames_keep_full_mesh_extrema_and_replay_on_miss() {
+        // None of the extrema lie on the ordering quad. Check both signs
+        // and fractional eye motion, including positions near f32 boundaries.
+        let v = Vertex {
+            pos: [0.; 3],
+            uv: [0.25, 0.75],
+            layer: 0,
+            normal: crate::mesher::CULL_BACK,
+            color: u32::MAX,
+            light: 0x4000,
+            glint_uv: [0.; 2],
+        };
+        let mut model = vec![v; 8];
+        model[4].pos = [0.13, -0.98, 0.125];
+        model[5].pos = [-0.47, 0.31, 0.27];
+        model[6].pos = [0.85, 0.27, -0.298];
+        model[7].pos = [0.01, 0.49, 0.53];
+        for template in [
+            ShelfTemplate::frame_body(model.clone(), false),
+            ShelfTemplate::framed_item(model.clone()),
+        ] {
+            assert!(template.can_defer());
+            let kind = template.kind;
+            let template = Arc::new(template);
+            for step in -64..=64 {
+                let delta = Vec3::new(0.181, -0.125, 0.497) * step as f32;
+                let draw = ShelfDraw {
+                    first: 0,
+                    at: [1, 2, 3],
+                    offset: Vec3::splat(0.5),
+                    deferred: Some(delta),
+                    light: 0x3050,
+                    template: template.clone(),
+                };
+                let mut full = Vec::new();
+                ShelfTemplate::replay(&template.vertices, delta, draw.light, &mut full);
+                let bounds = full.iter().fold([Vec3::MAX, Vec3::MIN], |[lo, hi], v| {
+                    let p = Vec3::from(v.pos);
+                    [lo.min(p), hi.max(p)]
+                });
+                assert_eq!(
+                    draw.occlusion_vertices()
+                        .unwrap()
+                        .map(|v| Vec3::from(v.pos)),
+                    bounds
+                );
+                let mut out = Vec::new();
+                draw.emit_source(delta, &mut out);
+                assert_eq!(out.len(), 4);
+                let mut cache = Cache::new(0);
+                cache.stage(&mut vec![draw], Some(Default::default()));
+                cache.restore_all(out.len());
+                assert_eq!(cache.packets[0].kind, kind);
+                assert_eq!(cache.stats.deferred[kind as usize], 4);
+                assert_eq!(cache.stats.restored[kind as usize], 4);
+                cache.restore(0, &mut out);
+                assert_eq!(out.len(), full.len());
+                for (a, b) in out.iter().zip(&full) {
+                    assert_eq!(
+                        (a.pos, a.uv, a.color, a.light),
+                        (b.pos, b.uv, b.color, b.light)
+                    );
+                }
+            }
+        }
+        assert!(!ShelfTemplate::framed_item(vec![v; 4]).can_defer());
+        model[6].pos[2] = f32::NAN;
+        assert!(!ShelfTemplate::framed_item(model).can_defer());
     }
 
     #[test]

@@ -1074,7 +1074,7 @@ impl Renderer {
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
         let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());
-        // A delayed shelf needs its full live stream only when it has no
+        // A delayed model needs its full live stream only when it has no
         // resident draw. Reuse one expansion buffer across all such misses.
         let mut restored = Vec::new();
         for (part, range, packet) in self.shelf_buffers.segments(ranges, phase) {

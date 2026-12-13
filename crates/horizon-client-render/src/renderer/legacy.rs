@@ -152,7 +152,7 @@ impl Renderer {
     pub fn stage_dx9_shelves(
         &mut self,
         items: &mut Vec<ShelfDraw>,
-        profile: Option<[Range<usize>; 5]>,
+        profile: Option<[Range<usize>; 7]>,
     ) {
         self.shelf_buffers.stage(items, profile);
     }

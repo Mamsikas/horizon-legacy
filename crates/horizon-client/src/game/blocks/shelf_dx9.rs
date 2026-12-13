@@ -26,6 +26,7 @@ const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 #[derive(Default)]
 pub(super) struct Cache {
     pub(super) defer: bool,
+    pub(super) defer_bodies: bool,
     resolved: ResolvedTemplates,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
@@ -157,22 +158,23 @@ fn deferred_translation(
     template: &ShelfTemplate,
     translation: Vec3,
 ) -> Option<Vec3> {
-    (enabled && template.vertices.len() > 4).then_some(translation)
+    (enabled && template.can_defer()).then_some(translation)
 }
 
 impl Cache {
     /// Frame models have six directions and four variants. Cache one copy
-    /// per orientation, in local coordinates. The dynamic copy still goes
-    /// through the normal vertex occlusion check before staging any draw.
+    /// per orientation, in local coordinates. Only stage a surviving draw.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn body(
         &mut self,
         key: usize,
         quads: usize,
+        at: [i32; 3],
         position: Vec3,
         light: u32,
         emit: impl FnOnce(&mut Vec<Vertex>),
         out: &mut Vec<Vertex>,
-    ) -> Option<Arc<ShelfTemplate>> {
+    ) -> Option<ShelfDraw> {
         const LIMIT: usize = (1 << 20) / size_of::<Vertex>();
         let slot = self.bodies.get_mut(key)?;
         if slot.is_none() {
@@ -188,8 +190,16 @@ impl Cache {
             *slot = Some(Arc::new(ShelfTemplate::frame_body(vertices, self.nether)));
         }
         let template = slot.as_ref()?;
-        ShelfTemplate::replay(&template.vertices, position, light, out);
-        Some(template.clone())
+        let draw = ShelfDraw {
+            first: out.len(),
+            deferred: deferred_translation(self.defer_bodies, template, position),
+            at,
+            offset: Vec3::splat(0.5),
+            light,
+            template: template.clone(),
+        };
+        draw.emit_source(position, out);
+        Some(draw)
     }
 
     pub(super) fn begin(&mut self, game: &Game<'_>) {
@@ -463,6 +473,7 @@ impl ResolvedTemplates {
 // rules and vertex encoder, but never reuse one context's geometry in the other.
 #[derive(Default)]
 pub(super) struct FrameTemplates {
+    pub(super) defer: bool,
     resolved: ResolvedTemplates,
     models: HashMap<Arc<str>, Option<Framed>>,
     vertices: usize,
@@ -499,22 +510,22 @@ impl FrameTemplates {
                 model.orientations.iter().find(|(cached, _)| *cached == key)
         {
             let first = out.len();
-            ShelfTemplate::replay(
-                &template.vertices,
-                (pose * model.matrix).w_axis.truncate(),
-                light,
-                out,
-            );
+            let translation = (pose * model.matrix).w_axis.truncate();
             let draw = placement
                 .filter(|_| template.eligible)
                 .map(|(at, origin)| ShelfDraw {
-                    deferred: None,
+                    deferred: deferred_translation(self.defer, template, translation),
                     first,
                     at,
                     offset: origin + pose.transform_vector3(model.matrix.w_axis.truncate()),
                     light,
                     template: template.clone(),
                 });
+            if let Some(draw) = &draw {
+                draw.emit_source(translation, out);
+            } else {
+                ShelfTemplate::replay(&template.vertices, translation, light, out);
+            }
             return Ok(Reuse {
                 draw,
                 resolved: false,
@@ -551,7 +562,7 @@ impl FrameTemplates {
             light,
             out,
             placement,
-            false,
+            self.defer,
             ShelfTemplate::framed_item,
         )
     }
@@ -593,25 +604,42 @@ mod tests {
             glint_uv: [0.; 2],
         };
         let a = cache
-            .body(23, 1, Vec3::ZERO, 0x7030, |o| o.extend([v; 4]), &mut out)
+            .body(
+                23,
+                1,
+                [0; 3],
+                Vec3::ZERO,
+                0x7030,
+                |o| o.extend([v; 4]),
+                &mut out,
+            )
             .unwrap();
         let b = cache
             .body(
                 23,
                 1,
+                [1, 0, 0],
                 Vec3::X,
                 0x5080,
                 |_| panic!("rebuilt frame body"),
                 &mut out,
             )
             .unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a.template, &b.template));
         assert_eq!((out.len(), cache.body_vertices), (8, 4));
         assert_eq!((out[0].light, out[4].light), (0x7030, 0x5080));
         assert_eq!(out[4].pos, [0.5, 0.5, 0.125]);
         assert!(
             cache
-                .body(0, usize::MAX, Vec3::ZERO, 0, |_| unreachable!(), &mut out)
+                .body(
+                    0,
+                    usize::MAX,
+                    [0; 3],
+                    Vec3::ZERO,
+                    0,
+                    |_| unreachable!(),
+                    &mut out
+                )
                 .is_none()
         );
         assert_eq!(out.len(), 8);

@@ -2109,6 +2109,14 @@ impl Game<'_> {
         // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's mean
         // edge, scaled by the view scale.
         let range = (WIDTH + HEIGHT + WIDTH) / 3.0 * 64.0 * self.view_scale();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut stat = self.dx9_scene.borrow().active.then(|| {
+            (
+                out.len(),
+                0u64,
+                horizon_client::spans::guard("eg_minecarts"),
+            )
+        });
         for c in &self.carts {
             let Some(model) = self.cart_models.models.get(&c.kind) else {
                 continue;
@@ -2265,6 +2273,17 @@ impl Game<'_> {
             let poses = Poses::new(model);
             horizon_client::mobs::render::draw(model, m, &poses, uv, 0xFFFF_FFFF, packed, 0, out);
             self.finish_lit_entity(culling, c, out, entity_start);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some((_, count, _)) = &mut stat {
+                *count += u64::from(out.len() > entity_start);
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((first, count, _guard)) = stat {
+            let mut scene = self.dx9_scene.borrow_mut();
+            scene.current.carts = count;
+            scene.current.cart_vertices = (out.len() - first) as u64;
+            scene.ranges[5] = first..out.len();
         }
     }
     /// The model of a block drawn by its block-entity renderer, as a chest
