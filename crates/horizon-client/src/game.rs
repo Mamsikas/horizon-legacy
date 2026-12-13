@@ -8143,6 +8143,8 @@ impl Game<'_> {
                 view
             }
         });
+        #[cfg(all(windows, feature = "legacy-d3d9-live-test"))]
+        let view = view.map(|pose| self.live_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
@@ -8902,9 +8904,14 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 {
                     let scene = self.dx9_scene.get_mut();
+                    #[cfg(feature = "legacy-d3d9-live-test")]
+                    let flat_faces = self.profile.flat_faces();
+                    #[cfg(not(feature = "legacy-d3d9-live-test"))]
+                    let flat_faces = false;
                     renderer.stage_dx9_shelves(
                         &mut self.dx9_shelves.get_mut().draws,
                         scene.active.then(|| scene.ranges.clone()),
+                        flat_faces,
                     );
                 }
                 consume(renderer, &frame)

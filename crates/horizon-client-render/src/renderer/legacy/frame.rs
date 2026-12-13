@@ -2,6 +2,7 @@ use super::*;
 use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
+mod flat_faces;
 pub(super) mod gui_cache;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
@@ -1071,6 +1072,7 @@ impl Renderer {
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
         let quads = input.as_chunks::<4>().0;
+        let flat_faces = phase == 0 && self.shelf_buffers.flat_faces;
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
         let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());
@@ -1102,6 +1104,8 @@ impl Renderer {
             } else {
                 (&quads[range.clone()], range.end)
             };
+            let mut flat_quads = 0;
+            let mut flat_hits = 0;
             while let Some((quad, tail)) = remaining.split_first() {
                 let ordinal = ordinal_end - remaining.len();
                 remaining = tail;
@@ -1158,6 +1162,26 @@ impl Renderer {
                     mipmaps: false,
                     ..Default::default()
                 };
+                if flat_faces
+                    && overlay == 0
+                    && let Some((faces, uv)) = &mut caches
+                {
+                    let (taken, hits) = faces.flat.append(
+                        quad,
+                        tail,
+                        frame.nether_lighting,
+                        pixels,
+                        uv,
+                        state,
+                        &mut batches,
+                    );
+                    if taken != 0 {
+                        flat_quads += taken as u64;
+                        flat_hits += hits as u64;
+                        remaining = &tail[taken - 1..];
+                        continue;
+                    }
+                }
                 // These overlays use ordinary polygon mapping and standard normals.
                 // Keep foil, beams, portals, cracks and sprite/native models on their
                 // specialized paths, even when they happen to emit just one quad.
@@ -1326,6 +1350,10 @@ impl Renderer {
                         });
                     }
                 }
+            }
+            if flat_quads != 0 {
+                self.shelf_buffers
+                    .record_flat(category, flat_quads, flat_hits);
             }
             if let Some(start) = started {
                 let elapsed = start.elapsed();

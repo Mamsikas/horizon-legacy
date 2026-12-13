@@ -981,20 +981,26 @@ impl FaceTile {
 mod tests {
     use super::*;
 
+    impl Pixels {
+        pub(in crate::renderer::legacy) fn single_slot_fixture() -> Self {
+            let image = dx::TileImage::new(&[255; 32 * 8 * 4], 32, 8, 8, 1).unwrap();
+            Pixels {
+                width: 32,
+                height: 8,
+                main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
+                entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
+                beams: Default::default(),
+                entity_faces: Default::default(),
+                entity_uv: Default::default(),
+                image,
+            }
+        }
+    }
+
     #[test]
     fn entity_face_replay_matches_live_vertices_and_rejects_recycled_tiles() {
         use frame::entity_faces::Face;
-        let image = dx::TileImage::new(&[255; 32 * 8 * 4], 32, 8, 8, 1).unwrap();
-        let mut pixels = Pixels {
-            width: 32,
-            height: 8,
-            main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
-            entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
-            beams: Default::default(),
-            entity_faces: Default::default(),
-            entity_uv: Default::default(),
-            image,
-        };
+        let mut pixels = Pixels::single_slot_fixture();
         let sources = [[0.0, 0.0], [0.25, 0.0], [0.25, 1.0], [0.0, 1.0]].map(|uv| Vertex {
             uv,
             pos: [1.0; 3],
@@ -1153,17 +1159,7 @@ mod tests {
     }
 
     fn face_run_fixture() -> (Pixels, [Vertex; 4]) {
-        let image = dx::TileImage::new(&[255; 32 * 8 * 4], 32, 8, 8, 1).unwrap();
-        let pixels = Pixels {
-            width: 32,
-            height: 8,
-            main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
-            entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
-            beams: Default::default(),
-            entity_faces: Default::default(),
-            entity_uv: Default::default(),
-            image,
-        };
+        let pixels = Pixels::single_slot_fixture();
         let quad = [[0., 0.], [0.25, 0.], [0.25, 1.], [0., 1.]].map(|uv| Vertex {
             uv,
             pos: [1.; 3],

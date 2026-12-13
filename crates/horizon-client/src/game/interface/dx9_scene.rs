@@ -91,6 +91,13 @@ metrics!(
     item_bounds_queries,
     carts,
     cart_vertices,
+    cart_shared_vertices,
+    cart_shared_poses,
+    flat_quads,
+    flat_hits,
+    stand_flat_hits,
+    cart_flat_hits,
+    live_block_flat_hits,
     live_block_vertices,
     shelf_convert_ns,
     body_convert_ns,
@@ -171,6 +178,17 @@ impl Scene {
             w.cart_convert_ns,
             w.live_block_convert_ns,
         ] = stats.convert_ns;
+        w.flat_quads = stats.flat_quads;
+        w.flat_hits = stats.flat_hits;
+        [
+            _,
+            _,
+            _,
+            _,
+            w.stand_flat_hits,
+            w.cart_flat_hits,
+            w.live_block_flat_hits,
+        ] = stats.flat_by_source;
         self.sum.add(*w);
         self.frames += 1;
         self.active = false;
@@ -249,6 +267,9 @@ mod tests {
             deferred: [36, 20, 28],
             restored: [8, 0, 12],
             convert_ns: [1, 2, 3, 4, 5, 6, 7],
+            flat_quads: 54,
+            flat_hits: 45,
+            flat_by_source: [0, 0, 1, 2, 11, 14, 17],
             ..Default::default()
         });
         scene.begin_frame(true);
@@ -286,6 +307,11 @@ mod tests {
         assert_eq!((s.shelf_filter_ns, s.item_filter_ns), (5, 9));
         assert_eq!((s.shelf_joined, s.item_joined), (2, 4));
         assert_eq!((s.shelf_deferred, s.shelf_restored), (36, 8));
+        assert_eq!((s.flat_quads, s.flat_hits), (54, 45));
+        assert_eq!(
+            (s.stand_flat_hits, s.cart_flat_hits, s.live_block_flat_hits),
+            (11, 14, 17)
+        );
         assert_eq!((s.body_deferred, s.body_restored), (20, 0));
         assert_eq!((s.item_deferred, s.item_restored), (28, 12));
         assert_eq!((s.cart_convert_ns, s.live_block_convert_ns), (6, 7));

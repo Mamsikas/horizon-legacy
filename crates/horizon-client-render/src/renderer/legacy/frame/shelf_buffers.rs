@@ -38,6 +38,9 @@ pub struct ItemBufferStats {
     pub deferred: [u64; 3],
     pub restored: [u64; 3],
     pub convert_ns: [u64; 7],
+    pub flat_quads: u64,
+    pub flat_hits: u64,
+    pub flat_by_source: [u64; 7],
 }
 
 impl ItemBufferStats {
@@ -236,6 +239,7 @@ pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
     profile: Option<[Range<usize>; 7]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
+    pub(in crate::renderer::legacy) flat_faces: bool,
     context: Option<(u64, u64)>,
     pages: Vec<Page>,
     slots: HashMap<Key, Slot>,
@@ -578,6 +582,16 @@ impl Cache {
         }
         segments
     }
+    pub(super) fn record_flat(&mut self, source: Option<usize>, quads: u64, hits: u64) {
+        if self.profile.is_some() {
+            self.stats.flat_quads += quads;
+            self.stats.flat_hits += hits;
+            if let Some(i) = source {
+                self.stats.flat_by_source[i] += hits;
+            }
+        }
+    }
+
     pub(super) fn category(&self, range: &Range<usize>, phase: u8) -> Option<usize> {
         if phase > 1 {
             return None;

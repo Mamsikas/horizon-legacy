@@ -9,6 +9,7 @@ const MAX_HISTORY: usize = 4096;
 
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct FaceCache {
+    pub(super) flat: super::flat_faces::Cache,
     entries: Vec<Option<Face>>,
     history: Vec<Option<Face>>,
 }
@@ -42,7 +43,8 @@ pub(in crate::renderer::legacy) struct Face {
 
 impl FaceCache {
     pub fn bytes(&self) -> usize {
-        (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
+        self.flat.bytes()
+            + (self.entries.capacity() + self.history.capacity()) * size_of::<Option<Face>>()
     }
 
     /// Called once per pass. Limit optional storage even for unusually large crowds.
