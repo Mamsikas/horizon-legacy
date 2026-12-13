@@ -8135,8 +8135,6 @@ impl Game<'_> {
                 view
             }
         });
-        #[cfg(all(windows, feature = "legacy-d3d9-stream-test"))]
-        let view = view.map(|pose| self.stream_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
@@ -8896,14 +8894,9 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 {
                     let scene = self.dx9_scene.get_mut();
-                    #[cfg(feature = "legacy-d3d9-stream-test")]
-                    let batch_items = self.profile.batch_items();
-                    #[cfg(not(feature = "legacy-d3d9-stream-test"))]
-                    let batch_items = false;
                     renderer.stage_dx9_shelves(
                         &mut self.dx9_shelves.get_mut().draws,
                         scene.active.then(|| scene.ranges.clone()),
-                        batch_items,
                     );
                 }
                 consume(renderer, &frame)

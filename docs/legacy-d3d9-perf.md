@@ -4351,3 +4351,39 @@ All direct calls succeeded. In D, 15,567,860 vertices were skipped out of
 time is already inside the submission measurements. The experiment used
 the same memory for all arms, so it does not measure incremental memory
 pressure, cold setup or native raster correctness. HWVP was unchanged.
+
+### Deferred shelf copies and ordered direct draws on SWVP
+
+All 162 marks in the December 13 10:43, 10:46 and 10:49 UTC mall
+captures match the GMA3150 SWVP log for `b8d8ed049e`. The four balanced
+rounds per file contain 3,421 measured frames across all three runs.
+Every measured frame included lateral camera translation. The viewpoint
+differs from the preceding back-face trial. Compare within this series.
+
+| Variant | Run 1 FPS | Run 2 FPS | Run 3 FPS | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, both back-face filters | 9.919 | 10.008 | 9.928 | 9.952 | — | 109.25 |
+| B, defer shelf copies | 10.174 | 10.239 | 10.182 | 10.198 | +2.48% | 110.55 |
+| C, group direct draws | 10.062 | 9.905 | 10.000 | 9.989 | +0.37% | 158.65 |
+| D, both | 10.263 | 10.350 | 10.276 | 10.296 | +3.46% | 105.12 |
+
+Keep D. Elapsed time fell from 100.48 to 97.12 ms/frame. D beat A in
+all 12 rounds and B in 11 (+0.96% pooled over B). B beat A in 11 and C
+beat A in 10. All frames are included. In run 2 the C window of round 1
+overlapped two samples with almost one logical CPU of additional system
+load outside the process. Omitting that whole four-arm round gives
+C +1.28% and D +3.51% over A. The samples cannot identify the process.
+
+D avoided copying 33,980,996 shelf vertices (39,014/frame). None needed
+restoration during measurement. Shelf preparation dropped from 4.01 to
+2.16 ms/frame. Shelf draws fell from 54.73 to 38.30 per frame and
+framed item draws from 12.25 to 9.61. All direct submissions succeeded.
+D joined 14,327 extra shelf ranges and 2,334 extra framed item ranges.
+Fully filtered ranges explain why joined ranges and saved calls can differ.
+Shelf items averaged 148.36 in A and 148.39 in D, framed items 32.93 and
+32.92. All 73 invisible frames contributed zero body vertices.
+
+Inclusive dynamic conversion fell from 6.41 to 5.77 ms/frame and
+submission from 21.07 to 20.21 ms/frame. These are CPU measurements
+including driver waits. The captures do not test cold misses, visual
+equivalence, or HWVP.

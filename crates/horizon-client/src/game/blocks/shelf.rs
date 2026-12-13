@@ -219,14 +219,10 @@ impl Game<'_> {
         let mut cache = columns.as_ref().map(|_| {
             let mut cache = self.dx9_shelves.borrow_mut();
             cache.begin(self);
-            #[cfg(feature = "legacy-d3d9-stream-test")]
-            {
-                cache.defer = self.profile.defer_shelves()
-                    && self
-                        .renderer
-                        .as_ref()
-                        .is_some_and(|r| r.dx9_direct_items_available());
-            }
+            cache.defer = self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.dx9_direct_items_available());
             cache
         });
         #[cfg(all(windows, feature = "legacy-d3d9"))]

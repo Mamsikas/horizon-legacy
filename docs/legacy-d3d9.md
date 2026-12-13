@@ -272,38 +272,19 @@ through the original vertex buffer. The `draws` and `vb_ns` counters
 cover both paths. `filter_ns` measures selection
 and packing inside submission. These CPU times include no GPU timestamps.
 
-### SWVP item stream trial
+### SWVP item stream
 
-Win7 packages on `dx9-optimize-entity` enable `legacy-d3d9-stream-test`.
-Run `/profiler start client stream` on the GMA3150 at the same mall
-viewpoint, facing shelves and occupied frames. Stand still in first
-person. The camera repeats two lateral oscillations of up to 0.18 blocks
-and one yaw oscillation of up to 6 degrees in each of 16 windows. The
-windows have 0.5 seconds of warm-up and 7 measured seconds each. The
-capture stops automatically after about two minutes. Player movement
-interrupts the trial. Run three times in one session to alternate the
-order. The test package uses D outside a run on supported SWVP devices.
+Eligible shelf templates keep one quad in the live stream to preserve
+order and F3 boundaries. On a miss, the converter replaces this quad
+with the complete original template at the saved camera-relative
+translation and light. Frame geometry remains available in full for
+visibility checks.
 
-| Arm | Defer shelf fallback vertices | Batch adjacent direct draws |
-| --- | --- | --- |
-| A, accepted back-face filters at `0b40387896` | Off | Off |
-| B | On | Off |
-| C | Off | On |
-| D | On | On |
-
-B vs A and D vs C test how much CPU work goes into preparing the unused
-fallback stream for resident shelf items. Eligible templates keep one
-quad in the live stream to preserve order and F3 boundaries. On a miss,
-the converter replaces this quad with the complete original template at
-the saved camera-relative translation and light. Frame geometry remains
-available in full for upstream visibility checks. Test newly visible
-items, slot changes, lighting, resource reloads and device reset.
-
-C vs A and D vs B measure grouping ordered direct draws. Source storage
-can have gaps. Each group must have a single texture, world transform
-and material. Live draws break groups. Limit the unfiltered input to
-the smaller of the adapter limit and 512 KiB. A rejected call replays
-every original range through its resident buffer.
+Consecutive compatible direct draws share a submission even if the
+source storage has gaps. Keep the original order, texture, world
+transform and material. Live draws break groups. Limit the unfiltered
+input to the smaller of the adapter limit and 512 KiB. A rejected call
+replays every original range through its resident buffer.
 
 The `shelf_vertices`, `shelf_eligible` and `shelf_resident` counters still
 refer to full models. `shelf_deferred` counts original vertices omitted
@@ -312,7 +293,7 @@ from the initial stream, excluding the retained four per item.
 `shelf_joined` and `item_joined` counters count additional ranges in
 successful direct groups. A fully filtered range can be in a group, so
 use `draws` for the actual call count and check `sent`, `skipped` and
-`fallbacks` alongside frame times. The test does not change HWVP.
+`fallbacks` alongside frame times. HWVP keeps its original buffer path.
 
 ## Build, CI and validation
 

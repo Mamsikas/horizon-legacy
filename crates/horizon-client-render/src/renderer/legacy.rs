@@ -153,9 +153,8 @@ impl Renderer {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 5]>,
-        batch_items: bool,
     ) {
-        self.shelf_buffers.stage(items, profile, batch_items);
+        self.shelf_buffers.stage(items, profile);
     }
     pub fn dx9_direct_items_available(&self) -> bool {
         self.device.has_user_quad_indices()

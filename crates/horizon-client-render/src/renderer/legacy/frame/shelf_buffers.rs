@@ -205,7 +205,6 @@ type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
-    batch_items: bool,
     profile: Option<[Range<usize>; 5]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
     context: Option<(u64, u64)>,
@@ -232,9 +231,7 @@ impl Cache {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 5]>,
-        batch_items: bool,
     ) {
-        self.batch_items = batch_items;
         self.profile = profile.map(|ranges| ranges.map(|r| r.start / 4..r.end / 4));
         if self.profile.is_some() {
             self.stats = ItemBufferStats::default();
@@ -772,7 +769,7 @@ impl Renderer {
                 let buffer = &cache.pages[page];
                 let use_shadow =
                     direct && self.device.has_user_quad_indices() && buffer.shadow.is_some();
-                let (len, count) = if use_shadow && cache.batch_items {
+                let (len, count) = if use_shadow {
                     batch_prefix(calls, batch_limit, buffer.origin, |page| {
                         let p = &cache.pages[page];
                         p.shadow.as_ref().map(|_| p.origin)
@@ -927,7 +924,7 @@ mod tests {
         draw.emit_source(translation, &mut out);
         assert_eq!(out.len(), 4);
         let mut cache = Cache::new(0);
-        cache.stage(&mut vec![draw], Some(Default::default()), false);
+        cache.stage(&mut vec![draw], Some(Default::default()));
         let run = Run {
             first: 0,
             count: 4,
