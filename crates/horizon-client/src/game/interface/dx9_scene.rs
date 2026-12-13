@@ -97,6 +97,13 @@ metrics!(
     stale_pages,
     shared_origin_vertices,
     layout_fallbacks,
+    plane_classified,
+    plane_classify_ns,
+    plane_untracked,
+    shelf_cell,
+    item_cell,
+    shelf_tilted,
+    item_tilted,
     shelf_deferred,
     shelf_restored,
     body_deferred,
@@ -193,6 +200,11 @@ impl Scene {
         w.stale_pages = stats.stale_pages;
         w.shared_origin_vertices = stats.shared_origin_vertices;
         w.layout_fallbacks = stats.layout_fallbacks;
+        w.plane_classified = stats.plane_classified;
+        w.plane_classify_ns = stats.plane_classify_ns;
+        w.plane_untracked = stats.plane_untracked;
+        [w.shelf_cell, _, w.item_cell] = stats.cell;
+        [w.shelf_tilted, _, w.item_tilted] = stats.tilted;
         [w.shelf_deferred, w.body_deferred, w.item_deferred] = stats.deferred;
         [w.shelf_restored, w.body_restored, w.item_restored] = stats.restored;
         [
@@ -300,6 +312,10 @@ mod tests {
             shared_origin_vertices: 40,
             stale_pages: 2,
             layout_fallbacks: 0,
+            cell: [2, 0, 5],
+            tilted: [1, 0, 4],
+            plane_classified: 13,
+            plane_classify_ns: 147,
             deferred: [36, 20, 28],
             restored: [8, 0, 12],
             convert_ns: [1, 2, 3, 4, 5, 6, 7],
@@ -356,6 +372,12 @@ mod tests {
                 s.layout_fallbacks
             ),
             (40, 2, 1, 0)
+        );
+        assert_eq!((s.shelf_cell, s.item_cell), (2, 5));
+        assert_eq!((s.shelf_tilted, s.item_tilted), (1, 4));
+        assert_eq!(
+            (s.plane_classified, s.plane_classify_ns, s.plane_untracked),
+            (13, 147, 0)
         );
         assert_eq!((s.shelf_deferred, s.shelf_restored), (36, 8));
         assert_eq!((s.flat_quads, s.flat_hits), (54, 45));

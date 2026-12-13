@@ -256,7 +256,7 @@ vertex buffers. A driver refusal or allocation failure keeps the original
 buffer path available.
 
 Only eligible single-sided item geometry can lose triangles. Classify both
-triangles of each quad after atlas clipping. Only discard the quad when
+triangles of each quad after atlas clipping. The baseline discards a quad only when
 both agree on an axis-aligned back face and the current projection centre
 is safely on its back side. Use the live pose and page origin every frame.
 Retain the original order and all vertex attributes. Keep two-sided frame
@@ -383,6 +383,57 @@ can change the conservative margin of the item back-face test. Compare
   `layout_fallbacks` counts full resident replays on compact upload failure.
   Compare the combined submission timer, per-source VB times and actual
   frame times. The sub-timers overlap.
+
+### SWVP item plane trial
+
+Win7 packages on `dx9-optimize-entity` enable `legacy-d3d9-planes-test`.
+On the GMA3150, stand still in first person looking into the shopping
+centre and run `/profiler start client planes` three times in one session.
+The 16 windows each have 0.5 s of warm-up and at least 7 measured seconds,
+about two minutes total. Order reverses between captures. Player movement
+interrupts a trial. D is active outside the trial on supported SWVP devices.
+
+Each window repeats the lateral sweep (±0.18 blocks) and yaw (±6°).
+The client remembers the last completed trial's starting view for this
+session. If the live eye is within 0.01 blocks on each axis and both angles
+are within 5°, the sweep reuses the previous starting view. Otherwise it
+starts from the current view. Only the test camera changes. The camera
+marker records the original pose, chosen anchor and whether they differ.
+
+| Variant | Local distance bounds | Tilted faces |
+| --- | --- | --- |
+| A, accepted layout at `862dfff988` | Off | Off |
+| B | On | Off |
+| C | Off | On |
+| D | On | On |
+
+Switching arms retains the same vertex buffers, texture placements, page
+origins and vertices. Only CPU plane descriptors on used pages change.
+The eye and visibility decisions are evaluated on every frame.
+
+* B measures the safety margin of axis-aligned faces relative to nearby
+  four-block cells. Both the eye and the corners use the same centre,
+  so the sum of the two radii bounds every eye-to-vertex distance.
+  Retain the 1/16 block floor, 2% distance protection and extra padding
+  for page coordinates. Up to 32 cell centres fit in a page.
+* C lets both triangles of a tilted quad use a shared projection only
+  if their unit normals agree and their error against the rounded
+  direction is bounded. The extra margin covers that error. At most
+  58 additional directions fit in a page. Uncertain, degenerate and
+  unsupported faces retain their previous path. Check thin edges and
+  rotated items from both sides and while crossing their planes.
+* For the `shelf_` and `item_` prefixes, `cell` and `tilted` count
+  candidate **quads** in successful direct groups, including faces the
+  filter kept. Check `plane_untracked` for missing candidate counts.
+  `translated_cell` and `translated_tilted` count candidates with a
+  changed render eye. Compare `tested`, `skipped` and `sent` in **vertices**
+  and measure the net effect on submission, filtering and frame time.
+* `plane_classified` counts quads processed on new pages and arm changes.
+  `plane_classify_ns` includes initial shadow creation on new pages.
+  `warm_classified` and `warm_classify_ns` report these costs separately
+  for warm-up. Reclassification overhead on switches belongs only to the
+  experiment. The trial stores optional prefix counts (four bytes per
+  quad and four per page) for profiling slices without scanning them twice.
 
 ## Build, CI and validation
 

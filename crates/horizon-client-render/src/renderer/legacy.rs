@@ -155,7 +155,9 @@ impl Renderer {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 7]>,
+        planes: [bool; 2],
     ) {
+        self.shelf_buffers.plane_rules = planes;
         self.shelf_buffers.stage(items, profile);
     }
     pub fn dx9_direct_items_available(&self) -> bool {

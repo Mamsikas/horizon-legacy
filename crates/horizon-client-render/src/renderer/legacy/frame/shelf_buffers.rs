@@ -45,6 +45,11 @@ pub struct ItemBufferStats {
     pub stale_pages: u64,
     pub shared_origin_vertices: u64,
     pub layout_fallbacks: u64,
+    pub plane_classified: u64,
+    pub plane_classify_ns: u64,
+    pub plane_untracked: u64,
+    pub cell: [u64; 3],
+    pub tilted: [u64; 3],
     pub deferred: [u64; 3],
     pub restored: [u64; 3],
     pub convert_ns: [u64; 7],
@@ -270,6 +275,7 @@ pub(in crate::renderer::legacy) struct Cache {
     profile: Option<[Range<usize>; 7]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
     direct_items: bool,
+    pub(in crate::renderer::legacy) plane_rules: [bool; 2],
     context: Option<(u64, u64, bool)>,
     pages: Vec<Page>,
     slots: HashMap<Key, Slot>,
@@ -486,7 +492,13 @@ impl Cache {
         let shadow = if device.has_user_quad_indices()
             && slots.iter().any(|(_, _, kind, _)| *kind != Kind::Body)
         {
-            sides::Shadow::new(&self.scratch)
+            let t = self.profile.is_some().then(Instant::now);
+            let shadow = sides::Shadow::new(&self.scratch, self.plane_rules);
+            if let (Some(t), Some(s)) = (t, &shadow) {
+                self.stats.plane_classified += s.quads() as u64;
+                self.stats.plane_classify_ns += t.elapsed().as_nanos() as u64;
+            }
+            shadow
         } else {
             None
         };
@@ -563,6 +575,17 @@ impl Cache {
                     if !pixels.pin_resident(&page.tiles) {
                         stale |= 1 << s.page;
                         missing = true;
+                    } else if let Some(shadow) = &mut page.shadow
+                        && shadow.rules() != self.plane_rules
+                    {
+                        // Switch only the CPU plane table. Keep the original
+                        // geometry, atlas layout and buffer origins intact.
+                        let t = self.profile.is_some().then(Instant::now);
+                        shadow.classify(self.plane_rules);
+                        if let Some(t) = t {
+                            self.stats.plane_classified += shadow.quads() as u64;
+                            self.stats.plane_classify_ns += t.elapsed().as_nanos() as u64;
+                        }
                     }
                     page.last = self.frame;
                 }
@@ -1013,6 +1036,21 @@ impl Renderer {
                                 direct,
                                 Some(vertices.len() as u32),
                             );
+                            if local_eye.is_some() {
+                                for &(p, candidate) in group {
+                                    if let Some([cells, tilted]) = cache.pages[p]
+                                        .shadow
+                                        .as_ref()
+                                        .and_then(|s| s.candidates(candidate))
+                                    {
+                                        cache.stats.cell[index] += cells;
+                                        cache.stats.tilted[index] += tilted;
+                                    } else {
+                                        cache.stats.plane_untracked +=
+                                            u64::from(candidate.count / 4);
+                                    }
+                                }
+                            }
                             cache.stats.joined[index] += (len - 1) as u64;
                             cache.stats.cross_page[index] +=
                                 group.windows(2).filter(|w| w[0].0 != w[1].0).count() as u64;
