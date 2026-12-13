@@ -922,6 +922,7 @@ impl Game<'_> {
                         .borrow_mut()
                         .draws
                         .push(horizon_client::renderer::ShelfDraw {
+                            deferred: None,
                             first: entity_start,
                             at: f.pos,
                             offset: glam::Vec3::splat(0.5),

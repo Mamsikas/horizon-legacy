@@ -1074,21 +1074,36 @@ impl Renderer {
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
         let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());
+        // A delayed shelf needs its full live stream only when it has no
+        // resident draw. Reuse one expansion buffer across all such misses.
+        let mut restored = Vec::new();
         for (part, range, packet) in self.shelf_buffers.segments(ranges, phase) {
-            if let Some(index) = packet {
-                if phase == 0 {
-                    self.shelf_buffers.insert_before(index, batches.boundary());
-                }
-                continue;
-            }
             if range.is_empty() {
                 continue;
             }
+            if let Some(index) = packet {
+                // All resident candidates are opaque, including a miss.
+                if phase != 0 {
+                    continue;
+                }
+                if !self.shelf_buffers.delayed(index) {
+                    self.shelf_buffers.insert_before(index, batches.boundary());
+                    continue;
+                }
+            }
             let category = self.shelf_buffers.category(&range, phase);
             let started = (category.is_some() || timing.is_some()).then(Instant::now);
-            let mut remaining = &quads[range.clone()];
+            let (mut remaining, ordinal_end) = if let Some(index) = packet {
+                self.shelf_buffers.restore(index, &mut restored);
+                let faces = restored.as_chunks::<4>().0;
+                // A single source quad marks this whole template. Keep its
+                // fallback out of the following models' history entries.
+                (faces, quads.len() + faces.len())
+            } else {
+                (&quads[range.clone()], range.end)
+            };
             while let Some((quad, tail)) = remaining.split_first() {
-                let ordinal = range.end - remaining.len();
+                let ordinal = ordinal_end - remaining.len();
                 remaining = tail;
                 let overlay = quad[0].layer & 0xffff;
                 if overlay == crate::gfx::WATER_MASK_OVERLAY {

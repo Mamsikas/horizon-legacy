@@ -25,6 +25,7 @@ const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) defer: bool,
     resolved: ResolvedTemplates,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
@@ -125,15 +126,6 @@ fn outside(view: Option<&JoinedFrusta>, pose: Mat4, bounds: Bounds) -> bool {
     })
 }
 
-fn replay(template: &[Vertex], translation: Vec3, light: u32, out: &mut Vec<Vertex>) {
-    out.extend(template.iter().map(|&v| Vertex {
-        pos: (Vec3::from(v.pos) + translation).to_array(),
-        // At light zero WorldSink records just the quad's emission floor.
-        light: (light & 0xff) | (light & 0xff00).max(v.light),
-        ..v
-    }));
-}
-
 // transform_point3 adds the combined translation last. Subtracting the camera
 // from already rounded vertices would make the template view-dependent.
 fn bake(
@@ -145,7 +137,7 @@ fn bake(
     out: &mut Vec<Vertex>,
 ) -> Vec<Vertex> {
     let vertices = local_vertices(game, item, pose);
-    replay(&vertices, (pose * matrix).w_axis.truncate(), light, out);
+    ShelfTemplate::replay(&vertices, (pose * matrix).w_axis.truncate(), light, out);
     vertices
 }
 
@@ -156,6 +148,16 @@ fn local_vertices(game: &Game<'_>, item: &mut ItemRenderState, pose: Mat4) -> Ve
     let mut vertices = Vec::new();
     game.submit_item_world(item, linear, 0, &mut vertices);
     vertices
+}
+
+// Keep one quad for ordering in the opaque stream. Template and light are
+// already in ShelfDraw. Save the exact original translation for a miss.
+fn deferred_translation(
+    enabled: bool,
+    template: &ShelfTemplate,
+    translation: Vec3,
+) -> Option<Vec3> {
+    (enabled && template.vertices.len() > 4).then_some(translation)
 }
 
 impl Cache {
@@ -186,7 +188,7 @@ impl Cache {
             *slot = Some(Arc::new(ShelfTemplate::frame_body(vertices, self.nether)));
         }
         let template = slot.as_ref()?;
-        replay(&template.vertices, position, light, out);
+        ShelfTemplate::replay(&template.vertices, position, light, out);
         Some(template.clone())
     }
 
@@ -239,8 +241,10 @@ impl Cache {
                 return Ok(false);
             }
             if let Some(template) = &model.templates[facing] {
+                let translation = (pose * model.matrix).w_axis.truncate();
                 if template.eligible {
-                    self.draws.push(ShelfDraw {
+                    let draw = ShelfDraw {
+                        deferred: deferred_translation(self.defer, template, translation),
                         first: out.len(),
                         at,
                         offset: (place(model.bounds, Vec3::ZERO) * model.matrix)
@@ -248,15 +252,12 @@ impl Cache {
                             .truncate(),
                         light,
                         template: template.clone(),
-                    });
+                    };
+                    draw.emit_source(translation, out);
+                    self.draws.push(draw);
+                } else {
+                    ShelfTemplate::replay(&template.vertices, translation, light, out);
                 }
-                // Keep the original stream for reset, capacity and allocation fallback.
-                replay(
-                    &template.vertices,
-                    (pose * model.matrix).w_axis.truncate(),
-                    light,
-                    out,
-                );
                 return Ok(false);
             }
         }
@@ -299,6 +300,7 @@ impl Cache {
             light,
             out,
             placement,
+            self.defer,
             ShelfTemplate::new,
         )?;
         if let Some(draw) = hit.draw {
@@ -415,6 +417,7 @@ impl ResolvedTemplates {
         light: u32,
         out: &mut Vec<Vertex>,
         placement: Option<([i32; 3], Vec3)>,
+        defer: bool,
         make: fn(Vec<Vertex>) -> ShelfTemplate,
     ) -> Result<Reuse, &'static str> {
         let matrix = item
@@ -429,25 +432,26 @@ impl ResolvedTemplates {
                 return Err(reason);
             }
         };
-        let first = out.len();
-        replay(
-            &template.vertices,
-            (pose * matrix).w_axis.truncate(),
-            light,
-            out,
-        );
+        let translation = (pose * matrix).w_axis.truncate();
         if !hit {
+            ShelfTemplate::replay(&template.vertices, translation, light, out);
             return Err("resolved_cold");
         }
-        let draw = placement
-            .filter(|_| template.eligible)
-            .map(|(at, origin)| ShelfDraw {
-                first,
+        let draw = if let Some((at, origin)) = placement.filter(|_| template.eligible) {
+            let draw = ShelfDraw {
+                first: out.len(),
+                deferred: deferred_translation(defer, &template, translation),
                 at,
                 offset: origin + pose.transform_vector3(matrix.w_axis.truncate()),
                 light,
                 template,
-            });
+            };
+            draw.emit_source(translation, out);
+            Some(draw)
+        } else {
+            ShelfTemplate::replay(&template.vertices, translation, light, out);
+            None
+        };
         Ok(Reuse {
             draw,
             resolved: true,
@@ -495,7 +499,7 @@ impl FrameTemplates {
                 model.orientations.iter().find(|(cached, _)| *cached == key)
         {
             let first = out.len();
-            replay(
+            ShelfTemplate::replay(
                 &template.vertices,
                 (pose * model.matrix).w_axis.truncate(),
                 light,
@@ -504,6 +508,7 @@ impl FrameTemplates {
             let draw = placement
                 .filter(|_| template.eligible)
                 .map(|(at, origin)| ShelfDraw {
+                    deferred: None,
                     first,
                     at,
                     offset: origin + pose.transform_vector3(model.matrix.w_axis.truncate()),
@@ -546,6 +551,7 @@ impl FrameTemplates {
             light,
             out,
             placement,
+            false,
             ShelfTemplate::framed_item,
         )
     }
@@ -673,7 +679,7 @@ mod tests {
                 let full = Mat4::from_translation(Vec3::new(-0.31, 3.17, z)) * linear * layer;
                 let mut out = Vec::new();
                 for light in [0x3040, 0xe030] {
-                    replay(&[v], full.w_axis.truncate(), light, &mut out);
+                    ShelfTemplate::replay(&[v], full.w_axis.truncate(), light, &mut out);
                 }
                 assert_eq!(out[0].pos, full.transform_point3(p).to_array());
                 assert_eq!((out[0].light, out[1].light), (0x7040, 0xe030));

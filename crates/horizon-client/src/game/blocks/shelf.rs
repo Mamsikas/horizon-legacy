@@ -219,6 +219,14 @@ impl Game<'_> {
         let mut cache = columns.as_ref().map(|_| {
             let mut cache = self.dx9_shelves.borrow_mut();
             cache.begin(self);
+            #[cfg(feature = "legacy-d3d9-stream-test")]
+            {
+                cache.defer = self.profile.defer_shelves()
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.dx9_direct_items_available());
+            }
             cache
         });
         #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -318,7 +326,13 @@ impl Game<'_> {
                         out,
                     );
                     if scene.active && out.len() > first {
-                        let n = out.len() - first;
+                        // Keep counts in original vertices even when this
+                        // draw only reserves its position in the stream.
+                        let n = cache
+                            .draws
+                            .last()
+                            .filter(|d| d.first == first)
+                            .map_or(out.len() - first, |d| d.template.vertices.len());
                         scene.current.shelf_items += 1;
                         scene.current.shelf_vertices += n as u64;
                         match result {

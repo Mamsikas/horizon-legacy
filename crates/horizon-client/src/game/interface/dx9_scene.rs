@@ -79,6 +79,10 @@ metrics!(
     shelf_skipped,
     shelf_filter_ns,
     shelf_fallbacks,
+    shelf_joined,
+    item_joined,
+    shelf_deferred,
+    shelf_restored,
     shelf_convert_ns,
     body_convert_ns,
     item_convert_ns,
@@ -144,6 +148,9 @@ impl Scene {
         [w.shelf_skipped, _, w.item_skipped] = stats.skipped;
         [w.shelf_filter_ns, _, w.item_filter_ns] = stats.filter_ns;
         [w.shelf_fallbacks, _, w.item_fallbacks] = stats.fallbacks;
+        [w.shelf_joined, _, w.item_joined] = stats.joined;
+        w.shelf_deferred = stats.deferred;
+        w.shelf_restored = stats.restored;
         [
             w.shelf_convert_ns,
             w.body_convert_ns,
@@ -225,6 +232,9 @@ mod tests {
             skipped: [4, 0, 0],
             fallbacks: [0, 0, 1],
             filter_ns: [5, 0, 9],
+            joined: [2, 0, 4],
+            deferred: 36,
+            restored: 8,
             convert_ns: [1, 2, 3, 4, 5],
             ..Default::default()
         });
@@ -261,6 +271,8 @@ mod tests {
         assert_eq!((s.shelf_direct, s.item_direct), (8, 0));
         assert_eq!((s.item_sent, s.item_skipped, s.item_fallbacks), (40, 0, 1));
         assert_eq!((s.shelf_filter_ns, s.item_filter_ns), (5, 9));
+        assert_eq!((s.shelf_joined, s.item_joined), (2, 4));
+        assert_eq!((s.shelf_deferred, s.shelf_restored), (36, 8));
         assert!(s.report().contains(" invisible_body_vertices=0 "));
     }
 }

@@ -34,6 +34,9 @@ pub struct ItemBufferStats {
     pub skipped: [u64; 3],
     pub filter_ns: [u64; 3],
     pub fallbacks: [u64; 3],
+    pub joined: [u64; 3],
+    pub deferred: u64,
+    pub restored: u64,
     pub convert_ns: [u64; 5],
 }
 
@@ -56,6 +59,15 @@ pub struct ShelfTemplate {
 }
 
 impl ShelfTemplate {
+    pub fn replay(template: &[Vertex], translation: Vec3, light: u32, out: &mut Vec<Vertex>) {
+        out.extend(template.iter().map(|&v| Vertex {
+            pos: (Vec3::from(v.pos) + translation).to_array(),
+            // At light zero WorldSink records just the quad's emission floor.
+            light: (light & 0xff) | (light & 0xff00).max(v.light),
+            ..v
+        }));
+    }
+
     pub fn new(vertices: Vec<Vertex>) -> Self {
         Self::build(vertices, Kind::Shelf)
     }
@@ -101,6 +113,9 @@ impl ShelfTemplate {
 }
 
 pub struct ShelfDraw {
+    /// Translation for delayed expansion of single-sided shelf geometry.
+    /// Frames always supply all vertices for their occlusion checks.
+    pub deferred: Option<Vec3>,
     pub first: usize,
     pub at: [i32; 3],
     pub offset: Vec3,
@@ -116,6 +131,23 @@ struct Key {
     light: u32,
 }
 impl ShelfDraw {
+    fn source_len(&self) -> usize {
+        if self.deferred.is_some() {
+            4
+        } else {
+            self.template.vertices.len()
+        }
+    }
+
+    pub fn emit_source(&self, translation: Vec3, out: &mut Vec<Vertex>) {
+        ShelfTemplate::replay(
+            &self.template.vertices[..self.source_len()],
+            translation,
+            self.light,
+            out,
+        );
+    }
+
     fn key(&self) -> Key {
         Key {
             model: self.template.id,
@@ -147,10 +179,25 @@ struct Slot {
 }
 
 struct Packet {
+    // An unbuffered delayed shelf occupies one quad in the source. Expand
+    // the full template in its original position in the live converter.
+    restore: Option<usize>,
     kind: Kind,
     quads: Range<usize>,
     calls: Range<usize>,
     before: usize,
+}
+
+impl Packet {
+    fn live(index: usize, first: usize, current: usize) -> Self {
+        Self {
+            restore: Some(index),
+            kind: Kind::Shelf,
+            quads: first..first + 1,
+            calls: current..current,
+            before: 0,
+        }
+    }
 }
 
 type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
@@ -158,6 +205,7 @@ type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
+    batch_items: bool,
     profile: Option<[Range<usize>; 5]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
     context: Option<(u64, u64)>,
@@ -184,7 +232,9 @@ impl Cache {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 5]>,
+        batch_items: bool,
     ) {
+        self.batch_items = batch_items;
         self.profile = profile.map(|ranges| ranges.map(|r| r.start / 4..r.end / 4));
         if self.profile.is_some() {
             self.stats = ItemBufferStats::default();
@@ -379,7 +429,7 @@ impl Cache {
         self.packets.clear();
         self.calls.clear();
         self.frame = self.frame.wrapping_add(1);
-        if self.input.is_empty() || self.budget == 0 {
+        if self.input.is_empty() {
             return Ok(());
         }
         let _time = crate::spans::guard("d3d9_shelf_buffers");
@@ -396,11 +446,14 @@ impl Cache {
             if !item.template.eligible
                 || item.first < end
                 || !item.first.is_multiple_of(4)
-                || item.first.saturating_add(item.template.vertices.len()) > len
+                || item.first.saturating_add(item.source_len()) > len
             {
+                // An invalid ordinary range already has all its live
+                // vertices. Keep every delayed shelf independently.
+                self.restore_all(len);
                 return Ok(());
             }
-            end = item.first + item.template.vertices.len();
+            end = item.first + item.source_len();
             if self.profile.is_some() {
                 self.stats.eligible[item.template.kind as usize] +=
                     item.template.vertices.len() as u64;
@@ -411,14 +464,25 @@ impl Cache {
                 missing = true;
             }
         }
-        if missing && self.frame >= self.retry {
+        if missing && self.budget > 0 && self.frame >= self.retry {
             self.upload(device, atlas)?;
         }
-        for item in &self.input {
+        for (index, item) in self.input.iter().enumerate() {
+            let count = item.template.vertices.len();
+            let saved = (count - item.source_len()) as u64;
+            if self.profile.is_some() {
+                self.stats.deferred += saved;
+            }
             let Some(slot) = self.slots.get(&item.key()) else {
+                if item.deferred.is_some() {
+                    self.packets
+                        .push(Packet::live(index, item.first / 4, self.calls.len()));
+                    if self.profile.is_some() {
+                        self.stats.restored += saved;
+                    }
+                }
                 continue;
             };
-            let count = item.template.vertices.len();
             if self.profile.is_some() {
                 self.stats.resident[item.template.kind as usize] += count as u64;
             }
@@ -426,7 +490,7 @@ impl Cache {
                 &mut self.packets,
                 &mut self.calls,
                 item.template.kind,
-                item.first / 4..(item.first + count) / 4,
+                item.first / 4..(item.first + item.source_len()) / 4,
                 slot.page,
                 &self.pages[slot.page].runs[slot.runs.clone()],
             );
@@ -434,8 +498,42 @@ impl Cache {
         Ok(())
     }
 
+    fn restore_all(&mut self, len: usize) {
+        for (index, item) in self.input.iter().enumerate() {
+            if item.deferred.is_some()
+                && item.first.is_multiple_of(4)
+                && item.first.saturating_add(4) <= len
+            {
+                self.packets.push(Packet::live(index, item.first / 4, 0));
+                if self.profile.is_some() {
+                    let saved = item.template.vertices.len().saturating_sub(4) as u64;
+                    self.stats.deferred += saved;
+                    self.stats.restored += saved;
+                }
+            }
+        }
+        self.packets.sort_unstable_by_key(|p| p.quads.start);
+        self.packets.dedup_by_key(|p| p.quads.start);
+    }
+
+    pub(super) fn delayed(&self, index: usize) -> bool {
+        self.packets[index].restore.is_some()
+    }
+
+    pub(super) fn restore(&self, index: usize, out: &mut Vec<Vertex>) {
+        let slot = self.packets[index]
+            .restore
+            .expect("expected a live shelf packet");
+        let item = &self.input[slot];
+        let translation = item
+            .deferred
+            .expect("live shelf packet without a translation");
+        out.clear();
+        ShelfTemplate::replay(&item.template.vertices, translation, item.light, out);
+    }
+
     pub(super) fn has_packets(&self) -> bool {
-        !self.packets.is_empty()
+        !self.calls.is_empty()
     }
     pub(super) fn insert_before(&mut self, index: usize, before: usize) {
         self.packets[index].before = before;
@@ -497,9 +595,10 @@ fn append(
 ) {
     if packets
         .last()
-        .is_none_or(|p| p.quads.end != quads.start || p.kind != kind)
+        .is_none_or(|p| p.restore.is_some() || p.quads.end != quads.start || p.kind != kind)
     {
         packets.push(Packet {
+            restore: None,
             kind,
             quads: quads.clone(),
             calls: calls.len()..calls.len(),
@@ -548,6 +647,56 @@ fn split(ranges: [Range<usize>; 5], packets: &[Packet]) -> Segments {
     output
 }
 
+// Within one packet, direct submission can cross gaps in page storage
+// and use different buffers. Never cross a live draw, a change of atlas
+// texture or a change of world transform.
+fn batch_prefix(
+    calls: &[(usize, Run)],
+    limit: usize,
+    origin: [i32; 3],
+    direct_origin: impl Fn(usize) -> Option<[i32; 3]>,
+) -> (usize, u32) {
+    let (_, run) = calls[0];
+    let mut count = run.count;
+    let mut len = 1;
+    for &(page, next) in &calls[1..] {
+        if next.texture != run.texture
+            || direct_origin(page) != Some(origin)
+            || next.count as usize > limit.saturating_sub(count as usize)
+        {
+            break;
+        }
+        count += next.count;
+        len += 1;
+    }
+    (len, count)
+}
+
+fn select_batch<'a>(
+    pages: &'a [Page],
+    group: &[(usize, Run)],
+    count: u32,
+    eye: Option<sides::Eye>,
+    scratch: &'a mut Vec<dx::Vertex>,
+) -> Option<&'a [dx::Vertex]> {
+    if let &[(page, run)] = group {
+        return pages[page].shadow.as_ref()?.select(run, eye, scratch);
+    }
+    scratch.clear();
+    scratch.try_reserve_exact(count as usize).ok()?;
+    for &(page, run) in group {
+        if let Some(whole) = pages[page]
+            .shadow
+            .as_ref()?
+            .append(run, eye, scratch)
+            .ok()?
+        {
+            scratch.extend_from_slice(whole);
+        }
+    }
+    Some(scratch)
+}
+
 impl Renderer {
     fn draw_live_pixels(&mut self, batches: &[Batch], compact: bool) -> Result<()> {
         if batches.is_empty()
@@ -579,6 +728,10 @@ impl Renderer {
         } else {
             None
         };
+        let batch_limit = self
+            .device
+            .max_vertices()
+            .min(UPLOAD_BYTES / size_of::<dx::Vertex>());
         let state = DrawState {
             blend: Blend::Alpha,
             lightmap: true,
@@ -594,6 +747,9 @@ impl Renderer {
         };
         let mut first = 0;
         for i in 0..self.shelf_buffers.packets.len() {
+            if self.shelf_buffers.packets[i].restore.is_some() {
+                continue;
+            }
             let before = self.shelf_buffers.packets[i].before;
             self.draw_live_pixels(&batches[first..before], compact)?;
             first = before;
@@ -611,8 +767,21 @@ impl Renderer {
             let direct = state.cull && self.device.caps.software_vertices;
             let profile = cache.profile.is_some();
             let index = kind as usize;
-            for &(page, run) in &cache.calls[cache.packets[i].calls.clone()] {
+            let mut calls = &cache.calls[cache.packets[i].calls.clone()];
+            while let Some(&(page, run)) = calls.first() {
                 let buffer = &cache.pages[page];
+                let use_shadow =
+                    direct && self.device.has_user_quad_indices() && buffer.shadow.is_some();
+                let (len, count) = if use_shadow && cache.batch_items {
+                    batch_prefix(calls, batch_limit, buffer.origin, |page| {
+                        let p = &cache.pages[page];
+                        p.shadow.as_ref().map(|_| p.origin)
+                    })
+                } else {
+                    (1, run.count)
+                };
+                let (group, rest) = calls.split_at(len);
+                calls = rest;
                 if active != Some(buffer.origin) {
                     let offset =
                         (DVec3::from_array(buffer.origin.map(f64::from)) - camera).as_vec3();
@@ -629,31 +798,43 @@ impl Renderer {
                 if let Some(texture) = &textures[run.texture] {
                     self.device.state(state, texture, Some(&self.lightmap))?;
                     let time = (profile && direct).then(Instant::now);
-                    let shadow = buffer
-                        .shadow
-                        .as_ref()
-                        .filter(|_| direct && self.device.has_user_quad_indices());
-                    let vertices =
-                        shadow.and_then(|s| s.select(run, local_eye, &mut cache.scratch));
-                    if let Some(t) = time {
-                        let ns = t.elapsed().as_nanos() as u64;
-                        if local_eye.is_some() && shadow.is_some() {
-                            cache.stats.filter_ns[index] += ns;
-                            cache.stats.tested[index] += u64::from(run.count);
-                        }
-                    }
-                    let accepted = if let Some(vertices) = vertices
-                        && self.device.try_draw_user_quads(vertices)?
-                    {
-                        Some(vertices.len() as u32)
+                    let vertices = if use_shadow {
+                        select_batch(&cache.pages, group, count, local_eye, &mut cache.scratch)
                     } else {
                         None
                     };
-                    if accepted.is_none() {
-                        self.device.draw(&buffer.mesh, run.first, run.count)?;
+                    if let Some(t) = time {
+                        let ns = t.elapsed().as_nanos() as u64;
+                        if local_eye.is_some() && use_shadow {
+                            cache.stats.filter_ns[index] += ns;
+                            cache.stats.tested[index] += u64::from(count);
+                        }
                     }
-                    if profile {
-                        cache.stats.submitted(index, run.count, direct, accepted);
+                    if let Some(vertices) = vertices
+                        && self.device.try_draw_user_quads(vertices)?
+                    {
+                        if profile {
+                            cache.stats.submitted(
+                                index,
+                                count,
+                                direct,
+                                Some(vertices.len() as u32),
+                            );
+                            cache.stats.joined[index] += (len - 1) as u64;
+                        }
+                    } else {
+                        // An unsuccessful grouped draw consumes no geometry.
+                        // Reissue all original ranges, not just the first.
+                        for &(p, original) in group {
+                            self.device.draw(
+                                &cache.pages[p].mesh,
+                                original.first,
+                                original.count,
+                            )?;
+                            if profile {
+                                cache.stats.submitted(index, original.count, direct, None);
+                            }
+                        }
                     }
                 }
             }
@@ -693,6 +874,99 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_batches_preserve_texture_origin_capacity_and_order() {
+        let run = Run {
+            first: 64,
+            count: 8,
+            texture: 2,
+        };
+        let origin = |page| match page {
+            0 | 1 => Some([0; 3]),
+            2 => Some([16, 0, 0]),
+            _ => None,
+        };
+        let prefix = |last, cap| {
+            batch_prefix(
+                &[(0, run), (1, Run { first: 0, ..run }), last],
+                cap,
+                [0; 3],
+                origin,
+            )
+        };
+        assert_eq!(prefix((0, run), 24), (3, 24));
+        assert_eq!(prefix((0, run), 20), (2, 16));
+        assert_eq!(prefix((2, run), 24), (2, 16));
+        assert_eq!(prefix((3, run), 24), (2, 16));
+        assert_eq!(prefix((1, Run { texture: 3, ..run }), 24), (2, 16));
+    }
+
+    #[test]
+    fn a_live_shelf_rebuilds_every_vertex_and_separates_neighboring_draws() {
+        let v = Vertex {
+            pos: [0.375, -0.5, 0.25],
+            uv: [0.25, 0.75],
+            layer: 0,
+            normal: crate::mesher::CULL_BACK,
+            color: u32::MAX,
+            light: 0x8000,
+            glint_uv: [0.; 2],
+        };
+        let source: Vec<_> = (0..12).map(|n| Vertex { color: n, ..v }).collect();
+        let translation = Vec3::new(-7.25, 0.5, 11.);
+        let draw = ShelfDraw {
+            first: 4,
+            at: [100, 80, -300],
+            offset: Vec3::ZERO,
+            deferred: Some(translation),
+            light: 0x5020,
+            template: Arc::new(ShelfTemplate::new(source)),
+        };
+        let mut out = Vec::new();
+        draw.emit_source(translation, &mut out);
+        assert_eq!(out.len(), 4);
+        let mut cache = Cache::new(0);
+        cache.stage(&mut vec![draw], Some(Default::default()), false);
+        let run = Run {
+            first: 0,
+            count: 4,
+            texture: 0,
+        };
+        append(
+            &mut cache.packets,
+            &mut cache.calls,
+            Kind::Shelf,
+            0..1,
+            0,
+            &[run],
+        );
+        cache.packets.push(Packet::live(0, 1, 1));
+        append(
+            &mut cache.packets,
+            &mut cache.calls,
+            Kind::Shelf,
+            2..3,
+            0,
+            &[Run { first: 4, ..run }],
+        );
+        assert_eq!((cache.packets.len(), cache.calls.len()), (3, 2));
+        assert!(!cache.delayed(0) && cache.delayed(1) && !cache.delayed(2));
+        cache.restore(1, &mut out);
+        assert_eq!(out.len(), 12);
+        for (n, p) in out.iter().enumerate() {
+            assert_eq!(p.pos, [-6.875, 0., 11.25]);
+            assert_eq!(
+                (p.color, p.light, p.uv, p.normal),
+                (n as u32, 0x8020, v.uv, v.normal)
+            );
+        }
+        cache.packets.clear();
+        cache.calls.clear();
+        cache.restore_all(12);
+        assert!(!cache.has_packets() && cache.delayed(0));
+        assert_eq!((cache.stats.deferred, cache.stats.restored), (8, 8));
+    }
 
     #[test]
     fn savings_require_accepted_draws() {
@@ -836,6 +1110,7 @@ mod tests {
             .eligible
         );
         let mut slot = ShelfDraw {
+            deferred: None,
             first: 0,
             at: [1, 2, 3],
             offset: Vec3::ZERO,

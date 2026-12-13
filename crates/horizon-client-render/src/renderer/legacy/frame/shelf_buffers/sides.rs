@@ -121,16 +121,32 @@ impl Shadow {
         eye: Option<Eye>,
         scratch: &'a mut Vec<dx::Vertex>,
     ) -> Option<&'a [dx::Vertex]> {
+        scratch.clear();
+        match self.append(run, eye, scratch).ok()? {
+            Some(source) => Some(source),
+            None => Some(scratch),
+        }
+    }
+
+    // Borrow an intact run. Otherwise append surviving quads once to the
+    // caller's destination, keeping their order across noncontiguous runs.
+    pub(super) fn append<'a>(
+        &'a self,
+        run: Run,
+        eye: Option<Eye>,
+        scratch: &mut Vec<dx::Vertex>,
+    ) -> Result<Option<&'a [dx::Vertex]>, std::collections::TryReserveError> {
         let first = run.first as usize;
         let len = run.count as usize;
         let source = &self.vertices[first..first + len];
-        let Some(eye) = eye else { return Some(source) };
+        let Some(eye) = eye else {
+            return Ok(Some(source));
+        };
         let faces = &self.planes[first / 4..(first + len) / 4];
         let Some(skip) = faces.iter().position(|p| p.hidden(eye)) else {
-            return Some(source);
+            return Ok(Some(source));
         };
-        scratch.clear();
-        scratch.try_reserve_exact(len).ok()?;
+        scratch.try_reserve_exact(len)?;
         scratch.extend_from_slice(&source[..skip * 4]);
         let next = skip + 1;
         for (plane, quad) in faces[next..]
@@ -141,7 +157,7 @@ impl Shadow {
                 scratch.extend_from_slice(quad);
             }
         }
-        Some(scratch)
+        Ok(None)
     }
 }
 
