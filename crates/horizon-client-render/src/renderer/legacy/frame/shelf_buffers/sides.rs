@@ -1,4 +1,4 @@
-//! SWVP experiment. Retain the exact post-atlas vertices for direct draws.
+//! SWVP only. Retain the exact post-atlas vertices for direct draws.
 //! The camera is evaluated anew for every frame, including bob and spin.
 use super::{Mat4, Run, Vec3, dx};
 use glam::{DMat3, DVec3};

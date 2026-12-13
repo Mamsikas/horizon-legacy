@@ -4315,3 +4315,39 @@ of source vertices rose from 57.15% to 99.55% for framed items and from
 42 and 158 respectively. All 73 invisible frames emitted zero body
 vertices. This measures warm reuse with a moving camera. It does not
 isolate first-appearance costs or establish a result for HWVP.
+
+### Early back faces for DX9 items on SWVP
+
+The three December 13 mall profiles on `421a2a418b` match the Chell 1.8b
+GMA3150 HAL SWVP log, including all 162 trial marks. Every file completed
+four balanced rounds at the same viewpoint. All 3,070 measured frames
+include lateral translation. The client loaded 436 frames, including 73
+invisible frames with no body geometry. Do not combine this series with
+the earlier model trial at a different viewpoint.
+
+| Variant | Run 1 FPS | Run 2 FPS | Run 3 FPS | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, resident buffers | 8.871 | 8.957 | 8.956 | 8.928 | — | 124.05 |
+| B, direct submission | 8.932 | 8.942 | 8.981 | 8.952 | +0.26% | 122.20 |
+| C, B with shelf filtering | 9.144 | 9.170 | 9.225 | 9.180 | +2.82% | 118.58 |
+| D, C with framed item filtering | 9.245 | 9.257 | 9.317 | 9.273 | +3.87% | 116.94 |
+
+Keep D. D beat A, B and C in all 12 rounds. Mean elapsed time fell from
+112.01 to 107.84 ms/frame, with dynamic submission down from 27.09 to
+23.23 ms. C over B gained 2.55% and D over C gained 1.02%, each in 12
+of 12 rounds. B alone beat A in six rounds. The first A window included
+a 210.85 ms frame. The table retains every frame. Omitting the entire
+first four-arm round gives B +0.02% and D +3.58% over A. Direct submission
+enables filtering but has no clear separate win here.
+
+| D, post-atlas resident vertices | Tested | Skipped | Skipped per frame | Filter ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Shelves | 31,924,656 | 12,682,356 (39.73%) | 16,176 | 1.083 |
+| Framed items | 7,154,416 | 2,885,504 (40.33%) | 3,680 | 0.295 |
+
+All direct calls succeeded. In D, 15,567,860 vertices were skipped out of
+39,079,072 tested (39.84%). Mean shelf item counts were 151.53 in A and
+151.56 in D. Framed items averaged 38.68 in both. The additional filter
+time is already inside the submission measurements. The experiment used
+the same memory for all arms, so it does not measure incremental memory
+pressure, cold setup or native raster correctness. HWVP was unchanged.

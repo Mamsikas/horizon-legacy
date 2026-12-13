@@ -17,28 +17,6 @@ enum Kind {
     Item,
 }
 
-/// Temporary SWVP trial. Normal builds pass None and never create shadows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ItemPath {
-    Buffered,
-    Direct,
-    ShelfSides,
-    BothSides,
-}
-impl ItemPath {
-    fn direct(self, kind: Kind) -> bool {
-        kind != Kind::Body && self != Self::Buffered
-    }
-
-    fn filter(self, kind: Kind) -> bool {
-        match kind {
-            Kind::Shelf => matches!(self, Self::ShelfSides | Self::BothSides),
-            Kind::Item => self == Self::BothSides,
-            Kind::Body => false,
-        }
-    }
-}
-
 // Source ranges use the original vertex stream. The last two sources
 // (painting and armour stand) have no resident buffer path.
 #[derive(Clone, Copy, Default)]
@@ -180,7 +158,6 @@ type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
-    trial: Option<ItemPath>,
     profile: Option<[Range<usize>; 5]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
     context: Option<(u64, u64)>,
@@ -207,9 +184,7 @@ impl Cache {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 5]>,
-        trial: Option<ItemPath>,
     ) {
-        self.trial = trial;
         self.profile = profile.map(|ranges| ranges.map(|r| r.start / 4..r.end / 4));
         if self.profile.is_some() {
             self.stats = ItemBufferStats::default();
@@ -369,11 +344,9 @@ impl Cache {
                 return Ok(());
             }
         };
-        // Prepare the same pages for all arms, including the buffered
-        // control, so a switch never forces an upload. SWVP alone owns
-        // the user-memory quad index table.
-        let shadow = if self.trial.is_some()
-            && device.has_user_quad_indices()
+        // Only SWVP has a user-memory index table. Always retain the
+        // resident mesh for an adapter refusing a direct draw.
+        let shadow = if device.has_user_quad_indices()
             && slots.iter().any(|(_, _, kind, _)| *kind != Kind::Body)
         {
             sides::Shadow::new(&self.scratch)
@@ -601,8 +574,7 @@ impl Renderer {
     ) -> Result<()> {
         self.hud.atlas.prepare(&mut self.device)?;
         let (view, projection) = self.shelf_buffers.matrices;
-        let path = self.shelf_buffers.trial.unwrap_or(ItemPath::Buffered);
-        let eye = if path.filter(Kind::Shelf) && self.device.has_user_quad_indices() {
+        let eye = if self.device.has_user_quad_indices() {
             sides::eye(view, projection)
         } else {
             None
@@ -636,7 +608,7 @@ impl Renderer {
             };
             let mut active = None;
             let mut local_eye = None;
-            let direct = path.direct(kind);
+            let direct = state.cull && self.device.caps.software_vertices;
             let profile = cache.profile.is_some();
             let index = kind as usize;
             for &(page, run) in &cache.calls[cache.packets[i].calls.clone()] {
@@ -649,16 +621,14 @@ impl Renderer {
                         view.to_cols_array(),
                         projection.to_cols_array(),
                     )?;
-                    if path.filter(kind) {
+                    if direct {
                         local_eye = eye.and_then(|p| sides::Eye::local(p - offset));
                     }
                     active = Some(buffer.origin);
                 }
                 if let Some(texture) = &textures[run.texture] {
                     self.device.state(state, texture, Some(&self.lightmap))?;
-                    // Read the clock the same number of times in all four
-                    // arms. Only charge selection to runs that used a filter.
-                    let time = (profile && state.cull && cache.trial.is_some()).then(Instant::now);
+                    let time = (profile && direct).then(Instant::now);
                     let shadow = buffer
                         .shadow
                         .as_ref()
@@ -725,18 +695,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trial_preserves_double_sided_bodies_and_counts_only_accepted_savings() {
-        use ItemPath::*;
-        for path in [Buffered, Direct, ShelfSides, BothSides] {
-            assert!(!path.direct(Kind::Body) && !path.filter(Kind::Body));
-            for kind in [Kind::Item, Kind::Shelf] {
-                assert_eq!(path.direct(kind), path != Buffered);
-                assert_eq!(
-                    path.filter(kind),
-                    path == BothSides || (path == ShelfSides && kind == Kind::Shelf)
-                );
-            }
-        }
+    fn savings_require_accepted_draws() {
         let mut s = ItemBufferStats::default();
         let k = Kind::Shelf as usize;
         s.submitted(k, 8, false, None);

@@ -23,7 +23,7 @@ mod atlas;
 mod compat;
 mod entity_timing;
 mod frame;
-pub use frame::shelf_buffers::{ItemBufferStats, ItemPath, ShelfDraw, ShelfTemplate};
+pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
 mod resident;
@@ -153,13 +153,8 @@ impl Renderer {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 5]>,
-        trial: Option<ItemPath>,
     ) {
-        let trial = trial.filter(|_| self.device.caps.software_vertices);
-        self.shelf_buffers.stage(items, profile, trial);
-    }
-    pub fn dx9_direct_items_available(&self) -> bool {
-        self.device.has_user_quad_indices()
+        self.shelf_buffers.stage(items, profile);
     }
     pub fn dx9_item_stats(&self) -> ItemBufferStats {
         self.shelf_buffers.stats

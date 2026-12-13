@@ -241,37 +241,19 @@ These are part of the corresponding item and shelf totals. Buffer
 residency is measured independently after the visibility checks.
 
 For each buffer path, `eligible` and `resident` count source vertices,
-`uploaded` counts vertices after atlas clipping and `draws` counts buffered
-calls. Conversion time covers the live opaque and translucent scans.
-`vb_ns` covers buffered submission on the CPU. Mixed live draws and common
-setup stay shared. Do not add nested timers to their parents.
+`uploaded` counts vertices after atlas clipping and `draws` counts actual
+submissions from the resident path. Conversion time covers the live opaque
+and translucent scans. `vb_ns` includes driver time and filtering. Mixed
+live draws and common setup stay shared. Do not add nested timers.
 
-### SWVP shelf and framed item trial
+### Shelf and framed item back faces on SWVP
 
-The `dx9-optimize-entity` Win7 packages enable `legacy-d3d9-sides-test`.
-Use `/profiler start client sides` at the same mall viewpoint on the
-GMA3150, facing occupied frames and shelves. Remain still in first person.
-Each of 16 windows repeats two lateral oscillations of up to 0.18 blocks
-and one yaw oscillation of up to 6 degrees. Each measures 7 seconds after
-0.5 seconds of warm-up. The capture ends automatically after about two
-minutes. Moving the player interrupts the test. Repeat three times in one
-session to alternate the order. Outside the trial this package uses D on
-supported SWVP devices. HWVP retains its vertex buffers.
-
-| Arm | Item submission | Early rejection before software vertex processing |
-| --- | --- | --- |
-| A | Resident vertex buffer as at `da3170422c` | None |
-| B | Direct user memory | None |
-| C | Direct user memory | Shelf items |
-| D | Direct user memory | Shelf and framed items |
-
-B vs A measures the cost of changing submission. C vs B and D vs C
-measure filtering shelves and framed items respectively. D vs A gives
-the combined effect. All arms have the accepted live model templates.
-The experiment keeps the same page data ready for switching in every arm.
-It adds up to 4 MiB of CPU vertices and 256 KiB of plane descriptors on
-SWVP. It reuses upload scratch space for packing. The warm comparison
-does not isolate creation costs or memory pressure.
+SWVP keeps full-precision CPU copies for direct item submission on eligible
+pages. The copies share the resident page lifetime and cost at most 4 MiB
+of vertices and 256 KiB of plane descriptors. Upload scratch space doubles
+as packing space. Hardware VP and two-sided frame bodies use the original
+vertex buffers. A driver refusal or allocation failure keeps the original
+buffer path available.
 
 Only eligible single-sided item geometry can lose triangles. Classify both
 triangles of each quad after atlas clipping. Only discard the quad when
@@ -287,7 +269,7 @@ subset of `sent` drawn from user memory. `tested` counts inputs to the
 filter and `skipped` only credits savings for accepted output. An empty
 result costs no draw. `fallbacks` counts requested direct runs sent
 through the original vertex buffer. The `draws` and `vb_ns` counters
-cover both paths during this experiment. `filter_ns` measures selection
+cover both paths. `filter_ns` measures selection
 and packing inside submission. These CPU times include no GPU timestamps.
 
 ## Build, CI and validation
