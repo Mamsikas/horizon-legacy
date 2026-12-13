@@ -54,6 +54,12 @@ metrics!(
     item_uploaded,
     item_draws,
     item_vb_ns,
+    item_sent,
+    item_direct,
+    item_tested,
+    item_skipped,
+    item_filter_ns,
+    item_fallbacks,
     frame_resolved_hits,
     frame_resolved_vertices,
     shelf_resolved_hits,
@@ -67,6 +73,12 @@ metrics!(
     shelf_uploaded,
     shelf_draws,
     shelf_vb_ns,
+    shelf_sent,
+    shelf_direct,
+    shelf_tested,
+    shelf_skipped,
+    shelf_filter_ns,
+    shelf_fallbacks,
     shelf_convert_ns,
     body_convert_ns,
     item_convert_ns,
@@ -126,6 +138,12 @@ impl Scene {
         [w.shelf_uploaded, w.body_uploaded, w.item_uploaded] = stats.uploaded;
         [w.shelf_draws, w.body_draws, w.item_draws] = stats.draws;
         [w.shelf_vb_ns, w.body_vb_ns, w.item_vb_ns] = stats.submit_ns;
+        [w.shelf_sent, _, w.item_sent] = stats.sent;
+        [w.shelf_direct, _, w.item_direct] = stats.direct;
+        [w.shelf_tested, _, w.item_tested] = stats.tested;
+        [w.shelf_skipped, _, w.item_skipped] = stats.skipped;
+        [w.shelf_filter_ns, _, w.item_filter_ns] = stats.filter_ns;
+        [w.shelf_fallbacks, _, w.item_fallbacks] = stats.fallbacks;
         [
             w.shelf_convert_ns,
             w.body_convert_ns,
@@ -201,6 +219,12 @@ mod tests {
         assert_eq!(scene.misses.len(), 2);
         scene.record(ItemBufferStats {
             resident: [12, 0, 40],
+            tested: [12, 0, 40],
+            sent: [8, 0, 40],
+            direct: [8, 0, 0],
+            skipped: [4, 0, 0],
+            fallbacks: [0, 0, 1],
+            filter_ns: [5, 0, 9],
             convert_ns: [1, 2, 3, 4, 5],
             ..Default::default()
         });
@@ -233,6 +257,10 @@ mod tests {
         assert_eq!((s.uncached, s.uncached_vertices), (1, 36));
         assert_eq!((s.shelf_uncached, s.shelf_uncached_vertices), (1, 48));
         assert_eq!(s.shelf_resident, 12);
+        assert_eq!(s.shelf_tested, s.shelf_sent + s.shelf_skipped);
+        assert_eq!((s.shelf_direct, s.item_direct), (8, 0));
+        assert_eq!((s.item_sent, s.item_skipped, s.item_fallbacks), (40, 0, 1));
+        assert_eq!((s.shelf_filter_ns, s.item_filter_ns), (5, 9));
         assert!(s.report().contains(" invisible_body_vertices=0 "));
     }
 }
