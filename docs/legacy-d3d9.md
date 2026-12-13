@@ -319,16 +319,16 @@ emitted into the dynamic stream before breaking overlays. The existing
 ### SWVP minecarts and uniform faces
 
 On SWVP devices with direct draws, prepare a display block once per
-resolved state in the current cart pass. Its seed, default tint, terrain shade and atlas coordinates
-are common. Transform the original local positions with each cart's
+resolved state in the current cart pass. Its seed, default tint, terrain
+shade and atlas coordinates are common. Transform the original local positions with each cart's
 matrix and use its own light. The same kind can share its initial body
 pose. Preserve display offsets, rail motion, jitter, damage animation,
 chest rendering, TNT effects and both visibility tests. Limit retained
 display arrays to eight states and 128 KiB in total. On overflow the
 original builder still renders the model.
 
-The same SWVP path processes ordinary opaque faces with the same normal, colour and
-light at all four corners. The two-way table checks the bits of all four
+The SWVP converter groups ordinary opaque faces with a uniform normal,
+colour and light at all four corners. The two-way table checks the bits of all four
 UV pairs and validates the current atlas tile before reuse. A different
 light only updates the lightmap coordinates. Changes to colour, normals
 or dimension lighting refresh the diffuse colour. Positions are live.
@@ -348,6 +348,66 @@ The conversion times are included in `d3d9_dynamic_entity_convert`.
   validated physical mapping. Subtract hits to find the fallback count,
   including split polygons. The `cart_flat_hits`, `stand_flat_hits` and
   `live_block_flat_hits` counters attribute hits to their source.
+
+### SWVP resident item layout trial
+
+Win7 packages from `dx9-optimize-entity` enable `legacy-d3d9-layout-test`.
+On the GMA3150 use the same first-person view into the shopping centre
+and run `/profiler start client layout` three times in one session. Stand
+still. The camera repeats the same lateral (±0.18 blocks) and yaw (±6°)
+motion in every measured window. Player movement interrupts the run.
+The command stops automatically after about 145 seconds. The order
+reverses between runs. Keep each capture and the matching log.
+
+| Variant | Compact item textures | Share nearby buffer origins |
+| --- | --- | --- |
+| A, accepted cart and face changes at `0b50ffc93f` | Off | Off |
+| B | On | Off |
+| C | Off | On |
+| D | On | On |
+
+Each of the 16 windows starts with a fresh set of resident geometry
+buffers. Two seconds of warm-up allow the bounded uploads to settle,
+followed by at least seven measured seconds. All arms share the ordinary
+texture budget and the live geometry policy. The package uses D outside
+the trial on SWVP with direct draws. HWVP keeps its previous path.
+
+B and D can place resident shelf and framed item textures in the existing
+2048² entity page, subject to the same device caps, texture budget,
+per-frame upload limit, padding and seam rules. Page pressure from
+resident items can trigger the allocation. In that case live geometry
+keeps its original atlas until it reaches its own activation threshold.
+Capacity misses use main pages. Pin each referenced buffer's compact
+tiles before placing more. Evict a buffer whose tiles have been recycled.
+A compact upload failure rebuilds delayed geometry on the main atlas
+before submission. Check for texture changes on turning away and back,
+replacing items and resetting the device.
+
+C and D reuse a nearby buffer origin when the first slot of a new buffer
+is within 16 blocks of it on all axes. Otherwise they start a group at
+the nearest section boundary. Full-precision vertices are written once
+in that local coordinate system. Draws still require an identical world
+transform, material and texture, in original order. Different origins
+can change the conservative margin of the item back-face test. Compare
+`tested`, `skipped` and `sent` as well as the draw counts.
+
+* The measure marker reports the preceding warm-up frame count, seconds,
+  total uploaded vertices, cumulative buffer preparation in ms, and
+  pages lost to tile recycling. The end and result markers exclude it.
+* For `shelf_` and `item_`, `packets` counts groups separated by source
+  boundaries, `texture_breaks` and `origin_breaks` count internal direct
+  batch boundaries. Subtract `both_breaks` once for their union. Fully
+  filtered runs can still form boundaries. Use `draws` for driver calls.
+* `compact` per source counts accepted direct vertices on the compact
+  page. `cross_page` counts transitions between different geometry buffers
+  inside successful direct batches. `shared_origin_vertices` counts
+  resident source vertices on pages reusing another page's origin.
+  Check the translated counts for both switches.
+* `compact_available` counts frames with a compact layout at buffer
+  preparation. `stale_pages` counts discarded geometry buffers and
+  `layout_fallbacks` counts full resident replays on compact upload failure.
+  Compare the combined submission timer, per-source VB times and actual
+  frame times. The sub-timers overlap.
 
 ## Build, CI and validation
 

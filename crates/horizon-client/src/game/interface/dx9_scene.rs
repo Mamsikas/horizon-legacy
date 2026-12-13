@@ -81,6 +81,22 @@ metrics!(
     shelf_fallbacks,
     shelf_joined,
     item_joined,
+    shelf_compact,
+    shelf_texture_breaks,
+    shelf_origin_breaks,
+    shelf_both_breaks,
+    shelf_cross_page,
+    shelf_packets,
+    item_compact,
+    item_texture_breaks,
+    item_origin_breaks,
+    item_both_breaks,
+    item_cross_page,
+    item_packets,
+    compact_available,
+    stale_pages,
+    shared_origin_vertices,
+    layout_fallbacks,
     shelf_deferred,
     shelf_restored,
     body_deferred,
@@ -167,6 +183,16 @@ impl Scene {
         [w.shelf_filter_ns, _, w.item_filter_ns] = stats.filter_ns;
         [w.shelf_fallbacks, _, w.item_fallbacks] = stats.fallbacks;
         [w.shelf_joined, _, w.item_joined] = stats.joined;
+        [w.shelf_compact, _, w.item_compact] = stats.compact;
+        [w.shelf_texture_breaks, _, w.item_texture_breaks] = stats.texture_breaks;
+        [w.shelf_origin_breaks, _, w.item_origin_breaks] = stats.origin_breaks;
+        [w.shelf_both_breaks, _, w.item_both_breaks] = stats.both_breaks;
+        [w.shelf_cross_page, _, w.item_cross_page] = stats.cross_page;
+        [w.shelf_packets, _, w.item_packets] = stats.packets;
+        w.compact_available = stats.compact_available;
+        w.stale_pages = stats.stale_pages;
+        w.shared_origin_vertices = stats.shared_origin_vertices;
+        w.layout_fallbacks = stats.layout_fallbacks;
         [w.shelf_deferred, w.body_deferred, w.item_deferred] = stats.deferred;
         [w.shelf_restored, w.body_restored, w.item_restored] = stats.restored;
         [
@@ -264,6 +290,16 @@ mod tests {
             fallbacks: [0, 0, 1],
             filter_ns: [5, 0, 9],
             joined: [2, 0, 4],
+            compact: [8, 0, 0],
+            texture_breaks: [7, 0, 5],
+            origin_breaks: [1, 0, 3],
+            both_breaks: [1, 0, 2],
+            cross_page: [2, 0, 3],
+            packets: [4, 0, 6],
+            compact_available: 1,
+            shared_origin_vertices: 40,
+            stale_pages: 2,
+            layout_fallbacks: 0,
             deferred: [36, 20, 28],
             restored: [8, 0, 12],
             convert_ns: [1, 2, 3, 4, 5, 6, 7],
@@ -306,6 +342,21 @@ mod tests {
         assert_eq!((s.item_sent, s.item_skipped, s.item_fallbacks), (40, 0, 1));
         assert_eq!((s.shelf_filter_ns, s.item_filter_ns), (5, 9));
         assert_eq!((s.shelf_joined, s.item_joined), (2, 4));
+        assert_eq!((s.shelf_compact, s.item_compact), (8, 0));
+        assert_eq!((s.shelf_texture_breaks, s.item_texture_breaks), (7, 5));
+        assert_eq!((s.shelf_origin_breaks, s.item_origin_breaks), (1, 3));
+        assert_eq!((s.shelf_both_breaks, s.item_both_breaks), (1, 2));
+        assert_eq!((s.shelf_cross_page, s.item_cross_page), (2, 3));
+        assert_eq!((s.shelf_packets, s.item_packets), (4, 6));
+        assert_eq!(
+            (
+                s.shared_origin_vertices,
+                s.stale_pages,
+                s.compact_available,
+                s.layout_fallbacks
+            ),
+            (40, 2, 1, 0)
+        );
         assert_eq!((s.shelf_deferred, s.shelf_restored), (36, 8));
         assert_eq!((s.flat_quads, s.flat_hits), (54, 45));
         assert_eq!(

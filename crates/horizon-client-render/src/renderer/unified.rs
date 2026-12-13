@@ -150,9 +150,10 @@ impl Renderer {
         &mut self,
         items: &mut Vec<legacy::ShelfDraw>,
         profile: Option<[std::ops::Range<usize>; 7]>,
+        layout: legacy::ItemLayout,
     ) {
         if let Self::D3d9(renderer) = self {
-            renderer.stage_dx9_shelves(items, profile);
+            renderer.stage_dx9_shelves(items, profile, layout);
         }
     }
     pub fn set_d3d9_block_entity_ranges(&mut self, vertices: Option<[std::ops::Range<usize>; 2]>) {

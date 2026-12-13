@@ -17,6 +17,15 @@ enum Kind {
     Item,
 }
 
+/// Only the Win7 layout experiment requests a different upload policy.
+/// The trial flag makes its first window start with cold geometry as well.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct ItemLayout {
+    pub compact: bool,
+    pub shared_origin: bool,
+    pub trial: bool,
+}
+
 // Source ranges use the original vertex stream. Only the first three sources
 // (shelves, frame bodies and framed items) can use a resident buffer.
 #[derive(Clone, Copy, Default)]
@@ -35,6 +44,16 @@ pub struct ItemBufferStats {
     pub filter_ns: [u64; 3],
     pub fallbacks: [u64; 3],
     pub joined: [u64; 3],
+    pub compact: [u64; 3],
+    pub texture_breaks: [u64; 3],
+    pub origin_breaks: [u64; 3],
+    pub both_breaks: [u64; 3],
+    pub cross_page: [u64; 3],
+    pub packets: [u64; 3],
+    pub compact_available: u64,
+    pub stale_pages: u64,
+    pub shared_origin_vertices: u64,
+    pub layout_fallbacks: u64,
     pub deferred: [u64; 3],
     pub restored: [u64; 3],
     pub convert_ns: [u64; 7],
@@ -197,8 +216,28 @@ struct Run {
     count: u32,
 }
 
+// An origin belongs to a page for its entire lifetime. Prefer one from
+// a nearby page, keeping the first slot within one section on every axis.
+// Otherwise centre a new group on the nearest section boundary. No vertex
+// is translated a second time, even when the submission crosses buffers.
+fn nearby_origin(at: [i32; 3], candidates: impl Iterator<Item = [i32; 3]>) -> ([i32; 3], bool) {
+    let nearest = candidates
+        .map(|p| {
+            let distance = p.iter().zip(at).map(|(&a, b)| a.abs_diff(b)).max().unwrap();
+            (distance, p)
+        })
+        .min_by_key(|&(distance, _)| distance);
+    if let Some((0..=16, origin)) = nearest {
+        (origin, true)
+    } else {
+        (at.map(|x| x.saturating_add(8) & !15), false)
+    }
+}
+
 struct Page {
     origin: [i32; 3],
+    shared_origin: bool,
+    tiles: Vec<atlas::FaceTile>,
     mesh: dx::Mesh,
     shadow: Option<sides::Shadow>,
     runs: Vec<Run>,
@@ -239,7 +278,8 @@ pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
     profile: Option<[Range<usize>; 7]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
-    context: Option<(u64, u64)>,
+    layout: ItemLayout,
+    context: Option<(u64, u64, bool)>,
     pages: Vec<Page>,
     slots: HashMap<Key, Slot>,
     budget: usize,
@@ -256,6 +296,13 @@ impl Cache {
         Self {
             budget,
             ..Default::default()
+        }
+    }
+
+    pub(in crate::renderer::legacy) fn set_layout(&mut self, layout: ItemLayout) {
+        if self.layout != layout {
+            self.layout = layout;
+            self.context = None;
         }
     }
 
@@ -306,18 +353,22 @@ impl Cache {
             else {
                 return false;
             };
-            self.pages.swap_remove(old);
-            self.slots.retain(|_, slot| {
-                if slot.page == old {
-                    return false;
-                }
-                if slot.page == self.pages.len() {
-                    slot.page = old;
-                }
-                true
-            });
+            self.remove_page(old);
         }
         true
+    }
+
+    fn remove_page(&mut self, old: usize) {
+        self.pages.swap_remove(old);
+        self.slots.retain(|_, slot| {
+            if slot.page == old {
+                return false;
+            }
+            if slot.page == self.pages.len() {
+                slot.page = old;
+            }
+            true
+        });
     }
 
     fn upload(&mut self, device: &mut dx::Device, atlas: &Pixels) -> Result<()> {
@@ -329,7 +380,10 @@ impl Cache {
         let mut slots = Vec::new();
         let mut runs = Vec::new();
         let mut origin = None;
-        let pixels = atlas.view();
+        let mut shared_origin = false;
+        let mut tiles = Vec::new();
+        let main = atlas.view();
+        let items = atlas.entity_or_main(self.layout.compact);
         for item in &self.input {
             if self.slots.contains_key(&item.key())
                 || !item.template.eligible
@@ -342,7 +396,22 @@ impl Cache {
             }
             // Keep nearby slots together in stream order. The buffer origin
             // lies on a section boundary and stays fixed for its lifetime.
-            let base = *origin.get_or_insert_with(|| item.at.map(|x| x & !15));
+            let base = *origin.get_or_insert_with(|| {
+                if self.layout.shared_origin {
+                    let (base, reused) =
+                        nearby_origin(item.at, self.pages.iter().map(|p| p.origin));
+                    shared_origin = reused;
+                    base
+                } else {
+                    item.at.map(|x| x & !15)
+                }
+            });
+            let tile_start = tiles.len();
+            let pixels = if item.template.kind == Kind::Body {
+                main
+            } else {
+                items
+            };
             let shift = (DVec3::from_array(item.at.map(f64::from))
                 - DVec3::from_array(base.map(f64::from)))
             .as_vec3()
@@ -356,9 +425,13 @@ impl Cache {
                     dst.light = light_uv((item.light & 255) | (item.light & 0xff00).max(v.light));
                     dst
                 });
-                // The main atlas never moves tiles. Use the same clipping
-                // and seam windows as the live non-compact path.
-                pixels.polygon(&source, |texture, poly| {
+                // Use the ordinary clipper for both layouts. Compact tiles
+                // may move later, so remember all of them, even on seams.
+                pixels.polygon_parts(&source, |tile, poly, _| {
+                    let texture = tile.page;
+                    if texture == atlas::ENTITY_PAGE && !tiles.contains(&tile) {
+                        tiles.push(tile);
+                    }
                     let at = vertices.len();
                     atlas::quads(poly, &mut vertices);
                     let n = (vertices.len() - at) as u32;
@@ -389,6 +462,7 @@ impl Cache {
             if vertices.len() > limit {
                 vertices.truncate(first);
                 runs.truncate(start);
+                tiles.truncate(tile_start);
                 if first != 0 {
                     break;
                 }
@@ -441,6 +515,8 @@ impl Cache {
         }
         self.pages.push(Page {
             origin: origin.unwrap(),
+            shared_origin,
+            tiles,
             mesh,
             shadow,
             runs,
@@ -462,7 +538,11 @@ impl Cache {
             return Ok(());
         }
         let _time = crate::spans::guard("d3d9_shelf_buffers");
-        let context = Some((device.resets, atlas.revision()));
+        let compact = self.layout.compact && atlas.entity_view().is_some();
+        let context = Some((device.resets, atlas.revision(), compact));
+        if self.profile.is_some() {
+            self.stats.compact_available = u64::from(atlas.entity_view().is_some());
+        }
         if self.context != context || self.pages.iter().any(|p| !p.mesh.resident()) {
             self.pages.clear();
             self.slots.clear();
@@ -470,6 +550,9 @@ impl Cache {
             self.retry = 0;
         }
         let mut missing = false;
+        let pixels = atlas.entity_or_main(compact);
+        const _: () = assert!(MAX_PAGES <= u64::BITS as usize);
+        let mut stale = 0u64;
         let mut end = 0;
         for item in &self.input {
             if !item.template.eligible
@@ -488,10 +571,29 @@ impl Cache {
                     item.template.vertices.len() as u64;
             }
             if let Some(s) = self.slots.get(&item.key()) {
-                self.pages[s.page].last = self.frame;
+                let page = &mut self.pages[s.page];
+                if page.last != self.frame {
+                    // Pin only pages used by this frame. Validate before
+                    // uploading new slots or converting any live geometry.
+                    if !pixels.pin_resident(&page.tiles) {
+                        stale |= 1 << s.page;
+                        missing = true;
+                    }
+                    page.last = self.frame;
+                }
             } else {
                 missing = true;
             }
+        }
+        if self.profile.is_some() {
+            self.stats.stale_pages = u64::from(stale.count_ones());
+        }
+        // Remove in descending order so swap_remove cannot move a stale
+        // page into a slot that we have already checked.
+        while stale != 0 {
+            let old = stale.ilog2() as usize;
+            stale ^= 1 << old;
+            self.remove_page(old);
         }
         if missing && self.budget > 0 && self.frame >= self.retry {
             self.upload(device, atlas)?;
@@ -518,6 +620,9 @@ impl Cache {
             };
             if self.profile.is_some() {
                 self.stats.resident[item.template.kind as usize] += count as u64;
+                if item.template.kind != Kind::Body && self.pages[slot.page].shared_origin {
+                    self.stats.shared_origin_vertices += count as u64;
+                }
             }
             append(
                 &mut self.packets,
@@ -531,7 +636,49 @@ impl Cache {
         Ok(())
     }
 
+    pub(super) fn uses_compact_items(&self) -> bool {
+        self.layout.compact
+    }
+
+    pub(super) fn texture_breaks(&self) -> usize {
+        if !self.layout.compact {
+            return 0;
+        }
+        self.packets
+            .iter()
+            .filter(|p| p.kind != Kind::Body)
+            .map(|p| {
+                self.calls[p.calls.clone()]
+                    .windows(2)
+                    .filter(|w| w[0].1.texture != w[1].1.texture)
+                    .count()
+            })
+            .sum()
+    }
+
+    /// The compact upload failed before any draw. Rebuild from the live
+    /// source and the deferred templates using only the main atlas.
+    pub(super) fn compact_failed(&mut self, len: usize) {
+        if self.layout.compact && self.has_packets() {
+            self.context = None;
+            self.restore_all(len);
+            if self.profile.is_some() {
+                self.stats.layout_fallbacks += 1;
+                self.stats.resident = [0; 3];
+                self.stats.shared_origin_vertices = 0;
+            }
+        }
+    }
+
     fn restore_all(&mut self, len: usize) {
+        // The first conversion may already have inserted packets. Rebuild
+        // the source list from scratch before switching atlas layouts.
+        self.calls.clear();
+        self.packets.clear();
+        if self.profile.is_some() {
+            self.stats.deferred = [0; 3];
+            self.stats.restored = [0; 3];
+        }
         for (index, item) in self.input.iter().enumerate() {
             if item.deferred.is_some()
                 && item.first.is_multiple_of(4)
@@ -799,7 +946,11 @@ impl Renderer {
             first = before;
             let start = (self.entity_timing.is_some() || self.shelf_buffers.profile.is_some())
                 .then(Instant::now);
-            let textures = self.hud.atlas.textures();
+            let textures = self
+                .hud
+                .atlas
+                .entity_or_main(self.shelf_buffers.uses_compact_items())
+                .draw_textures();
             let cache = &mut self.shelf_buffers;
             let kind = cache.packets[i].kind;
             let state = DrawState {
@@ -811,6 +962,9 @@ impl Renderer {
             let direct = state.cull && self.device.caps.software_vertices;
             let profile = cache.profile.is_some();
             let index = kind as usize;
+            if profile {
+                cache.stats.packets[index] += 1;
+            }
             let mut calls = &cache.calls[cache.packets[i].calls.clone()];
             while let Some(&(page, run)) = calls.first() {
                 let buffer = &cache.pages[page];
@@ -839,7 +993,17 @@ impl Renderer {
                     }
                     active = Some(buffer.origin);
                 }
-                if let Some(texture) = &textures[run.texture] {
+                if profile
+                    && use_shadow
+                    && let Some(&(next, next_run)) = rest.first()
+                {
+                    let texture = next_run.texture != run.texture;
+                    let origin = cache.pages[next].origin != buffer.origin;
+                    cache.stats.texture_breaks[index] += u64::from(texture);
+                    cache.stats.origin_breaks[index] += u64::from(origin);
+                    cache.stats.both_breaks[index] += u64::from(texture && origin);
+                }
+                if let Some(texture) = textures.get(run.texture) {
                     self.device.state(state, texture, Some(&self.lightmap))?;
                     let time = (profile && direct).then(Instant::now);
                     let vertices = if use_shadow {
@@ -865,6 +1029,11 @@ impl Renderer {
                                 Some(vertices.len() as u32),
                             );
                             cache.stats.joined[index] += (len - 1) as u64;
+                            cache.stats.cross_page[index] +=
+                                group.windows(2).filter(|w| w[0].0 != w[1].0).count() as u64;
+                            if run.texture == atlas::ENTITY_PAGE {
+                                cache.stats.compact[index] += vertices.len() as u64;
+                            }
                         }
                     } else {
                         // An unsuccessful grouped draw consumes no geometry.
@@ -918,6 +1087,96 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origins_reuse_only_nearby_section_boundaries() {
+        let origins = [[0, 0, -16], [16, 0, -32]];
+        assert_eq!(
+            nearby_origin([15, 3, -27], origins.into_iter()),
+            (origins[1], true)
+        );
+        assert_eq!(
+            nearby_origin([10, 1, -1], origins.into_iter()),
+            (origins[0], true)
+        );
+        assert_eq!(
+            nearby_origin([32, 0, -16], origins.into_iter()),
+            (origins[1], true)
+        );
+        assert_eq!(
+            nearby_origin([33, -5, -46], origins.into_iter()),
+            ([32, 0, -48], false)
+        );
+        assert_eq!(
+            nearby_origin([i32::MIN; 3], [[i32::MAX; 3]].into_iter()),
+            ([i32::MIN; 3], false)
+        );
+        assert_eq!(
+            nearby_origin([i32::MAX; 3], std::iter::empty()),
+            ([i32::MAX & !15; 3], false)
+        );
+    }
+
+    #[test]
+    fn compact_failure_restores_delayed_geometry_before_submission() {
+        let v = Vertex {
+            pos: [0., 0.25, -0.5],
+            uv: [0.25, 0.5],
+            layer: 0,
+            normal: crate::mesher::CULL_BACK,
+            color: 0x11223344,
+            light: 0x8000,
+            glint_uv: [0.; 2],
+        };
+        let mut c = Cache::new(4096);
+        c.set_layout(ItemLayout {
+            compact: true,
+            ..Default::default()
+        });
+        let delayed = ShelfDraw {
+            deferred: Some(Vec3::new(3., 1., -12.)),
+            first: 4,
+            at: [3, 1, -12],
+            offset: Vec3::ZERO,
+            light: 0x4007,
+            template: Arc::new(ShelfTemplate::new(vec![v; 8])),
+        };
+        let live = ShelfDraw {
+            first: 8,
+            deferred: None,
+            template: Arc::new(ShelfTemplate::new(vec![v; 4])),
+            ..delayed
+        };
+        c.stage(&mut vec![delayed, live], Some(Default::default()));
+        c.context = Some((1, 2, true));
+        c.stats.deferred = [4, 0, 0];
+        c.stats.resident = [12, 0, 0];
+        let runs = [0, atlas::ENTITY_PAGE, 0].map(|texture| Run {
+            texture,
+            first: 0,
+            count: 4,
+        });
+        append(&mut c.packets, &mut c.calls, Kind::Shelf, 1..3, 0, &runs);
+        assert_eq!(c.texture_breaks(), 2);
+        c.compact_failed(12);
+        assert_eq!(c.context, None);
+        assert!(!c.has_packets());
+        assert_eq!(c.stats.layout_fallbacks, 1);
+        assert_eq!(c.stats.deferred, [4, 0, 0]);
+        assert_eq!(c.stats.restored, c.stats.deferred);
+        assert_eq!(c.stats.resident, [0; 3]);
+        assert_eq!(c.packets.len(), 1);
+        assert_eq!(c.packets[0].quads, 1..2);
+        let mut out = Vec::new();
+        c.restore(0, &mut out);
+        assert_eq!(out.len(), 8);
+        assert!(
+            out.iter()
+                .all(|v| v.pos == [3., 1.25, -12.5] && v.light == 0x8007)
+        );
+        c.set_layout(ItemLayout::default());
+        assert_eq!(c.texture_breaks(), 0);
+    }
 
     #[test]
     fn direct_batches_preserve_texture_origin_capacity_and_order() {

@@ -560,6 +560,7 @@ impl Renderer {
         let mut texture_bytes = self.texture_bytes();
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
             self.hud.atlas.drop_entity_page();
+            self.entity_page_items_only = false;
             texture_bytes = self.texture_bytes();
             if self.diagnostics {
                 log::info!("D3D9 dynamic entity page released to stay within the texture budget");
@@ -1386,7 +1387,8 @@ impl Renderer {
     ) -> Result<()> {
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);
-        let mut compact = dynamic && self.hud.atlas.entity_view().is_some();
+        let mut compact =
+            dynamic && !self.entity_page_items_only && self.hud.atlas.entity_view().is_some();
         if phase == 0 {
             let start = self.entity_timing.as_ref().map(|_| Instant::now());
             self.shelf_buffers
@@ -1400,7 +1402,11 @@ impl Renderer {
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_convert");
         }
-        if compact {
+        if compact
+            || (phase == 0
+                && self.entity_page_items_only
+                && self.shelf_buffers.uses_compact_items())
+        {
             // Capacity misses already use main UVs. Only an upload failure
             // needs to remap the pass before any of its draws reach the device.
             if let Err(error) = self
@@ -1416,7 +1422,11 @@ impl Renderer {
                     "D3D9 dynamic entity page unavailable ({error}); using the shared atlas"
                 );
                 self.hud.atlas.drop_entity_page();
+                self.entity_page_items_only = false;
                 compact = false;
+                if phase == 0 {
+                    self.shelf_buffers.compact_failed(input.len());
+                }
                 batches = self.entity_batches(frame, input, fog, phase, false)?;
             }
         }
@@ -1425,7 +1435,8 @@ impl Renderer {
             sprites: sprite_batches,
             glints,
         } = batches;
-        if dynamic && (self.entity_page_pending || self.diagnostics) {
+        if dynamic && (self.entity_page_pending || self.entity_page_items_only || self.diagnostics)
+        {
             let page_breaks = if !compact {
                 batches
                     .windows(2)
@@ -1443,6 +1454,19 @@ impl Renderer {
                     compact && batches.iter().any(|batch| batch.page == atlas::ENTITY_PAGE),
                 );
             }
+            let resident_breaks = if self.entity_page_pending && phase == 0 && !compact {
+                self.shelf_buffers.texture_breaks()
+            } else {
+                0
+            };
+            // Preserve the old live-geometry threshold across every arm.
+            // A page allocated solely for resident items can later be used
+            // by live faces when they would have enabled it independently.
+            if self.entity_page_items_only && page_breaks >= ENTITY_PAGE_BREAKS {
+                self.entity_page_items_only = false;
+            }
+            let items_only = page_breaks < ENTITY_PAGE_BREAKS;
+            let page_breaks = page_breaks + resident_breaks;
             if self.entity_page_pending && page_breaks >= ENTITY_PAGE_BREAKS {
                 self.entity_page_pending = false;
                 if self.texture_budget.saturating_sub(self.texture_bytes())
@@ -1450,6 +1474,7 @@ impl Renderer {
                 {
                     match self.hud.atlas.enable_entity_page() {
                         Ok(()) => {
+                            self.entity_page_items_only = items_only;
                             if self.diagnostics {
                                 log::info!(
                                     "D3D9 dynamic entity page enabled after {page_breaks} adjacent page breaks"

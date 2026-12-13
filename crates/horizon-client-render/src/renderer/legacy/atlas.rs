@@ -831,6 +831,40 @@ impl<'a> PixelView<'a> {
         input: &[dx::Vertex],
         mut emit: impl FnMut(usize, &[dx::Vertex], Option<FaceTile>),
     ) {
+        self.polygon_parts(input, |tile, poly, whole| {
+            emit(tile.page, poly, whole.then_some(tile));
+        });
+    }
+
+    /// Keep every compact placement used by a resident buffer valid until
+    /// submission. Validate the entire set before protecting any of it.
+    pub(super) fn pin_resident(self, tiles: &[FaceTile]) -> bool {
+        if tiles.is_empty() {
+            return true;
+        }
+        let Some(layout) = self.compact else {
+            return false;
+        };
+        let mut pages = layout.borrow_mut();
+        if tiles.iter().any(|t| {
+            t.page != ENTITY_PAGE || pages.locations.get(t.id) != Some(&Some((0, t.x, t.y)))
+        }) {
+            return false;
+        }
+        let slots = pages.compact.as_mut().unwrap();
+        for t in tiles {
+            slots.last_seen[t.id] = slots.frame;
+        }
+        true
+    }
+
+    // Every polygon needs its tile for resident storage, including both
+    // sides of a seam. Only a whole face can be replayed by the UV cache.
+    pub(super) fn polygon_parts(
+        self,
+        input: &[dx::Vertex],
+        mut emit: impl FnMut(FaceTile, &[dx::Vertex], bool),
+    ) {
         if input.is_empty() {
             return;
         }
@@ -846,7 +880,7 @@ impl<'a> PixelView<'a> {
             for v in &mut polygon {
                 v.uv = placement.map_uv(window_uv(image, origin, v.uv), image.padding, scale);
             }
-            emit(placement.page, &polygon, Some(placement));
+            emit(placement, &polygon, true);
             return;
         }
         for y in start[1]..=end[1] {
@@ -871,11 +905,7 @@ impl<'a> PixelView<'a> {
                     v.uv =
                         placement.map_uv(local_uv(image, x, y, v.uv), image.padding, inverse_side);
                 }
-                emit(
-                    placement.page,
-                    &polygon,
-                    (start == end).then_some(placement),
-                );
+                emit(placement, &polygon, start == end);
             }
         }
     }
@@ -1463,6 +1493,50 @@ mod tests {
         assert_eq!(&pages[..9], &[ENTITY_PAGE; 9]);
         assert_eq!(&pages[9..], &[2]);
         assert_eq!(pixels.entity_page_stats(), (9, 0, 1));
+    }
+
+    #[test]
+    fn resident_seams_track_both_halves_and_detect_stale_mappings() {
+        let mut p = Pixels::single_slot_fixture();
+        // Just one half of the seam fits the compact page.
+        let q = [[5., 1.], [10., 1.], [10., 7.], [5., 7.]].map(|[x, y]| dx::Vertex {
+            pos: [x, y, 0.],
+            uv: [x / 32., y / 8.],
+            light: [0.; 2],
+            color: 0xff00ff00,
+        });
+        let mut tiles = Vec::new();
+        let mut output = Vec::new();
+        p.entity_view()
+            .unwrap()
+            .polygon_parts(&q, |tile, poly, whole| {
+                assert!(!whole);
+                tiles.push(tile);
+                output.push((tile.page, poly.len()));
+            });
+        assert_eq!(output, [(ENTITY_PAGE, 4), (0, 4)]);
+        assert_ne!(tiles[0].id, tiles[1].id);
+        assert!(!p.view().pin_resident(&tiles[..1]));
+        assert!(!p.entity_view().unwrap().pin_resident(&tiles));
+        p.begin_entity_frame();
+        p.begin_entity_frame();
+        assert!(p.entity_view().unwrap().pin_resident(&tiles[..1]));
+        let probe = |p: &Pixels| {
+            let mut page = None;
+            let q = q.map(|mut v| {
+                v.uv[0] = (v.pos[0] + 12.) / 32.;
+                v
+            });
+            p.entity_view()
+                .unwrap()
+                .polygon(&q, |id, _| page = Some(id));
+            page.unwrap()
+        };
+        assert_ne!(probe(&p), ENTITY_PAGE);
+        p.begin_entity_frame();
+        p.begin_entity_frame();
+        assert_eq!(probe(&p), ENTITY_PAGE);
+        assert!(!p.entity_view().unwrap().pin_resident(&tiles[..1]));
     }
 
     #[test]

@@ -23,7 +23,7 @@ mod atlas;
 mod compat;
 mod entity_timing;
 mod frame;
-pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
+pub use frame::shelf_buffers::{ItemBufferStats, ItemLayout, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
 mod resident;
@@ -118,6 +118,8 @@ pub struct Renderer {
     entity_stage_stats: [u64; 2],
     entity_stage_warned: bool,
     entity_page_pending: bool,
+    // A resident item trial must not change the live atlas of a control arm.
+    entity_page_items_only: bool,
     entity_ranges: [u64; 5],
     static_entities: frame::static_entities::Cache,
     shelf_buffers: frame::shelf_buffers::Cache,
@@ -153,7 +155,14 @@ impl Renderer {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 7]>,
+        layout: ItemLayout,
     ) {
+        let layout = if self.dx9_direct_items_available() {
+            layout
+        } else {
+            ItemLayout::default()
+        };
+        self.shelf_buffers.set_layout(layout);
         self.shelf_buffers.stage(items, profile);
     }
     pub fn dx9_direct_items_available(&self) -> bool {
@@ -432,6 +441,7 @@ impl Renderer {
             entity_stage_stats: [0; 2],
             entity_stage_warned: false,
             entity_page_pending,
+            entity_page_items_only: false,
             entity_ranges: [0; 5],
             static_entities: frame::static_entities::Cache::new(static_entity_budget),
             shelf_buffers: frame::shelf_buffers::Cache::new(
