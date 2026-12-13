@@ -17,15 +17,6 @@ enum Kind {
     Item,
 }
 
-/// Only the Win7 layout experiment requests a different upload policy.
-/// The trial flag makes its first window start with cold geometry as well.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct ItemLayout {
-    pub compact: bool,
-    pub shared_origin: bool,
-    pub trial: bool,
-}
-
 // Source ranges use the original vertex stream. Only the first three sources
 // (shelves, frame bodies and framed items) can use a resident buffer.
 #[derive(Clone, Copy, Default)]
@@ -278,7 +269,7 @@ pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
     profile: Option<[Range<usize>; 7]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
-    layout: ItemLayout,
+    direct_items: bool,
     context: Option<(u64, u64, bool)>,
     pages: Vec<Page>,
     slots: HashMap<Key, Slot>,
@@ -296,13 +287,6 @@ impl Cache {
         Self {
             budget,
             ..Default::default()
-        }
-    }
-
-    pub(in crate::renderer::legacy) fn set_layout(&mut self, layout: ItemLayout) {
-        if self.layout != layout {
-            self.layout = layout;
-            self.context = None;
         }
     }
 
@@ -383,7 +367,7 @@ impl Cache {
         let mut shared_origin = false;
         let mut tiles = Vec::new();
         let main = atlas.view();
-        let items = atlas.entity_or_main(self.layout.compact);
+        let items = atlas.entity_or_main(self.direct_items);
         for item in &self.input {
             if self.slots.contains_key(&item.key())
                 || !item.template.eligible
@@ -397,7 +381,7 @@ impl Cache {
             // Keep nearby slots together in stream order. The buffer origin
             // lies on a section boundary and stays fixed for its lifetime.
             let base = *origin.get_or_insert_with(|| {
-                if self.layout.shared_origin {
+                if self.direct_items {
                     let (base, reused) =
                         nearby_origin(item.at, self.pages.iter().map(|p| p.origin));
                     shared_origin = reused;
@@ -534,11 +518,12 @@ impl Cache {
         self.packets.clear();
         self.calls.clear();
         self.frame = self.frame.wrapping_add(1);
+        self.direct_items = device.has_user_quad_indices();
         if self.input.is_empty() {
             return Ok(());
         }
         let _time = crate::spans::guard("d3d9_shelf_buffers");
-        let compact = self.layout.compact && atlas.entity_view().is_some();
+        let compact = self.direct_items && atlas.entity_view().is_some();
         let context = Some((device.resets, atlas.revision(), compact));
         if self.profile.is_some() {
             self.stats.compact_available = u64::from(atlas.entity_view().is_some());
@@ -637,11 +622,11 @@ impl Cache {
     }
 
     pub(super) fn uses_compact_items(&self) -> bool {
-        self.layout.compact
+        self.direct_items
     }
 
     pub(super) fn texture_breaks(&self) -> usize {
-        if !self.layout.compact {
+        if !self.direct_items {
             return 0;
         }
         self.packets
@@ -659,7 +644,7 @@ impl Cache {
     /// The compact upload failed before any draw. Rebuild from the live
     /// source and the deferred templates using only the main atlas.
     pub(super) fn compact_failed(&mut self, len: usize) {
-        if self.layout.compact && self.has_packets() {
+        if self.direct_items && self.has_packets() {
             self.context = None;
             self.restore_all(len);
             if self.profile.is_some() {
@@ -1129,10 +1114,7 @@ mod tests {
             glint_uv: [0.; 2],
         };
         let mut c = Cache::new(4096);
-        c.set_layout(ItemLayout {
-            compact: true,
-            ..Default::default()
-        });
+        c.direct_items = true;
         let delayed = ShelfDraw {
             deferred: Some(Vec3::new(3., 1., -12.)),
             first: 4,
@@ -1174,7 +1156,7 @@ mod tests {
             out.iter()
                 .all(|v| v.pos == [3., 1.25, -12.5] && v.light == 0x8007)
         );
-        c.set_layout(ItemLayout::default());
+        c.direct_items = false;
         assert_eq!(c.texture_breaks(), 0);
     }
 

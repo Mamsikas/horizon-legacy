@@ -4464,3 +4464,57 @@ and packing takes 1.32 ms within those times. They send 23,254 and
 submission failed. All 73 invisible frames emitted zero body vertices.
 These timings include CPU driver waits. Native raster correctness and
 HWVP were outside this series.
+
+### SWVP resident item layout
+
+Four December 13 shopping centre captures from `bb4310f862` match
+all 216 marks in the N455/GMA3150 log. The player stayed put and the
+render eye translated on all 4,949 measured frames. All 64 windows
+completed. Each file used four balanced rounds, with reversed order
+in the second and fourth files. Rates include every measured frame.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | FPS 4 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, shared models and faces | 10.784 | 10.983 | 10.760 | 11.031 | 10.890 | — | 111.00 |
+| B, compact textures | 10.919 | 11.031 | 10.847 | 11.122 | 10.980 | +0.83% | 107.62 |
+| C, shared origins | 10.915 | 11.035 | 10.838 | 11.096 | 10.971 | +0.75% | 108.40 |
+| D, both | 11.032 | 11.173 | 10.916 | 11.235 | 11.089 | +1.83% | 106.81 |
+
+Keep D. It beat A in 16/16 rounds and each of B and C in 15/16.
+Both changes separately improved FPS in every file. The dynamic
+submission timer improved in all 16 comparisons for each change with
+the other switch both on and off. D cut mean frame time from 91.83
+to 90.18 ms. The slowest measured frame was 133.61 ms in D, even
+though its nearest-rank p99 improved.
+
+| Per measured frame | A | B | C | D |
+| --- | ---: | ---: | ---: | ---: |
+| Shelf item calls | 11.59 | 9.59 | 9.26 | 7.67 |
+| Framed item calls | 9.71 | 6.63 | 7.55 | 2.09 |
+| Texture breaks | 7.47 | 0 | 7.47 | 0 |
+| Origin breaks | 10.19 | 10.21 | 3.15 | 3.11 |
+| Direct item vertices sent | 28,867 | 28,870 | 27,738 | 27,743 |
+| Shelf and framed item submission, ms | 10.64 | 10.16 | 10.11 | 9.55 |
+| All dynamic submission, ms | 18.59 | 17.88 | 18.12 | 17.38 |
+
+D used compact textures for all 34,678,300 directly submitted item
+vertices. It joined 13,712 geometry-buffer transitions and reused
+nearby origins for 19,837,088 source vertices. The origin also changes
+the conservative back-face margin. D sent about 1,125 fewer vertices
+per frame than A while drawing 143.96 vs 143.94 shelf items and 32.76
+framed items in both arms. All 73 invisible frames emitted zero body
+vertices. No direct or layout fallback or stale page was recorded.
+Verify tile recycling and image quality separately on native DX9.
+
+All arms rebuilt the resident buffers before each measurement. Every
+warm-up uploaded 47,184 vertices. Mean cumulative buffer preparation
+over a warm-up was 23.17 / 24.37 / 23.34 / 24.19 ms for A/B/C/D.
+Including the warm-up frames gives D +1.55% over A. The geometry
+reset retains atlas contents and does not measure a cold atlas.
+
+The five preceding live captures and these four captures share the
+same initial camera position and angles. The previous D averaged 66.31
+item calls per frame and this A averaged 21.30. Upload history can
+change buffer origins, adjacency and tile placement. Only the layout
+trial reset the geometry every window. The series cannot isolate the
+cause of that difference. Use within-capture comparisons for speedups.

@@ -349,32 +349,11 @@ The conversion times are included in `d3d9_dynamic_entity_convert`.
   including split polygons. The `cart_flat_hits`, `stand_flat_hits` and
   `live_block_flat_hits` counters attribute hits to their source.
 
-### SWVP resident item layout trial
+### SWVP resident item layout
 
-Win7 packages from `dx9-optimize-entity` enable `legacy-d3d9-layout-test`.
-On the GMA3150 use the same first-person view into the shopping centre
-and run `/profiler start client layout` three times in one session. Stand
-still. The camera repeats the same lateral (±0.18 blocks) and yaw (±6°)
-motion in every measured window. Player movement interrupts the run.
-The command stops automatically after about 145 seconds. The order
-reverses between runs. Keep each capture and the matching log.
-
-| Variant | Compact item textures | Share nearby buffer origins |
-| --- | --- | --- |
-| A, accepted cart and face changes at `0b50ffc93f` | Off | Off |
-| B | On | Off |
-| C | Off | On |
-| D | On | On |
-
-Each of the 16 windows starts with a fresh set of resident geometry
-buffers. Two seconds of warm-up allow the bounded uploads to settle,
-followed by at least seven measured seconds. All arms share the ordinary
-texture budget and the live geometry policy. The package uses D outside
-the trial on SWVP with direct draws. HWVP keeps its previous path.
-
-B and D can place resident shelf and framed item textures in the existing
-2048² entity page, subject to the same device caps, texture budget,
-per-frame upload limit, padding and seam rules. Page pressure from
+On SWVP with direct draws, resident shelf and framed item textures
+can use the existing 2048² entity page, subject to the same device caps,
+texture budget, per-frame upload limit, padding and seam rules. Page pressure from
 resident items can trigger the allocation. In that case live geometry
 keeps its original atlas until it reaches its own activation threshold.
 Capacity misses use main pages. Pin each referenced buffer's compact
@@ -383,7 +362,7 @@ A compact upload failure rebuilds delayed geometry on the main atlas
 before submission. Check for texture changes on turning away and back,
 replacing items and resetting the device.
 
-C and D reuse a nearby buffer origin when the first slot of a new buffer
+New buffers reuse a nearby origin when the first slot of a new buffer
 is within 16 blocks of it on all axes. Otherwise they start a group at
 the nearest section boundary. Full-precision vertices are written once
 in that local coordinate system. Draws still require an identical world
@@ -391,9 +370,6 @@ transform, material and texture, in original order. Different origins
 can change the conservative margin of the item back-face test. Compare
 `tested`, `skipped` and `sent` as well as the draw counts.
 
-* The measure marker reports the preceding warm-up frame count, seconds,
-  total uploaded vertices, cumulative buffer preparation in ms, and
-  pages lost to tile recycling. The end and result markers exclude it.
 * For `shelf_` and `item_`, `packets` counts groups separated by source
   boundaries, `texture_breaks` and `origin_breaks` count internal direct
   batch boundaries. Subtract `both_breaks` once for their union. Fully
@@ -402,7 +378,6 @@ can change the conservative margin of the item back-face test. Compare
   page. `cross_page` counts transitions between different geometry buffers
   inside successful direct batches. `shared_origin_vertices` counts
   resident source vertices on pages reusing another page's origin.
-  Check the translated counts for both switches.
 * `compact_available` counts frames with a compact layout at buffer
   preparation. `stale_pages` counts discarded geometry buffers and
   `layout_fallbacks` counts full resident replays on compact upload failure.
