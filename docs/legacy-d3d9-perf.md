@@ -4387,3 +4387,41 @@ Inclusive dynamic conversion fell from 6.41 to 5.77 ms/frame and
 submission from 21.07 to 20.21 ms/frame. These are CPU measurements
 including driver waits. The captures do not test cold misses, visual
 equivalence, or HWVP.
+
+### Deferred frame copies on SWVP
+
+The three December 13 11:36, 11:40 and 11:44 UTC mall captures from
+`777a497150` match all 162 trial marks in the N455/GMA3150 log. All
+3,460 measured frames used lateral camera motion. Each capture completed
+four balanced rounds with the same starting eye and view.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, accepted stream changes | 10.197 | 10.232 | 10.238 | 10.222 | — | 108.64 |
+| B, framed item copies | 9.993 | 10.286 | 10.302 | 10.194 | −0.28% | 156.81 |
+| C, body copies | 10.257 | 9.857 | 10.283 | 10.132 | −0.89% | 152.47 |
+| D, both | 10.280 | 10.313 | 10.320 | 10.304 | +0.80% | 105.00 |
+
+Keep D. Elapsed time fell from 97.83 to 97.05 ms/frame. D beat A in
+11/12 rounds and B and C in 10/12 apiece. Item preparation was faster
+in all 12 comparisons of B against A and D against C. The frame scan
+was faster in 11/12 comparisons of C against A and D against B.
+The table includes every window. During B in run 1 and C in run 2
+the system used up to 0.95 and 0.97 logical cores outside the process.
+Omitting the two entire rounds with mean outside load above 0.25 cores
+gives B +0.50%, C +0.41% and D +0.87% over A. CPU samples alone cannot
+identify the cause.
+
+D deferred 7,589,672 framed item vertices and 3,891,048 body vertices.
+Misses restored 16,836 item vertices and zero body vertices. The remaining
+saving was 13,117 copied vertices/frame. Item preparation fell from 1.008
+to 0.583 ms and the frame scan from 0.659 to 0.539 ms. D made 27,892 item
+and 46,322 body bounds queries. All arms drew 53 bodies per frame and
+about 32.92 items, including 20.92 in invisible frames. The 73 invisible
+frames contributed no body geometry. Maps and HWVP were untested.
+
+All 20 hopper minecarts survived the visibility checks every frame. In D
+their 4,960 vertices cost 1.556 ms in preparation and 2.078 ms in DX9
+conversion. Another 10,225 live block-entity vertices cost 2.259 ms in
+conversion. Dynamic submission includes additional driver time common
+to multiple sources and cannot be divided by these vertex counts.

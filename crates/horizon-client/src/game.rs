@@ -8143,8 +8143,6 @@ impl Game<'_> {
                 view
             }
         });
-        #[cfg(all(windows, feature = "legacy-d3d9-copies-test"))]
-        let view = view.map(|pose| self.copies_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))

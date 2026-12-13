@@ -746,7 +746,7 @@ impl Game<'_> {
         if let Some(stats) = counts.as_mut() {
             stats.current.loaded_frames = self.item_frames.len() as u64;
         }
-        #[cfg(all(windows, feature = "legacy-d3d9-copies-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         if dx9 {
             let defer = self
                 .renderer
@@ -755,8 +755,8 @@ impl Game<'_> {
                 && self.native_shaders.ray_reach.is_none()
                 && !self.occlusion.shadow_casters.0;
             let mut cache = self.dx9_shelves.borrow_mut();
-            cache.defer_bodies = defer && self.profile.defer_bodies();
-            cache.frames.defer = defer && self.profile.defer_items();
+            cache.defer_bodies = defer;
+            cache.frames.defer = defer;
         }
         for f in &self.item_frames {
             let pass = frame_pass(dx9, f.invisible, f.item.is_some());

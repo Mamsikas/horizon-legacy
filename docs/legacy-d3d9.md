@@ -277,8 +277,7 @@ and packing inside submission. These CPU times include no GPU timestamps.
 Eligible shelf templates keep one quad in the live stream to preserve
 order and F3 boundaries. On a miss, the converter replaces this quad
 with the complete original template at the saved camera-relative
-translation and light. The accepted baseline supplies all frame vertices
-for visibility checks.
+translation and light. Eligible SWVP frames use the same scheme for bodies and items.
 
 Consecutive compatible direct draws share a submission even if the
 source storage has gaps. Keep the original order, texture, world
@@ -295,27 +294,9 @@ successful direct groups. A fully filtered range can be in a group, so
 use `draws` for the actual call count and check `sent`, `skipped` and
 `fallbacks` alongside frame times. HWVP keeps its original buffer path.
 
-### SWVP frame copy trial
+### SWVP frame copies
 
-Win7 packages on `dx9-optimize-entity` enable `legacy-d3d9-copies-test`.
-Run `/profiler start client copies` on the GMA3150. Use the same mall
-viewpoint, facing occupied frames and shelves. Stand still in first
-person. In each of 16 windows the camera repeats two lateral oscillations
-of up to 0.18 blocks and one yaw oscillation of up to 6 degrees. Each
-window includes 0.5 seconds of warm-up and 7 measured seconds. The trial
-stops after about two minutes. Player movement interrupts it. Run three
-times in one session to alternate the order. Outside a trial the test
-package uses D on eligible SWVP devices.
-
-| Arm | Defer framed item copies | Defer frame body copies |
-| --- | --- | --- |
-| A, accepted shelf and draw improvements at `881fefc3d2` | Off | Off |
-| B | On | Off |
-| C | Off | On |
-| D | On | On |
-
-Both changes keep the ordering quad and restore the full template on
-a buffer miss, as on shelves. Frame occlusion still runs every time the
+Frame occlusion still runs every time the
 original decision asks for it. Store each oriented template's exact local
 extrema and add the live translation in f32. Passing the resulting pair
 to the ordinary mesh query preserves the f64 camera addition and 0.05
@@ -324,20 +305,16 @@ async camera-bounds overload here. Keep full copies for unbounded or
 ineligible templates, shadow casters and ray layers. Invisible frames
 still omit their bodies. Maps keep their separate path.
 
-For `body_` and `item_`, compare `vertices`, `eligible` and `resident`
-across all arms. The counts refer to full geometry after visibility.
+The `body_` and `item_` counts refer to full geometry after visibility.
 `deferred` counts omitted vertices, `restored` counts how many required
 expansion, and `bounds_queries` counts mesh checks with the two extrema
-before visibility rejection. `translated_bodies` and `translated_items`
-are deferred vertex totals during lateral motion.
+before visibility rejection.
 
-During capture, `carts`, `cart_vertices`, `carts_ms` and `cart_convert_ns`
+During capture, `carts`, `cart_vertices`, `eg_minecarts` and `cart_convert_ns`
 separate minecart model count, geometry, preparation and conversion.
 `live_block_vertices` and `live_block_convert_ns` cover block models
 emitted into the dynamic stream before breaking overlays. The existing
-`eg_block_entities` lap is reported as `block_entities_ms`. Its scope is
-wider than the live vertices alone. As elsewhere, per-window milliseconds
-are means per frame and nanoseconds are totals.
+`eg_block_entities` lap includes more than just those live vertices.
 
 ## Build, CI and validation
 
