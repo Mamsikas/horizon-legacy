@@ -239,7 +239,6 @@ pub(in crate::renderer::legacy) struct Cache {
     input: Vec<ShelfDraw>,
     profile: Option<[Range<usize>; 7]>,
     pub(in crate::renderer::legacy) stats: ItemBufferStats,
-    pub(in crate::renderer::legacy) flat_faces: bool,
     context: Option<(u64, u64)>,
     pages: Vec<Page>,
     slots: HashMap<Key, Slot>,

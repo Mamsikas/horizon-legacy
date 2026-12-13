@@ -4,7 +4,7 @@
 //! `MinecartItem` placement, `VehicleEntity` breaking, the chest, hopper,
 //! furnace and TNT variants, saving, and `AbstractMinecartRenderer`'s old
 //! rail-following render with the display block.
-#[cfg(all(windows, feature = "legacy-d3d9-live-test"))]
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 #[path = "minecarts/dx9.rs"]
 mod dx9;
 #[cfg(test)]
@@ -2120,9 +2120,8 @@ impl Game<'_> {
                 horizon_client::spans::guard("eg_minecarts"),
             )
         });
-        #[cfg(all(windows, feature = "legacy-d3d9-live-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut shared = (self.carts.len() > 1
-            && self.profile.share_carts()
             && self
                 .renderer
                 .as_ref()
@@ -2271,13 +2270,13 @@ impl Game<'_> {
                         * glam::Mat4::from_translation(glam::Vec3::splat(-0.5));
                     let flash = c.kind == CartKind::Tnt && c.fuse > -1 && (c.fuse / 5) % 2 == 0;
                     let start = out.len();
-                    #[cfg(all(windows, feature = "legacy-d3d9-live-test"))]
+                    #[cfg(all(windows, feature = "legacy-d3d9"))]
                     let ready = shared.as_mut().is_some_and(|models| {
                         models.display(state, m, packed, out, |v| {
                             self.block_model_vertices(state, 0, glam::Mat4::IDENTITY, 0, false, v);
                         })
                     });
-                    #[cfg(not(all(windows, feature = "legacy-d3d9-live-test")))]
+                    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
                     let ready = false;
                     if !ready {
                         self.block_model_vertices(state, 0, m, packed, false, out);
@@ -2291,11 +2290,11 @@ impl Game<'_> {
                 }
             }
             let m = base * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
-            #[cfg(all(windows, feature = "legacy-d3d9-live-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             let poses = shared
                 .as_mut()
                 .map(|models| models.poses(c.kind, || Poses::new(model)));
-            #[cfg(not(all(windows, feature = "legacy-d3d9-live-test")))]
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
             let poses: Option<&Poses> = None;
             let owned;
             let poses = if let Some(poses) = poses {
@@ -2314,7 +2313,6 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if let Some((first, count, _guard)) = stat {
             let mut scene = self.dx9_scene.borrow_mut();
-            #[cfg(feature = "legacy-d3d9-live-test")]
             if let Some(models) = shared {
                 scene.current.cart_shared_vertices = models.shared_vertices;
                 scene.current.cart_shared_poses = models.shared_poses;

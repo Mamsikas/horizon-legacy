@@ -4425,3 +4425,42 @@ their 4,960 vertices cost 1.556 ms in preparation and 2.078 ms in DX9
 conversion. Another 10,225 live block-entity vertices cost 2.259 ms in
 conversion. Dynamic submission includes additional driver time common
 to multiple sources and cannot be divided by these vertex counts.
+
+### Shared cart models and uniform faces on SWVP
+
+All five December 13 mall profiles from `cdf7422b35` match all 270
+trial marks in the Chell 1.8b GMA3150 log. The same starting eye and
+angles, alternating orders and continuous lateral motion cover 5,823
+measured frames across 80 windows. Rates use frames divided by elapsed
+measurement time. The table includes every window.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | FPS 4 | FPS 5 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, accepted frame copies | 10.157 | 10.283 | 9.913 | 10.274 | 9.932 | 10.112 | — | 116.13 |
+| B, shared carts | 10.268 | 10.308 | 9.951 | 10.060 | 9.994 | 10.116 | +0.04% | 120.71 |
+| C, uniform faces | 10.505 | 10.671 | 10.289 | 10.684 | 10.289 | 10.487 | +3.71% | 113.43 |
+| D, both | 10.695 | 10.717 | 10.349 | 10.740 | 10.354 | 10.571 | +4.54% | 111.21 |
+
+Keep D. Time fell from 98.89 to 94.60 ms/frame. C and D each beat A
+in 20/20 rounds. B beat A in 17/20 rounds. D beat C in 19/20 rounds
+and all five files (+0.80% pooled). The C window of round 1 in run 1
+and the B window of round 2 in run 4 coincided with high system CPU
+load outside the process. As a sensitivity check, excluding both entire
+rounds with mean outside load above 0.25 cores leaves B +0.43%,
+C +3.75% and D +4.32% over A. CPU samples cannot identify the cause.
+
+Cart preparation improved in all 20 comparisons for both B vs A and
+D vs C. D reused 19 poses and 2,432 display vertices per frame. All
+20 hopper minecarts still supplied 4,960 vertices/frame. Their CPU
+preparation fell from 1.556 to 1.086 ms. D hit 6,330,990 of 7,240,924
+uniform faces (87.43%) under translation. Total conversion fell from
+6.272 to 3.052 ms, including carts (2.073 to 1.099), stands (1.319 to
+0.359) and live block entities (2.268 to 1.108).
+
+Dynamic submission in D still takes 21.14 ms/frame including 10.22 ms
+for resident shelf items and 2.70 ms for framed items. Their selection
+and packing takes 1.32 ms within those times. They send 23,254 and
+5,364 vertices/frame in 44.18 and 22.13 draws respectively. No direct
+submission failed. All 73 invisible frames emitted zero body vertices.
+These timings include CPU driver waits. Native raster correctness and
+HWVP were outside this series.

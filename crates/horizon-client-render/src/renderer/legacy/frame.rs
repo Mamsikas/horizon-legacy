@@ -1072,7 +1072,7 @@ impl Renderer {
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
         let quads = input.as_chunks::<4>().0;
-        let flat_faces = phase == 0 && self.shelf_buffers.flat_faces;
+        let flat_faces = phase == 0 && self.device.has_user_quad_indices();
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
         let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());

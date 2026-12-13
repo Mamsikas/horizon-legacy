@@ -316,26 +316,10 @@ separate minecart model count, geometry, preparation and conversion.
 emitted into the dynamic stream before breaking overlays. The existing
 `eg_block_entities` lap includes more than just those live vertices.
 
-### SWVP minecart and face conversion trial
+### SWVP minecarts and uniform faces
 
-Win7 packages on `dx9-optimize-entity` enable `legacy-d3d9-live-test`.
-At the same shopping centre viewpoint on the GMA3150, stand still in
-first person and run `/profiler start client live`. The 16 windows each
-have a 0.5 second warm-up and 7 measured seconds. Each window repeats
-two lateral oscillations (±0.18 blocks) and one yaw oscillation (±6°).
-The trial stops automatically after about two minutes. Moving the player
-interrupts it. Run three times in one session to reverse the order between
-runs. The test package uses D outside a trial on supported SWVP devices.
-
-| Arm | Share cart models within the pass | Convert uniform faces in runs |
-| --- | --- | --- |
-| A, accepted frame copies at `28df0e1d5f` | Off | Off |
-| B | On | Off |
-| C | Off | On |
-| D | On | On |
-
-B and D prepare a display block once per resolved state in the current
-cart pass. Its seed, default tint, terrain shade and atlas coordinates
+On SWVP devices with direct draws, prepare a display block once per
+resolved state in the current cart pass. Its seed, default tint, terrain shade and atlas coordinates
 are common. Transform the original local positions with each cart's
 matrix and use its own light. The same kind can share its initial body
 pose. Preserve display offsets, rail motion, jitter, damage animation,
@@ -343,7 +327,7 @@ chest rendering, TNT effects and both visibility tests. Limit retained
 display arrays to eight states and 128 KiB in total. On overflow the
 original builder still renders the model.
 
-C and D process ordinary opaque faces with the same normal, colour and
+The same SWVP path processes ordinary opaque faces with the same normal, colour and
 light at all four corners. The two-way table checks the bits of all four
 UV pairs and validates the current atlas tile before reuse. A different
 light only updates the lightmap coordinates. Changes to colour, normals
@@ -352,10 +336,9 @@ The regular atlas code places tiles and clips seams. A run stops at
 state, page, overlay and geometry boundaries. Nonuniform faces keep
 the existing converter. HWVP stays unchanged.
 
-Measure preparation with `carts_ms` and conversion with `cart_convert_ns`,
-`stand_convert_ns`, `live_block_convert_ns` and the inclusive `convert_ms`.
-The trial reports per-frame means in ms and totals in ns. Never sum an
-inclusive timer with its components.
+Measure preparation with `eg_minecarts` and conversion with `cart_convert_ns`,
+`stand_convert_ns` and `live_block_convert_ns` in the DX9 scene markers.
+The conversion times are included in `d3d9_dynamic_entity_convert`.
 
 * `cart_shared_vertices` counts repeated display vertices prepared from
   an earlier model in the same pass. `cart_shared_poses` counts repeated
@@ -365,8 +348,6 @@ inclusive timer with its components.
   validated physical mapping. Subtract hits to find the fallback count,
   including split polygons. The `cart_flat_hits`, `stand_flat_hits` and
   `live_block_flat_hits` counters attribute hits to their source.
-* `translated_cart_vertices` and `translated_flat_hits` report reuse on
-  frames with a changed render eye.
 
 ## Build, CI and validation
 

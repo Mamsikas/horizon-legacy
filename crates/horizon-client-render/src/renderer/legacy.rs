@@ -153,9 +153,7 @@ impl Renderer {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 7]>,
-        flat_faces: bool,
     ) {
-        self.shelf_buffers.flat_faces = flat_faces && self.dx9_direct_items_available();
         self.shelf_buffers.stage(items, profile);
     }
     pub fn dx9_direct_items_available(&self) -> bool {
