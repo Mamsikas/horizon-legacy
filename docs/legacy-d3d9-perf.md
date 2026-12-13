@@ -4280,3 +4280,38 @@ survived culling. Their CPU preparation plus live conversion averaged 0.99
 and 0.20 ms respectively, excluding shared submission. Twelve uncached
 framed items contributed 4,840 vertices per measured frame. Across the
 full files, potion items accounted for 71.2% of uncached item vertices.
+
+### Live model selection for items in frames and on shelves
+
+Three complete N455 / GMA3150 HAL SWVP captures on `7b476007cd` used the
+same initial pose in the mall on December 13. The previous frame test
+started at a different pose. Compare within this series only. Each file
+has four balanced rounds with the same camera motion in every arm. All
+2,929 measured frames include camera translation. Pool frames over elapsed
+measured time, retaining all 48 windows. The last column uses the 99th
+percentile of frame wall times in the measured windows.
+
+| Variant | Run 1 FPS | Run 2 FPS | Run 3 FPS | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, previous frame and shelf buffers | 8.269 | 8.420 | 8.398 | 8.362 | — | 128.71 |
+| B, reuse after frame item selection | 8.508 | 8.658 | 8.645 | 8.603 | +2.88% | 126.22 |
+| C, reuse after shelf item selection | 8.565 | 8.728 | 8.734 | 8.676 | +3.75% | 127.02 |
+| D, both | 8.813 | 9.011 | 9.011 | 8.945 | +6.97% | 121.02 |
+
+Keep D. B and C each beat A in all 12 rounds. D beat A, B and C in
+all 12, saving 6.86–8.63 ms/frame over A by round. Mean elapsed time fell
+from 119.58 to 111.79 ms/frame. Framed item preparation fell from 2.63
+to 1.29 ms, shelf preparation from 6.20 to 4.25 ms and dynamic conversion
+from 10.22 to 6.78 ms. Total submission fell from 26.99 to 26.54 ms.
+Submission includes driver work and waits. Timers overlap.
+
+The additional path selects the model and tints live and reuses the local
+vertices only if the result matches. In D, another 4,790 framed item and
+6,984 shelf vertices per frame used templates. On shelves this covered
+three potions at 576 vertices each and nine splash potions at 584 each.
+Nine special banners still used the live path. Resident buffer coverage
+of source vertices rose from 57.15% to 99.55% for framed items and from
+81.67% to 97.98% for shelves. Mean visible item counts stayed close to
+42 and 158 respectively. All 73 invisible frames emitted zero body
+vertices. This measures warm reuse with a moving camera. It does not
+isolate first-appearance costs or establish a result for HWVP.

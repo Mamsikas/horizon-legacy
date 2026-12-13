@@ -23,20 +23,8 @@ type Bounds = (Vec3, Vec3);
 const MAX_MODELS: usize = 1024;
 const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
-#[cfg(feature = "legacy-d3d9-models-test")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(super) enum Variant {
-    A,
-    B,
-    C,
-    #[default]
-    D,
-}
-
 #[derive(Default)]
 pub(super) struct Cache {
-    #[cfg(feature = "legacy-d3d9-models-test")]
-    pub(super) variant: Variant,
     resolved: ResolvedTemplates,
     renderer: Weak<ItemRenderer>,
     atlas: u64,
@@ -171,27 +159,6 @@ fn local_vertices(game: &Game<'_>, item: &mut ItemRenderState, pose: Mat4) -> Ve
 }
 
 impl Cache {
-    pub(super) fn frame_models_enabled(&self) -> bool {
-        #[cfg(feature = "legacy-d3d9-models-test")]
-        {
-            matches!(self.variant, Variant::B | Variant::D)
-        }
-        #[cfg(not(feature = "legacy-d3d9-models-test"))]
-        {
-            true
-        }
-    }
-    pub(super) fn shelf_models_enabled(&self) -> bool {
-        #[cfg(feature = "legacy-d3d9-models-test")]
-        {
-            matches!(self.variant, Variant::C | Variant::D)
-        }
-        #[cfg(not(feature = "legacy-d3d9-models-test"))]
-        {
-            true
-        }
-    }
-
     /// Frame models have six directions and four variants. Cache one copy
     /// per orientation, in local coordinates. The dynamic copy still goes
     /// through the normal vertex occlusion check before staging any draw.
@@ -324,24 +291,20 @@ impl Cache {
             model.templates[facing] = Some(Arc::new(ShelfTemplate::new(vertices)));
             return Err("cold");
         }
-        if self.shelf_models_enabled() {
-            let placement = Some((at, place(bounds, Vec3::ZERO).w_axis.truncate()));
-            let hit = self.resolved.draw(
-                game,
-                &mut item,
-                pose,
-                light,
-                out,
-                placement,
-                ShelfTemplate::new,
-            )?;
-            if let Some(draw) = hit.draw {
-                self.draws.push(draw);
-            }
-            return Ok(true);
+        let placement = Some((at, place(bounds, Vec3::ZERO).w_axis.truncate()));
+        let hit = self.resolved.draw(
+            game,
+            &mut item,
+            pose,
+            light,
+            out,
+            placement,
+            ShelfTemplate::new,
+        )?;
+        if let Some(draw) = hit.draw {
+            self.draws.push(draw);
         }
-        game.submit_item_world(&item, pose, light, out);
-        Err("live")
+        Ok(true)
     }
 }
 
@@ -497,7 +460,7 @@ impl ResolvedTemplates {
 #[derive(Default)]
 pub(super) struct FrameTemplates {
     resolved: ResolvedTemplates,
-    models: HashMap<Arc<str>, Result<Framed, &'static str>>,
+    models: HashMap<Arc<str>, Option<Framed>>,
     vertices: usize,
 }
 struct Framed {
@@ -522,13 +485,12 @@ impl FrameTemplates {
         resolve: impl FnOnce() -> ItemRenderState,
         out: &mut Vec<Vertex>,
         placement: Option<([i32; 3], Vec3)>,
-        use_resolved: bool,
     ) -> Result<Reuse, &'static str> {
         let renderer = &game.pack.item_renderer;
         let simple = plain_stack(renderer, stack);
         let key = orientation(pose);
         if simple
-            && let Some(Ok(model)) = self.models.get(&stack.item)
+            && let Some(Some(model)) = self.models.get(&stack.item)
             && let Some((_, template)) =
                 model.orientations.iter().find(|(cached, _)| *cached == key)
         {
@@ -555,14 +517,16 @@ impl FrameTemplates {
         }
         let mut item = resolve();
         if simple && self.models.len() < MAX_MODELS && !self.models.contains_key(&stack.item) {
-            let entry = static_matrix(renderer, stack, &item).map(|matrix| Framed {
-                matrix,
-                orientations: Vec::new(),
-            });
+            let entry = static_matrix(renderer, stack, &item)
+                .ok()
+                .map(|matrix| Framed {
+                    matrix,
+                    orientations: Vec::new(),
+                });
             self.models.insert(stack.item.clone(), entry);
         }
         if simple
-            && let Some(Ok(model)) = self.models.get_mut(&stack.item)
+            && let Some(Some(model)) = self.models.get_mut(&stack.item)
             && model.orientations.len() < 48
             && let [layer] = item.layers.as_slice()
             && let LayerGeometry::Quads(baked) = &layer.geometry
@@ -575,56 +539,21 @@ impl FrameTemplates {
                 .push((key, Arc::new(ShelfTemplate::framed_item(vertices))));
             return Err("cold");
         }
-        if use_resolved {
-            return self.resolved.draw(
-                game,
-                &mut item,
-                pose,
-                light,
-                out,
-                placement,
-                ShelfTemplate::framed_item,
-            );
-        }
-        game.submit_item_world(&item, pose, light, out);
-        Err(if stack.extra.is_some() {
-            "components"
-        } else if stack.damage != 0 {
-            "damage"
-        } else if renderer.cit.is_some() {
-            "cit"
-        } else if stack.count == 0 {
-            "empty"
-        } else if let Some(Err(reason)) = self.models.get(&stack.item) {
-            reason
-        } else {
-            "capacity"
-        })
+        self.resolved.draw(
+            game,
+            &mut item,
+            pose,
+            light,
+            out,
+            placement,
+            ShelfTemplate::framed_item,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "legacy-d3d9-models-test")]
-    #[test]
-    fn trials_switch_only_resolved_models() {
-        let mut cache = Cache::default();
-        assert_eq!(cache.variant, Variant::D);
-        for (variant, expected) in [
-            (Variant::A, (false, false)),
-            (Variant::B, (true, false)),
-            (Variant::C, (false, true)),
-            (Variant::D, (true, true)),
-        ] {
-            cache.variant = variant;
-            assert_eq!(
-                (cache.frame_models_enabled(), cache.shelf_models_enabled()),
-                expected
-            );
-        }
-    }
 
     #[test]
     fn resolved_identity_tracks_the_selected_asset_colors_and_transform() {

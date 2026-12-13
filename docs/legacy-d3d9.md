@@ -235,7 +235,7 @@ clipping. A frame can supply both a body and contents. These counts do not
 measure pixel visibility. `invisible_body_vertices` should always be zero.
 `DX9 frame_miss` and `DX9 shelf_miss` group item template misses by
 registry ID and reason. A cold template still uses the live draw on its
-first frame. During the model trial, `frame_resolved_vertices` and
+first frame. `frame_resolved_vertices` and
 `shelf_resolved_vertices` count vertices reused after model selection.
 These are part of the corresponding item and shelf totals. Buffer
 residency is measured independently after the visibility checks.
