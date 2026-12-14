@@ -248,7 +248,6 @@ impl Renderer {
     pub fn output(&self) -> output::EffectiveOutput {
         output::EffectiveOutput {
             d3d9: true,
-            d3d9_direct_items: self.dx9_direct_items_available(),
             ..Default::default()
         }
     }

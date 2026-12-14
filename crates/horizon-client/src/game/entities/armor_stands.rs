@@ -1758,8 +1758,7 @@ impl Game<'_> {
             } else if !self.tracked_entity_glowing(a.id) {
                 self.culled_for_rays(|| self.cull_skinned(out, entity_start, skinned));
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                if (culling.checks_vertices()
-                    || culling == super::entity_culling::EntityCullDecision::Pending)
+                if culling.checks_vertices()
                     && !skinning
                     && let Some(w) = &mut walls
                     && w.mesh(&out[entity_start..])

@@ -1,4 +1,4 @@
-//! A pass-local voxel cache and conservative wall projection for DX9 SWVP.
+//! A pass-local voxel cache and conservative wall projection for DX9.
 //! No visibility decision or block state survives the draw pass.
 const EMPTY: u32 = 1 << 24;
 const SOLID: u32 = 2 << 24;

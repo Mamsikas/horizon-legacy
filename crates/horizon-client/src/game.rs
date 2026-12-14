@@ -5266,6 +5266,18 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if self.dx9_scene.get_mut().active {
             let work = &mut self.dx9_scene.get_mut().current;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if let Some((software, direct)) =
+                self.renderer.as_ref().and_then(|r| r.dx9_trial_device())
+            {
+                let plan = self.profile.dx9_plan(direct);
+                work.swvp_frames += u64::from(software);
+                work.hwvp_frames += u64::from(!software);
+                work.direct_frames += u64::from(direct);
+                work.deferred_enabled_frames += u64::from(plan.defer);
+                work.shared_cart_frames += u64::from(plan.carts);
+                work.flat_face_frames += u64::from(plan.flat);
+            }
             match self.settings.horizon.entity_culling {
                 EntityCullingMode::Off => work.off_frames += 1,
                 EntityCullingMode::Synchronous => work.sync_frames += 1,
@@ -8618,15 +8630,18 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         {
             self.dx9_shelves.get_mut().draws.clear();
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if let Some(r) = self.renderer.as_mut()
+                && let Some((_, direct)) = r.dx9_trial_device()
+            {
+                r.set_dx9_trial_flat_faces(self.profile.dx9_plan(direct).flat);
+            }
             let mode = self.settings.horizon.entity_culling;
             #[cfg(feature = "legacy-d3d9-coverage-test")]
             let mode = self.profile.culling_override().unwrap_or(mode);
             self.dx9_shelves.get_mut().wall_eye = (!title
                 && mode != EntityCullingMode::Off
-                && self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(|r| r.dx9_direct_items_available()))
+                && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
             .then(|| shelf_dx9::wall_eye(camera, bob * spin, yaw, pitch))
             .flatten();
             self.dx9_scene.get_mut().begin_frame(

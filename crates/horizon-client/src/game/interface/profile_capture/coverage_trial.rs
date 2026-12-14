@@ -10,31 +10,58 @@ enum Variant {
     C,
     D,
 }
-impl Variant {
-    fn mode(self) -> EntityCullingMode {
-        match self {
-            Self::A | Self::C => EntityCullingMode::Asynchronous,
-            Self::B | Self::D => EntityCullingMode::Synchronous,
-        }
-    }
-    fn extended(self) -> bool {
-        matches!(self, Self::C | Self::D)
-    }
+// CPU preparation and wall policy are independent of the submission path.
+// A in wall_modes recreates the last accepted per-device behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::game) struct Plan {
+    pub(in crate::game) defer: bool,
+    pub(in crate::game) carts: bool,
+    pub(in crate::game) flat: bool,
+    pub(in crate::game) shelves: bool,
+    pub(in crate::game) motion: bool,
+    pub(in crate::game) stationary: bool,
+    pub(in crate::game) mobs: bool,
+    pub(in crate::game) adaptive: bool,
+}
+impl Plan {
+    const CPU: Self = Self {
+        defer: true,
+        carts: true,
+        flat: true,
+        shelves: false,
+        motion: false,
+        stationary: false,
+        mobs: false,
+        adaptive: false,
+    };
+    const DECOR: Self = Self {
+        shelves: true,
+        motion: true,
+        stationary: true,
+        ..Self::CPU
+    };
+    const CANDIDATE: Self = Self {
+        mobs: true,
+        adaptive: true,
+        ..Self::DECOR
+    };
 }
 
 impl Profile {
-    // Outside a trial allow visual checks of both candidates, keeping
-    // the player's mode. Inside, isolate one group at a time.
-    pub(in crate::game) fn extra_wall_checks(&self, mobs: bool) -> bool {
-        self.coverage_trial.as_ref().is_none_or(|r| r.extra(mobs))
+    pub(in crate::game) fn dx9_plan(&self, direct: bool) -> Plan {
+        self.coverage_trial
+            .as_ref()
+            .map_or(Plan::CANDIDATE, |r| r.plan(direct))
     }
     pub(in crate::game) fn culling_override(&self) -> Option<EntityCullingMode> {
-        self.coverage_trial.as_ref().map(|r| r.variant().mode())
+        self.coverage_trial.as_ref().map(Run::mode)
     }
 }
 
-pub(super) const SCENES: [&str; 2] = ["wall_modes", "mob_modes"];
+pub(super) const SCENES: [&str; 3] = ["wall_modes", "mob_modes", "cpu_modes"];
+const WALLS: usize = 0;
 const MOBS: usize = 1;
+const CPU: usize = 2;
 const AMPLITUDE: f64 = 0.18;
 const CYCLES: f64 = 2.0;
 const TURN: f32 = 6.;
@@ -209,8 +236,47 @@ impl Run {
         }
     }
 
-    fn extra(&self, mobs: bool) -> bool {
-        (self.scene == MOBS) == mobs && self.variant().extended()
+    fn mode(&self) -> EntityCullingMode {
+        if self.scene == MOBS && self.variant() == Variant::B {
+            EntityCullingMode::Synchronous
+        } else {
+            EntityCullingMode::Asynchronous
+        }
+    }
+
+    fn plan(&self, direct: bool) -> Plan {
+        use Variant::*;
+        match (self.scene, self.variant()) {
+            (WALLS, A) if !direct => Plan::default(),
+            (WALLS, A) => Plan {
+                stationary: false,
+                ..Plan::DECOR
+            },
+            (WALLS, B) | (CPU, A) => Plan::CPU,
+            (WALLS, C) => Plan {
+                shelves: true,
+                ..Plan::CPU
+            },
+            (WALLS, D) | (MOBS, A | B) => Plan::DECOR,
+            (MOBS, C) => Plan::CANDIDATE,
+            (MOBS, D) => Plan {
+                adaptive: false,
+                ..Plan::CANDIDATE
+            },
+            (CPU, B) => Plan {
+                defer: false,
+                ..Plan::CPU
+            },
+            (CPU, C) => Plan {
+                carts: false,
+                ..Plan::CPU
+            },
+            (CPU, D) => Plan {
+                flat: false,
+                ..Plan::CPU
+            },
+            _ => unreachable!(),
+        }
     }
 
     fn arm(&self) -> usize {
@@ -368,15 +434,11 @@ impl Game<'_> {
         {
             return self.profiler_status();
         }
-        if !self
-            .renderer
-            .as_ref()
-            .is_some_and(|r| r.dx9_direct_items_available())
-        {
-            return self.notify(lines::error(
-                "This trial requires DX9 software vertex processing with direct item draws.",
-            ));
-        }
+        let Some((software, direct)) = self.renderer.as_ref().and_then(|r| r.dx9_trial_device())
+        else {
+            return self.profiler_status();
+        };
+        let vp = if software { "swvp" } else { "hwvp" };
         let options = StartOptions {
             samples: false,
             gpu: GpuSwitch::Off,
@@ -393,10 +455,11 @@ impl Game<'_> {
         let sha = option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown");
         let vanilla = self.model_packs_are_vanilla();
         let cave = self.settings.horizon.cave_culling;
-        let labels = if scene == MOBS {
-            "base=679df3c1c7 A=async B=sync C=async_mobs D=sync_mobs"
-        } else {
-            "base=679df3c1c7 A=async B=sync C=async_extra D=sync_extra"
+        let labels = match scene {
+            WALLS => "base=679df3c1c7 A=accepted B=cpu C=cpu_shelves D=cpu_shelves_decor",
+            MOBS => "A=async B=sync C=async_adaptive D=async_full",
+            CPU => "A=all_cpu B=no_defer C=no_shared_carts D=no_flat_faces",
+            _ => unreachable!(),
         };
         let seconds = run.duration();
         let motion = format!(
@@ -406,7 +469,7 @@ impl Game<'_> {
             &mut self.profile.perf,
             now,
             format!(
-                "DX9 coverage scene={} sha={sha} warmup_s={WARMUP} blocks={} {motion} {labels} saved_culling={} motion_enabled={} precheck={} vanilla={} cave={cave} adapter={}",
+                "DX9 coverage scene={} sha={sha} vp={vp} direct={direct} warmup_s={WARMUP} blocks={} {motion} {labels} saved_culling={} motion_enabled={} precheck={} vanilla={} cave={cave} adapter={}",
                 SCENES[scene],
                 run.order().len(),
                 self.settings.horizon.entity_culling.name(),
@@ -488,7 +551,7 @@ impl Game<'_> {
 mod tests {
     use super::*;
     #[test]
-    fn mode_and_candidate_are_independent_and_only_touch_the_requested_group() {
+    fn cpu_wall_and_mob_trials_are_independent_on_both_devices() {
         for scene in 0..SCENES.len() {
             for reverse in [false, true] {
                 let mut run = Run::new(scene, reverse, 0.);
@@ -496,11 +559,34 @@ mod tests {
                     run.block = block;
                     let arm = run.arm();
                     assert_eq!(
-                        run.variant().mode().name(),
-                        ["async", "sync", "async", "sync"][arm]
+                        run.mode().name(),
+                        if scene == MOBS && arm == 1 {
+                            "sync"
+                        } else {
+                            "async"
+                        }
                     );
-                    assert_eq!(run.extra(false), scene != MOBS && arm >= 2);
-                    assert_eq!(run.extra(true), scene == MOBS && arm >= 2);
+                    for direct in [false, true] {
+                        let p = run.plan(direct);
+                        let previous = scene == WALLS && arm == 0;
+                        assert_eq!(
+                            p.defer,
+                            (!previous || direct) && !(scene == CPU && arm == 1)
+                        );
+                        assert_eq!(
+                            p.carts,
+                            (!previous || direct) && !(scene == CPU && arm == 2)
+                        );
+                        assert_eq!(p.flat, (!previous || direct) && !(scene == CPU && arm == 3));
+                        assert_eq!(
+                            p.shelves,
+                            (previous && direct) || scene == MOBS || (scene == WALLS && arm >= 2)
+                        );
+                        assert_eq!(p.stationary, scene == MOBS || (scene == WALLS && arm == 3));
+                        assert_eq!(p.motion, p.stationary || (previous && direct));
+                        assert_eq!(p.mobs, scene == MOBS && arm >= 2);
+                        assert_eq!(p.adaptive, scene == MOBS && arm == 2);
+                    }
                 }
             }
         }
@@ -568,7 +654,7 @@ mod tests {
                 let now = f64::from(n) / 10.;
                 let (p, yaw, pitch) = run.camera(([0.; 3], 0., 0.), now - 0.045);
                 let work = Work {
-                    mob_wall_hidden: if run.extra(true) { 2 } else { 0 },
+                    mob_wall_hidden: if run.plan(false).mobs { 2 } else { 0 },
                     ..Work::default()
                 };
                 let done = run.frame(now, (p, yaw, pitch, 70.), &[], work, |s| marks.push(s));

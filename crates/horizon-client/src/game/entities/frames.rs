@@ -756,10 +756,7 @@ impl Game<'_> {
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if dx9 {
-            let defer = self
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.dx9_direct_items_available())
+            let defer = self.dx9_defer_items()
                 && self.native_shaders.ray_reach.is_none()
                 && !self.occlusion.shadow_casters.0;
             let mut cache = self.dx9_shelves.borrow_mut();

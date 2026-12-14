@@ -470,12 +470,6 @@ impl Game<'_> {
         };
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let block_model_columns = self.dx9_block_model_columns(camera);
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let mut walls = if self.paintings.is_empty() {
-            None
-        } else {
-            self.dx9_walls(camera, super::shelf_dx9::Pass::Paintings)
-        };
         for p in &self.paintings {
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if block_model_columns.is_some_and(|keep| !keep(p.pos)) {
@@ -622,10 +616,6 @@ impl Game<'_> {
                 0.6,
             );
             self.finish_lit_entity(culling, p, out, entity_start);
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            if let Some(w) = &mut walls {
-                w.surviving_mesh(culling, out, entity_start);
-            }
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if let Some((_, count, _)) = &mut stat {
                 *count += u64::from(out.len() > entity_start);
@@ -637,10 +627,6 @@ impl Game<'_> {
             scene.current.paintings = count;
             scene.current.painting_vertices = (out.len() - first) as u64;
             scene.ranges[3] = first..out.len();
-        }
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        if let Some(w) = &walls {
-            w.report_to(self);
         }
     }
 }

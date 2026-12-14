@@ -1,4 +1,4 @@
-//! Current-frame proofs for DX9 SWVP. Preserve normal visibility rules,
+//! Current-frame proofs for DX9. Preserve normal visibility rules,
 //! including outlines, beams and a conservative fallback on uncertainty.
 use super::{Game, Mat4, ShelfDraw, Vec4, Vertex};
 use crate::game::dx9_scene::Work;
@@ -41,14 +41,6 @@ pub(in crate::game) enum Pass {
     Blocks,
     #[cfg(feature = "legacy-d3d9-coverage-test")]
     Mobs,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    Paintings,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    Boats,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    Cushions,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    Drops,
 }
 impl Pass {
     fn enabled(self, mode: EntityCullingMode, translated: bool, motion: bool) -> bool {
@@ -56,30 +48,13 @@ impl Pass {
             EntityCullingMode::Off => false,
             _ if self == Self::Shelf => true,
             EntityCullingMode::Asynchronous if translated => motion,
+            EntityCullingMode::Asynchronous => match self {
+                Self::Frames | Self::Carts => true,
+                #[cfg(feature = "legacy-d3d9-coverage-test")]
+                Self::Mobs => true,
+                _ => false,
+            },
             _ => false,
-        }
-    }
-
-    // Never override Off or an opt-out from the motion check.
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    fn trial_enabled(
-        self,
-        mode: EntityCullingMode,
-        translated: bool,
-        motion: bool,
-        extra: bool,
-    ) -> bool {
-        if mode == EntityCullingMode::Off
-            || (self != Self::Shelf
-                && mode == EntityCullingMode::Asynchronous
-                && translated
-                && !motion)
-        {
-            return false;
-        }
-        match self {
-            Self::Mobs | Self::Paintings | Self::Boats | Self::Cushions | Self::Drops => extra,
-            _ => extra || self.enabled(mode, translated, motion),
         }
     }
 
@@ -103,14 +78,46 @@ impl Pass {
             Self::Frames => 3072,
             #[cfg(feature = "legacy-d3d9-coverage-test")]
             Self::Mobs => 4096,
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            Self::Paintings | Self::Boats | Self::Cushions | Self::Drops => 1024,
             Self::Carts | Self::Stands => 1024,
         }
     }
 }
 
+// Misses can only skip our extra work. Every skipped model still goes
+// through Horizon's ordinary visibility and drawing path. Reset this
+// schedule every pass, even if the camera has not moved.
+#[cfg(feature = "legacy-d3d9-coverage-test")]
+#[derive(Default)]
+struct MobProbes {
+    misses: u8,
+    wait: u8,
+    skipped: u64,
+    skipped_vertices: u64,
+}
+
+#[cfg(feature = "legacy-d3d9-coverage-test")]
+impl MobProbes {
+    fn due(&mut self, vertices: usize) -> bool {
+        if self.wait == 0 {
+            return true;
+        }
+        self.wait -= 1;
+        self.skipped += 1;
+        self.skipped_vertices += vertices as u64;
+        false
+    }
+
+    fn record(&mut self, hidden: bool) {
+        // Probe the first two models, then one in 2, 4, 8 and at most 16.
+        // Resume full testing immediately on a confirmed wall.
+        self.misses = if hidden { 0 } else { (self.misses + 1).min(5) };
+        self.wait = (1 << self.misses.saturating_sub(1)) - 1;
+    }
+}
+
 pub(in crate::game) struct Walls<'a, F> {
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    probes: Option<MobProbes>,
     pass: Pass,
     grid: Grid,
     blocks: SyncOccluder<'a>,
@@ -131,23 +138,29 @@ impl Game<'_> {
     ) -> Option<Walls<'_, impl Fn([i32; 3]) -> bool + '_>> {
         let mode = self.settings.horizon.entity_culling;
         let eye = self.dx9_shelves.borrow().wall_eye?;
-        let translated = self
-            .occlusion
-            .asynchronous()
-            .is_some_and(|c| !c.camera_is_stationary());
+        // Without a worker Horizon falls back to Sync. Do not mistake
+        // an unavailable worker for a stationary Async camera.
+        let translated =
+            pass != Pass::Shelf && !self.occlusion.asynchronous()?.camera_is_stationary();
         let motion = self.settings.horizon.d3d9_async_motion_culling;
-        #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
-        let enabled = pass.enabled(mode, translated, motion);
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        let enabled = pass.trial_enabled(
-            mode,
-            translated,
-            motion,
-            self.profile.extra_wall_checks(pass == Pass::Mobs),
-        );
-        if !enabled {
+        if !pass.enabled(mode, translated, motion) {
             return None;
         }
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let probes = {
+            let (_, direct) = self.renderer.as_ref()?.dx9_trial_device()?;
+            let plan = self.profile.dx9_plan(direct);
+            let selected = match pass {
+                Pass::Shelf => plan.shelves,
+                Pass::Mobs => plan.mobs,
+                _ if translated => plan.motion,
+                _ => plan.stationary,
+            };
+            if !selected {
+                return None;
+            }
+            (pass == Pass::Mobs && plan.adaptive).then(MobProbes::default)
+        };
         if self.player.is_none()
             || self.spectator()
             || !self.model_packs_are_vanilla()
@@ -164,6 +177,8 @@ impl Game<'_> {
             return None;
         }
         Some(Walls {
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            probes,
             pass,
             grid,
             keep: self.dx9_block_model_columns(camera)?,
@@ -224,33 +239,31 @@ impl<F: Fn([i32; 3]) -> bool> Walls<'_, F> {
         self.check(lo, hi, vertices.len())
     }
 
-    /// Test only a completed model after the normal renderer kept it.
     #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub(in crate::game) fn surviving_mesh(
-        &mut self,
-        decision: EntityCullDecision,
-        out: &mut Vec<Vertex>,
-        start: usize,
-    ) {
-        // The caller has already handled the outline. A glowing entity
-        // also carries Bypass, which must never enter the wall test.
-        if Pass::eligible_model(decision, None, false) && self.mesh(&out[start..]) {
-            out.truncate(start);
+    pub(in crate::game) fn mob_mesh(&mut self, vertices: &[Vertex]) -> bool {
+        if vertices.is_empty() || vertices.len() > 8192 || self.grid.left == 0 {
+            return false;
         }
-    }
-
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub(in crate::game) fn report_to(&self, game: &Game<'_>) {
-        let mut scene = game.dx9_scene.borrow_mut();
-        if scene.active {
-            self.report(&mut scene.current);
+        if let Some(probes) = &mut self.probes
+            && !probes.due(vertices.len())
+        {
+            return false;
         }
+        let hidden = self.mesh(vertices);
+        if let Some(probes) = &mut self.probes {
+            probes.record(hidden);
+        }
+        hidden
     }
 
     pub(in crate::game) fn report(&self, work: &mut Work) {
         let probes = (self.pass.budget() - self.grid.left) as u64;
         #[cfg(feature = "legacy-d3d9-coverage-test")]
         if self.pass == Pass::Mobs {
+            if let Some(schedule) = &self.probes {
+                work.mob_wall_skipped += schedule.skipped;
+                work.mob_wall_skipped_vertices += schedule.skipped_vertices;
+            }
             work.mob_wall_passes += 1;
             work.mob_wall_queries += self.queries;
             work.mob_wall_candidates += self.candidates;
@@ -259,25 +272,6 @@ impl<F: Fn([i32; 3]) -> bool> Walls<'_, F> {
             work.mob_wall_probes += probes;
             work.mob_wall_lookups += self.grid.lookups as u64;
             work.mob_wall_exhausted += u64::from(self.grid.left == 0);
-            return;
-        }
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        if matches!(
-            self.pass,
-            Pass::Paintings | Pass::Boats | Pass::Cushions | Pass::Drops
-        ) {
-            work.other_wall_queries += self.queries;
-            work.other_wall_vertices += self.vertices;
-            work.other_wall_exhausted += u64::from(self.grid.left == 0);
-            work.other_wall_hidden += self.hidden;
-            work.other_wall_lookups += self.grid.lookups as u64;
-            match self.pass {
-                Pass::Paintings => work.wall_paintings += self.hidden,
-                Pass::Cushions => work.wall_cushions += self.hidden,
-                Pass::Boats => work.wall_boats += self.hidden,
-                Pass::Drops => work.wall_drops += self.hidden,
-                _ => {}
-            }
             return;
         }
         if self.pass == Pass::Shelf {
@@ -321,11 +315,21 @@ mod tests {
                 for mode in [Off, Synchronous, Asynchronous] {
                     assert_eq!(Pass::Shelf.enabled(mode, moved, on), mode != Off);
                     for pass in [Pass::Frames, Pass::Carts, Pass::Stands, Pass::Blocks] {
+                        let expected = if moved {
+                            on
+                        } else {
+                            matches!(pass, Pass::Frames | Pass::Carts)
+                        };
                         assert_eq!(
                             pass.enabled(mode, moved, on),
-                            mode == Asynchronous && moved && on
+                            mode == Asynchronous && expected
                         );
                     }
+                    #[cfg(feature = "legacy-d3d9-coverage-test")]
+                    assert_eq!(
+                        Pass::Mobs.enabled(mode, moved, on),
+                        mode == Asynchronous && (!moved || on)
+                    );
                 }
             }
         }
@@ -333,37 +337,31 @@ mod tests {
 
     #[cfg(feature = "legacy-d3d9-coverage-test")]
     #[test]
-    fn extra_checks_preserve_off_and_the_async_motion_opt_out() {
-        use EntityCullingMode::*;
-        for pass in [
-            Pass::Frames,
-            Pass::Carts,
-            Pass::Stands,
-            Pass::Blocks,
-            Pass::Mobs,
-            Pass::Boats,
-            Pass::Paintings,
-            Pass::Cushions,
-            Pass::Drops,
-        ] {
-            for extra in [false, true] {
-                assert!(!pass.trial_enabled(Off, false, true, extra));
-                assert!(!pass.trial_enabled(Off, true, true, extra));
-                assert!(!pass.trial_enabled(Asynchronous, true, false, extra));
-                assert_eq!(pass.trial_enabled(Asynchronous, false, false, extra), extra);
-                assert_eq!(pass.trial_enabled(Synchronous, true, false, extra), extra);
-                assert_eq!(
-                    pass.trial_enabled(Asynchronous, true, true, extra),
-                    extra
-                        || matches!(
-                            pass,
-                            Pass::Frames | Pass::Carts | Pass::Stands | Pass::Blocks
-                        )
-                );
+    fn open_crowds_back_off_only_the_extra_proof_and_a_hit_restarts_it() {
+        let mut probes = MobProbes::default();
+        let mut tested = Vec::new();
+        for i in 0..68 {
+            if probes.due(240) {
+                tested.push(i);
+                probes.record(false);
             }
         }
-        assert!(Pass::Shelf.trial_enabled(Asynchronous, true, false, false));
-        assert!(!Pass::Shelf.trial_enabled(Off, true, true, true));
+        assert_eq!(tested, [0, 1, 3, 7, 15, 31, 47, 63]);
+        assert_eq!((probes.skipped, probes.skipped_vertices), (60, 14400));
+        // The next group behind a wall must still be sampled, even after
+        // many failures. Once confirmed, each model needs its own proof.
+        let mut first = None;
+        for i in 0..68 {
+            if probes.due(240) {
+                first.get_or_insert(i);
+                probes.record(true);
+            } else {
+                assert!(first.is_none());
+            }
+        }
+        assert_eq!(first, Some(11));
+        let mut next_pass = MobProbes::default();
+        assert!(next_pass.due(240));
     }
 
     #[cfg(feature = "legacy-d3d9-coverage-test")]

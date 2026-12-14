@@ -2127,12 +2127,8 @@ impl Game<'_> {
             )
         });
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let mut shared = (self.carts.len() > 1
-            && self
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.dx9_direct_items_available()))
-        .then(dx9::Models::default);
+        let mut shared =
+            (self.carts.len() > 1 && self.dx9_share_carts()).then(dx9::Models::default);
         for c in &self.carts {
             let Some(model) = self.cart_models.models.get(&c.kind) else {
                 continue;

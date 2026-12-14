@@ -1667,12 +1667,6 @@ impl Game<'_> {
             glam::DVec3::new(WIDTH, HEIGHT, WIDTH),
             self.view_scale(),
         );
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let mut walls = if self.boats.is_empty() {
-            None
-        } else {
-            self.dx9_walls(camera, super::shelf_dx9::Pass::Boats)
-        };
         for b in &self.boats {
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(b.id) {
@@ -1793,14 +1787,6 @@ impl Game<'_> {
                 );
             }
             self.finish_lit_entity(culling, b, out, entity_start);
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            if let Some(w) = &mut walls {
-                w.surviving_mesh(culling, out, entity_start);
-            }
-        }
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        if let Some(w) = &walls {
-            w.report_to(self);
         }
     }
 }

@@ -8228,7 +8228,7 @@ impl Game<'_> {
                 && !modded
                 && skinned.is_none()
                 && super::shelf_dx9::Pass::eligible_model(culling, outline, beam.is_some())
-                && walls.mesh(&out[entity_start..])
+                && walls.mob_mesh(&out[entity_start..])
             {
                 out.truncate(entity_start);
                 true

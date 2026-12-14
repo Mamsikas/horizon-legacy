@@ -806,12 +806,6 @@ impl Game<'_> {
             super::entity_culling::default_range(glam::DVec3::splat(0.25), self.view_scale());
         let skinning = self.skinning();
         let lights = diffuse_lights(self.dim == Dim::Nether);
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let mut walls = if skinning || items.size_hint().1 == Some(0) {
-            None
-        } else {
-            self.dx9_walls(camera, super::shelf_dx9::Pass::Drops)
-        };
         for ItemEntityDraw {
             item,
             at,
@@ -940,17 +934,9 @@ impl Game<'_> {
                 }
             } else if let Some(culling) = culling {
                 self.finish_entity_occlusion(culling, item, out, entity_start);
-                #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-                if let Some(w) = &mut walls {
-                    w.surviving_mesh(culling, out, entity_start);
-                }
             } else {
                 self.cull_skinned(out, entity_start, skinned);
             }
-        }
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        if let Some(w) = &walls {
-            w.report_to(self);
         }
     }
 }

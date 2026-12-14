@@ -147,9 +147,6 @@ impl DisplayValues {
 pub struct EffectiveOutput {
     /// Whether the window uses the legacy renderer's capabilities.
     pub(crate) d3d9: bool,
-    /// The active SWVP device still supports direct item submission.
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
-    pub(crate) d3d9_direct_items: bool,
     /// The HDR output this renderer's destination offers.
     pub(crate) offered: Option<Output>,
     /// What this renderer's display last reported (`DisplayReading`).
@@ -210,8 +207,6 @@ impl EffectiveOutput {
             feature = "legacy-d3d9",
             not(feature = "win7-wgpu")
         )),
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        d3d9_direct_items: false,
         offered: None,
         system_hdr: None,
         reported: None,
@@ -347,8 +342,6 @@ pub(crate) fn resolve_output(
     let wanted = wanted(settings, caps, reading);
     EffectiveOutput {
         d3d9: false,
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        d3d9_direct_items: false,
         offered: caps.hdr,
         system_hdr: reading.hdr,
         reported: reading.luminance,

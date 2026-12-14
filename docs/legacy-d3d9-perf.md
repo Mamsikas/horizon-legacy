@@ -4682,3 +4682,75 @@ This establishes submitted geometry, not visible pixels or individual
 floors. Software vertex processing precedes depth rejection. Inspect
 the section graph's face connectivity and the ranges retained by
 `SolidCache::update`. The diagnostic did not change terrain selection.
+
+In `renderer/legacy/frame.rs`, Cave Culling calls `start_occlusion`
+and feeds the section graph to `sections.walk`. The graph in
+`gfx/occlusion.rs` follows connections between open faces of 16³ sections.
+An opening elsewhere in a section can keep sections under an opaque
+roof reachable. The current section can also contain geometry below the
+eye. `renderer/legacy/compat.rs` reports GPU occlusion unavailable.
+For Solid, trace which entry and exit faces admit each lower section,
+whether the graph is current and which selected groups reach the final
+draw ranges. Compare the same roof with and without Cave Culling, and
+count geometry after cluster clipping. Keep dirty sections and uncertain
+paths visible. No changes to terrain are part of the entity trials.
+
+### Async and Sync in the mall and around mobs, 14 December
+
+GMA3150 SWVP, 1024 × 600, build `6607adf056`, vanilla, Cave Culling on,
+precheck 64, motion enabled. All five captures completed. The 450 trial
+markers matched the log, including 10,200 frames with 9,516 measured.
+The first three captures at 14:45:05, 14:47:51 and 14:50:51 UTC used
+one mall pose. The 14:57:58 and 15:00:16 captures tested a group of
+68 cows behind a wall and in view. The two mob scenes have four rounds
+each in a single recording. They do not represent four independent runs.
+
+In this build A was accepted Async, B accepted Sync, C extended Async
+and D extended Sync. Both controls included the shelf test. A already
+included the translated eye checks for frames, carts, stands and dynamic
+block models. The mall extension checked surviving decorations and
+other small models. The mob extension instead checked complete posed
+CPU models including equipment. Rates use total frames over elapsed
+time. Wins compare four-arm rounds within a capture and phase.
+Positive median savings mean that C took less time than A.
+
+| Scene | Camera | A FPS | B FPS | C FPS | D FPS | C vs A | C wins | Median saved, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mall | Turn | 12.054 | 11.962 | 12.336 | 12.048 | +2.34% | 9/12 | 2.21 |
+| Mall | Move | 12.335 | 12.194 | 12.432 | 12.092 | +0.78% | 2/12 | −0.31 |
+| Behind wall | Turn | 24.706 | 24.045 | 25.888 | 24.294 | +4.78% | 4/4 | 1.84 |
+| Behind wall | Move | 20.104 | 24.026 | 23.963 | 23.986 | +19.19% | 4/4 | 7.74 |
+| In view | Turn | 19.898 | 19.671 | 19.210 | 19.172 | −3.46% | 0/4 | −1.85 |
+| In view | Move | 20.421 | 19.724 | 19.826 | 19.096 | −2.91% | 0/4 | −1.61 |
+
+**Mall.** With a fixed eye C rejected 18.52 cart models and
+9.90 framed items per frame in the added pass, with 6,913 fewer source
+vertices across carts, frames and stands. Dynamic conversion fell
+from 1.79 to 0.78 ms and dynamic submission from 12.65 to 10.53 ms,
+while geometry preparation rose from 8.79 to 9.61 ms. Retest the two
+largest contributors by themselves. During motion A already removed
+168.88 components or block queries per frame. The new painting pass
+saved just 80 vertices at the cost of 265 world lookups. No boats,
+cushions or drops were hidden. Retire these extra passes. Do not extend
+Sync. Its extra tests found no additional hidden models in the mall.
+
+All windows remain included. In the first moving A window the rate
+fell to 9.95 FPS, Solid rose to 38.54 ms and system CPU outside the
+process averaged 0.81 cores. C in that round managed 12.43 FPS, 31.38 ms
+and 0.10 cores respectively. This accounts for the sign change between
+the mean and paired median. It does not identify another process.
+With the existing motion checks A beat B in 11/12 moving rounds.
+
+**Mobs.** When moving behind the wall A and C both built 16,320
+vertices per frame. C rejected 67.60 of the 68 models, leaving about
+96 vertices. Conversion fell from 1.88 to 0.04 ms, submission from
+6.00 to 0.10 ms. Ordinary Sync already reached 24.03 FPS in this
+scene. At a fixed eye A still submitted 16.94 models, C only 0.17.
+With the group visible C made 68 extra queries and hid zero models.
+The moving mob preparation span rose from 4.48 to 5.60 ms. D also
+lost all four visible rounds in each phase against B. Keep the full
+Async scan only as a test reference. Compare a per-pass limit on
+unsuccessful probes against it. Keep Sync on its existing path.
+No outline, beam, device fallback or exhausted mob budget was observed.
+Validate those exceptions separately. This data says nothing about
+the HWVP cost of the new checks.

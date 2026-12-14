@@ -120,6 +120,8 @@ pub struct Renderer {
     entity_page_pending: bool,
     // Live geometry retains its own threshold when items activate the page.
     entity_page_items_only: bool,
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    trial_flat_faces: bool,
     entity_ranges: [u64; 5],
     static_entities: frame::static_entities::Cache,
     shelf_buffers: frame::shelf_buffers::Cache,
@@ -158,9 +160,19 @@ impl Renderer {
     ) {
         self.shelf_buffers.stage(items, profile);
     }
-    pub fn dx9_direct_items_available(&self) -> bool {
-        self.device.has_user_quad_indices()
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    pub fn dx9_trial_device(&self) -> Option<(bool, bool)> {
+        Some((
+            self.device.caps.software_vertices,
+            self.device.has_user_quad_indices(),
+        ))
     }
+
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    pub fn set_dx9_trial_flat_faces(&mut self, enabled: bool) {
+        self.trial_flat_faces = enabled;
+    }
+
     pub fn dx9_item_stats(&self) -> ItemBufferStats {
         self.shelf_buffers.stats
     }
@@ -435,6 +447,8 @@ impl Renderer {
             entity_stage_warned: false,
             entity_page_pending,
             entity_page_items_only: false,
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            trial_flat_faces: true,
             entity_ranges: [0; 5],
             static_entities: frame::static_entities::Cache::new(static_entity_budget),
             shelf_buffers: frame::shelf_buffers::Cache::new(

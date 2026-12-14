@@ -272,14 +272,14 @@ through the original vertex buffer. The `draws` and `vb_ns` counters
 cover both paths. `filter_ns` measures selection
 and packing inside submission. These CPU times include no GPU timestamps.
 
-### SWVP item stream
+### DX9 item stream
 
 Eligible shelf templates keep one quad in the live stream to preserve
 order and F3 boundaries. On a miss, the converter replaces this quad
 with the complete original template at the saved camera-relative
-translation and light. Eligible SWVP frames use the same scheme for bodies and items.
+translation and light. On both VP paths, eligible frames use the same scheme for bodies and items.
 
-Consecutive compatible direct draws share a submission even if the
+On SWVP, consecutive compatible direct draws share a submission even if the
 source storage has gaps. Keep the original order, texture, world
 transform and material. Live draws break groups. Limit the unfiltered
 input to the smaller of the adapter limit and 512 KiB. A rejected call
@@ -294,7 +294,7 @@ successful direct groups. A fully filtered range can be in a group, so
 use `draws` for the actual call count and check `sent`, `skipped` and
 `fallbacks` alongside frame times. HWVP keeps its original buffer path.
 
-### SWVP frame copies
+### DX9 frame copies
 
 Frame occlusion runs whenever the original decision asks for it.
 Store each oriented template's exact local
@@ -316,9 +316,9 @@ separate minecart model count, geometry, preparation and conversion.
 emitted into the dynamic stream before breaking overlays. The existing
 `eg_block_entities` lap includes more than just those live vertices.
 
-### SWVP minecarts and uniform faces
+### DX9 minecarts and uniform faces
 
-On SWVP devices with direct draws, prepare a display block once per
+On both VP paths, prepare a display block once per
 resolved state in the current cart pass. Its seed, default tint, terrain
 shade and atlas coordinates are common. Transform the original local positions with each cart's
 matrix and use its own light. The same kind can share its initial body
@@ -327,14 +327,14 @@ chest rendering, TNT effects and both visibility tests. Limit retained
 display arrays to eight states and 128 KiB in total. On overflow the
 original builder still renders the model.
 
-The SWVP converter groups ordinary opaque faces with a uniform normal,
+The DX9 converter groups ordinary opaque faces with a uniform normal,
 colour and light at all four corners. The two-way table checks the bits of all four
 UV pairs and validates the current atlas tile before reuse. A different
 light only updates the lightmap coordinates. Changes to colour, normals
 or dimension lighting refresh the diffuse colour. Positions are live.
 The regular atlas code places tiles and clips seams. A run stops at
 state, page, overlay and geometry boundaries. Nonuniform faces keep
-the existing converter. HWVP stays unchanged.
+the existing converter. Hardware timing is pending for HWVP.
 
 Measure preparation with `eg_minecarts` and conversion with `cart_convert_ns`,
 `stand_convert_ns` and `live_block_convert_ns` in the DX9 scene markers.
@@ -401,22 +401,50 @@ For resident ranges compare `static_input` with `static_sent + static_skipped`,
 These are CPU counts and submitted vertices. The GPU can still hide
 pixels in the depth test. See the [mall trials](legacy-d3d9-perf.md#mall-visibility-swvp-14-december).
 
-### Walls and shelves on SWVP
+### What the DX9 entity path owns
 
-For direct SWVP draws with vanilla models, test eligible shelf items
-against walls in both Sync and Async. Test the actual emitted geometry
-of special items against the frustum. In Async only, when the camera
-position changed and the worker cannot provide a usable result, add a
-current-frame test of surviving deferred frame bodies and items, live
-minecart and armour stand meshes and eligible dynamic block models.
-Keep the player's culling mode. Off bypasses both additions.
+* Horizon prepares the world, animation, model poses, draw distance,
+  frustum and ordinary Sync or Async decisions. The shared algorithms
+  live in `horizon-client-gameplay/src/{entity_occlusion,occlusion_culling}.rs`.
+  At upstream [1fe1560c28](https://github.com/horizon-rust/horizon/blob/1fe1560c288b7079fba168b0f5bb22f5ee3d4e90/crates/horizon-client-gameplay/src/entity_occlusion.rs#L225-L242)
+  all three Async query sites still skip translation. The worker still
+  [compares the exact eye position](https://github.com/horizon-rust/horizon/blob/1fe1560c288b7079fba168b0f5bb22f5ee3d4e90/crates/horizon-client-gameplay/src/occlusion_culling.rs#L905-L918).
+  Recheck those conditions at the next sync.
+* In `horizon-client/src/game.rs` the fork hooks into Horizon's CPU
+  preparation. `game/blocks/shelf_dx9`, the entity builders and the
+  DX9 timing hooks can reduce work before a vertex reaches the backend.
+  Guard these additions by Windows DX9 support and the active renderer.
+  Leave the common worker and the wgpu drawing path alone.
+* `horizon-client-render/src/renderer/unified.rs` dispatches to the
+  active backend. The DX9 implementation in `renderer/legacy/` converts
+  to physical atlas coordinates, groups draws and owns resident buffers.
+  `horizon-client-d3d9/src/device.rs` selects the VP mode, manages
+  the device and sends the actual draw calls.
+* HWVP performs vertex processing on the GPU. SWVP does it on the CPU.
+  Both rasterize on the GPU. Deferred expansion, shared cart poses,
+  face mapping and wall checks run before submission. Keep direct
+  user-memory draws, their item layout and the CPU selection of
+  individual back faces and static vertex ranges specific to SWVP.
+  Splitting a resident buffer to avoid GPU work can cost more driver
+  calls than it saves on HWVP.
 
-Graphics → Direct3D 9 → Async Culling in Motion is on by default.
-It controls only the extra wall checks when the Async eye translates.
-The setting is live and persists as `d3d9AsyncMotionCulling` in
-`horizon-graphics.txt`. It leaves the global Entity Culling mode and
-preset unchanged. The control is disabled in Off and Sync and when
-the active device cannot submit SWVP items directly. Shelf and ordinary
+### Walls and shelves on DX9
+
+With vanilla models, test eligible shelf items against walls in both
+Sync and Async. Check emitted geometry of special items against the
+frustum. In Async, test surviving frame bodies, framed items and carts
+at a fixed eye. When the camera changes position, the motion switch
+enables checks of those groups, armour stands and eligible dynamic
+block models. A worker's pending result alone can never hide a model.
+Keep glowing outlines, ray layers and shadow casters on their original
+paths. Off bypasses the extra checks. If the Async worker failed to
+start, Horizon falls back to Sync and the extra Async checks stay off.
+
+Graphics → Direct3D 9 → Async Entity Culling in Motion is on by default.
+The setting applies immediately on both VP paths and persists as
+`d3d9AsyncMotionCulling` in `horizon-graphics.txt`. It leaves the global
+Entity Culling mode and preset unchanged. The control requires an active
+DX9 device, Async and the default models. Shelf, fixed-eye and ordinary
 frustum checks are independent of the switch.
 
 Horizon ties a worker's hidden answer to the exact camera position
@@ -444,7 +472,8 @@ swapped items, banners, light changes and wall edits in motion.
   `shelf_vertices` for the original work. The view count covers special
   items discarded after emission. `moving_vertices` covers source mesh
   vertices saved in frames, carts and stands. `moving_blocks` counts
-  additional positive block queries before model emission. Ordinary
+  additional positive block queries before model emission. Historical
+  `moving_*` counters include fixed-eye frame and cart checks. Ordinary
   block queries and positive answers remain separate.
 * Compare `async_same_position` with `async_worker_frames`. Sum
   `moving_bodies`, `moving_items`, `moving_stands`, `moving_carts` and
@@ -453,69 +482,91 @@ swapped items, banners, light changes and wall edits in motion.
 
 See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
 
-### SWVP mode trials
+### DX9 entity trials on both VP paths
 
-Use the GMA3150, first person, vanilla models and a loaded scene with
-the normal distances. Use Async and leave **Async Culling in Motion**
-on. Only the render camera moves. Keep the player still until each
-automatic stop. Moving more than 0.05 blocks along any axis interrupts
-the run. Keep the original filenames and the matching log.
+Read the [previous measurements](legacy-d3d9-perf.md#async-and-sync-in-the-mall-and-around-mobs-14-december).
+The command names are retained. **The arm definitions have changed.**
+This is a focused trial before the 0.1 regression suite.
 
-| Order | Command | Scene | Repeats | Minimum per capture |
-| --- | --- | --- | ---: | ---: |
-| 1 | `/profiler start client wall_modes` | Face the displays inside the mall | 3 | 152 s |
-| 2 | `/profiler start client mob_modes` | Aim through a solid wall at a group of ordinary mobs within range | 1 | 104 s |
-| 3 | `/profiler start client mob_modes` | Aim at the same group in full view, at a similar distance | 1 | 104 s |
+Use one Win7 executable, DX9, first person, vanilla models, the usual
+distances, Async and **Async Entity Culling in Motion** on. Let the
+world load. Stand still and leave the mouse alone. Each command stops
+automatically. Run once per scene on the GMA3150 in SWVP and on a
+hardware VP adapter. Keep all four original filenames and the matching
+log per machine. Repeat close results before choosing a winner.
 
-Use an unobstructed, flat stretch of wall. Avoid windows, slabs and
-doorways for the hidden test. Do not use spectator mode. Walk past
-a doorway separately to check immediate reappearance. Also check an
-outlined mob behind a wall, a guardian beam, moving boats and their
-water masks, and turning a framed item. Toggle the motion setting in
-Async while walking to check the live switch. Restore it before timing.
+| Order | Command | Aim | Minimum |
+| --- | --- | --- | ---: |
+| 1 | `/profiler start client wall_modes` | Face the mall displays, including shelves and carts | 152 s |
+| 2 | `/profiler start client cpu_modes` | Same position and direction as step 1 | 152 s |
+| 3 | `/profiler start client mob_modes` | Group of ordinary mobs behind a solid wall | 104 s |
+| 4 | `/profiler start client mob_modes` | Same group in full view at a similar distance | 104 s |
 
-Every command runs a balanced four-way comparison, reversing the
-window order on alternate runs. Each window begins with 0.5 s of warm-up.
-The two measurements repeat the same ±6° turn, first at a fixed position
-and then with two ±0.18 block lateral sweeps. Each phase lasts 4.5 s
-inside the mall and 3 s in the mob trial. The culling mode override
-ends in the same frame before UI or settings I/O. The motion preference
-is always respected. A new run can reuse the last completed pose in the
-same session within 0.01 blocks per axis and 5°.
+Each of four balanced rounds visits every variant, reversing the order
+on alternate captures. After 0.5 s warm-up each window measures the
+same ±6° turn at a fixed eye and with two ±0.18 block lateral sweeps.
+Each phase lasts 4.5 s in the mall or 3 s around mobs. Only the render
+camera moves. Player displacement above 0.05 blocks along any axis
+interrupts the run. The previous completed pose is reused only within
+0.01 blocks per axis and 5°. The temporary mode override ends before
+UI or settings I/O. The player's motion preference remains in effect.
 
-| Arm | Mode | Additional checks in this trial |
-| --- | --- | --- |
-| A | Async | Accepted renderer at `679df3c1c7`, including motion checks |
-| B | Sync | Accepted renderer, including shelf checks |
-| C | Async | A plus the group being tested |
-| D | Sync | B plus the same group |
+| Trial | A | B | C | D |
+| --- | --- | --- | --- | --- |
+| `wall_modes` | Accepted per-device policy from `679df3c1c7` | Shared CPU preparation only | B plus shelf checks | C plus decoration checks |
+| `cpu_modes` | All three CPU changes | A without deferred shelf/frame copies and bounds | A without shared cart poses and displays | A without uniform face conversion |
+| `mob_modes` | Async without extra mob tests | Sync without extra mob tests | A with adaptive mob tests | A with every eligible mob tested |
 
-* `wall_modes` checks remaining frame bodies and items, carts, stands,
-  dynamic block models, paintings, dropped item models, boats and
-  cushions. Async pending answers never justify removing a model.
-  The historical `moving_*` fields still count the first four passes,
-  including at a fixed eye in C and D. Compare `other_wall_hidden` with
-  the sum of `wall_paintings`, `wall_boats`, `wall_cushions` and
-  `wall_drops`. The four new passes have 1,024 probes each.
-* `mob_modes` isolates ordinary CPU mob meshes and their equipment.
-  Test the complete posed model before the usual mesh query. Only a
-  positive current-frame proof can replace it. The pass has 4,096
-  probes. Keep outlines, guardian beams, GPU poses, modified models,
-  untrusted bounds and meshes above 8,192 vertices on the normal path.
-  Counts cover the model and its layers. Tags, fire, leashes and other
-  separate effects retain their own rendering rules.
-* Compare C with A and D with B within each phase. Compare A with B
-  directly for the accepted modes. Check the SHA, pose, `motion_enabled`,
-  `async_worker_frames`, `async_same_position` and `motion_disabled_frames`.
-  Check `mob_cpu_models = mob_stock_hidden + mob_wall_hidden + mob_sent`
-  and `mob_cpu_vertices = mob_stock_vertices + mob_wall_vertices + mob_vertices`.
-  Compare total survivors, since the new check can find a model the
-  original mesh check would have rejected. `mob_outlines` and `mob_beams`
-  count exceptions. `eg_mobs` includes projectiles and flames.
-* Outside the benchmarks the test package enables both candidate groups
-  for visual inspection in the player's mode. Off skips wall checks.
-  The Win7 branch build enables `legacy-d3d9-coverage-test`. Remove the
-  trial code and packaging switch after hardware validation.
+* The first two commands keep Async. On the GMA with direct submission
+  the previous policy already includes CPU changes, shelf checks and
+  the moving decoration pass. A vs D there isolates the fixed-eye
+  extension and provides a repeatability check during motion. On HWVP
+  compare B vs A, C vs B and D vs C. A keeps the older full CPU copies,
+  cart preparation and converter, without the additional wall checks.
+* `cpu_modes` disables all extra wall checks to isolate the three CPU
+  costs. Compare A to B, C and D individually. Look for actual uses via
+  `shelf_deferred`, `item_deferred`, `body_deferred`, `cart_shared_poses`,
+  `cart_shared_vertices`, `flat_hits` and the corresponding timings.
+  A feature with no eligible work is unmeasured.
+* `mob_modes` keeps shared CPU preparation and shelves throughout.
+  The extra pass checks complete posed meshes after generation. Ordinary
+  visibility rules handle every model it skips. C tests the first two
+  eligible models, then one in 2, 4, 8 and 16 after successive misses.
+  A positive proof restores checks on every model. The schedule resets
+  every frame. It never hides another model based on a previous answer.
+  Compare `mob_wall_queries`, `mob_wall_skipped`, `mob_wall_skipped_vertices`
+  and `mob_wall_hidden`. Verify `mob_cpu_models = mob_stock_hidden +
+  mob_wall_hidden + mob_sent` and the equivalent vertex totals. Count
+  outlines and beams separately. Models above 8,192 vertices, mods and
+  GPU poses use normal rendering. The pass has 4,096 probes.
+* Match the SHA, adapter, actual `vp`, `direct`, pose and completion
+  flags. Check `swvp_frames + hwvp_frames = frames` and
+  `direct_frames <= swvp_frames`. Compare `deferred_enabled_frames`,
+  `shared_cart_frames` and `flat_face_frames` with the actual work.
+  Check moving and fixed-eye totals separately, including
+  `async_same_position` and `motion_disabled_frames`.
+* Outside the trial the test package uses adaptive mob checks in Async
+  for visual inspection. Check a doorway, wall edits, an outlined mob,
+  a guardian beam, frame rotation, a banner on a shelf, chest lids and
+  a device reset. Confirm immediate reappearance from behind a wall.
+  Turn the motion setting off and on while walking. Restore it before
+  timing. The branch build enables `legacy-d3d9-coverage-test`. Remove the
+  trial code and packaging switch before merge.
+
+### Planned 0.1 regression check
+
+Freeze the candidates after the focused trials. Rebuild the one-client
+control against `e976bb861b` with only the selected changes on the EE
+side. Validate that the 0.1 arm bypasses new preparation and submission
+paths, including wall checks. Use four balanced pairs of 75 measured
+seconds per variant per scene, plus warm-up. Cover the warehouse, the
+mall and a single-player Solid-dominated control. Keep a manually
+started and stopped server walk of about 150 s per arm on the same
+route. Repeat on SWVP and HWVP. Record hardware, actual VP, scene,
+camera, entity counts, submitted vertices, calls, CPU spans and timing
+tails for each arm. Investigate regressions by disabling one relevant
+group at a time. The full comparison alone cannot identify each change's
+contribution. Leave unrelated future work in separate PRs.
 
 ## Build, CI and validation
 
