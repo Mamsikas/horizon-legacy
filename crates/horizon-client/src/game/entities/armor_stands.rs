@@ -1664,6 +1664,12 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         // The stands' models posed on the GPU path (`mobs::skin`), when it runs this frame.
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let mut walls = if self.armor_stands.is_empty() {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Stands)
+        };
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut stat = self.dx9_scene.borrow().active.then(|| {
             (
@@ -1751,6 +1757,14 @@ impl Game<'_> {
                 self.ray_only(out, entity_start);
             } else if !self.tracked_entity_glowing(a.id) {
                 self.culled_for_rays(|| self.cull_skinned(out, entity_start, skinned));
+                #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                if culling.checks_vertices()
+                    && !skinning
+                    && let Some(w) = &mut walls
+                    && w.mesh(&out[entity_start..])
+                {
+                    out.truncate(entity_start);
+                }
             }
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if let Some((_, count, _)) = &mut stat {
@@ -1763,6 +1777,10 @@ impl Game<'_> {
             scene.current.stands = count;
             scene.current.stand_vertices = (out.len() - first) as u64;
             scene.ranges[4] = first..out.len();
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            if let Some(w) = &walls {
+                w.report(&mut scene.current);
+            }
         }
     }
     /// `ArmorStandRenderer.submit` for stand `a` under `base` (its

@@ -142,6 +142,10 @@ impl Renderer {
         self.as_d3d9()
             .is_some_and(legacy::Renderer::dx9_direct_items_available)
     }
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    pub fn dx9_roof_snapshot(&self) -> Option<String> {
+        self.as_d3d9().map(|r| r.roof_solid_snapshot())
+    }
     pub fn dx9_item_stats(&self) -> legacy::ItemBufferStats {
         self.as_d3d9()
             .map_or_else(Default::default, legacy::Renderer::dx9_item_stats)

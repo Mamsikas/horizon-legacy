@@ -27,6 +27,8 @@ pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
 mod resident;
+#[cfg(feature = "legacy-d3d9-coverage-test")]
+mod roof_probe;
 mod solid_cache;
 use atlas::{Pixels, Sprites};
 use entity_timing::EntityTiming;

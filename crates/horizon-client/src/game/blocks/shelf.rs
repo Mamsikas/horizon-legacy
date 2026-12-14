@@ -215,6 +215,8 @@ impl Game<'_> {
         let _shelf_span = columns
             .as_ref()
             .map(|_| horizon_client::spans::guard("eg_shelves"));
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let mut walls = self.dx9_walls(camera, super::shelf_dx9::Pass::Shelf);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut cache = columns.as_ref().map(|_| {
             let mut cache = self.dx9_shelves.borrow_mut();
@@ -321,6 +323,46 @@ impl Game<'_> {
                         place,
                         out,
                     );
+                    // Each accepted slot appends at most one draw and its
+                    // ordering quad. Retire both before computing later offsets.
+                    #[cfg(feature = "legacy-d3d9-coverage-test")]
+                    if let Some(walls) = &mut walls
+                        && out.len() > first
+                    {
+                        if let Some(draw) = cache.draws.last().filter(|d| d.first == first) {
+                            if walls.draw(draw) {
+                                cache.draws.pop();
+                                out.truncate(first);
+                                continue;
+                            }
+                        } else if matches!(result, Err("special")) {
+                            // Special item renderers can exceed the declared model
+                            // bounds. Test only the geometry they actually emitted.
+                            let source = &out[first..];
+                            if let Some(view) = self.view_frustum.as_ref()
+                                && source.len() <= 8192
+                                && let Some((lo, hi)) =
+                                    horizon_client::voxel_occlusion::Culler::bounds(
+                                        [0.; 3], source, 0,
+                                    )
+                                && !view.intersects(
+                                    glam::DVec3::from_array(lo).as_vec3(),
+                                    glam::DVec3::from_array(hi).as_vec3(),
+                                )
+                            {
+                                if scene.active {
+                                    scene.current.shelf_view_hidden += 1;
+                                    scene.current.shelf_view_vertices += source.len() as u64;
+                                }
+                                out.truncate(first);
+                                continue;
+                            }
+                            if walls.mesh(source) {
+                                out.truncate(first);
+                                continue;
+                            }
+                        }
+                    }
                     if scene.active && out.len() > first {
                         // Keep counts in original vertices even when this
                         // draw only reserves its position in the stream.
@@ -351,6 +393,10 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if scene.active {
             scene.ranges[0] = initial..out.len();
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if let Some(walls) = walls {
+                walls.report(&mut scene.current);
+            }
         }
     }
 }

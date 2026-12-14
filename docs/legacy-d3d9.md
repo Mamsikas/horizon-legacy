@@ -401,6 +401,101 @@ For resident ranges compare `static_input` with `static_sent + static_skipped`,
 These are CPU counts and submitted vertices. The GPU can still hide
 pixels in the depth test. See the [mall trials](legacy-d3d9-perf.md#mall-visibility-swvp-14-december).
 
+### SWVP wall trials
+
+The Win7 test package for `dx9-optimize-entity` enables
+`legacy-d3d9-coverage-test`. Use DX9 software VP with direct item draws,
+the usual mall settings, vanilla models and first person. Keep Entity
+Culling on Asynchronous. Let the world load and leave the player still.
+Movement over 0.05 blocks on an axis interrupts the capture. Leave the
+file names unchanged. Save all four client captures and the matching log.
+
+| Order | Location and command | Runs | Minimum per run |
+| --- | --- | ---: | ---: |
+| 1–3 | Face the displays inside the mall. `/profiler start client walls` | 3 | 152 s |
+| 4 | Solid roof over the displays. `/profiler start client roof` | 1 | 52.5 s |
+
+The first three runs use four balanced rounds each. After 0.5 s warm-up
+each window measures 4.5 s of ±6° yaw, then 4.5 s with the same yaw and
+two ±0.18 block lateral sweeps. Previous completed poses within 0.01
+blocks per axis and 5° are reused in the same session. Repeat runs reverse
+the order. `DX9 coverage` markers include the scene, SHA, actual camera
+and the phase totals. Compare `yaw_end` and `end` separately.
+
+* A uses the accepted renderer at `fa3809ec2b`, including static clipping.
+* B checks shelf items behind opaque blocks in Sync and Async. It also
+  tests the vertices actually emitted by special shelf item renderers
+  against the view. Those renderers can exceed their declared bounds.
+* C adds a DX9 check when the Async worker has no wall result because
+  the eye moved. Test surviving deferred frame bodies and items, live
+  cart and armour stand meshes and eligible dynamic block bounds.
+  Preserve the worker, Sync, glowing outlines and normal bypass rules.
+* D runs both checks and is active outside the tests. The optional
+  `culling` command still compares the three modes on A.
+
+Each pass starts with an empty 4 KiB direct-mapped block cache and its
+own lookup budget. The test visits the centre ray to skip open planes.
+Only a complete cross-section of ready full opaque blocks covering the
+entire padded model can prove occlusion. Use the current eye including
+bob. Unknown data, openings, pending edits or uploads, unsupported poses
+and exhausted budgets keep the draw. Inspect doors, screen edges,
+swapped items, banners, light changes and wall edits in motion.
+
+* `shelf_wall_probes` and `moving_wall_probes` include cache hits.
+  `lookups` counts calls to the readiness check. `exhausted` counts
+  passes that reached the budget. The shelf and block passes each have
+  4,096 probes, frames 3,072, carts and stands 1,024 each.
+* Add `shelf_view_vertices` and `shelf_wall_vertices` to the surviving
+  `shelf_vertices` for the original work. The view count covers special
+  items discarded after emission. `moving_vertices` covers source mesh
+  vertices saved in frames, carts and stands. `moving_blocks` counts
+  additional positive block queries before model emission. Ordinary
+  block queries and positive answers remain separate.
+* Compare `async_same_position` with `async_worker_frames`. Sum
+  `moving_bodies`, `moving_items`, `moving_stands`, `moving_carts` and
+  `moving_blocks` to cross-check `moving_wall_hidden`. Counts are CPU
+  work, independent of pixels rejected by the GPU.
+
+The roof command measures five seconds straight down and five seconds
+straight up per arm. A uses Off, B Sync, C Async, D Sync with the new
+shelf pass and E Async with that pass. The mode override applies during
+entity preparation and restores the saved setting in the same frame.
+All variants retain static clipping. Compare D with B and E with C.
+
+#### Reading the roof solid probe
+
+In `profile-20261214-122755Z.hzperf` at `ca36f21475` the first five-second
+block looking down recorded 25.86 ms/frame for `terrain solid`, 0.37 ms
+for `terrain indices/cold draws`, 0.05 ms for `visibility` and 0.03 ms
+for `terrain cache`. The last block looking up recorded 0.19 ms/frame
+for `terrain solid`. These are elapsed CPU-side spans including driver
+time. The old capture cannot locate the submitted terrain by height.
+
+For the Solid investigation, follow the `sections.walk` reachability
+callback in `renderer/legacy/frame.rs`, then `SolidCache::update` and
+the SWVP ranges passed to `DrawBatch::draw`. With cave culling enabled,
+the graph tests connectivity between section faces. An opening elsewhere
+in the section can admit an entire lower band even when the roof fills
+the viewport. The camera and roof can also lie inside one section.
+Depth rejection can hide all those pixels after software transformation.
+Check the height breakdown before attributing the time to lower floors.
+
+The new roof trial records `solid_ms` for each phase. Each
+`DX9 roof_solid` marker reads the final SWVP range list once at the
+end of the direction. The probe intersects resident section slices with
+the final solid and cutout intervals in their own arenas. It does not
+change the plan. The header records the cave culling setting.
+
+* `row=base_y,sections,vertices` counts contributing source sections and
+  vertices per 16-block vertical band. Compare against `eye_y`.
+* `selected` counts sections selected before solid packet filtering.
+  `ranges` counts resident ranges, `reused` flags plan reuse. Require
+  `resident == attributed` and `cold=0` before treating the rows as a
+  complete breakdown. Cold direct draws lack resident slices.
+* A lower row establishes submitted geometry from that band. It does
+  not establish which individual floor was drawn, how many pixels
+  passed depth testing or why the section graph reached that band.
+
 ## Build, CI and validation
 
 `tools/build_win7_client.sh` pins nightly-2026-11-11, uses rust-src/build-std and the
