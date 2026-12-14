@@ -4518,3 +4518,43 @@ item calls per frame and this A averaged 21.30. Upload history can
 change buffer origins, adjacency and tile placement. Only the layout
 trial reset the geometry every window. The series cannot isolate the
 cause of that difference. Use within-capture comparisons for speedups.
+
+### SWVP item plane tests
+
+The three December 14 GMA3150 captures from `8453bec535` completed all
+48 windows, matching 162 log markers. The starting eye and angles agree
+across the three captures without adjustment. The player stayed still
+and the render eye translated on all 3,623 measured frames (3,910 with
+warm-up). A disconnect and device resets in the log fall between tests.
+This view differs from the layout trial, so compare within this build.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | Pooled FPS | vs A | Wins vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, accepted layout | 10.573 | 10.721 | 10.803 | 10.699 | — | — | 101.87 |
+| B, local cells | 10.626 | 10.695 | 10.794 | 10.705 | +0.061% | 5/12 | 101.00 |
+| C, tilted planes | 10.617 | 10.722 | 10.807 | 10.715 | +0.153% | 6/12 | 100.39 |
+| D, both | 10.614 | 10.721 | 10.790 | 10.708 | +0.089% | 7/12 | 100.17 |
+
+Keep A. Both new checks ran, with zero untracked planes, stale pages,
+direct or layout fallbacks. B classified about 12,320 candidate quads
+per frame and C only 56. D tested 49,507 vertices and sent 28,709
+versus 49,494 and 28,885 in A. A's existing test already skipped
+20,608 vertices per frame. D sent only 0.61% fewer than A. Selection
+and packing rose from 1.293 to 1.315 ms, inside a combined resident
+item submission time of 10.577 vs 10.533 ms. Cumulative classification
+during warm-up averaged 4.30 / 9.69 / 4.45 / 9.89 ms for A/B/C/D.
+The arm-switch reclassification was specific to this trial.
+
+The first A window spent 1.43 ms/frame on framed item preparation
+versus 0.69 over the other eleven A windows. Keeping every measurement
+gives the rates above. Removing the entire first four-way round as a
+sensitivity check gives B −0.12%, C +0.05% and D −0.002% versus A.
+The small differences do not justify the extra code or setup.
+
+With resident buffers retained between windows, 104,183,536 out of
+104,333,944 directly submitted item vertices used the compact atlas.
+A averaged 10.96 item draws. All 73 invisible frames emitted zero body
+vertices. A still spent 8.61 ms on resident shelf items, 2.33 ms on
+shelf preparation and 3.25 ms on block entity preparation. The block
+entity pass includes several sources and cannot attribute those timings
+to a single model type.
