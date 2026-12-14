@@ -5271,6 +5271,10 @@ impl Game<'_> {
                 EntityCullingMode::Synchronous => work.sync_frames += 1,
                 EntityCullingMode::Asynchronous => {
                     work.async_frames += 1;
+                    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                    {
+                        work.motion_disabled_frames += u64::from(!self.settings.horizon.d3d9_async_motion_culling);
+                    }
                     if let Some(culler) = self.occlusion.asynchronous() {
                         work.async_worker_frames += 1;
                         work.async_same_position += u64::from(culler.camera_is_stationary());
@@ -8186,6 +8190,8 @@ impl Game<'_> {
                 view
             }
         });
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let view = view.map(|pose| self.coverage_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
@@ -8612,8 +8618,11 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         {
             self.dx9_shelves.get_mut().draws.clear();
+            let mode = self.settings.horizon.entity_culling;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let mode = self.profile.culling_override().unwrap_or(mode);
             self.dx9_shelves.get_mut().wall_eye = (!title
-                && self.settings.horizon.entity_culling != EntityCullingMode::Off
+                && mode != EntityCullingMode::Off
                 && self
                     .renderer
                     .as_ref()
@@ -8643,10 +8652,22 @@ impl Game<'_> {
             self.shader_pack_inputs(camera, alpha as f32, &sky)
         };
         if !title {
+            // Scope the DX9 culling override to entity preparation. Restore
+            // the saved choice in the same frame, before any UI or file I/O.
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            let saved_culling = self
+                .profile
+                .culling_override()
+                .filter(|_| self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
+                .map(|mode| std::mem::replace(&mut self.settings.horizon.entity_culling, mode));
             let (built, static_sections, visible_static_sections, static_stats) =
                 spans::time("entity_geometry", || {
                     self.entity_geometry(camera, alpha, billboard_frustum, entities)
                 });
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            if let Some(saved) = saved_culling {
+                self.settings.horizon.entity_culling = saved;
+            }
             entities = built;
             static_block_entities = static_sections;
             visible_static_block_entity_sections = visible_static_sections;

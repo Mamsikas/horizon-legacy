@@ -710,6 +710,12 @@ impl Game<'_> {
             return;
         };
         let sprites = &self.gui.atlas.sprites;
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let mut walls = if self.cushions.is_empty() {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Cushions)
+        };
         for c in &self.cushions {
             let a = aabb(c.bounds());
             let (lo, hi) = (a.min_position(), a.max_position());
@@ -755,6 +761,14 @@ impl Game<'_> {
                 out,
             );
             self.finish_lit_entity(culling, c, out, entity_start);
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            if let Some(w) = &mut walls {
+                w.surviving_mesh(culling, out, entity_start);
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        if let Some(w) = &walls {
+            w.report_to(self);
         }
     }
 }

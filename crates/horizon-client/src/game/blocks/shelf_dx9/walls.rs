@@ -1,8 +1,9 @@
-//! Extra proofs for DX9 SWVP only. Let the normal renderer make all
-//! visibility decisions first. The worker has no mesh proof for a
-//! translated eye. In that case check selected surviving DX9 draws.
+//! Current-frame proofs for DX9 SWVP. Preserve normal visibility rules,
+//! including outlines, beams and a conservative fallback on uncertainty.
 use super::{Game, Mat4, ShelfDraw, Vec4, Vertex};
 use crate::game::dx9_scene::Work;
+#[cfg(feature = "legacy-d3d9-coverage-test")]
+use crate::game::entity_culling::EntityCullDecision;
 use glam::DVec3;
 use horizon_client::{graphics::EntityCullingMode, voxel_occlusion::Culler};
 use horizon_client_gameplay::occlusion_culling::{SyncOccluder, opaque};
@@ -38,6 +39,16 @@ pub(in crate::game) enum Pass {
     Carts,
     Stands,
     Blocks,
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    Mobs,
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    Paintings,
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    Boats,
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    Cushions,
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    Drops,
 }
 impl Pass {
     fn enabled(self, mode: EntityCullingMode, translated: bool, motion: bool) -> bool {
@@ -49,10 +60,51 @@ impl Pass {
         }
     }
 
+    // Never override Off or an opt-out from the motion check.
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    fn trial_enabled(
+        self,
+        mode: EntityCullingMode,
+        translated: bool,
+        motion: bool,
+        extra: bool,
+    ) -> bool {
+        if mode == EntityCullingMode::Off
+            || (self != Self::Shelf
+                && mode == EntityCullingMode::Asynchronous
+                && translated
+                && !motion)
+        {
+            return false;
+        }
+        match self {
+            Self::Mobs | Self::Paintings | Self::Boats | Self::Cushions | Self::Drops => extra,
+            _ => extra || self.enabled(mode, translated, motion),
+        }
+    }
+
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    pub(in crate::game) fn eligible_model(
+        decision: EntityCullDecision,
+        outline: Option<u32>,
+        beam: bool,
+    ) -> bool {
+        outline.is_none()
+            && !beam
+            && matches!(
+                decision,
+                EntityCullDecision::CheckVertices | EntityCullDecision::Pending
+            )
+    }
+
     fn budget(self) -> usize {
         match self {
             Self::Shelf | Self::Blocks => 4096,
             Self::Frames => 3072,
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            Self::Mobs => 4096,
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            Self::Paintings | Self::Boats | Self::Cushions | Self::Drops => 1024,
             Self::Carts | Self::Stands => 1024,
         }
     }
@@ -83,11 +135,17 @@ impl Game<'_> {
             .occlusion
             .asynchronous()
             .is_some_and(|c| !c.camera_is_stationary());
-        if !pass.enabled(
+        let motion = self.settings.horizon.d3d9_async_motion_culling;
+        #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
+        let enabled = pass.enabled(mode, translated, motion);
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let enabled = pass.trial_enabled(
             mode,
             translated,
-            self.settings.horizon.d3d9_async_motion_culling,
-        ) {
+            motion,
+            self.profile.extra_wall_checks(pass == Pass::Mobs),
+        );
+        if !enabled {
             return None;
         }
         if self.player.is_none()
@@ -166,8 +224,62 @@ impl<F: Fn([i32; 3]) -> bool> Walls<'_, F> {
         self.check(lo, hi, vertices.len())
     }
 
+    /// Test only a completed model after the normal renderer kept it.
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    pub(in crate::game) fn surviving_mesh(
+        &mut self,
+        decision: EntityCullDecision,
+        out: &mut Vec<Vertex>,
+        start: usize,
+    ) {
+        // The caller has already handled the outline. A glowing entity
+        // also carries Bypass, which must never enter the wall test.
+        if Pass::eligible_model(decision, None, false) && self.mesh(&out[start..]) {
+            out.truncate(start);
+        }
+    }
+
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    pub(in crate::game) fn report_to(&self, game: &Game<'_>) {
+        let mut scene = game.dx9_scene.borrow_mut();
+        if scene.active {
+            self.report(&mut scene.current);
+        }
+    }
+
     pub(in crate::game) fn report(&self, work: &mut Work) {
         let probes = (self.pass.budget() - self.grid.left) as u64;
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if self.pass == Pass::Mobs {
+            work.mob_wall_passes += 1;
+            work.mob_wall_queries += self.queries;
+            work.mob_wall_candidates += self.candidates;
+            work.mob_wall_hidden += self.hidden;
+            work.mob_wall_vertices += self.vertices;
+            work.mob_wall_probes += probes;
+            work.mob_wall_lookups += self.grid.lookups as u64;
+            work.mob_wall_exhausted += u64::from(self.grid.left == 0);
+            return;
+        }
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if matches!(
+            self.pass,
+            Pass::Paintings | Pass::Boats | Pass::Cushions | Pass::Drops
+        ) {
+            work.other_wall_queries += self.queries;
+            work.other_wall_vertices += self.vertices;
+            work.other_wall_exhausted += u64::from(self.grid.left == 0);
+            work.other_wall_hidden += self.hidden;
+            work.other_wall_lookups += self.grid.lookups as u64;
+            match self.pass {
+                Pass::Paintings => work.wall_paintings += self.hidden,
+                Pass::Cushions => work.wall_cushions += self.hidden,
+                Pass::Boats => work.wall_boats += self.hidden,
+                Pass::Drops => work.wall_drops += self.hidden,
+                _ => {}
+            }
+            return;
+        }
         if self.pass == Pass::Shelf {
             work.shelf_wall_frames += 1;
             work.shelf_wall_queries += self.queries;
@@ -216,6 +328,56 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    #[test]
+    fn extra_checks_preserve_off_and_the_async_motion_opt_out() {
+        use EntityCullingMode::*;
+        for pass in [
+            Pass::Frames,
+            Pass::Carts,
+            Pass::Stands,
+            Pass::Blocks,
+            Pass::Mobs,
+            Pass::Boats,
+            Pass::Paintings,
+            Pass::Cushions,
+            Pass::Drops,
+        ] {
+            for extra in [false, true] {
+                assert!(!pass.trial_enabled(Off, false, true, extra));
+                assert!(!pass.trial_enabled(Off, true, true, extra));
+                assert!(!pass.trial_enabled(Asynchronous, true, false, extra));
+                assert_eq!(pass.trial_enabled(Asynchronous, false, false, extra), extra);
+                assert_eq!(pass.trial_enabled(Synchronous, true, false, extra), extra);
+                assert_eq!(
+                    pass.trial_enabled(Asynchronous, true, true, extra),
+                    extra
+                        || matches!(
+                            pass,
+                            Pass::Frames | Pass::Carts | Pass::Stands | Pass::Blocks
+                        )
+                );
+            }
+        }
+        assert!(Pass::Shelf.trial_enabled(Asynchronous, true, false, false));
+        assert!(!Pass::Shelf.trial_enabled(Off, true, true, true));
+    }
+
+    #[cfg(feature = "legacy-d3d9-coverage-test")]
+    #[test]
+    fn a_pending_worker_result_never_overrides_an_outline_or_guardian_beam() {
+        use EntityCullDecision::*;
+        for decision in [CheckVertices, Pending] {
+            assert!(Pass::eligible_model(decision, None, false));
+            assert!(!Pass::eligible_model(decision, Some(0), false));
+            assert!(!Pass::eligible_model(decision, Some(0xffffff), true));
+            assert!(!Pass::eligible_model(decision, None, true));
+        }
+        for decision in [Bypass, Hidden, Rays] {
+            assert!(!Pass::eligible_model(decision, None, false));
         }
     }
 

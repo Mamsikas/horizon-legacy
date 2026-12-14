@@ -7897,6 +7897,18 @@ impl Game<'_> {
         let viewer = self.player_team();
         self.rendered_mobs.set(0);
         let (skinning, listened) = (self.skinning(), self.mob_render_listened());
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let mut mob_walls = if self.mobs.is_empty()
+            || skinning
+            || listened
+            || !mod_api::__private::mods().is_empty()
+        {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Mobs)
+        };
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let count_mobs = self.dx9_scene.borrow().active;
         // What custom entity model animations read of the frame.
         horizon_client::mobs::cem_anim::set_frame(horizon_client::mobs::cem_anim::Frame {
             time: self.world.game_time as f64 + alpha,
@@ -7985,6 +7997,15 @@ impl Game<'_> {
                 EntityCullDecision::CheckVertices
             };
             let culling = self.sighted_decision(sight, || culling);
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            if count_mobs && sight.camera {
+                let w = &mut self.dx9_scene.borrow_mut().current;
+                w.mob_in_view += 1;
+                w.mob_outlines += u64::from(outline.is_some());
+                w.mob_beams += u64::from(beam.is_some());
+                w.mob_pre_hidden += u64::from(culling.hides_entity());
+                w.mob_pending += u64::from(culling == EntityCullDecision::Pending);
+            }
             if culling.hides_entity() {
                 continue;
             }
@@ -8197,9 +8218,41 @@ impl Game<'_> {
                 self.ray_only(out, entity_start);
                 continue;
             }
-            if outline.is_none() && culling.checks_vertices() && beam.is_none() {
+            // Only test the completed CPU model, including the held and worn
+            // layers. A positive proof replaces the ordinary mesh query. Keep
+            // the original query on any uncertainty, including budget exhaustion.
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            let mob_input = out.len() - entity_start;
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            let wall_hidden = if let Some(walls) = &mut mob_walls
+                && !modded
+                && skinned.is_none()
+                && super::shelf_dx9::Pass::eligible_model(culling, outline, beam.is_some())
+                && walls.mesh(&out[entity_start..])
+            {
+                out.truncate(entity_start);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(windows, feature = "legacy-d3d9-coverage-test")))]
+            let wall_hidden = false;
+            if !wall_hidden && outline.is_none() && culling.checks_vertices() && beam.is_none() {
                 // What the GPU draws of the mob counts by its bounds' corners.
                 self.culled_for_rays(|| self.cull_skinned(out, entity_start, skinned));
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            if count_mobs && mob_input != 0 {
+                let w = &mut self.dx9_scene.borrow_mut().current;
+                let kept = out.len() - entity_start;
+                w.mob_cpu_models += 1;
+                w.mob_cpu_vertices += mob_input as u64;
+                if !wall_hidden && kept == 0 {
+                    w.mob_stock_hidden += 1;
+                    w.mob_stock_vertices += mob_input as u64;
+                }
+                w.mob_sent += u64::from(kept > 0);
+                w.mob_vertices += kept as u64;
             }
             // The mob with what it holds and wears, once nothing more can drop it. Its beam,
             // next, is no surface of it: Horizon's to draw.
@@ -8224,6 +8277,14 @@ impl Game<'_> {
                     uv,
                     out,
                 );
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        if count_mobs {
+            let w = &mut self.dx9_scene.borrow_mut().current;
+            w.mob_loaded = self.mobs.len() as u64;
+            if let Some(walls) = mob_walls {
+                walls.report(w);
             }
         }
         // What follows isn't a tracked mob: close the last one's span.

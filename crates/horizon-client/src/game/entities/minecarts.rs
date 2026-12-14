@@ -2312,7 +2312,8 @@ impl Game<'_> {
             horizon_client::mobs::render::draw(model, m, poses, uv, 0xFFFF_FFFF, packed, 0, out);
             self.finish_lit_entity(culling, c, out, entity_start);
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if culling.checks_vertices()
+            if (culling.checks_vertices()
+                || culling == super::entity_culling::EntityCullDecision::Pending)
                 && let Some(w) = &mut walls
                 && w.mesh(&out[entity_start..])
             {

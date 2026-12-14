@@ -141,6 +141,8 @@ struct FramedItem {
     matrix: glam::Mat4,
     light: u8,
     cull: bool,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pending: bool,
     kind: &'static str,
     owner: OwnerState,
 }
@@ -939,7 +941,7 @@ impl Game<'_> {
                     self.finish_lit_entity(culling, f, out, entity_start);
                 }
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                if checked
+                if (checked || culling == super::entity_culling::EntityCullDecision::Pending)
                     && out.len() > entity_start
                     && let (Some(w), Some(draw)) = (&mut walls, resident.as_ref())
                     && w.draw(draw)
@@ -1035,6 +1037,8 @@ impl Game<'_> {
                 matrix: m.as_mat4(),
                 light: item_light,
                 cull: cull_contents,
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                pending: culling == super::entity_culling::EntityCullDecision::Pending,
                 kind: f.kind(),
                 // `ItemFrameRenderer.extractRenderState` hands the frame entity
                 // itself to the item model (`updateForNonLiving`), so a framed
@@ -1090,7 +1094,7 @@ impl Game<'_> {
                     self.cull_skinned(out, entity_start, None);
                 }
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                if checked
+                if (checked || item.pending)
                     && out.len() > entity_start
                     && let (Some(w), Some(draw)) = (&mut walls, draw)
                     && w.draw(draw)

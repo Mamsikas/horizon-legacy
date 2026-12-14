@@ -453,6 +453,70 @@ swapped items, banners, light changes and wall edits in motion.
 
 See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
 
+### SWVP mode trials
+
+Use the GMA3150, first person, vanilla models and a loaded scene with
+the normal distances. Use Async and leave **Async Culling in Motion**
+on. Only the render camera moves. Keep the player still until each
+automatic stop. Moving more than 0.05 blocks along any axis interrupts
+the run. Keep the original filenames and the matching log.
+
+| Order | Command | Scene | Repeats | Minimum per capture |
+| --- | --- | --- | ---: | ---: |
+| 1 | `/profiler start client wall_modes` | Face the displays inside the mall | 3 | 152 s |
+| 2 | `/profiler start client mob_modes` | Aim through a solid wall at a group of ordinary mobs within range | 1 | 104 s |
+| 3 | `/profiler start client mob_modes` | Aim at the same group in full view, at a similar distance | 1 | 104 s |
+
+Use an unobstructed, flat stretch of wall. Avoid windows, slabs and
+doorways for the hidden test. Do not use spectator mode. Walk past
+a doorway separately to check immediate reappearance. Also check an
+outlined mob behind a wall, a guardian beam, moving boats and their
+water masks, and turning a framed item. Toggle the motion setting in
+Async while walking to check the live switch. Restore it before timing.
+
+Every command runs a balanced four-way comparison, reversing the
+window order on alternate runs. Each window begins with 0.5 s of warm-up.
+The two measurements repeat the same ±6° turn, first at a fixed position
+and then with two ±0.18 block lateral sweeps. Each phase lasts 4.5 s
+inside the mall and 3 s in the mob trial. The culling mode override
+ends in the same frame before UI or settings I/O. The motion preference
+is always respected. A new run can reuse the last completed pose in the
+same session within 0.01 blocks per axis and 5°.
+
+| Arm | Mode | Additional checks in this trial |
+| --- | --- | --- |
+| A | Async | Accepted renderer at `679df3c1c7`, including motion checks |
+| B | Sync | Accepted renderer, including shelf checks |
+| C | Async | A plus the group being tested |
+| D | Sync | B plus the same group |
+
+* `wall_modes` checks remaining frame bodies and items, carts, stands,
+  dynamic block models, paintings, dropped item models, boats and
+  cushions. Async pending answers never justify removing a model.
+  The historical `moving_*` fields still count the first four passes,
+  including at a fixed eye in C and D. Compare `other_wall_hidden` with
+  the sum of `wall_paintings`, `wall_boats`, `wall_cushions` and
+  `wall_drops`. The four new passes have 1,024 probes each.
+* `mob_modes` isolates ordinary CPU mob meshes and their equipment.
+  Test the complete posed model before the usual mesh query. Only a
+  positive current-frame proof can replace it. The pass has 4,096
+  probes. Keep outlines, guardian beams, GPU poses, modified models,
+  untrusted bounds and meshes above 8,192 vertices on the normal path.
+  Counts cover the model and its layers. Tags, fire, leashes and other
+  separate effects retain their own rendering rules.
+* Compare C with A and D with B within each phase. Compare A with B
+  directly for the accepted modes. Check the SHA, pose, `motion_enabled`,
+  `async_worker_frames`, `async_same_position` and `motion_disabled_frames`.
+  Check `mob_cpu_models = mob_stock_hidden + mob_wall_hidden + mob_sent`
+  and `mob_cpu_vertices = mob_stock_vertices + mob_wall_vertices + mob_vertices`.
+  Compare total survivors, since the new check can find a model the
+  original mesh check would have rejected. `mob_outlines` and `mob_beams`
+  count exceptions. `eg_mobs` includes projectiles and flames.
+* Outside the benchmarks the test package enables both candidate groups
+  for visual inspection in the player's mode. Off skips wall checks.
+  The Win7 branch build enables `legacy-d3d9-coverage-test`. Remove the
+  trial code and packaging switch after hardware validation.
+
 ## Build, CI and validation
 
 `tools/build_win7_client.sh` pins nightly-2026-11-11, uses rust-src/build-std and the
