@@ -25,7 +25,6 @@ const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 
 #[derive(Default)]
 pub(super) struct Cache {
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
     pub(super) wall_eye: Option<glam::DVec3>,
     pub(super) defer: bool,
     pub(super) defer_bodies: bool,
@@ -41,10 +40,8 @@ pub(super) struct Cache {
     body_vertices: usize,
 }
 
-#[cfg(feature = "legacy-d3d9-coverage-test")]
 #[path = "shelf_dx9/walls.rs"]
 mod walls;
-#[cfg(feature = "legacy-d3d9-coverage-test")]
 pub(super) use walls::{Pass, wall_eye};
 
 struct Model {

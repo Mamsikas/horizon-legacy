@@ -4614,3 +4614,71 @@ still generated 864 vertices every frame, even facing up. Special item
 renderers bypass the ordinary quad bounds check. The whole shelf pass,
 including scanning and resolution, took about 2.23 ms facing up. The
 capture cannot assign that whole cost to the banners.
+
+### SWVP wall checks, 14 December
+
+GMA3150, build `68704e923f`, vanilla models and cave culling on. The
+four completed profiles match the log, including all 307 trial markers
+and 10 terrain snapshots. There were 7,899 frames, 7,565 measured.
+The indoor captures at 13:46:13, 13:49:11 and 13:52:07 UTC had the same
+anchor and four balanced rounds each. They kept Async throughout.
+Each window paired 4.5 s turning in place with 4.5 s turning and sliding
+sideways. Rates include all measured frames and elapsed time.
+
+| Variant | Turning, FPS | Moving, FPS | Geometry, ms moving | Convert, ms moving | Dynamic submit, ms moving |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A, accepted static clipping | 11.589 | 10.889 | 8.93 | 3.20 | 19.85 |
+| B, shelf checks | 11.721 | 11.002 | 9.46 | 3.06 | 17.98 |
+| C, translated eye checks | 11.575 | 12.077 | 9.36 | 0.98 | 13.75 |
+| D, both | 11.839 | 12.374 | 9.89 | 0.84 | 11.67 |
+
+**Keep both.** D beat A in 12/12 translated rounds, saving a median
+10.88 ms per frame. The three A to D pairs were 10.838 to 12.364,
+10.926 to 12.381 and 10.902 to 12.378 FPS. C beat A in 12/12 translated
+rounds and did no extra work at a fixed eye. The shelf pass won 11/12
+rounds against A in each phase and 12/12 against C in each phase.
+D versus C saved a median 2.06 ms turning and 1.92 ms moving. These
+comparisons measure the same scene. The earlier Sync runs used a
+different build and camera.
+
+The worker was present in every indoor frame. The same-position guard
+passed in all 2,554 fixed-eye frames and none of the 2,530 translated
+ones. D saved 32 frame bodies, 19.69 contents, 20 carts, 15.22 stands
+and 82.05 dynamic block queries per moving frame, 168.95 positives in
+255.65 checks. Some of those checks concern different parts of one
+entity. The first four groups saved 15,422 source vertices. Live block
+vertices fell from 10,311 to 6,057. The shelf pass saved another 20.74
+items and 6,745 source vertices, with 228 world lookups per frame.
+There were no exhausted budgets, stale pages, invisible frame body
+vertices or layout fallbacks. At a fixed eye D still drew 20 carts and
+23.70 framed items per frame. The indoor registry snapshots contained
+436 frames, 46 armour stands, 20 hopper minecarts and 17 paintings.
+There were no ordinary living mobs in those snapshots.
+
+**Roof.** One capture at 13:40:12 UTC, five seconds per direction and
+variant. Looking down, the shelf pass raised Sync from 18.75 to 20.22
+FPS and Async from 18.49 to 19.84. It hid 36 shelf items behind blocks
+using 73 probes and seven world lookups per frame. The frustum removed
+nine special items (864 vertices) in both directions. No shelf items
+remained. Sync still submitted 48 live block vertices and zero framed
+items, Async 156 and 7.8 respectively with shelves enabled. This short
+stationary trial does not measure either mode in motion.
+
+**Terrain handoff.** Eye Y = −10.096. All five down snapshots had 24
+selected sections, 140 resident ranges, zero cold draws and 79,904 of
+79,904 vertices attributed. The final solid and cutout intervals were
+intersected with their source section slices once per direction.
+
+| Section base Y | Contributing sections | Vertices looking down | Vertices looking up |
+| ---: | ---: | ---: | ---: |
+| −16 | 4 down, 1 up | 9,528 | 384 |
+| −32 | 11 | 60,916 | 0 |
+| −48 | 1 | 364 | 0 |
+| −64 | 6 | 9,096 | 0 |
+
+70,376 vertices (88.1%) came from sections strictly below the camera's
+16-block band. The solid span was 25.14–25.36 ms down and 0.19 ms up.
+This establishes submitted geometry, not visible pixels or individual
+floors. Software vertex processing precedes depth rejection. Inspect
+the section graph's face connectivity and the ranges retained by
+`SolidCache::update`. The diagnostic did not change terrain selection.

@@ -1890,76 +1890,6 @@ impl BlockEntityRenderer {
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
     ) {
-        self.render_cached_with_observer(
-            scene,
-            blocks,
-            cache_candidates,
-            options,
-            membership_revision,
-            section_revision,
-            out,
-            |_, _, _, _| {},
-        )
-    }
-
-    /// Client captures only. Use the existing end-of-model callback so the
-    /// profile can count actual live vertices without a second mesh walk.
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_with_dx9_counts<'a>(
-        &self,
-        scene: &Scene,
-        blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        cache_candidates: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        options: CacheOptions,
-        membership_revision: u64,
-        section_revision: impl Fn([i32; 3]) -> Option<StaticSectionRevision>,
-        out: &mut Vec<Vertex>,
-        counts: &mut [[u64; 2]; 4],
-    ) -> (
-        Arc<[StaticSectionSnapshot]>,
-        Vec<[i32; 3]>,
-        StaticCacheFrameStats,
-    ) {
-        self.render_cached_with_observer(
-            scene,
-            blocks,
-            cache_candidates,
-            options,
-            membership_revision,
-            section_revision,
-            out,
-            |_, state, start, out| {
-                if out.len() > start {
-                    let i = match self.kind(state) {
-                        Kind::Sign { .. } => 0,
-                        Kind::Banner { .. } => 1,
-                        Kind::Skull { .. } => 2,
-                        _ => 3,
-                    };
-                    counts[i][0] += 1;
-                    counts[i][1] += (out.len() - start) as u64;
-                }
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_cached_with_observer<'a>(
-        &self,
-        scene: &Scene,
-        blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        cache_candidates: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        options: CacheOptions,
-        membership_revision: u64,
-        section_revision: impl Fn([i32; 3]) -> Option<StaticSectionRevision>,
-        out: &mut Vec<Vertex>,
-        after: impl FnMut([i32; 3], u32, usize, &mut Vec<Vertex>),
-    ) -> (
-        Arc<[StaticSectionSnapshot]>,
-        Vec<[i32; 3]>,
-        StaticCacheFrameStats,
-    ) {
         // Warm every static model in the nearby loaded sections. This is
         // deliberately independent of the camera frustum, so a turn only
         // changes the section draw list below.
@@ -1983,7 +1913,7 @@ impl BlockEntityRenderer {
             options,
             out,
             |_, _, _| {},
-            after,
+            |_, _, _, _| {},
             true,
             Some(&section_revision),
             false,

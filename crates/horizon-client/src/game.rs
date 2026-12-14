@@ -5263,7 +5263,7 @@ impl Game<'_> {
         self.drain_transient_block_queue();
         self.prepare_entity_culling(camera);
         self.prepare_occlusion_culling(camera);
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         if self.dx9_scene.get_mut().active {
             let work = &mut self.dx9_scene.get_mut().current;
             match self.settings.horizon.entity_culling {
@@ -5587,10 +5587,15 @@ impl Game<'_> {
                     Vec::new()
                 };
             let shadow_only_at: HashSet<[i32; 3]> = shadow_only.iter().map(|b| b.0).collect();
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            let walls = self
-                .dx9_walls(camera, shelf_dx9::Pass::Blocks)
-                .map(std::cell::RefCell::new);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let walls = if camera_list.is_empty() {
+                None
+            } else {
+                self.dx9_walls(camera, shelf_dx9::Pass::Blocks)
+                    .map(std::cell::RefCell::new)
+            };
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let count_blocks = self.dx9_scene.borrow().active;
             let dynamic_visible = |pos: [i32; 3], state: u32, lo: glam::DVec3, hi: glam::DVec3| {
                 if off_screen(state) || shadow_only_at.contains(&pos) {
                     return true;
@@ -5619,13 +5624,13 @@ impl Game<'_> {
                     Vec3::new(hi.x - 0.06, hi.y - 0.06, hi.z - 0.06),
                 );
                 let hidden = self.block_entity_occluded(bounds);
-                #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-                if self.dx9_scene.borrow().active {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if count_blocks {
                     let mut stats = self.dx9_scene.borrow_mut();
                     stats.current.block_wall_queries += 1;
                     stats.current.block_wall_hidden += u64::from(hidden);
                 }
-                #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if !hidden
                     && let Some(w) = &walls
                     && w.borrow_mut().block(lo, hi)
@@ -5705,48 +5710,22 @@ impl Game<'_> {
                     .visible_block_entities_in_frustum(self.settings.chunk_fade, camera, None, None)
                     .filter(|(block, _)| self.live_block_entity_render(block.0, block.1))
                     .map(|(block, _)| block);
-                let models = self.res.block_entity_render();
-                let revision = |pos| r.block_entity_section_revision(pos);
-                let membership = r.block_entity_revision();
-                let render = || {
-                    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-                    if self.dx9_scene.borrow().active {
-                        let mut counts = [[0; 2]; 4];
-                        let result = models.render_with_dx9_counts(
-                            &scene,
-                            visible,
-                            cache_candidates,
-                            block_entity_cache,
-                            membership,
-                            revision,
-                            &mut out,
-                            &mut counts,
-                        );
-                        let mut profile = self.dx9_scene.borrow_mut();
-                        let w = &mut profile.current;
-                        [
-                            [w.live_signs, w.live_sign_vertices],
-                            [w.live_banners, w.live_banner_vertices],
-                            [w.live_skulls, w.live_skull_vertices],
-                            [w.live_other_blocks, w.live_other_vertices],
-                        ] = counts;
-                        return result;
-                    }
-                    models.render_with_gpu_cache_options(
-                        &scene,
-                        visible,
-                        cache_candidates,
-                        block_entity_cache,
-                        membership,
-                        revision,
-                        &mut out,
-                    )
-                };
                 (
                     static_block_entities,
                     visible_static_block_entity_sections,
                     static_block_entity_stats,
-                ) = render();
+                ) = self
+                    .res
+                    .block_entity_render()
+                    .render_with_gpu_cache_options(
+                        &scene,
+                        visible,
+                        cache_candidates,
+                        block_entity_cache,
+                        r.block_entity_revision(),
+                        |pos| r.block_entity_section_revision(pos),
+                        &mut out,
+                    );
             }
             // Mod block entities: their mods draw them (`native_block_entity_submit`),
             // culled by the bounds they give. A world without any (`has_mods`) has none
@@ -5772,7 +5751,6 @@ impl Game<'_> {
             {
                 let mut scene = self.dx9_scene.borrow_mut();
                 if scene.active {
-                    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
                     if let Some(w) = &walls {
                         w.borrow().report(&mut scene.current);
                     }
@@ -5788,7 +5766,7 @@ impl Game<'_> {
                     .block_entity_render()
                     .render_breaking(&scene, pos, state.0, stage, &mut out);
             }
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             drop(walls);
             // Keep F3 attribution out of the vertex format and the batching key.
             #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -8208,8 +8186,6 @@ impl Game<'_> {
                 view
             }
         });
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let view = view.map(|pose| self.coverage_camera(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
@@ -8636,26 +8612,14 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         {
             self.dx9_shelves.get_mut().draws.clear();
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            {
-                self.dx9_shelves.get_mut().wall_eye = (!title
-                    && self
-                        .profile
-                        .coverage_rules()
-                        .into_iter()
-                        .any(|enabled| enabled)
-                    && self
-                        .profile
-                        .culling_override()
-                        .unwrap_or(self.settings.horizon.entity_culling)
-                        != EntityCullingMode::Off
-                    && self
-                        .renderer
-                        .as_ref()
-                        .is_some_and(|r| r.dx9_direct_items_available()))
-                .then(|| shelf_dx9::wall_eye(camera, bob * spin, yaw, pitch))
-                .flatten();
-            }
+            self.dx9_shelves.get_mut().wall_eye = (!title
+                && self.settings.horizon.entity_culling != EntityCullingMode::Off
+                && self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.dx9_direct_items_available()))
+            .then(|| shelf_dx9::wall_eye(camera, bob * spin, yaw, pitch))
+            .flatten();
             self.dx9_scene.get_mut().begin_frame(
                 !title
                     && self.profile.perf.capturing()
@@ -8679,22 +8643,10 @@ impl Game<'_> {
             self.shader_pack_inputs(camera, alpha as f32, &sky)
         };
         if !title {
-            // Scope the DX9 culling override to entity preparation. Restore
-            // the saved choice in the same frame, before any UI or file I/O.
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            let saved_culling = self
-                .profile
-                .culling_override()
-                .filter(|_| self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
-                .map(|mode| std::mem::replace(&mut self.settings.horizon.entity_culling, mode));
             let (built, static_sections, visible_static_sections, static_stats) =
                 spans::time("entity_geometry", || {
                     self.entity_geometry(camera, alpha, billboard_frustum, entities)
                 });
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            if let Some(saved) = saved_culling {
-                self.settings.horizon.entity_culling = saved;
-            }
             entities = built;
             static_block_entities = static_sections;
             visible_static_block_entity_sections = visible_static_sections;

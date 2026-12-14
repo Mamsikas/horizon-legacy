@@ -2112,7 +2112,7 @@ impl Game<'_> {
         // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's mean
         // edge, scaled by the view scale.
         let range = (WIDTH + HEIGHT + WIDTH) / 3.0 * 64.0 * self.view_scale();
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut walls = if self.carts.is_empty() {
             None
         } else {
@@ -2311,7 +2311,7 @@ impl Game<'_> {
             };
             horizon_client::mobs::render::draw(model, m, poses, uv, 0xFFFF_FFFF, packed, 0, out);
             self.finish_lit_entity(culling, c, out, entity_start);
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             if culling.checks_vertices()
                 && let Some(w) = &mut walls
                 && w.mesh(&out[entity_start..])
@@ -2333,7 +2333,6 @@ impl Game<'_> {
             scene.current.carts = count;
             scene.current.cart_vertices = (out.len() - first) as u64;
             scene.ranges[5] = first..out.len();
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
             if let Some(w) = &walls {
                 w.report(&mut scene.current);
             }

@@ -209,14 +209,22 @@ impl Game<'_> {
 
     /// `ShelfRenderer`: three items face out, aligned to the bottom or centre.
     pub(super) fn shelf_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
+        let shelves = self
+            .world
+            .block_entities
+            .listed(horizon_client::block_entities::Listed::Shelf);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let columns = self.dx9_block_model_columns(camera);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let _shelf_span = columns
             .as_ref()
             .map(|_| horizon_client::spans::guard("eg_shelves"));
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let mut walls = self.dx9_walls(camera, super::shelf_dx9::Pass::Shelf);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut walls = if shelves.size_hint().1 == Some(0) {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Shelf)
+        };
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut cache = columns.as_ref().map(|_| {
             let mut cache = self.dx9_shelves.borrow_mut();
@@ -231,11 +239,7 @@ impl Game<'_> {
         let initial = out.len();
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut scene = self.dx9_scene.borrow_mut();
-        for (key, entity) in self
-            .world
-            .block_entities
-            .listed(horizon_client::block_entities::Listed::Shelf)
-        {
+        for (key, entity) in shelves {
             let BlockEntity::Shelf(shelf) = entity else {
                 continue;
             };
@@ -325,7 +329,6 @@ impl Game<'_> {
                     );
                     // Each accepted slot appends at most one draw and its
                     // ordering quad. Retire both before computing later offsets.
-                    #[cfg(feature = "legacy-d3d9-coverage-test")]
                     if let Some(walls) = &mut walls
                         && out.len() > first
                     {
@@ -393,7 +396,6 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if scene.active {
             scene.ranges[0] = initial..out.len();
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
             if let Some(walls) = walls {
                 walls.report(&mut scene.current);
             }

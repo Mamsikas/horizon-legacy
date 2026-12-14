@@ -734,8 +734,12 @@ impl Game<'_> {
         let dx9 = block_model_columns.is_some();
         #[cfg(not(all(windows, feature = "legacy-d3d9")))]
         let dx9 = false;
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let mut walls = self.dx9_walls(camera, super::shelf_dx9::Pass::Frames);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut walls = if self.item_frames.is_empty() {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Frames)
+        };
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut profile = self.dx9_scene.borrow_mut();
         #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -934,7 +938,7 @@ impl Game<'_> {
                 if !checked {
                     self.finish_lit_entity(culling, f, out, entity_start);
                 }
-                #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if checked
                     && out.len() > entity_start
                     && let (Some(w), Some(draw)) = (&mut walls, resident.as_ref())
@@ -1085,7 +1089,7 @@ impl Game<'_> {
                 if item.cull && !checked {
                     self.cull_skinned(out, entity_start, None);
                 }
-                #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if checked
                     && out.len() > entity_start
                     && let (Some(w), Some(draw)) = (&mut walls, draw)
@@ -1142,14 +1146,13 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if let Some(stats) = counts.as_mut() {
             stats.ranges[2] = items_first..out.len();
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
             if let Some(w) = &walls {
                 w.report(&mut stats.current);
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         drop(profile);
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         drop(walls);
         // Maps: keyed by their map id, which several frames can show, so they stay unmarked.
         self.mark_motion(out.len(), 0);

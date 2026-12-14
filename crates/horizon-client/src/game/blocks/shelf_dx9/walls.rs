@@ -68,21 +68,16 @@ impl Game<'_> {
         camera: DVec3,
         pass: Pass,
     ) -> Option<Walls<'_, impl Fn([i32; 3]) -> bool + '_>> {
-        let [shelves, moving] = self.profile.coverage_rules();
         let mode = self.settings.horizon.entity_culling;
         if mode == EntityCullingMode::Off {
             return None;
         }
-        if pass == Pass::Shelf {
-            if !shelves {
-                return None;
-            }
-        } else if !moving
-            || mode != EntityCullingMode::Asynchronous
-            || !self
-                .occlusion
-                .asynchronous()
-                .is_some_and(|c| !c.camera_is_stationary())
+        if pass != Pass::Shelf
+            && (mode != EntityCullingMode::Asynchronous
+                || !self
+                    .occlusion
+                    .asynchronous()
+                    .is_some_and(|c| !c.camera_is_stationary()))
         {
             return None;
         }
