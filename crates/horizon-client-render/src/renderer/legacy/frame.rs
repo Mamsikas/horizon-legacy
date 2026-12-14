@@ -907,7 +907,7 @@ impl Renderer {
                     view.view.to_cols_array(),
                     projection.to_cols_array(),
                 )?;
-                self.draw_static_entity_section(frame, section, fog)?;
+                self.draw_static_entity_section(frame, section, fog, &frustum, origin)?;
             }
             if let (Some(start), Some(timing)) = (static_start, &mut self.entity_timing) {
                 timing.block_cpu += start.elapsed();

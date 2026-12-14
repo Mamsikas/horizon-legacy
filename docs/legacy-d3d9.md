@@ -384,6 +384,98 @@ can change the conservative margin of the item back-face test. Compare
   Compare the combined submission timer, per-source VB times and actual
   frame times. The sub-timers overlap.
 
+### SWVP visibility and culling trials
+
+On `dx9-optimize-entity`, the Win7 test package enables
+`legacy-d3d9-coverage-test`. All three commands run on DX9 SWVP devices
+with direct item support. Use the GMA3150, vanilla models, first person
+and the previous shopping centre settings with Entity Culling set to
+Asynchronous. Leave block entity caches as they were. Keep the player
+still and let each command end automatically. Moving the player more
+than 0.05 blocks on any axis interrupts the run. Upload the local
+profiles and matching log manually. File names can stay unchanged.
+
+| Order | Location and command | Runs | Minimum per run |
+| --- | --- | ---: | ---: |
+| 1 | Face the displays inside the mall. `/profiler start client culling` | 3 | 171 s |
+| 2 | Keep the same position and view. `/profiler start client coverage` | 3 | 152 s |
+| 3 | Stand on the solid roof over the displays. `/profiler start client roof` | 1 | 52.5 s |
+
+Each window starts with 0.5 s of warm-up. Both indoor suites record
+4.5 s of ±6° yaw at a fixed eye, then 4.5 s with the same yaw and two
+±0.18 block lateral sweeps. Each window restarts at the same anchor.
+Within one client session a completed anchor is reused within 0.01
+blocks on each axis and 5° in both angles. Small manual adjustments
+after a visual check will then keep the same path. The camera marker
+records the live pose, anchor and alignment. Repeats reverse the order
+for each command independently.
+
+* `culling` uses all six orders of A Off, B Synchronous and C Asynchronous.
+  Both DX9 experiments stay disabled. The override covers only entity
+  preparation and is restored in the same frame. The client never writes
+  test settings to disk. Preset, precheck, particle and terrain options
+  remain unchanged.
+* `coverage` keeps the selected Horizon mode throughout four balanced
+  rounds. A is the accepted renderer from `db608163ef`. B tests shelf
+  contents behind walls. C clips static block entity buffer ranges to
+  the view. D uses both. Outside the trials the test build uses D.
+* `roof` fixes the render eye at the player and looks straight down for
+  five seconds and straight up for five seconds per variant. A, B and C
+  use the same modes as `culling`. D adds both DX9 tests to Synchronous
+  and E adds both to Asynchronous. Compare D with B and E with C looking
+  down. The upward view is a separate control for off-screen work.
+  One pass gives a diagnostic count for each condition.
+
+The shelf check uses a separate limit of 4,096 block lookups per
+frame. It runs on the render thread in both enabled modes and respects
+Off. It reuses Horizon's voxel projection and readiness checks without
+changing the shared worker or taking other entities' lookup budget.
+It uses the current view including translated bob. A full plane of
+ready opaque blocks must cover the complete padded bounds of both
+resident and fallback placements. Near-eye cells, partial blocks,
+pending updates and unknown data cannot establish a covering plane.
+Keep special items, unsupported models and non-deferred draws on
+their previous path. Inspect shelf edges through openings, while
+walking, removing a wall, swapping items and changing light.
+
+Static buffer groups bound 24 consecutive post-atlas vertices.
+Test against the current frustum and translation with a 1/32 block
+margin. Trim hidden ends, bridge interior gaps below 144 vertices
+and preserve material order. Unknown geometry or missing metadata
+keeps the original draw. All arms share the same buffers and metadata
+within the cache budget. No additional static wall test runs. Verify
+chests and banner poles at the screen edges and across a section
+boundary, including opening a chest and resetting the device.
+
+Read `DX9 coverage` markers by scene and phase. Indoor `yaw_end` and
+`end` cover separate populations, as do `down_end` and `up_end` on
+the roof. Time comparisons use measured frames divided by elapsed
+time, excluding warm-up. The following counts are sums.
+
+* `off_frames`, `sync_frames`, `async_frames` record the effective
+  setting. `async_worker_frames` counts frames with an active culler,
+  `async_same_position` counts frames passing its position guard.
+  Identical eye coordinates can pass even when the yaw changes.
+  A passing guard alone does not establish occlusion.
+* `shelf_wall_frames` counts frames that set up the extra test.
+  `queries` and `hidden` under that prefix count items, `candidates`
+  and `vertices` count queried and hidden source vertices. `probes`
+  counts block lookups. `refused` counts unsupported or over-budget
+  draws and `exhausted` counts frames reaching the limit. Add hidden
+  source vertices back to `shelf_vertices` to compare original work.
+* `block_wall_queries` and `block_wall_hidden` count calls and positive
+  answers from the ordinary dynamic block occlusion hook, including
+  calls that return early. The live sign, banner, skull and other counts
+  cover models with emitted vertices on the ordinary cached rendering
+  path. Custom mod draws are outside those four groups.
+* `static_sections` and `static_models` count selected source sections
+  and models, including `static_fallback_sections`. For resident
+  ranges, compare `static_input` with `static_sent + static_skipped`,
+  `static_tested` with input and `static_draws` with `static_ranges`.
+  These counts describe CPU work and submitted geometry. They do not
+  measure visible pixels. Check frame times and the nested
+  `static_submit_ms`, `shelves_ms` and `submit_ms` separately.
+
 ## Build, CI and validation
 
 `tools/build_win7_client.sh` pins nightly-2026-11-11, uses rust-src/build-std and the

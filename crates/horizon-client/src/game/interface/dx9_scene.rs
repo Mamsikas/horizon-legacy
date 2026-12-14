@@ -115,6 +115,38 @@ metrics!(
     cart_flat_hits,
     live_block_flat_hits,
     live_block_vertices,
+    static_sections,
+    static_models,
+    static_fallback_sections,
+    static_ranges,
+    static_draws,
+    static_input,
+    static_tested,
+    static_skipped,
+    static_sent,
+    off_frames,
+    block_wall_queries,
+    block_wall_hidden,
+    sync_frames,
+    async_frames,
+    async_worker_frames,
+    async_same_position,
+    shelf_wall_frames,
+    shelf_wall_queries,
+    shelf_wall_candidates,
+    shelf_wall_hidden,
+    shelf_wall_vertices,
+    shelf_wall_probes,
+    shelf_wall_refused,
+    shelf_wall_exhausted,
+    live_signs,
+    live_sign_vertices,
+    live_banners,
+    live_banner_vertices,
+    live_skulls,
+    live_skull_vertices,
+    live_other_blocks,
+    live_other_vertices,
     shelf_convert_ns,
     body_convert_ns,
     item_convert_ns,
@@ -206,6 +238,15 @@ impl Scene {
         ] = stats.convert_ns;
         w.flat_quads = stats.flat_quads;
         w.flat_hits = stats.flat_hits;
+        w.static_sections = stats.static_sections;
+        w.static_models = stats.static_models;
+        w.static_fallback_sections = stats.static_fallback_sections;
+        w.static_ranges = stats.static_ranges;
+        w.static_draws = stats.static_draws;
+        w.static_input = stats.static_input;
+        w.static_tested = stats.static_tested;
+        w.static_skipped = stats.static_skipped;
+        w.static_sent = stats.static_sent;
         [
             _,
             _,

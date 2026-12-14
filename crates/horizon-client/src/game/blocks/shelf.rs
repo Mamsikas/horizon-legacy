@@ -229,6 +229,11 @@ impl Game<'_> {
         let initial = out.len();
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut scene = self.dx9_scene.borrow_mut();
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let mut walls = cache
+            .as_ref()
+            .and_then(|cache| cache.wall_eye)
+            .and_then(|eye| super::shelf_dx9::Walls::new(self, eye));
         for (key, entity) in self
             .world
             .block_entities
@@ -321,6 +326,18 @@ impl Game<'_> {
                         place,
                         out,
                     );
+                    // Each accepted slot appends at most one draw and its
+                    // ordering quad. Retire both before computing later offsets.
+                    #[cfg(feature = "legacy-d3d9-coverage-test")]
+                    if let Some(walls) = &mut walls
+                        && let Some(draw) = cache.draws.last().filter(|d| d.first == first)
+                        && let Some(keep) = columns
+                        && walls.hidden(draw, camera, keep)
+                    {
+                        cache.draws.pop();
+                        out.truncate(first);
+                        continue;
+                    }
                     if scene.active && out.len() > first {
                         // Keep counts in original vertices even when this
                         // draw only reserves its position in the stream.
@@ -351,6 +368,10 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if scene.active {
             scene.ranges[0] = initial..out.len();
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if let Some(walls) = walls {
+                walls.report(&mut scene.current);
+            }
         }
     }
 }

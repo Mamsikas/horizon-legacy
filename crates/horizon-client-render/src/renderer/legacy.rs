@@ -155,7 +155,9 @@ impl Renderer {
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 7]>,
+        clip_static: Option<bool>,
     ) {
+        self.static_entities.clip = clip_static.filter(|_| self.device.has_user_quad_indices());
         self.shelf_buffers.stage(items, profile);
     }
     pub fn dx9_direct_items_available(&self) -> bool {
