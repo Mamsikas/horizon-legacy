@@ -40,6 +40,15 @@ pub(in crate::game) enum Pass {
     Blocks,
 }
 impl Pass {
+    fn enabled(self, mode: EntityCullingMode, translated: bool, motion: bool) -> bool {
+        match mode {
+            EntityCullingMode::Off => false,
+            _ if self == Self::Shelf => true,
+            EntityCullingMode::Asynchronous if translated => motion,
+            _ => false,
+        }
+    }
+
     fn budget(self) -> usize {
         match self {
             Self::Shelf | Self::Blocks => 4096,
@@ -69,19 +78,18 @@ impl Game<'_> {
         pass: Pass,
     ) -> Option<Walls<'_, impl Fn([i32; 3]) -> bool + '_>> {
         let mode = self.settings.horizon.entity_culling;
-        if mode == EntityCullingMode::Off {
-            return None;
-        }
-        if pass != Pass::Shelf
-            && (mode != EntityCullingMode::Asynchronous
-                || !self
-                    .occlusion
-                    .asynchronous()
-                    .is_some_and(|c| !c.camera_is_stationary()))
-        {
-            return None;
-        }
         let eye = self.dx9_shelves.borrow().wall_eye?;
+        let translated = self
+            .occlusion
+            .asynchronous()
+            .is_some_and(|c| !c.camera_is_stationary());
+        if !pass.enabled(
+            mode,
+            translated,
+            self.settings.horizon.d3d9_async_motion_culling,
+        ) {
+            return None;
+        }
         if self.player.is_none()
             || self.spectator()
             || !self.model_packs_are_vanilla()
@@ -192,6 +200,24 @@ impl<F: Fn([i32; 3]) -> bool> Walls<'_, F> {
 mod tests {
     use super::*;
     use glam::Vec3;
+
+    #[test]
+    fn motion_switch_only_changes_translated_async_checks() {
+        use EntityCullingMode::*;
+        for on in [false, true] {
+            for moved in [false, true] {
+                for mode in [Off, Synchronous, Asynchronous] {
+                    assert_eq!(Pass::Shelf.enabled(mode, moved, on), mode != Off);
+                    for pass in [Pass::Frames, Pass::Carts, Pass::Stands, Pass::Blocks] {
+                        assert_eq!(
+                            pass.enabled(mode, moved, on),
+                            mode == Asynchronous && moved && on
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn translated_eye_includes_bob_and_rejects_bad_transforms() {

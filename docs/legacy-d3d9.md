@@ -411,6 +411,14 @@ current-frame test of surviving deferred frame bodies and items, live
 minecart and armour stand meshes and eligible dynamic block models.
 Keep the player's culling mode. Off bypasses both additions.
 
+Graphics → Direct3D 9 → Async Culling in Motion is on by default.
+It controls only the extra wall checks when the Async eye translates.
+The setting is live and persists as `d3d9AsyncMotionCulling` in
+`horizon-graphics.txt`. It leaves the global Entity Culling mode and
+preset unchanged. The control is disabled in Off and Sync and when
+the active device cannot submit SWVP items directly. Shelf and ordinary
+frustum checks are independent of the switch.
+
 Horizon ties a worker's hidden answer to the exact camera position
 ([8f5ba77ab3](https://github.com/horizon-rust/horizon/commit/8f5ba77ab3417fda211a591fdaef61283382cdb7)).
 It skips requests during translation because the next frame would
