@@ -41,7 +41,6 @@ impl Buffer {
 }
 
 pub(in crate::renderer::legacy) struct Cache {
-    pub(in crate::renderer::legacy) clip: Option<bool>,
     sections: HashMap<[i32; 3], Section>,
     context: Option<Context>,
     catalog: Option<u64>,
@@ -60,7 +59,6 @@ pub(in crate::renderer::legacy) struct Cache {
 impl Cache {
     pub fn new(budget: usize) -> Self {
         Self {
-            clip: None,
             sections: HashMap::default(),
             context: None,
             catalog: None,
@@ -280,11 +278,7 @@ impl Renderer {
             let Some(texture) = &textures[range.page] else {
                 continue;
             };
-            let groups = if self.static_entities.clip == Some(true) {
-                &*buffer.groups
-            } else {
-                &[]
-            };
+            let groups = &*buffer.groups;
             let mut bound = false;
             let mut sent = 0u32;
             let mut draw = |first, count| -> Result<()> {
@@ -374,9 +368,9 @@ impl Renderer {
                 self.entity_stage_vertices
                     .extend_from_slice(&batch.vertices);
             }
-            // The same allocation, geometry and upload are used in all
-            // arms. Optional metadata can never make this buffer miss.
-            let groups = if cache.clip.is_some() {
+            // Only SWVP pays the transform cost on the CPU. Build bounds
+            // out of the remaining cache space after reserving the mesh.
+            let groups = if self.device.has_user_quad_indices() {
                 clip::build(
                     &self.entity_stage_vertices,
                     cache.budget - cache.bytes - retained,

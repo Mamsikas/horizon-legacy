@@ -4558,3 +4558,59 @@ vertices. A still spent 8.61 ms on resident shelf items, 2.33 ms on
 shelf preparation and 3.25 ms on block entity preparation. The block
 entity pass includes several sources and cannot attribute those timings
 to a single model type.
+
+### Mall visibility, SWVP, 14 December
+
+Build `ca36f21475`, GMA3150. All 601 trial markers matched the log. Seven
+normal captures contained 13,225 frames, 12,569 after warm-up. The first
+six used the same camera anchor, vanilla models and a saved Async setting.
+Every indoor window measured 4.5 s of yaw, then 4.5 s of the same yaw
+with lateral movement. Rates use total measured frames over elapsed
+time within each condition. All rounds are included.
+
+| Renderer | Turn in place, FPS | Moving eye, FPS | Static draws, moving |
+| --- | ---: | ---: | ---: |
+| Culling off | 10.611 | 10.641 | 39.17 |
+| Sync | 11.320 | 11.317 | 39.21 |
+| Async | 11.504 | 10.449 | 39.18 |
+| Coverage A, Async | 11.393 | 10.552 | 39.14 |
+| B, shelf wall scan | 11.454 | 10.501 | 39.20 |
+| C, static buffer clipping | 11.506 | 10.649 | 33.44 |
+| D, B and C | 11.422 | 10.608 | 33.45 |
+
+**Modes.** Async beat Sync in 18/18 fixed-eye rounds. Sync beat Async
+in 18/18 translated rounds, median difference 6.08 ms. One translated
+Async window averaged 126.62 ms with solid terrain at 49.48 ms versus
+about 37 ms normally. Use paired medians alongside pooled FPS. The
+worker was present, but its position guard passed in 0/854 translated
+Async frames and 939/939 fixed-eye frames. Ordinary block wall checks
+hid 103.7 models per frame at a fixed eye and zero when translated.
+Frame bodies rose from 21.2 to 59.7 and live block vertices from 6,401
+to 11,034. Sync retained 21 bodies and hid 104.2 block models while
+moving. A change in camera angle alone cannot explain the difference.
+
+**Keep C.** With the same Async mode, the static submission timer fell
+in 24/24 C versus A phase pairs, by 0.086 ms in yaw and 0.097 ms moving
+on average. D beat B on this timer in 23/24 pairs. C trimmed 379
+vertices per moving frame. Whole-frame gains were smaller than the
+pooled percentages suggest. Median savings were 0.257 and 0.116 ms.
+Two unusually slow windows in the last run affected both A and B.
+C beat A on frame time in 9/12 yaw and 8/12 translated rounds.
+
+**Remove the full B scan.** Moving, it tested 142.7 shelf items using
+2,234 voxel probes per frame and hid 10.75 items (5,659 source
+vertices). Shelf preparation grew from 2.30 to 3.87 ms. The resident
+shelf timer fell from 9.04 to 7.78 ms. B won only 1/12 moving rounds
+against A and D won 1/12 against C. There were no exhausted shelf
+budgets, stale pages or direct draw fallbacks.
+
+**Roof diagnostic.** Looking down through the roof, Off, Sync and Async
+gave 15.09, 18.19 and 17.97 FPS. Both changes together reached 19.38
+with Sync and 19.09 with Async. All 36 queried shelf items were hidden
+in 109 probes, avoiding 5,820 submitted vertices. Static clipping took
+3,176 vertices to 1,584. There was no isolated B or C roof arm. Facing
+the sky, Sync and Async were near 77.5 FPS. Nine pink banner shelf items
+still generated 864 vertices every frame, even facing up. Special item
+renderers bypass the ordinary quad bounds check. The whole shelf pass,
+including scanning and resolution, took about 2.23 ms facing up. The
+capture cannot assign that whole cost to the banners.

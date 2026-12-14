@@ -133,7 +133,7 @@ impl ShelfTemplate {
                             crate::mesher::CULL_BACK
                         }
             });
-        let bounds = if eligible && vertices.len() > 4 {
+        let bounds = if kind != Kind::Shelf && eligible && vertices.len() > 4 {
             vertices
                 .iter()
                 .try_fold([Vec3::MAX, Vec3::MIN], |[lo, hi], v| {
@@ -188,33 +188,6 @@ impl ShelfDraw {
             pos: (p + delta).to_array(),
             ..self.template.vertices[0]
         }))
-    }
-
-    /// Bound both possible placements. A resident draw uses a page-local
-    /// shift, while a fallback adds the camera-relative translation directly.
-    /// Restrict the test to ordinary small coordinates and pad for f32
-    /// rounding in the page origin, atlas splits and driver matrix.
-    pub fn shelf_wall_bounds(&self, camera: DVec3) -> Option<[[f64; 3]; 2]> {
-        if self.template.kind != Kind::Shelf {
-            return None;
-        }
-        let [lo, hi] = self.template.bounds?;
-        let delta = self.deferred?;
-        if !camera.is_finite()
-            || [lo, hi, delta, self.offset]
-                .iter()
-                .any(|v| !v.is_finite() || v.abs().max_element() > 128.)
-        {
-            return None;
-        }
-        let at = DVec3::from_array(self.at.map(f64::from)) + self.offset.as_dvec3();
-        let lower = (at + lo.as_dvec3()).min(camera + (lo + delta).as_dvec3());
-        let upper = (at + hi.as_dvec3()).max(camera + (hi + delta).as_dvec3());
-        if (upper - lower).max_element() > 4. {
-            return None;
-        }
-        let pad = DVec3::splat(1. / 16.);
-        Some([(lower - pad).to_array(), (upper + pad).to_array()])
     }
 
     pub fn emit_source(&self, translation: Vec3, out: &mut Vec<Vertex>) {
@@ -1291,58 +1264,6 @@ mod tests {
         cache.restore_all(12);
         assert!(!cache.has_packets() && cache.delayed(0));
         assert_eq!((cache.stats.deferred[0], cache.stats.restored[0]), (8, 8));
-    }
-
-    #[test]
-    fn shelf_wall_bounds_cover_local_page_and_live_placements() {
-        let v = Vertex {
-            pos: [0.; 3],
-            uv: [0.; 2],
-            layer: 0,
-            normal: crate::mesher::CULL_BACK,
-            color: u32::MAX,
-            light: 0,
-            glint_uv: [0.; 2],
-        };
-        let mut model = vec![v; 8];
-        model[6].pos = [-0.2, 0.8, 0.1];
-        model[7].pos = [0.3, -0.4, -0.18];
-        let mut draw = ShelfDraw {
-            first: 0,
-            at: [29000000, -40, -29000000],
-            offset: Vec3::new(0.5, 0.25, 0.125),
-            deferred: None,
-            light: 0,
-            template: Arc::new(ShelfTemplate::new(model.clone())),
-        };
-        let center = DVec3::from_array(draw.at.map(f64::from));
-        assert!(draw.shelf_wall_bounds(center).is_none());
-        for step in -32..=32 {
-            let camera = center + DVec3::new(0.181, 0.5, -1.25) * f64::from(step);
-            let delta = (center - camera).as_vec3() + draw.offset;
-            draw.deferred = Some(delta);
-            let [lo, hi] = draw
-                .shelf_wall_bounds(camera)
-                .unwrap()
-                .map(DVec3::from_array);
-            for v in &model {
-                for shift in [Vec3::splat(64.), Vec3::splat(-96.), Vec3::ZERO] {
-                    let page = center - shift.as_dvec3();
-                    let local = Vec3::from(v.pos) + (shift + draw.offset);
-                    let resident = camera + ((page - camera).as_vec3() + local).as_dvec3();
-                    let live = camera + (Vec3::from(v.pos) + delta).as_dvec3();
-                    for p in [resident, live] {
-                        assert!(lo.cmple(p).all() && hi.cmpge(p).all());
-                    }
-                }
-            }
-        }
-        draw.deferred = Some(Vec3::ZERO);
-        draw.template = Arc::new(ShelfTemplate::framed_item(model.clone()));
-        assert!(draw.shelf_wall_bounds(center).is_none());
-        model[5].pos[0] = f32::INFINITY;
-        draw.template = Arc::new(ShelfTemplate::new(model));
-        assert!(draw.shelf_wall_bounds(center).is_none());
     }
 
     #[test]
