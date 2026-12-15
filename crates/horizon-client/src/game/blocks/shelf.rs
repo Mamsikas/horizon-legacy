@@ -219,8 +219,10 @@ impl Game<'_> {
         let _shelf_span = columns
             .as_ref()
             .map(|_| horizon_client::spans::guard("eg_shelves"));
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let columns = columns.filter(|_| !self.profile.dx9_arm().live_items());
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let mut walls = if shelves.size_hint().1 == Some(0) {
+        let mut walls = if columns.is_none() || shelves.size_hint().1 == Some(0) {
             None
         } else {
             self.dx9_walls(camera, super::shelf_dx9::Pass::Shelf)
@@ -386,7 +388,14 @@ impl Game<'_> {
                 }
                 let item = resolve();
                 if !item.is_empty() {
+                    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                    let first = out.len();
                     self.submit_item_world(&item, place(item.bounding_box(), relative), light, out);
+                    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+                    if scene.active && out.len() > first {
+                        scene.current.shelf_items += 1;
+                        scene.current.shelf_vertices += (out.len() - first) as u64;
+                    }
                 }
             }
         }

@@ -734,10 +734,12 @@ impl Game<'_> {
         let block_model_columns = self.dx9_block_model_columns(camera);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let dx9 = block_model_columns.is_some();
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        let dx9 = dx9 && !self.profile.dx9_arm().live_items();
         #[cfg(not(all(windows, feature = "legacy-d3d9")))]
         let dx9 = false;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let mut walls = if self.item_frames.is_empty() {
+        let mut walls = if !dx9 || self.item_frames.is_empty() {
             None
         } else {
             self.dx9_walls(camera, super::shelf_dx9::Pass::Frames)
@@ -1055,10 +1057,9 @@ impl Game<'_> {
         let skinning = self.skinning();
         let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let mut dx9_frames =
-            (!skinning && block_model_columns.is_some()).then(|| self.dx9_shelves.borrow_mut());
+        let mut dx9_frames = (!skinning && dx9).then(|| self.dx9_shelves.borrow_mut());
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let _frame_items = dx9_frames
+        let _frame_items = block_model_columns
             .as_ref()
             .map(|_| horizon_client::spans::guard("eg_frame_items"));
         for item in items {
@@ -1140,6 +1141,14 @@ impl Game<'_> {
             }
             if item.cull {
                 self.cull_skinned(out, entity_start, skinned);
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            if let Some(stats) = counts.as_mut()
+                && out.len() > entity_start
+            {
+                stats.current.items += 1;
+                stats.current.items_invisible += u64::from(item.invisible);
+                stats.current.item_vertices += (out.len() - entity_start) as u64;
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]

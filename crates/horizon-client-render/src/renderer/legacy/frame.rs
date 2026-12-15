@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "legacy-d3d9-coverage-test")]
+mod control_0_1;
 use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
@@ -316,6 +318,15 @@ impl Renderer {
         let shown = finished?;
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
+        // DX9 can queue a windowed Present. Measure successful API returns,
+        // without flushing the device or claiming to observe scan-out.
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if shown && self.shelf_buffers.profiling() {
+            let end = wait + self.last_wait;
+            if let Some(prev) = self.last_present.replace(end) {
+                self.shelf_buffers.stats.present_gap_us = (end - prev).as_micros() as u64;
+            }
+        }
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;
         // F3 sums these disjoint intervals. last_encode already covers the
@@ -882,7 +893,16 @@ impl Renderer {
             )?;
             self.stamp("terrain solid", &mut clock);
             self.shelf_buffers.matrices = (view.view, projection);
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let dynamic_start = (self.device.draws, self.device.binds);
             self.draw_entities(frame, frame.entities, fog, 0)?;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if self.shelf_buffers.profiling() {
+                let stats = &mut self.shelf_buffers.stats;
+                stats.dynamic_draws += self.device.draws - dynamic_start.0;
+                stats.dynamic_binds += self.device.binds - dynamic_start.1;
+                stats.dynamic_input = frame.entities.len() as u64;
+            }
             if let Some(timing) = &mut self.entity_timing {
                 timing.finish_dynamic(frame.entities.len() / 4, clock.elapsed());
             }
@@ -893,6 +913,8 @@ impl Renderer {
                 self.static_entities
                     .begin(frame, self.device.resets, self.hud.atlas.revision());
             }
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let static_start_counts = (self.device.draws, self.device.binds);
             for section in frame.static_block_entities {
                 if !frame
                     .visible_static_block_entity_sections
@@ -908,6 +930,12 @@ impl Renderer {
                     projection.to_cols_array(),
                 )?;
                 self.draw_static_entity_section(frame, section, fog, &frustum, origin)?;
+            }
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if self.shelf_buffers.profiling() {
+                let stats = &mut self.shelf_buffers.stats;
+                stats.static_all_draws = self.device.draws - static_start_counts.0;
+                stats.static_binds = self.device.binds - static_start_counts.1;
             }
             if let (Some(start), Some(timing)) = (static_start, &mut self.entity_timing) {
                 timing.block_cpu += start.elapsed();
@@ -1001,7 +1029,16 @@ impl Renderer {
                 view.view.to_cols_array(),
                 projection.to_cols_array(),
             )?;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let dynamic_start = (self.device.draws, self.device.binds);
             self.draw_entities(frame, frame.entities, fog, 1)?;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if self.shelf_buffers.profiling() {
+                let stats = &mut self.shelf_buffers.stats;
+                stats.dynamic_draws += self.device.draws - dynamic_start.0;
+                stats.dynamic_binds += self.device.binds - dynamic_start.1;
+                stats.dynamic_input = frame.entities.len() as u64;
+            }
             self.device.profile_pass(dx::SubmitPass::Effects);
             self.draw_lightning(frame)?;
             self.draw_entities(frame, frame.additive, None, 2)?;
@@ -1049,26 +1086,45 @@ impl Renderer {
         phase: u8,
         compact: bool,
     ) -> Result<EntityBatches> {
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if self.trial == EntityTrial::Reference {
+            return self.reference_entity_batches(frame, input, fog, phase, compact);
+        }
         let pixels = self.hud.atlas.entity_or_main(compact);
         if phase == 0 {
             self.water_mask.clear();
         }
-        let scratch = if phase == 0 {
+        let reuse = phase == 0;
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let reuse = reuse && self.trial != EntityTrial::NoBatchReuse;
+        let scratch = if reuse {
             std::mem::take(&mut self.entity_scratch)
         } else {
             entity_output::EntityScratch::default()
         };
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if phase == 0 && self.shelf_buffers.profiling() {
+            self.shelf_buffers.stats.scratch_batches =
+                scratch.lists.iter().map(|l| l.len() as u64).sum();
+        }
         let [mut batches, mut sprite_batches, mut glints] =
             scratch.lists.map(entity_output::Output::new);
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1);
         let compact_glint = compact && use_faces;
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let compact_glint = compact_glint && self.trial != EntityTrial::NoCompactFoil;
         let mut caches = use_faces.then(|| {
             (
                 self.hud.atlas.entity_faces.borrow_mut(),
                 self.hud.atlas.entity_uv.borrow_mut(),
             )
         });
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if let Some((_, uv)) = &mut caches {
+            uv.bypass = self.trial == EntityTrial::NoUvPlans;
+            uv.counts = [0; 2];
+        }
         let history_len = caches
             .as_mut()
             .map_or(0, |(faces, _)| faces.prepare_history(input.len() / 4));
@@ -1077,7 +1133,11 @@ impl Renderer {
         // VP modes. Only the later upload needs a device-specific path.
         let flat_faces = phase == 0;
         #[cfg(feature = "legacy-d3d9-coverage-test")]
-        let flat_faces = flat_faces && self.trial_flat_faces;
+        let flat_faces = flat_faces && self.trial != EntityTrial::NoFlat;
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let replay = self.trial != EntityTrial::NoReplay;
+        #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
+        let replay = true;
         let timing = self.entity_timing.as_mut().filter(|_| phase == 0);
         let ranges = EntityTiming::ranges(timing.as_deref(), quads.len());
         let mut timing = timing.filter(|_| !ranges[1].is_empty() || !ranges[3].is_empty());
@@ -1109,6 +1169,8 @@ impl Renderer {
             } else {
                 (&quads[range.clone()], range.end)
             };
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let mut replay_quads = 0;
             let mut flat_quads = 0;
             let mut flat_hits = 0;
             while let Some((quad, tail)) = remaining.split_first() {
@@ -1192,7 +1254,7 @@ impl Renderer {
                 // specialized paths, even when they happen to emit just one quad.
                 let mut face_slot = caches
                     .as_mut()
-                    .filter(|_| !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
+                    .filter(|_| replay && !matches!(overlay, 6..=12 | 33 | 36 | 41..=44))
                     .map(|(shared, uv)| (shared.slots(quad, ordinal, history_len), uv));
                 if let Some((page, vertices)) = face_slot
                     .as_mut()
@@ -1209,6 +1271,10 @@ impl Renderer {
                             pixels,
                             batch,
                         );
+                        #[cfg(feature = "legacy-d3d9-coverage-test")]
+                        {
+                            replay_quads += 1 + count as u64;
+                        }
                         remaining = &tail[count..];
                     }
                     continue;
@@ -1264,6 +1330,10 @@ impl Renderer {
                         ..state
                     };
                     if compact_glint {
+                        #[cfg(feature = "legacy-d3d9-coverage-test")]
+                        {
+                            self.shelf_buffers.stats.compact_foil += 1;
+                        }
                         pixels.entity_quad_with_foil(
                             &vertices,
                             foil,
@@ -1349,12 +1419,22 @@ impl Renderer {
                             }
                         };
                         uv.polygon(pixels, &vertices, emit);
+                    } else if !replay
+                        && !matches!(overlay, 6..=12 | 33 | 36 | 41..=44)
+                        && let Some((_, uv)) = &mut caches
+                    {
+                        // Isolate face replay while preserving the UV plan cache.
+                        uv.polygon(pixels, &vertices, |page, p, _| batches.quad(page, state, p));
                     } else {
                         pixels.polygon(&vertices, |page, p| {
                             batches.quad(page, state, p);
                         });
                     }
                 }
+            }
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if self.shelf_buffers.profiling() && matches!(phase, 0 | 1) {
+                self.shelf_buffers.stats.replay_quads += replay_quads;
             }
             if flat_quads != 0 {
                 self.shelf_buffers
@@ -1376,6 +1456,12 @@ impl Renderer {
         }
         let [pixels, sprites, glints] =
             [batches, sprite_batches, glints].map(entity_output::Output::finish);
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if let Some((_, uv)) = &mut caches {
+            self.shelf_buffers.stats.uv_calls += uv.counts[0];
+            self.shelf_buffers.stats.uv_hits += uv.counts[1];
+            uv.bypass = false;
+        }
         Ok(EntityBatches {
             pixels,
             sprites,
@@ -1389,14 +1475,23 @@ impl Renderer {
         fog: Option<dx::Fog>,
         phase: u8,
     ) -> Result<()> {
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if self.trial == EntityTrial::Reference {
+            return self.reference_draw_entities(frame, input, fog, phase);
+        }
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);
         let mut compact =
             dynamic && !self.entity_page_items_only && self.hud.atlas.entity_view().is_some();
         if phase == 0 {
             let start = self.entity_timing.as_ref().map(|_| Instant::now());
-            self.shelf_buffers
-                .prepare(&mut self.device, &self.hud.atlas, input.len())?;
+            self.shelf_buffers.prepare(
+                &mut self.device,
+                &self.hud.atlas,
+                input.len(),
+                #[cfg(feature = "legacy-d3d9-coverage-test")]
+                self.trial,
+            )?;
             if let (Some(start), Some(t)) = (start, self.entity_timing.as_mut()) {
                 // Mixed setup stays in shared submit, counted exactly once.
                 self.shelf_buffers.charge_setup(t, start.elapsed());
@@ -1524,11 +1619,16 @@ impl Renderer {
                 .trial_enabled(dx::benchmark::Trial::GlintStaging);
         #[cfg(not(feature = "legacy-d3d9-dev"))]
         let stage_glint = false;
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let compact = compact && self.trial != EntityTrial::NoCompactFoil;
         self.draw_glints(&glints, frame.pvp.glint, compact, stage_glint)?;
         if let Some(laps) = &mut dynamic_laps {
             laps.lap("d3d9_dynamic_entity_submit");
         }
-        if phase == 0 {
+        let retain = phase == 0;
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let retain = retain && self.trial != EntityTrial::NoBatchReuse;
+        if retain {
             self.entity_scratch
                 .retain([batches, sprite_batches, glints]);
         }
@@ -1568,12 +1668,25 @@ impl Renderer {
                 .filter_map(|b| textures.get(b.page).map(|texture| (b, texture)))
                 .chain(sprites.iter().map(|b| (b, &self.sprites.pages[b.page])))
         };
-        if self.device.has_user_quad_indices() {
+        let direct_quads = self.device.has_user_quad_indices();
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let direct_quads = direct_quads && self.trial != EntityTrial::StagedDynamic;
+        if direct_quads {
             for (batch, texture) in draw_batches() {
                 self.device
                     .state(batch.state, texture, Some(&self.lightmap))?;
-                if !self.device.try_draw_user_quads(&batch.vertices)? {
+                let submitted = self.device.try_draw_user_quads(&batch.vertices)?;
+                if !submitted {
                     self.device.draw_transient(&batch.vertices)?;
+                }
+                #[cfg(feature = "legacy-d3d9-coverage-test")]
+                if self.shelf_buffers.profiling() {
+                    self.shelf_buffers.stats.up_vertices += if submitted {
+                        batch.vertices.len() as u64
+                    } else {
+                        0
+                    };
+                    self.shelf_buffers.stats.up_fallbacks += u64::from(!submitted);
                 }
             }
             return Ok(true);

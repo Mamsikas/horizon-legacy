@@ -5270,7 +5270,14 @@ impl Game<'_> {
             if let Some((software, direct)) =
                 self.renderer.as_ref().and_then(|r| r.dx9_trial_device())
             {
-                let plan = self.profile.dx9_plan(direct);
+                let plan = self.profile.dx9_plan();
+                work.reference_frames += u64::from(
+                    self.profile.dx9_arm() == horizon_client::renderer::EntityTrial::Reference,
+                );
+                work.mob_disabled_frames +=
+                    u64::from(!plan.mobs || !self.settings.horizon.d3d9_async_mob_culling);
+                work.motion_disabled_frames +=
+                    u64::from(!plan.motion || !self.settings.horizon.d3d9_async_motion_culling);
                 work.swvp_frames += u64::from(software);
                 work.hwvp_frames += u64::from(!software);
                 work.direct_frames += u64::from(direct);
@@ -5283,10 +5290,6 @@ impl Game<'_> {
                 EntityCullingMode::Synchronous => work.sync_frames += 1,
                 EntityCullingMode::Asynchronous => {
                     work.async_frames += 1;
-                    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-                    {
-                        work.motion_disabled_frames += u64::from(!self.settings.horizon.d3d9_async_motion_culling);
-                    }
                     if let Some(culler) = self.occlusion.asynchronous() {
                         work.async_worker_frames += 1;
                         work.async_same_position += u64::from(culler.camera_is_stationary());
@@ -8631,14 +8634,10 @@ impl Game<'_> {
         {
             self.dx9_shelves.get_mut().draws.clear();
             #[cfg(feature = "legacy-d3d9-coverage-test")]
-            if let Some(r) = self.renderer.as_mut()
-                && let Some((_, direct)) = r.dx9_trial_device()
-            {
-                r.set_dx9_trial_flat_faces(self.profile.dx9_plan(direct).flat);
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_dx9_trial(self.profile.dx9_arm());
             }
             let mode = self.settings.horizon.entity_culling;
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            let mode = self.profile.culling_override().unwrap_or(mode);
             self.dx9_shelves.get_mut().wall_eye = (!title
                 && mode != EntityCullingMode::Off
                 && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
@@ -8667,22 +8666,10 @@ impl Game<'_> {
             self.shader_pack_inputs(camera, alpha as f32, &sky)
         };
         if !title {
-            // Scope the DX9 culling override to entity preparation. Restore
-            // the saved choice in the same frame, before any UI or file I/O.
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            let saved_culling = self
-                .profile
-                .culling_override()
-                .filter(|_| self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
-                .map(|mode| std::mem::replace(&mut self.settings.horizon.entity_culling, mode));
             let (built, static_sections, visible_static_sections, static_stats) =
                 spans::time("entity_geometry", || {
                     self.entity_geometry(camera, alpha, billboard_frustum, entities)
                 });
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            if let Some(saved) = saved_culling {
-                self.settings.horizon.entity_culling = saved;
-            }
             entities = built;
             static_block_entities = static_sections;
             visible_static_block_entity_sections = visible_static_sections;

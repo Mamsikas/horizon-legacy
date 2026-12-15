@@ -21,6 +21,19 @@ enum Kind {
 // (shelves, frame bodies and framed items) can use a resident buffer.
 #[derive(Clone, Copy, Default)]
 pub struct ItemBufferStats {
+    pub dynamic_draws: u64,
+    pub dynamic_binds: u64,
+    pub dynamic_input: u64,
+    pub present_gap_us: u64,
+    pub replay_quads: u64,
+    pub uv_calls: u64,
+    pub uv_hits: u64,
+    pub compact_foil: u64,
+    pub scratch_batches: u64,
+    pub up_vertices: u64,
+    pub up_fallbacks: u64,
+    pub static_all_draws: u64,
+    pub static_binds: u64,
     pub eligible: [u64; 3],
     pub resident: [u64; 3],
     pub uploaded: [u64; 3],
@@ -551,15 +564,27 @@ impl Cache {
         device: &mut dx::Device,
         atlas: &Pixels,
         len: usize,
+        #[cfg(feature = "legacy-d3d9-coverage-test")] trial: EntityTrial,
     ) -> Result<()> {
         self.packets.clear();
         self.calls.clear();
         self.frame = self.frame.wrapping_add(1);
         self.direct_items = device.has_user_quad_indices();
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if trial == EntityTrial::NoItemLayout {
+            self.direct_items = false;
+        }
         if self.input.is_empty() {
             return Ok(());
         }
         let _time = crate::spans::guard("d3d9_shelf_buffers");
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        if trial == EntityTrial::NoResident {
+            // Keep the template and all visibility decisions. Expand
+            // every ordered marker exactly as for a residency miss.
+            self.restore_all(len);
+            return Ok(());
+        }
         let compact = self.direct_items && atlas.entity_view().is_some();
         let context = Some((device.resets, atlas.revision(), compact));
         if self.profile.is_some() {
@@ -941,6 +966,8 @@ impl Renderer {
         } else {
             None
         };
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let eye = eye.filter(|_| self.trial != EntityTrial::NoItemFilter);
         let batch_limit = self
             .device
             .max_vertices()
@@ -982,6 +1009,8 @@ impl Renderer {
             let mut active = None;
             let mut local_eye = None;
             let direct = state.cull && self.device.caps.software_vertices;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let direct = direct && self.trial != EntityTrial::ResidentItems;
             let profile = cache.profile.is_some();
             let index = kind as usize;
             if profile {
@@ -992,7 +1021,11 @@ impl Renderer {
                 let buffer = &cache.pages[page];
                 let use_shadow =
                     direct && self.device.has_user_quad_indices() && buffer.shadow.is_some();
-                let (len, count) = if use_shadow {
+                #[cfg(feature = "legacy-d3d9-coverage-test")]
+                let join = use_shadow && self.trial != EntityTrial::NoItemJoin;
+                #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
+                let join = use_shadow;
+                let (len, count) = if join {
                     batch_prefix(calls, batch_limit, buffer.origin, |page| {
                         let p = &cache.pages[page];
                         p.shadow.as_ref().map(|_| p.origin)

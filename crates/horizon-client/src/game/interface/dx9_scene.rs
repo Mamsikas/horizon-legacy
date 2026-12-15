@@ -24,6 +24,22 @@ macro_rules! metrics {
     }
 }
 metrics!(
+    dynamic_draws,
+    dynamic_binds,
+    dynamic_input,
+    present_gap_us,
+    replay_quads,
+    uv_calls,
+    uv_hits,
+    compact_foil,
+    scratch_batches,
+    mob_near_skips,
+    up_vertices,
+    up_fallbacks,
+    static_all_draws,
+    static_binds,
+    reference_frames,
+    mob_disabled_frames,
     loaded_frames,
     invisible,
     empty_invisible,
@@ -239,6 +255,19 @@ impl Scene {
     }
     fn record(&mut self, stats: ItemBufferStats) {
         let w = &mut self.current;
+        w.dynamic_draws = stats.dynamic_draws;
+        w.dynamic_binds = stats.dynamic_binds;
+        w.dynamic_input = stats.dynamic_input;
+        w.present_gap_us = stats.present_gap_us;
+        w.replay_quads = stats.replay_quads;
+        w.uv_calls = stats.uv_calls;
+        w.uv_hits = stats.uv_hits;
+        w.compact_foil = stats.compact_foil;
+        w.scratch_batches = stats.scratch_batches;
+        w.up_vertices = stats.up_vertices;
+        w.up_fallbacks = stats.up_fallbacks;
+        w.static_all_draws = stats.static_all_draws;
+        w.static_binds = stats.static_binds;
         [w.shelf_resident, w.body_resident, w.item_resident] = stats.resident;
         [w.shelf_eligible, w.body_eligible, w.item_eligible] = stats.eligible;
         [w.shelf_uploaded, w.body_uploaded, w.item_uploaded] = stats.uploaded;

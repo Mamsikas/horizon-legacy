@@ -191,10 +191,6 @@ pub(super) struct Profile {
     job: Option<(PathBuf, Job, Receiver<std::result::Result<String, String>>)>,
     #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
     coverage_trial: Option<coverage_trial::Run>,
-    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-    reverse_coverage: [bool; coverage_trial::SCENES.len()],
-    #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-    coverage_anchor: Option<([f64; 3], f32, f32)>,
     last_capture: Option<PathBuf>,
     /// How long the capture had run when its stop was asked, for the saved line.
     stopped_after: Option<f64>,
@@ -240,10 +236,6 @@ impl Profile {
             job: None,
             #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
             coverage_trial: None,
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            reverse_coverage: [false; coverage_trial::SCENES.len()],
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            coverage_anchor: None,
             last_capture: None,
             stopped_after: None,
             progress: None,
@@ -1254,7 +1246,7 @@ impl Game<'_> {
             || gpu_readout(wanted, renderer),
         );
         #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        self.advance_coverage_trial(t, frame_spans);
+        self.advance_coverage_trial(t, wall_ms, cpu_ms, entities, frame_spans);
         if !self.profile.perf.capturing() {
             self.profile.gpu = GpuSwitch::Off;
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]

@@ -447,6 +447,25 @@ Entity Culling mode and preset unchanged. The control requires an active
 DX9 device, Async and the default models. Shelf, fixed-eye and ordinary
 frustum checks are independent of the switch.
 
+**Mob Culling Behind Walls** controls only the extra DX9 check on
+completed living models in Async. It defaults to on and saves as
+`d3d9AsyncMobCulling`. At a fixed eye only this switch is needed.
+During translation both it and **Async Entity Culling in Motion** must
+be on. Disabling the mob option leaves frames, carts, stands, shelves,
+ordinary Horizon culling and other block models unchanged. Both
+switches take effect immediately on SWVP and HWVP. Neither changes
+Sync, Off or the graphics preset.
+
+The mob pass uses the current frame's fully posed CPU mesh. Outlines,
+beams, GPU skinning and unsupported custom rendering stay on their
+existing paths. Each pass starts fresh. After unsuccessful tests, check
+the next model, then one in 2, 4, 8 and at most 16. A confirmed wall
+restores full checks immediately. An untested model keeps its ordinary
+visibility path. Compare `mob_wall_queries`, `mob_wall_skipped`,
+`mob_wall_hidden`, `mob_stock_hidden` and `mob_sent`. The 4,096-probe
+budget is separate. `mob_near_skips` counts near cell centres passed
+over by the conservative projection. They can include air.
+
 Horizon ties a worker's hidden answer to the exact camera position
 ([8f5ba77ab3](https://github.com/horizon-rust/horizon/commit/8f5ba77ab3417fda211a591fdaef61283382cdb7)).
 It skips requests during translation because the next frame would
@@ -482,91 +501,125 @@ swapped items, banners, light changes and wall edits in motion.
 
 See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
 
-### DX9 entity trials on both VP paths
+### DX9 entity regression suite
 
-Read the [previous measurements](legacy-d3d9-perf.md#async-and-sync-in-the-mall-and-around-mobs-14-december).
-The command names are retained. **The arm definitions have changed.**
-This is a focused trial before the 0.1 regression suite.
+[Measurements leading to this build](legacy-d3d9-perf.md#entity-coverage-on-both-vp-paths-15-december)
 
-Use one Win7 executable, DX9, first person, vanilla models, the usual
-distances, Async and **Async Entity Culling in Motion** on. Let the
-world load. Stand still and leave the mouse alone. Each command stops
-automatically. Run once per scene on the GMA3150 in SWVP and on a
-hardware VP adapter. Keep all four original filenames and the matching
-log per machine. Repeat close results before choosing a winner.
+Use the Win7 executable from the PR on each of the GMA3150 (SWVP),
+Radeon 4570 and GT 310M (HWVP). Run once per scene on each machine.
+Use first person, the default pack, uncapped FPS, VSync off, and the usual
+distances and resolution for that machine. Keep power and graphics settings
+stable. Set Entity Culling to Asynchronous and leave both Direct3D 9 switches
+on. Let chunk loading settle. Do not change settings during a capture.
+The test selects variants internally and never writes preferences.
 
-| Order | Command | Aim | Minimum |
-| --- | --- | --- | ---: |
-| 1 | `/profiler start client wall_modes` | Face the mall displays, including shelves and carts | 152 s |
-| 2 | `/profiler start client cpu_modes` | Same position and direction as step 1 | 152 s |
-| 3 | `/profiler start client mob_modes` | Group of ordinary mobs behind a solid wall | 104 s |
-| 4 | `/profiler start client mob_modes` | Same group in full view at a similar distance | 104 s |
+| Order | Scene | Command | Stop |
+| --- | --- | --- | --- |
+| 1 | Server warehouse facing the chests | `/profiler start client server_standing` | Automatic |
+| 2 | Single player facing opaque terrain with few or no entities | `/profiler start client single_standing` | Automatic after about 10 min 36 s |
+| 3 | Mall facing shelves, frames, carts and stands | `/profiler start client mall_standing` | Automatic |
+| 4a | Start of the server route, control | `/profiler start client server_walk_a` | `/profiler stop` at the landmark |
+| 4b | Same start, route, pace and end, candidate | `/profiler start client server_walk_b` | `/profiler stop` at the same landmark |
 
-Each of four balanced rounds visits every variant, reversing the order
-on alternate captures. After 0.5 s warm-up each window measures the
-same ±6° turn at a fixed eye and with two ±0.18 block lateral sweeps.
-Each phase lasts 4.5 s in the mall or 3 s around mobs. Only the render
-camera moves. Player displacement above 0.05 blocks along any axis
-interrupts the run. The previous completed pose is reused only within
-0.01 blocks per axis and 5°. The temporary mode override ends before
-UI or settings I/O. The player's motion preference remains in effect.
+For 1–3 stand still until the profile saves. The camera locks to the starting
+pose for each run. Only the mall moves the render eye. Player displacement
+over 0.05 blocks on any axis releases the camera and interrupts the test.
+Avoid server AFK kicks. For 4a and 4b wait three seconds at the start,
+then walk for roughly 150 seconds. Walking has no time limit or scripted
+camera. Save **five** original `.hzperf` files and the matching log per
+machine. Copy the log before restarting. Note any visual errors and the
+approximate time of a perceived hitch. A manual stop during standing
+preserves the data and reports an incomplete run.
 
-| Trial | A | B | C | D |
-| --- | --- | --- | --- | --- |
-| `wall_modes` | Accepted per-device policy from `679df3c1c7` | Shared CPU preparation only | B plus shelf checks | C plus decoration checks |
-| `cpu_modes` | All three CPU changes | A without deferred shelf/frame copies and bounds | A without shared cart poses and displays | A without uniform face conversion |
-| `mob_modes` | Async without extra mob tests | Sync without extra mob tests | A with adaptive mob tests | A with every eligible mob tested |
+#### What the client compares
 
-* The first two commands keep Async. On the GMA with direct submission
-  the previous policy already includes CPU changes, shelf checks and
-  the moving decoration pass. A vs D there isolates the fixed-eye
-  extension and provides a repeatability check during motion. On HWVP
-  compare B vs A, C vs B and D vs C. A keeps the older full CPU copies,
-  cart preparation and converter, without the additional wall checks.
-* `cpu_modes` disables all extra wall checks to isolate the three CPU
-  costs. Compare A to B, C and D individually. Look for actual uses via
-  `shelf_deferred`, `item_deferred`, `body_deferred`, `cart_shared_poses`,
-  `cart_shared_vertices`, `flat_hits` and the corresponding timings.
-  A feature with no eligible work is unmeasured.
-* `mob_modes` keeps shared CPU preparation and shelves throughout.
-  The extra pass checks complete posed meshes after generation. Ordinary
-  visibility rules handle every model it skips. C tests the first two
-  eligible models, then one in 2, 4, 8 and 16 after successive misses.
-  A positive proof restores checks on every model. The schedule resets
-  every frame. It never hides another model based on a previous answer.
-  Compare `mob_wall_queries`, `mob_wall_skipped`, `mob_wall_skipped_vertices`
-  and `mob_wall_hidden`. Verify `mob_cpu_models = mob_stock_hidden +
-  mob_wall_hidden + mob_sent` and the equivalent vertex totals. Count
-  outlines and beams separately. Models above 8,192 vertices, mods and
-  GPU poses use normal rendering. The pass has 4,096 probes.
-* Match the SHA, adapter, actual `vp`, `direct`, pose and completion
-  flags. Check `swvp_frames + hwvp_frames = frames` and
-  `direct_frames <= swvp_frames`. Compare `deferred_enabled_frames`,
-  `shared_cart_frames` and `flat_face_frames` with the actual work.
-  Check moving and fixed-eye totals separately, including
-  `async_same_position` and `motion_disabled_frames`.
-* Outside the trial the test package uses adaptive mob checks in Async
-  for visual inspection. Check a doorway, wall edits, an outlined mob,
-  a guardian beam, frame rotation, a banner on a shelf, chest lids and
-  a device reset. Confirm immediate reappearance from behind a wall.
-  Turn the motion setting off and on while walking. Restore it before
-  timing. The branch build enables `legacy-d3d9-coverage-test`. Remove the
-  trial code and packaging switch before merge.
+A (`Reference`) runs the 0.1 Entity control from `e976bb861b` inside
+the current client. It uses live shelf and frame items, unshared cart
+poses, original polygon conversion, batching, foil and submission.
+It bypasses the new wall checks, resident item packets and static range
+filter. The boat depth fix, profiler, device, world, terrain and shared
+client code stay common. Use this to measure changes in the Entity path.
+A comparison of two entire releases would need separate executables.
 
-### Planned 0.1 regression check
+B (`Full`) uses the candidate for the actual device. On a reference
+transition reset the section and resident geometry caches and the compact
+entity page. The following warm-up has its own time and upload counts.
+The order is AB, BA, BA, AB, AB, BA. Each arm gets 3 s of warm-up per
+block and 6 × 50 measured seconds. In the mall each 50 s comprises
+25 s of turning in place and 25 s with the same yaw plus lateral motion.
+Each five-second period uses ±6° yaw and two ±0.18 block sweeps.
+The other standing tests keep the initial eye and angles throughout.
 
-Freeze the candidates after the focused trials. Rebuild the one-client
-control against `e976bb861b` with only the selected changes on the EE
-side. Validate that the 0.1 arm bypasses new preparation and submission
-paths, including wall checks. Use four balanced pairs of 75 measured
-seconds per variant per scene, plus warm-up. Cover the warehouse, the
-mall and a single-player Solid-dominated control. Keep a manually
-started and stopped server walk of about 150 s per arm on the same
-route. Repeat on SWVP and HWVP. Record hardware, actual VP, scene,
-camera, entity counts, submitted vertices, calls, CPU spans and timing
-tails for each arm. Investigate regressions by disabling one relevant
-group at a time. The full comparison alone cannot identify each change's
-contribution. Leave unrelated future work in separate PRs.
+The single-player test ends here. Warehouse and mall continue with
+four diagnostic rounds. Each round includes B twice, with controls
+interleaved among variants. Reverse each second round and rotate the
+order halfway through. Each entry adds 2 s of warm-up and 10 measured
+seconds (5 + 5 in the mall). Skip groups with no relevant work during
+measured B blocks and log `no_work`. The mall always exercises both
+switches separately. A switch without eligible objects gives no
+performance estimate. With every group active the warehouse takes
+26:36 on SWVP and 21:48 on HWVP, the mall 27:24 and 22:36 respectively,
+plus rounding to frame boundaries. Direct-memory probes require the
+device's actual user-index path.
+
+| Diagnostic arm vs Full | Change in this arm |
+| --- | --- |
+| `NoMotion` | Disable the extra translated-eye checks, including moving mobs. Mall only. |
+| `NoMobWalls` | Disable just the extra adaptive mob pass in both phases. |
+| `NoDecorWalls` | Disable additional frame, cart, stand and dynamic block checks. |
+| `NoShelfWalls` | Bypass the shelf wall pass including special-item bounds tested there. |
+| `LiveItems` | Use live shelf and frame paths, including their original visibility and copying work. |
+| `NoResident` | Keep templates and visibility, expand deferred packets into the ordinary converter. |
+| `EagerItems` | Emit complete source meshes. This also removes checks that need deferred bounds. |
+| `NoCartSharing` | Build cart models separately. |
+| `NoReplay` | Disable face replay and runs while retaining UV plans and uniform conversion. |
+| `NoFlat` | Use the ordinary converter on uniform faces. |
+| `NoUvPlans` | Map polygons directly on cache misses. |
+| `NoBatchReuse` | Allocate fresh ordered batch lists. |
+| `NoCompactFoil` | Map and draw glint on the main atlas. |
+| `StagedDynamic` | Use the staged dynamic stream on SWVP. |
+| `FullStatic` | Submit the complete original static ranges on SWVP. |
+| `ResidentItems` | Use resident vertex buffers instead of direct SWVP item submission. |
+| `NoItemFilter` | Send both sides through the direct SWVP item path. |
+| `NoItemJoin` | Keep individual direct SWVP item runs separate. |
+| `NoItemLayout` | Use main atlas placement and original local origins for SWVP items. |
+
+#### Reading the measurements
+
+Use the `DX9 regression` marks in the capture and log. Check SHA, actual
+VP and direct status, adapter, resolution, culling mode, switches, pack,
+worker availability, draw counts, and the final `complete` flag. The first
+header gives the maximum block count. The diagnostics mark gives the
+actual remaining number after checking B activity. Use only the end
+marks for measured phases. Warm-up, main, probes and route segments are
+distinct. A final partial walk segment belongs to that route. The result
+mark totals all measured main or walk frames and seconds, excluding probes.
+
+Compare total frames divided by total measured time, paired milliseconds
+per frame and consistency across rounds. Check the per-window frame,
+upload, `Present` and successful return interval (`gap`) distributions.
+The nearest-rank p50, p95, p99, p99.9, maximum, mean of the slowest 1%,
+absolute adjacent frame differences and counts over 16.67, 33.33 and
+50 ms describe client pacing. A DX9 API return cannot establish scan-out
+cadence. Keep sample counts and examine the specific slow frames. Do
+not average percentiles into a supposed whole-run percentile.
+
+Check `dynamic_draws`, `dynamic_binds`, `static_all_draws`, `static_binds`,
+`up_vertices`, `up_fallbacks`, `replay_quads`, `uv_calls`, `uv_hits`,
+`compact_foil`, `scratch_batches`, item and wall counters. Ordered markers
+make `dynamic_input` smaller than logical model vertex counts. Confirm
+that resident plus restored work, source counts and culling decisions
+explain any changes. Keep nested spans separate. Match the two walks by
+the first and last views of their ten-second segments, chunk loads, uploads
+and entity populations. Treat unmatched sections as different workloads.
+The diagnostic deltas overlap and cannot be summed. Flag a regression for
+a targeted repeat if work differs or the signs vary between rounds.
+
+Keep `legacy-d3d9-coverage-test` and the branch packaging switch temporary.
+Remove both and the reference modules before merging. Retain normal
+settings and conservative visibility rules. Review boats on water,
+patterned banners in hand and placed, villager arms, doorways, glowing
+outlines, guardian beams, moving items and wall edits on actual hardware.
 
 ## Build, CI and validation
 

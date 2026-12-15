@@ -7897,7 +7897,7 @@ impl Game<'_> {
         let viewer = self.player_team();
         self.rendered_mobs.set(0);
         let (skinning, listened) = (self.skinning(), self.mob_render_listened());
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut mob_walls = if self.mobs.is_empty()
             || skinning
             || listened
@@ -7907,7 +7907,7 @@ impl Game<'_> {
         } else {
             self.dx9_walls(camera, super::shelf_dx9::Pass::Mobs)
         };
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let count_mobs = self.dx9_scene.borrow().active;
         // What custom entity model animations read of the frame.
         horizon_client::mobs::cem_anim::set_frame(horizon_client::mobs::cem_anim::Frame {
@@ -7997,7 +7997,7 @@ impl Game<'_> {
                 EntityCullDecision::CheckVertices
             };
             let culling = self.sighted_decision(sight, || culling);
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             if count_mobs && sight.camera {
                 let w = &mut self.dx9_scene.borrow_mut().current;
                 w.mob_in_view += 1;
@@ -8221,9 +8221,9 @@ impl Game<'_> {
             // Only test the completed CPU model, including the held and worn
             // layers. A positive proof replaces the ordinary mesh query. Keep
             // the original query on any uncertainty, including budget exhaustion.
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             let mob_input = out.len() - entity_start;
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             let wall_hidden = if let Some(walls) = &mut mob_walls
                 && !modded
                 && skinned.is_none()
@@ -8235,13 +8235,13 @@ impl Game<'_> {
             } else {
                 false
             };
-            #[cfg(not(all(windows, feature = "legacy-d3d9-coverage-test")))]
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
             let wall_hidden = false;
             if !wall_hidden && outline.is_none() && culling.checks_vertices() && beam.is_none() {
                 // What the GPU draws of the mob counts by its bounds' corners.
                 self.culled_for_rays(|| self.cull_skinned(out, entity_start, skinned));
             }
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
             if count_mobs && mob_input != 0 {
                 let w = &mut self.dx9_scene.borrow_mut().current;
                 let kept = out.len() - entity_start;
@@ -8279,7 +8279,7 @@ impl Game<'_> {
                 );
             }
         }
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         if count_mobs {
             let w = &mut self.dx9_scene.borrow_mut().current;
             w.mob_loaded = self.mobs.len() as u64;

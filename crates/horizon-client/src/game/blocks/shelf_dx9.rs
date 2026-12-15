@@ -164,8 +164,8 @@ impl Game<'_> {
             return false;
         };
         #[cfg(feature = "legacy-d3d9-coverage-test")]
-        if let Some((_, direct)) = r.dx9_trial_device() {
-            return self.profile.dx9_plan(direct).defer;
+        if r.is_d3d9() {
+            return self.profile.dx9_plan().defer;
         }
         r.is_d3d9()
     }
@@ -175,8 +175,8 @@ impl Game<'_> {
             return false;
         };
         #[cfg(feature = "legacy-d3d9-coverage-test")]
-        if let Some((_, direct)) = r.dx9_trial_device() {
-            return self.profile.dx9_plan(direct).carts;
+        if r.is_d3d9() {
+            return self.profile.dx9_plan().carts;
         }
         r.is_d3d9()
     }

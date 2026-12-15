@@ -324,6 +324,19 @@ fn a_trace_of_two_seconds_writes_a_timeline_capture_at_its_file() {
 }
 
 #[test]
+fn manual_route_survives_the_default_deadline_and_saves_on_stop() {
+    let scratch = Scratch::new("dx9-manual-route");
+    let mut perf = ClientPerf::new(SLOW_FRAME_MS);
+    begin(&mut perf, 0., &scratch.0, &no_samples());
+    perf.use_manual_stop();
+    let after = MAX_WINDOW_S as u32 + 1;
+    run(&mut perf, after, after + 1, 1, 16.);
+    assert!(perf.capturing());
+    assert!(perf.stop(f64::from(after + 1), R::Normal));
+    assert_eq!(perf.take_saved(true).len(), 1);
+}
+
+#[test]
 fn a_window_ends_the_capture_and_the_longest_one_is_a_cap() {
     let scratch = Scratch::new("window");
     let mut perf = ClientPerf::new(SLOW_FRAME_MS);

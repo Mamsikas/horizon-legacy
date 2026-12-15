@@ -1011,6 +1011,9 @@ pub struct Graphics {
     /// Runtime-only renderer choice. Does not recreate the D3D9 device.
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     pub d3d9_async_motion_culling: bool,
+    /// Extra checks on complete living models, also at a fixed eye.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub d3d9_async_mob_culling: bool,
     /// Backend hold after a GPU search watchdog timeout (`gfx::safe_start`): applied in memory
     /// without overwriting [`Graphics::api`] (`graphicsApi`) in `horizon-graphics.txt`, and
     /// dropped when the graphics driver changes (`watchdog_driver`) or `api` is changed.
@@ -1089,6 +1092,8 @@ impl Default for Graphics {
             d3d9: horizon_client_d3d9::Preferences::default(),
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             d3d9_async_motion_culling: true,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            d3d9_async_mob_culling: true,
             watchdog_api: None,
             watchdog_driver: None,
             translucent_batching: true,
@@ -1193,6 +1198,8 @@ impl Graphics {
                 "d3d9AsyncMotionCulling" => {
                     g.d3d9_async_motion_culling = flag(g.d3d9_async_motion_culling)
                 }
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                "d3d9AsyncMobCulling" => g.d3d9_async_mob_culling = flag(g.d3d9_async_mob_culling),
                 "entityCullingPrecheck" => {
                     g.entity_culling_precheck = number(g.entity_culling_precheck).min(512)
                 }
@@ -1402,6 +1409,7 @@ impl Graphics {
                 "d3d9AsyncMotionCulling:{}\n",
                 self.d3d9_async_motion_culling
             );
+            text += &format!("d3d9AsyncMobCulling:{}\n", self.d3d9_async_mob_culling);
         }
         if let Some(driver) = &self.safe_start {
             text += &format!("safeStart:{driver}\n");
@@ -1500,15 +1508,18 @@ mod tests {
     fn async_motion_keeps_the_saved_preference_independent_of_the_culling_mode() {
         for text in ["", "d3d9AsyncMotionCulling:invalid", "entityCulling:off"] {
             assert!(Graphics::parse(text).d3d9_async_motion_culling);
+            assert!(Graphics::parse(text).d3d9_async_mob_culling);
         }
         for mode in EntityCullingMode::ALL {
             for enabled in [true, false] {
                 let g = Graphics {
                     entity_culling: mode,
                     d3d9_async_motion_culling: enabled,
+                    d3d9_async_mob_culling: !enabled,
                     ..Graphics::default()
                 };
                 let saved = Graphics::parse(&g.serialize());
+                assert_eq!(saved.d3d9_async_mob_culling, !enabled);
                 assert_eq!(
                     (saved.entity_culling, saved.d3d9_async_motion_culling),
                     (mode, enabled)
@@ -1876,6 +1887,8 @@ mod tests {
             d3d9: horizon_client_d3d9::Preferences::default(),
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             d3d9_async_motion_culling: false,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            d3d9_async_mob_culling: false,
         };
         assert_eq!(Graphics::parse(&g.serialize()), g);
         // 4x MSAA replaces FXAA, TAA and its upscaling, in a file that names them too.

@@ -633,6 +633,8 @@
   "Brighter-than-white output on an HDR display.": "Вывод ярче белого на HDR-дисплее.",
   "Changes take effect after restarting the game.": "Изменения вступают в силу после перезапуска игры.",
   "Vertex processing and color depth require a restart. Culling changes apply immediately.": "Обработка вершин и глубина цвета требуют перезапуска. Отсечение меняется сразу.",
+  "Mob Culling Behind Walls": "Отсечение мобов за стенами",
+  "Extra checks for mobs with Async Entity Culling. Turn off in open areas to save CPU time. While moving, also requires Async Entity Culling in Motion. Applies immediately.": "Дополнительная проверка мобов при асинхронном отсечении сущностей. На открытых местах её можно выключить для экономии времени процессора. При смещении камеры также нужно включить «Отсечение сущностей в движении». Применяется сразу.",
   "Async Entity Culling in Motion": "Отсечение сущностей в движении",
   "With Async Entity Culling, the CPU checks for entities behind walls when the camera changes position. This can cost time in open areas. Applies immediately.": "При асинхронном отсечении сущностей процессор проверяет, какие из них скрыты за стенами при смещении камеры. На открытом месте это может замедлить игру. Применяется сразу.",
   "Requires an active Direct3D 9 renderer.": "Требуется активный рендерер Direct3D 9.",

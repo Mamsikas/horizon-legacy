@@ -4754,3 +4754,96 @@ unsuccessful probes against it. Keep Sync on its existing path.
 No outline, beam, device fallback or exhausted mob budget was observed.
 Validate those exceptions separately. This data says nothing about
 the HWVP cost of the new checks.
+
+### Entity coverage on both VP paths, 15 December
+
+**Inputs.** `6f2d40d398`, four captures per adapter. All 720 experiment
+marks matched the logs. Both clients used vanilla models, Async, a
+precheck limit of 64, cave culling and the motion switch. All eight
+files closed normally. Scene counters covered 44,369 frames, including
+32,744 measured frames. There were no invisible-frame body vertices,
+layout fallbacks or unaccounted mob vertices in measured windows. The
+test switched to Sync only for B in the mob trials. Each cell below is
+total frames divided by total measured time across four windows.
+
+**Mall.** The comparator is the previous per-device policy at
+`679df3c1c7`. It already has the three CPU changes and shelf and
+translated-camera checks on SWVP. This series does not compare against
+release 0.1. Turn means yaw at a fixed eye. Move adds translation.
+
+| Wall trial, FPS | A previous | B CPU | C + shelves | D + decor | D / A | D / C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA3150 turn | 10.930 | 11.082 | 11.258 | 11.667 | +6.75% | +3.64% |
+| GMA3150 move | 11.667 | 10.544 | 10.711 | 11.718 | +0.44% | +9.40% |
+| Radeon 4570 turn | 54.422 | 68.694 | 69.765 | 69.991 | +28.61% | +0.32% |
+| Radeon 4570 move | 47.797 | 61.143 | 62.708 | 68.954 | +44.27% | +9.96% |
+
+On Radeon, D won all four rounds against A in each phase. While moving,
+geometry fell from 5.53 to 4.13 ms, conversion from 3.05 to 0.52 ms,
+dynamic submit from 0.74 to 0.33 ms. D rejected 20 shelf draws and
+222.9 additional decoration candidates per frame. On GMA3150, D won
+4/4 against A at a fixed eye and 2/4 moving. Both SWVP arms already
+performed about 169 decoration rejections per translated frame.
+D beat C in 4/4 moving rounds on each adapter.
+
+The CPU trial disabled extra wall checks. Each percentage gives full
+CPU preparation relative to the same path without that one change.
+
+| Full vs omitted | GMA3150 turn | GMA3150 move | 4570 turn | 4570 move |
+| --- | ---: | ---: | ---: | ---: |
+| Deferred copies | +5.25% | +1.89% | +10.59% | +9.28% |
+| Shared cart poses | +0.34% | −0.11% | +1.33% | +0.52% |
+| Uniform face conversion | +2.10% | +3.25% | +2.65% | +6.65% |
+
+Keep shared preparation in the regression build. Deferral and uniform
+conversion won 4/4 in both phases on both machines. Cart sharing won
+3/4 per phase on GMA3150 and reduced moving geometry from 9.32 to
+8.92 ms, but the FPS result there is inconclusive. Retest it in the
+full path. Keep user-memory submission and the related item layout,
+side tests and static range clipping specific to SWVP.
+
+**Living models.** A uses ordinary Async. B uses Sync. C adds current
+frame checks with backoff to Async. D tries every eligible model.
+
+| Group, FPS | A | B | C | D | C / A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GMA3150 wall, turn | 25.385 | 24.166 | 26.549 | 26.280 | +4.59% |
+| GMA3150 wall, move | 20.426 | 24.023 | 24.398 | 24.148 | +19.45% |
+| GMA3150 visible, turn | 20.184 | 19.738 | 19.830 | 19.631 | −1.76% |
+| GMA3150 visible, move | 20.870 | 19.716 | 20.690 | 18.798 | −0.86% |
+| 4570 wall, turn | 89.651 | 90.280 | 91.988 | 90.521 | +2.61% |
+| 4570 wall, move | 87.205 | 90.334 | 89.375 | 88.710 | +2.49% |
+| 4570 visible, turn | 73.296 | 73.408 | 73.621 | 73.870 | +0.44% |
+| 4570 visible, move | 74.135 | 73.893 | 73.722 | 74.222 | −0.56% |
+
+GMA3150 C rejected 67.65 of 68 models per moving frame behind the wall,
+winning 4/4 against A. In open space it tried eight instead of 68 and
+rejected zero. D lost 9.93% against A moving in the open. Keep C with a
+live independent opt-out. Drop D.
+
+**Radeon exception.** In the 11:31:37 UTC capture, moving Sync rejected
+65.95 of 66 models. The extra C and D passes both rejected **zero**.
+C tried eight and D tried all 66. Neither ran out of budget. Do not
+attribute the +2.49% to successful mob rejection. A test with a one-block
+wall reproduced the difference using the two recorded eye positions
+and 181 shifts per position. If the wall started at x = −97, its centre
+was 0.76 blocks ahead of the Radeon eye and 1.12 ahead of the GMA eye.
+DX9 skips centres closer than one block to avoid near-plane errors.
+Moving the synthetic wall one cell farther made both tests succeed.
+The capture cannot establish the actual wall cells. Keep the safety
+margin and count near skips in the control build. Prefer at least one
+clear block between camera and wall for a future targeted wall test.
+
+**GT 310M pacing report.** `frameskiping.hzperf` was a separate client
+capture on the i7 M 640. It recorded 2,024 frames in 21.896 s or 92.44
+FPS. The 21 health samples ranged from 69 to 118 FPS. The worst frame
+took 38.92 ms. Its update span contained 14.96 ms in the upload queue.
+Geometry took 2.26 ms, the entities pass 0.74 ms and the DX9 finish
+span 0.60 ms in that frame. Only three recorded frame durations
+exceeded 33.33 ms. The average finish span was 1.19 ms. This file has
+no GPU timings or scan-out trace. CPU spikes alone cannot confirm
+sustained 30 Hz output or identify a driver bottleneck. The control
+suite reports per-window frame and successful Present return intervals,
+finish and upload tails without adding GPU fences.
+
+[Regression protocol and coverage limits](legacy-d3d9.md#dx9-entity-regression-suite)

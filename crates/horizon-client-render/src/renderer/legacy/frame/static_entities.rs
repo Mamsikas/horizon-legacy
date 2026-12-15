@@ -279,6 +279,12 @@ impl Renderer {
                 continue;
             };
             let groups = &*buffer.groups;
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let groups = if matches!(self.trial, EntityTrial::Reference | EntityTrial::FullStatic) {
+                &[][..]
+            } else {
+                groups
+            };
             let mut bound = false;
             let mut sent = 0u32;
             let mut draw = |first, count| -> Result<()> {
@@ -370,7 +376,10 @@ impl Renderer {
             }
             // Only SWVP pays the transform cost on the CPU. Build bounds
             // out of the remaining cache space after reserving the mesh.
-            let groups = if self.device.has_user_quad_indices() {
+            let clip_groups = self.device.has_user_quad_indices();
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            let clip_groups = clip_groups && self.trial != EntityTrial::Reference;
+            let groups = if clip_groups {
                 clip::build(
                     &self.entity_stage_vertices,
                     cache.budget - cache.bytes - retained,

@@ -143,9 +143,9 @@ impl Renderer {
         self.as_d3d9().and_then(legacy::Renderer::dx9_trial_device)
     }
     #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub fn set_dx9_trial_flat_faces(&mut self, enabled: bool) {
+    pub fn set_dx9_trial(&mut self, trial: super::EntityTrial) {
         if let Self::D3d9(renderer) = self {
-            renderer.set_dx9_trial_flat_faces(enabled);
+            renderer.set_dx9_trial(trial);
         }
     }
     pub fn dx9_item_stats(&self) -> legacy::ItemBufferStats {
