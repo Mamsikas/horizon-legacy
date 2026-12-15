@@ -8635,7 +8635,7 @@ impl Game<'_> {
             self.dx9_shelves.get_mut().draws.clear();
             #[cfg(feature = "legacy-d3d9-coverage-test")]
             if let Some(r) = self.renderer.as_mut() {
-                r.set_dx9_trial(self.profile.dx9_arm());
+                r.set_dx9_trial(self.profile.dx9_arm(), self.profile.dx9_present_probe());
             }
             let mode = self.settings.horizon.entity_culling;
             self.dx9_shelves.get_mut().wall_eye = (!title

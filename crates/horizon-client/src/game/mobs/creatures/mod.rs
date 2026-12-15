@@ -7898,15 +7898,21 @@ impl Game<'_> {
         self.rendered_mobs.set(0);
         let (skinning, listened) = (self.skinning(), self.mob_render_listened());
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let mut mob_walls = if self.mobs.is_empty()
-            || skinning
-            || listened
-            || !mod_api::__private::mods().is_empty()
+        // Initialise the grid only once a completed mesh needs a check.
+        // An empty view can still have many loaded mobs.
+        let mut mob_walls = None;
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        if matches!(
+            self.profile.dx9_arm(),
+            horizon_client::renderer::EntityTrial::Previous
+                | horizon_client::renderer::EntityTrial::Reference
+        ) && !self.mobs.is_empty()
+            && !skinning
+            && !listened
+            && mod_api::__private::mods().is_empty()
         {
-            None
-        } else {
-            self.dx9_walls(camera, super::shelf_dx9::Pass::Mobs)
-        };
+            mob_walls = Some(self.dx9_walls(camera, super::shelf_dx9::Pass::Mobs));
+        }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let count_mobs = self.dx9_scene.borrow().active;
         // What custom entity model animations read of the frame.
@@ -8224,10 +8230,19 @@ impl Game<'_> {
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             let mob_input = out.len() - entity_start;
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            let wall_hidden = if let Some(walls) = &mut mob_walls
+            let wall_hidden = if mob_input != 0
                 && !modded
                 && skinned.is_none()
+                && !skinning
+                && !listened
                 && super::shelf_dx9::Pass::eligible_model(culling, outline, beam.is_some())
+                && let Some(walls) = mob_walls.get_or_insert_with(|| {
+                    if mod_api::__private::mods().is_empty() {
+                        self.dx9_walls(camera, super::shelf_dx9::Pass::Mobs)
+                    } else {
+                        None
+                    }
+                })
                 && walls.mob_mesh(&out[entity_start..])
             {
                 out.truncate(entity_start);
@@ -8283,7 +8298,7 @@ impl Game<'_> {
         if count_mobs {
             let w = &mut self.dx9_scene.borrow_mut().current;
             w.mob_loaded = self.mobs.len() as u64;
-            if let Some(walls) = mob_walls {
+            if let Some(Some(walls)) = mob_walls {
                 walls.report(w);
             }
         }

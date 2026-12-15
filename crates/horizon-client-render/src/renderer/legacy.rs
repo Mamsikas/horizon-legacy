@@ -180,7 +180,8 @@ impl Renderer {
     }
 
     #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub fn set_dx9_trial(&mut self, trial: EntityTrial) {
+    pub fn set_dx9_trial(&mut self, trial: EntityTrial, probe: Option<bool>) {
+        self.device.set_entity_probe(probe);
         // A different converter must never inherit a section or compact
         // page from its counterpart. Leave terrain and the device alone.
         if (trial == EntityTrial::Reference) != (self.trial == EntityTrial::Reference) {

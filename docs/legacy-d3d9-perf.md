@@ -4847,3 +4847,160 @@ suite reports per-window frame and successful Present return intervals,
 finish and upload tails without adding GPU fences.
 
 [Regression protocol and coverage limits](legacy-d3d9.md#dx9-entity-regression-suite)
+
+### Entity regression suite, 15 December
+
+The [test client](https://github.com/Mamsikas/horizon-legacy/commit/f002782c3c21e9dd8d8fa455a4e43de35bed87d0) recorded 13 complete
+profiles. All 2,444 regression marks matched the three logs. There
+were 489,356 frames including 50,523 warm-up, 202,711 standing,
+49,806 walking and 186,316 diagnostic frames. The interrupted attempt
+in the GMA log has no corresponding submitted profile. All measured
+frames reported a successful presentation. No direct-draw fallbacks,
+layout fallbacks, invisible frame body vertices or exhausted mob
+budgets were recorded.
+
+| CPU | GPU | Vertex processing | Resolution | Distance |
+| --- | --- | --- | --- | ---: |
+| Intel Atom N455 | Intel GMA 3150 | Software | 1024×600 | 2 chunks |
+| AMD Athlon II M320 | Mobility Radeon HD 4570 | Hardware | 1366×768 | 9 chunks |
+| Intel Core i7-640M | GeForce GT 310M | Hardware | 1366×768 | 9 chunks |
+
+All runs used the default models, uncapped FPS, VSync off, Async Entity
+Culling and both DX9 switches enabled. Standing tests alternated six
+pairs of 50-second windows, with a separate three-second warm-up before
+each window. Each shopping centre window split evenly between turning
+in place and turning with lateral movement. The two server walks per
+laptop were manual trips of about 150 seconds each. Route, server load
+and chunk arrivals can differ. Only the GMA ran the single-player Solid
+control. The extra tables use “mall” for the shopping centre. Compare variants on the same laptop.
+
+A runs the 0.1 Entity path (`e976bb861b`). B runs the optimized path
+in the same executable. Both share the device, terrain, boat depth fix
+and profiler. FPS uses total measured frames divided by elapsed time.
+Entity time combines CPU geometry preparation and the opaque DX9 entity
+pass, including block entities. It excludes later translucent work.
+The last two columns read A → B. P99 is the median of the per-window 99th percentiles. Smaller times are better.
+
+| GPU | Scene | A FPS | B FPS | Change | Entity time, ms | Frame p99, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | 15.647 | 17.932 | +14.60% | 22.54 → 14.42 | 71.24 → 62.44 |
+| GMA 3150 | Solid terrain | 44.544 | 44.266 | −0.62% | 0.51 → 0.55 | 29.09 → 28.93 |
+| GMA 3150 | Shopping centre | 5.493 | 11.612 | +111.38% | 111.88 → 24.82 | 204.21 → 94.77 |
+| GMA 3150 | Server walk | 16.441 | 17.320 | +5.35% | 11.34 → 8.83 | 103.74 → 96.02 |
+| HD 4570 | Warehouse | 58.893 | 64.230 | +9.06% | 8.36 → 5.69 | 24.39 → 23.68 |
+| HD 4570 | Solid terrain | — | — | Unmeasured | — | — |
+| HD 4570 | Shopping centre | 23.819 | 72.726 | +205.33% | 29.81 → 5.67 | 52.00 → 22.05 |
+| HD 4570 | Server walk | 55.437 | 68.737 | +23.99% | 7.36 → 4.76 | 38.31 → 28.62 |
+| GT 310M | Warehouse | 77.675 | 77.348 | −0.42% | 6.01 → 4.35 | 16.02 → 15.12 |
+| GT 310M | Solid terrain | — | — | Unmeasured | — | — |
+| GT 310M | Shopping centre | 40.612 | 120.710 | +197.23% | 17.58 → 3.33 | 29.73 → 12.66 |
+| GT 310M | Server walk | 81.082 | 94.501 | +16.55% | 5.60 → 3.67 | 21.33 → 17.59 |
+
+The following table isolates the two phases of the shopping centre
+captures. Both phases improved in all six pairs on all three devices.
+
+| GPU | Camera | A FPS | B FPS | Change | Entity time, ms | Frame p99, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Turn in place | 5.705 | 11.648 | +104.18% | 105.19 → 24.27 | 185.78 → 94.77 |
+| GMA 3150 | Turn and move | 5.282 | 11.576 | +119.17% | 119.12 → 25.37 | 205.98 → 95.26 |
+| HD 4570 | Turn in place | 25.014 | 73.013 | +191.88% | 27.87 → 5.53 | 48.73 → 21.82 |
+| HD 4570 | Turn and move | 22.624 | 72.440 | +220.19% | 31.95 → 5.82 | 53.92 → 22.19 |
+| GT 310M | Turn in place | 43.929 | 120.802 | +175.00% | 16.12 → 3.20 | 27.79 → 12.57 |
+| GT 310M | Turn and move | 37.296 | 120.618 | +223.41% | 19.30 → 3.46 | 31.57 → 12.78 |
+
+The slowest frames still matter. P99.9 follows the same per-window
+convention. The long-frame percentage is the fraction of all measured
+frames over 33.33 ms. DX9 finish includes EndScene and Present.
+
+| GPU | Scene | A → B frames | A → B seconds | B wins | Mean frame, ms | Frame p99.9, ms | Frames over 33.33 ms | DX9 finish, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | 4,697 → 5,382 | 300.2 → 300.1 | 6/6 | 63.91 → 55.77 | 78.74 → 71.74 | 100.000 → 100.000% | 0.69 → 0.58 |
+| GMA 3150 | Solid terrain | 13,366 → 13,282 | 300.1 → 300.0 | 2/6 | 22.45 → 22.59 | 57.27 → 62.10 | 0.569 → 0.934% | 0.48 → 0.48 |
+| GMA 3150 | Shopping centre | 1,654 → 3,490 | 301.1 → 300.6 | 6/6 | 182.04 → 86.12 | 260.94 → 99.63 | 100.000 → 100.000% | 0.69 → 0.52 |
+| GMA 3150 | Server walk | 2,476 → 2,599 | 150.6 → 150.1 | Manual | 60.82 → 57.74 | 114.61 → 106.68 | 94.184 → 93.651% | 0.77 → 0.84 |
+| HD 4570 | Warehouse | 17,671 → 19,272 | 300.1 → 300.0 | 6/6 | 16.98 → 15.57 | 29.39 → 27.70 | 0.017 → 0.047% | 0.82 → 2.14 |
+| HD 4570 | Shopping centre | 7,152 → 21,823 | 300.3 → 300.1 | 6/6 | 41.98 → 13.75 | 59.33 → 27.47 | 97.903 → 0.027% | 0.66 → 1.15 |
+| HD 4570 | Server walk | 8,268 → 10,394 | 149.1 → 151.2 | Manual | 18.04 → 14.55 | 45.81 → 38.79 | 2.697 → 0.548% | 1.33 → 1.56 |
+| GT 310M | Warehouse | 23,305 → 23,207 | 300.0 → 300.0 | 3/6 | 12.87 → 12.93 | 18.07 → 16.91 | 0.000 → 0.000% | 1.90 → 3.65 |
+| GT 310M | Shopping centre | 12,190 → 36,220 | 300.2 → 300.1 | 6/6 | 24.62 → 8.28 | 31.67 → 13.93 | 0.041 → 0.000% | 0.58 → 1.49 |
+| GT 310M | Server walk | 11,972 → 14,097 | 147.7 → 149.2 | Manual | 12.33 → 10.58 | 30.59 → 24.37 | 0.134 → 0.028% | 1.21 → 1.59 |
+
+#### Negative averages and controls
+
+* **GMA Solid.** B won two pairs. The average frame took 0.14 ms
+  longer, with a median paired difference of 0.06 ms. The entity
+  spans rose by 0.036 ms, including 0.021 ms in conversion. The increase
+  recurred in all six pairs despite zero input vertices and zero draws.
+  Nine mobs were loaded and none were in view. The extra mob pass was
+  initialized each frame and queried zero meshes. Frames over 33.33 ms
+  increased from 76/13,366 to 124/13,282. Two B windows and one A
+  window had p99 above 40 ms. The small fixed cost alone cannot
+  explain those spikes.
+* **GT 310M warehouse.** B won three pairs. Mean frame time increased
+  by 0.055 ms. Entity work fell in every pair, from 6.014 to 4.350 ms
+  overall. DX9 finish rose from 1.903 to 3.654 ms. The first A window
+  ran at 81.91 FPS and the last at 75.41. The last three pairs differ
+  by −0.02% pooled. The table includes all six. Median window p99 of
+  successful Present return gaps fell from 16.02 to 15.12 ms. The
+  longest gap increased from 23.21 to 31.98 ms. These measurements
+  cannot separate driver CPU work, queue backpressure and display
+  cadence.
+* **GMA static ranges.** On the warehouse view clipping saved 72 of
+  8,840 vertices per frame. The static submission timer rose from
+  4.472 to 4.588 ms in the isolated comparison, with the same sign in
+  4/4 rounds. In the shopping centre clipping saved about 414 of 3,809
+  vertices and the same timer fell from 2.761 to 2.708 ms, also in
+  4/4 rounds. Whole-frame FPS in the latter probe fell by 0.41%.
+  Retest both views with the whole-section containment check.
+* **Radeon warehouse.** Six paired wins and improved typical p99.
+  There were nine frames above 33.33 ms with B and three with A.
+  The longest frame increased from 45.86 to 49.90 ms. Check the
+  tail again before treating the higher mean rate as a general gain.
+
+#### Individual changes
+
+Each cell shows the FPS change between B and a variant with one optimization group disabled. A positive number favours keeping it.
+Each measured variant ran four times and B ran twice per round.
+These ten-second probes are independent of the main FPS table.
+Dashes mean the comparison did not run. Effects overlap and cannot
+be added. A small change can reflect timing noise or a lack of relevant
+work. For example, no eligible mobs were tested in the shopping centre.
+
+| Optimization enabled in B | GMA warehouse | GMA mall | 4570 warehouse | 4570 mall | 310M warehouse | 310M mall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Item templates and visibility | +9.96% | +80.15% | +4.66% | +140.40% | +0.61% | +154.45% |
+| Resident item buffers | +1.20% | +18.42% | +0.77% | +39.27% | +0.18% | +31.73% |
+| Deferred expansion | +2.34% | +6.01% | +0.49% | +12.65% | +0.19% | +0.90% |
+| Wall checks for frames, carts, stands and blocks | +2.38% | +7.83% | +0.44% | +8.97% | +0.27% | +1.72% |
+| Shelf visibility behind walls | — | +1.57% | — | +2.45% | — | +0.51% |
+| Async checks in motion | — | +4.75% | — | +6.85% | — | +1.45% |
+| Mob checks behind walls | −0.48% | +0.01% | +0.04% | +1.72% | −0.23% | −0.07% |
+| Shared cart poses | — | +0.80% | — | +2.15% | +0.12% | −0.04% |
+| Face reuse and ordered runs | +2.83% | +0.00% | +0.11% | −1.59% | −0.13% | +0.07% |
+| Uniform faces | −0.19% | +1.30% | −0.02% | +0.10% | −0.04% | −0.12% |
+| Atlas clipping plans | +1.18% | +2.41% | +0.27% | +0.64% | −0.05% | −0.05% |
+| Batch storage reuse | +0.58% | +0.90% | −0.13% | +0.90% | +0.07% | +0.01% |
+| Compact glint | +0.17% | — | — | — | — | — |
+| Direct SWVP draws | +0.67% | +0.20% | — | — | — | — |
+| Static range clipping | −0.43% | −0.41% | — | — | — | — |
+| Direct SWVP item draws | −0.06% | +4.11% | — | — | — | — |
+| Item back-face rejection | −0.17% | +5.66% | — | — | — | — |
+| Joining item draws | +0.06% | +0.12% | — | — | — | — |
+| Compact item layout | +2.15% | +5.73% | — | — | — | — |
+
+The wall checks on mobs rejected 0.99, 1.42 and 4.48 models per
+walking frame on the GMA, Radeon and GeForce respectively. Walking
+has no isolated switch control. On the GMA the main warehouse and
+mall B windows averaged zero replayed ordinary quads while uniform
+faces had 1,033 and about 1,576 hits per frame. A positive replay
+probe in that setting is insufficient evidence of a replay benefit.
+
+The following changes need fresh measurements. B skips empty dynamic
+passes, starts mob checks with the first eligible mesh and accepts an
+entire static mesh when its current projected bounds are fully inside
+the frustum. The latter avoids the group loop without reusing an old
+camera result. Host checks covered 343,735 material ranges across
+different camera positions. All 123,375 fully contained ranges matched
+the previous submission. This is a geometry check only.
+
+[Targeted comparison protocol](legacy-d3d9.md#entity-regression-recheck)

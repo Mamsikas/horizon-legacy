@@ -375,6 +375,8 @@ pub struct Device {
     benchmark_slot: Option<crate::benchmark::Slot>,
     #[cfg(feature = "dev-diagnostics")]
     gpu_probe: Option<crate::gpu_profile::Probe>,
+    #[cfg(feature = "entity-probe")]
+    entity_probe: Option<Box<crate::gpu_profile::entity_probe::Probe>>,
     #[cfg(feature = "dev-diagnostics")]
     sampler_history_valid: bool,
     cached_state: Option<(DrawState, usize, usize)>,
@@ -412,6 +414,10 @@ impl Device {
     }
     #[inline(always)]
     pub fn profile_pass(&mut self, _pass: crate::SubmitPass) {
+        #[cfg(feature = "entity-probe")]
+        if let Some(probe) = &mut self.entity_probe {
+            probe.pass(_pass);
+        }
         #[cfg(feature = "submit-profile")]
         self.inner.profile.pass(_pass);
         #[cfg(feature = "dev-diagnostics")]
@@ -754,6 +760,8 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: crate::log_stats_enabled().then(crate::gpu_profile::Probe::default),
+            #[cfg(feature = "entity-probe")]
+            entity_probe: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
             cached_state: None,
@@ -927,6 +935,8 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: self.gpu_probe.as_ref().map(|_| Default::default()),
+            #[cfg(feature = "entity-probe")]
+            entity_probe: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
             cached_state: None,
@@ -1177,6 +1187,10 @@ impl Device {
         #[cfg(feature = "dev-diagnostics")]
         let sampler_history_valid = sampler_history_valid && !self.lost && !self.reset_pending;
         if self.reset_pending {
+            #[cfg(feature = "entity-probe")]
+            {
+                self.entity_probe = None;
+            }
             #[cfg(feature = "dev-diagnostics")]
             if let Some(probe) = &mut self.gpu_probe {
                 *probe = Default::default();
@@ -1294,6 +1308,10 @@ impl Device {
         if let Some(probe) = &mut self.gpu_probe {
             probe.begin(&self.inner.device);
         }
+        #[cfg(feature = "entity-probe")]
+        if let Some(probe) = &mut self.entity_probe {
+            probe.begin();
+        }
         // Select the world target before Clear, so scaling does not also clear a full-size window.
         self.select_world_target(scale)?;
         // SAFETY: state values are D3D9 constants; begin/finish pair on this thread.
@@ -1389,13 +1407,39 @@ impl Device {
         }
         Ok(())
     }
+    #[cfg(feature = "entity-probe")]
+    pub fn set_entity_probe(&mut self, measuring: Option<bool>) {
+        if let Some(measuring) = measuring {
+            let p = self.entity_probe.get_or_insert_with(|| {
+                Box::new(crate::gpu_profile::entity_probe::Probe::new(
+                    &self.inner.device,
+                ))
+            });
+            p.measuring = measuring;
+        } else {
+            self.entity_probe = None;
+        }
+    }
+    #[cfg(feature = "entity-probe")]
+    pub fn entity_sample(&self) -> Option<crate::EntitySample> {
+        self.entity_probe.as_ref().map(|p| p.sample)
+    }
     pub fn finish(&mut self) -> Result<bool> {
         #[cfg(feature = "dev-diagnostics")]
         let remember_samplers =
             self.scene && self.trial_enabled(crate::benchmark::Trial::SamplerReuse);
         if self.scene {
+            #[cfg(feature = "entity-probe")]
+            let start = self
+                .entity_probe
+                .as_ref()
+                .map(|_| std::time::Instant::now());
             // SAFETY: closes the matching BeginScene, including after a drawing error.
             let ended = unsafe { self.inner.device.EndScene() };
+            #[cfg(feature = "entity-probe")]
+            if let (Some(probe), Some(start)) = (&mut self.entity_probe, start) {
+                probe.sample.end_scene_ns = start.elapsed().as_nanos() as u64;
+            }
             self.scene = false;
             match ended {
                 Err(e) if e.code() == D3DERR_DEVICELOST || e.code() == D3DERR_DEVICENOTRESET => {
@@ -1410,6 +1454,11 @@ impl Device {
         if let Some(probe) = &mut self.gpu_probe {
             probe.end(self.benchmark_slot);
         }
+        #[cfg(feature = "entity-probe")]
+        let clock = self.entity_probe.as_mut().map(|probe| {
+            probe.end();
+            (crate::thread_cpu_time(), std::time::Instant::now())
+        });
         // SAFETY: null rectangles present the complete windowed swapchain.
         match unsafe {
             self.inner
@@ -1426,6 +1475,15 @@ impl Device {
             }
             Err(e) => Err(e.into()),
             Ok(()) => {
+                #[cfg(feature = "entity-probe")]
+                if let (Some(probe), Some((cpu, start))) = (&mut self.entity_probe, clock) {
+                    probe.sample.present_call_ns = start.elapsed().as_nanos() as u64;
+                    if let (Some(a), Some(b)) = (cpu, crate::thread_cpu_time()) {
+                        probe.sample.present_cpu_ns = b.saturating_sub(a).as_nanos() as u64;
+                        probe.sample.present_cpu_n = 1;
+                    }
+                    probe.after_present();
+                }
                 #[cfg(feature = "dev-diagnostics")]
                 {
                     self.sampler_history_valid = remember_samplers;
@@ -1438,6 +1496,10 @@ impl Device {
         }
     }
     pub fn cancel_frame(&mut self) {
+        #[cfg(feature = "entity-probe")]
+        {
+            self.entity_probe = None;
+        }
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;

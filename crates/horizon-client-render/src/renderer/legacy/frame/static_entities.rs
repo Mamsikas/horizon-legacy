@@ -23,6 +23,7 @@ struct Buffer {
     mesh: dx::Mesh,
     ranges: Box<[DrawRange]>,
     groups: Box<[[Vec3; 2]]>,
+    envelope: Option<[Vec3; 2]>,
 }
 
 struct DrawRange {
@@ -274,11 +275,18 @@ impl Renderer {
         self.hud.atlas.prepare(&mut self.device)?;
         let textures = self.hud.atlas.textures();
         let before = self.device.draws;
+        // The common case in front of rows of containers is a whole
+        // section inside the frustum. Keep the per-group path at edges.
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let fast = !matches!(self.trial, EntityTrial::Previous | EntityTrial::FullStatic);
+        #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
+        let fast = true;
+        let inside = fast && clip::fully_inside(buffer.envelope, frustum, origin);
         for range in &buffer.ranges {
             let Some(texture) = &textures[range.page] else {
                 continue;
             };
-            let groups = &*buffer.groups;
+            let groups = if inside { &[][..] } else { &*buffer.groups };
             #[cfg(feature = "legacy-d3d9-coverage-test")]
             let groups = if matches!(self.trial, EntityTrial::Reference | EntityTrial::FullStatic) {
                 &[][..]
@@ -312,6 +320,10 @@ impl Renderer {
             if profile {
                 let stats = &mut self.shelf_buffers.stats;
                 stats.static_ranges += 1;
+                #[cfg(feature = "legacy-d3d9-coverage-test")]
+                if inside {
+                    stats.static_inside += u64::from(range.count);
+                }
                 stats.static_input += u64::from(range.count);
                 if !groups.is_empty() {
                     stats.static_tested += u64::from(range.count);
@@ -397,6 +409,7 @@ impl Renderer {
                     buffer = Some(Buffer {
                         mesh,
                         ranges: ranges.into_boxed_slice(),
+                        envelope: clip::envelope(&groups),
                         groups,
                     });
                 }

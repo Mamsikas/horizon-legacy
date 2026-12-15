@@ -3,6 +3,8 @@
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EntityTrial {
     Reference,
+    // Previous production candidate (f002782c3c), including its empty passes.
+    Previous,
     #[default]
     Full,
     LiveItems,

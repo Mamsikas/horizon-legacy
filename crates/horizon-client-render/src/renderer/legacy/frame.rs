@@ -322,6 +322,25 @@ impl Renderer {
         // without flushing the device or claiming to observe scan-out.
         #[cfg(feature = "legacy-d3d9-coverage-test")]
         if shown && self.shelf_buffers.profiling() {
+            if let Some(probe) = self.device.entity_sample() {
+                let stats = &mut self.shelf_buffers.stats;
+                stats.end_scene_ns = probe.end_scene_ns;
+                stats.present_call_ns = probe.present_call_ns;
+                stats.present_cpu_ns = probe.present_cpu_ns;
+                stats.present_cpu_n = probe.present_cpu_n;
+                stats.gpu_issued = probe.gpu_issued;
+                stats.gpu_ready = probe.gpu_ready;
+                stats.gpu_frame_ns = probe.gpu_frame_ns;
+                stats.gpu_entity_n = probe.gpu_entity_n;
+                stats.gpu_entity_ns = probe.gpu_entity_ns;
+                stats.gpu_bad = probe.gpu_bad;
+                stats.gpu_unsupported = probe.gpu_unsupported;
+                stats.event_issued = probe.event_issued;
+                stats.event_n = probe.event_n;
+                stats.event_pending = probe.event_pending;
+                stats.event_later = probe.event_later;
+                stats.event_bad = probe.event_bad;
+            }
             let end = wait + self.last_wait;
             if let Some(prev) = self.last_present.replace(end) {
                 self.shelf_buffers.stats.present_gap_us = (end - prev).as_micros() as u64;
@@ -1478,6 +1497,23 @@ impl Renderer {
         #[cfg(feature = "legacy-d3d9-coverage-test")]
         if self.trial == EntityTrial::Reference {
             return self.reference_draw_entities(frame, input, fog, phase);
+        }
+        #[cfg(feature = "legacy-d3d9-coverage-test")]
+        let skip_empty = self.trial != EntityTrial::Previous;
+        #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
+        let skip_empty = true;
+        if skip_empty && matches!(phase, 0 | 1) && input.is_empty() {
+            #[cfg(feature = "legacy-d3d9-coverage-test")]
+            if self.shelf_buffers.profiling() {
+                self.shelf_buffers.stats.empty_passes += 1;
+            }
+            // Resident items have ordering quads, so there are no draws here.
+            // Do retire the previous frame's boat mask and ordered packets.
+            if phase == 0 {
+                self.water_mask.clear();
+                self.shelf_buffers.begin_frame();
+            }
+            return Ok(());
         }
         let dynamic = matches!(phase, 0 | 1);
         let mut dynamic_laps = dynamic.then(crate::spans::laps);

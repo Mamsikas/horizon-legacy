@@ -387,7 +387,9 @@ can change the conservative margin of the item back-face test. Compare
 ### Static block entity ranges on SWVP
 
 On devices with direct SWVP draws, bound groups of 24 post-atlas
-vertices using remaining section cache space. Test against the current
+vertices using remaining section cache space. For sections with at least
+eight groups, accept the entire mesh when its tight bounds lie fully
+inside the current frustum. Otherwise test individual groups against the current
 frustum and translation with a 1/32 block margin. Trim hidden ends,
 bridge interior gaps below 144 vertices and preserve material order.
 Missing metadata, uncertain geometry and HWVP retain full ranges.
@@ -500,6 +502,78 @@ swapped items, banners, light changes and wall edits in motion.
   work, independent of pixels rejected by the GPU.
 
 See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
+
+### Entity regression recheck
+
+Keep the first-person view, resolution, pack, draw distance and power
+settings from the [December benchmark](legacy-d3d9-perf.md#entity-regression-suite-15-december).
+Use uncapped FPS, VSync off, Asynchronous Entity Culling and both DX9
+switches on. Let loading settle and give the laptop time to reach a
+stable temperature. Leave the player still in the automatic tests.
+The camera is locked for the two fixed views. The mall repeats the same
+yaw and translation for both variants. Moving the player interrupts
+those recordings. No test changes saved settings.
+
+| Scene | Command | Comparison and nominal duration |
+| --- | --- | --- |
+| Empty view, solid terrain | `/profiler start client solid_check` | 0.1, previous, candidate · 12 min |
+| Warehouse, direct SWVP | `/profiler start client warehouse_check` | Full static ranges, previous, candidate · 12 min |
+| Warehouse, buffered path including HWVP | `/profiler start client warehouse_check` | 0.1, previous, candidate · 16 min 48 s plus 3 min 36 s of diagnostics |
+| Shopping centre | `/profiler start client mall_check` | Previous and candidate · 10 min 40 s |
+| Server route, previous | `/profiler start client server_walk_p` | Wait 3 s and walk the usual route. Stop with `/profiler stop` |
+| Server route, candidate | `/profiler start client server_walk_b` | Repeat from the same point and stop at the same landmark |
+
+Repeat the original matrix with Solid on the GMA3150 and the other
+scenes on all three devices. Save each original profile and the matching
+client log. These tests compare paths in one executable. The P column
+(`Previous`) keeps the empty passes, eager mob grid and per-group static
+checks of `f002782c3c`. B (`Full`) includes the three changes under review.
+Check B against P even if both beat A. In the direct SWVP warehouse
+only, A (`FullStatic`) bypasses static clipping. The other three-way
+tests use the 0.1 Entity control as A. An absent column has zero
+measured frames. Do not include that column in an average.
+
+The three-way comparisons run each permutation twice. The Solid and
+direct SWVP warehouse blocks have 2 s warm-up and 18 s measured.
+The buffered warehouse uses 3 s and 25 s respectively. Its extra six
+rounds run A, B and B without resident item buffers, with 2 s warm-up
+and 10 s measured per block. These probes are excluded from the primary
+totals. In the mall ten balanced pairs use 2 s warm-up, 15 s turning in
+place and 15 s turning with translation. The route records ten-second
+segments until manual stop. Compare workload, frame tails and elapsed
+time along with FPS. The two walks are independent trips.
+
+* In an empty view, verify zero input, draws and eligible mobs.
+  `empty_passes` counts avoided dynamic conversions in B.
+  `mob_wall_passes` should stay zero when there is no eligible model.
+  Compare `geometry_ms`, `convert_ms` and `entities_ms`. A nested
+  conversion span is already part of the renderer's work.
+* In the warehouse and mall compare `static_input`, `static_sent`,
+  `static_skipped`, `static_draws` and `static_submit_ms`. The new
+  `static_inside` counts vertices covered by one containment test on
+  the current view. Only SWVP with user indices builds these bounds.
+  P and B must agree on visible ranges for the same input and camera.
+  Check the number of loaded, tested and hidden mobs too.
+* `present_ms` covers the DX9 finish span including EndScene and Present.
+  Only the separate buffered warehouse probes time the calls individually.
+  Divide `end_scene_ns` and `present_call_ns` by successful frames.
+  `present_cpu_ns / present_cpu_n` estimates CPU time charged to the
+  calling thread. Windows time accounting is coarse. Use whole blocks.
+* In the same probes, sample D3D9 queries every 16th frame, with no flush
+  or wait. Use `gpu_frame_ns / gpu_ready` for elapsed command-stream
+  time through EndScene and `gpu_entity_ns / gpu_entity_n` for the
+  opaque interval between solid and translucent terrain. These intervals
+  can include GPU idle time. Check `gpu_issued`, `gpu_bad` and
+  `gpu_unsupported`. Pending results are discarded at block boundaries.
+  A zero denominator means no measurement. An EVENT issued just before
+  Present may still be pending when it returns (`event_pending / event_n`)
+  or at the beginning of the next render (`event_later`). Check
+  `event_issued` and `event_bad`. These measurements do not establish
+  display cadence or the exact depth of the driver queue.
+
+Remove the branch-only profiler commands, reference code and `entity-probe`
+feature after the recheck. Keep the capture-only entity counts and F3
+timings.
 
 ### DX9 entity regression suite
 

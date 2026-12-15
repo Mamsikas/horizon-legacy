@@ -28,6 +28,24 @@ metrics!(
     dynamic_binds,
     dynamic_input,
     present_gap_us,
+    static_inside,
+    empty_passes,
+    end_scene_ns,
+    present_call_ns,
+    present_cpu_ns,
+    present_cpu_n,
+    gpu_issued,
+    gpu_ready,
+    gpu_frame_ns,
+    gpu_entity_n,
+    gpu_entity_ns,
+    gpu_bad,
+    gpu_unsupported,
+    event_issued,
+    event_n,
+    event_pending,
+    event_later,
+    event_bad,
     replay_quads,
     uv_calls,
     uv_hits,
@@ -259,6 +277,24 @@ impl Scene {
         w.dynamic_binds = stats.dynamic_binds;
         w.dynamic_input = stats.dynamic_input;
         w.present_gap_us = stats.present_gap_us;
+        w.static_inside = stats.static_inside;
+        w.empty_passes = stats.empty_passes;
+        w.end_scene_ns = stats.end_scene_ns;
+        w.present_call_ns = stats.present_call_ns;
+        w.present_cpu_ns = stats.present_cpu_ns;
+        w.present_cpu_n = stats.present_cpu_n;
+        w.gpu_issued = stats.gpu_issued;
+        w.gpu_ready = stats.gpu_ready;
+        w.gpu_frame_ns = stats.gpu_frame_ns;
+        w.gpu_entity_n = stats.gpu_entity_n;
+        w.gpu_entity_ns = stats.gpu_entity_ns;
+        w.gpu_bad = stats.gpu_bad;
+        w.gpu_unsupported = stats.gpu_unsupported;
+        w.event_issued = stats.event_issued;
+        w.event_n = stats.event_n;
+        w.event_pending = stats.event_pending;
+        w.event_later = stats.event_later;
+        w.event_bad = stats.event_bad;
         w.replay_quads = stats.replay_quads;
         w.uv_calls = stats.uv_calls;
         w.uv_hits = stats.uv_hits;

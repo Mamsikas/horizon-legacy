@@ -36,18 +36,36 @@ impl Profile {
     pub(in crate::game) fn dx9_arm(&self) -> Arm {
         self.coverage_trial.as_ref().map_or(Arm::Full, Run::arm)
     }
+    pub(in crate::game) fn dx9_present_probe(&self) -> Option<bool> {
+        self.coverage_trial
+            .as_ref()
+            .filter(|r| r.probe_enabled())
+            .map(|r| r.phase != Phase::Warmup)
+    }
     pub(in crate::game) fn dx9_plan(&self) -> Plan {
         Plan::for_arm(self.dx9_arm())
     }
 }
 
-pub(super) const SCENES: [&str; 5] = [
+pub(super) const SCENES: [&str; 9] = [
     "server_standing",
     "single_standing",
     "mall_standing",
     "server_walk_a",
     "server_walk_b",
+    "solid_check",
+    "warehouse_check",
+    "mall_check",
+    "server_walk_p",
 ];
+const SOLID_CHECK: usize = 5;
+const WAREHOUSE_CHECK: usize = 6;
+const MALL_CHECK: usize = 7;
+const WALK_P: usize = 8;
+const MALL_TIME: f64 = 30.;
+const CHECK_TIME: f64 = 18.;
+const CHECK_WARMUP: f64 = 2.;
+const PRESENT_TIME: f64 = 25.;
 const SOLID: usize = 1;
 const MALL: usize = 2;
 const WALK_A: usize = 3;
@@ -79,14 +97,73 @@ struct Block {
     probe: bool,
 }
 
+// Each arm occupies each position twice. Each ordered transition
+// occurs equally often within a round.
+fn triples([a, b, c]: [Arm; 3], repeats: usize, probe: bool) -> Vec<Block> {
+    let orders = [
+        [a, b, c],
+        [c, b, a],
+        [b, c, a],
+        [a, c, b],
+        [c, a, b],
+        [b, a, c],
+    ];
+    orders
+        .into_iter()
+        .cycle()
+        .take(repeats * 6)
+        .enumerate()
+        .flat_map(|(i, arms)| {
+            arms.map(|arm| Block {
+                arm,
+                round: i + 1,
+                probe,
+            })
+        })
+        .collect()
+}
+
 // Keep B interleaved with the diagnostic arms. Reverse each round and
 // change its starting point between the two mirrored pairs.
 fn schedule(scene: usize, direct: bool) -> Vec<Block> {
     use Arm::*;
     let mut blocks = Vec::new();
-    if matches!(scene, WALK_A | WALK_B) {
+    if matches!(scene, SOLID_CHECK | WAREHOUSE_CHECK) {
+        let control = if scene == WAREHOUSE_CHECK && direct {
+            FullStatic
+        } else {
+            Reference
+        };
+        blocks = triples([control, Previous, Full], 2, false);
+        if scene == WAREHOUSE_CHECK && !direct {
+            // Keep timestamp and CPU probes out of all primary comparisons.
+            blocks.extend(triples([Reference, Full, NoResident], 1, true));
+        }
+        return blocks;
+    }
+    if scene == MALL_CHECK {
+        for round in 1..=10 {
+            let arms = if matches!(round % 4, 1 | 0) {
+                [Previous, Full]
+            } else {
+                [Full, Previous]
+            };
+            blocks.extend(arms.map(|arm| Block {
+                arm,
+                round,
+                probe: false,
+            }));
+        }
+        return blocks;
+    }
+    if matches!(scene, WALK_A | WALK_B | WALK_P) {
+        let arm = match scene {
+            WALK_A => Reference,
+            WALK_P => Previous,
+            _ => Full,
+        };
         return vec![Block {
-            arm: if scene == WALK_A { Reference } else { Full },
+            arm,
             round: 1,
             probe: false,
         }];
@@ -162,7 +239,7 @@ fn schedule(scene: usize, direct: bool) -> Vec<Block> {
 fn exercised(arm: Arm, w: &Work) -> bool {
     use Arm::*;
     match arm {
-        Reference | Full | NoMobWalls | NoMotion => true,
+        Reference | Previous | Full | NoMobWalls | NoMotion => true,
         NoCartSharing => w.carts + w.moving_carts + w.cart_shared_poses > 0,
         NoShelfWalls => w.shelf_wall_queries + w.shelf_items + w.shelf_view_hidden > 0,
         NoDecorWalls => w.moving_wall_queries > 0,
@@ -442,8 +519,8 @@ pub(super) struct Run {
     finished: bool,
     slot: Counts,
     activity: Work,
-    totals: [u64; 2],
-    seconds: [f64; 2],
+    totals: [u64; 3],
+    seconds: [f64; 3],
 }
 
 impl Run {
@@ -463,35 +540,47 @@ impl Run {
             finished: false,
             slot: Counts::default(),
             activity: Work::default(),
-            totals: [0; 2],
-            seconds: [0.; 2],
+            totals: [0; 3],
+            seconds: [0.; 3],
         }
     }
     fn walking(&self) -> bool {
-        matches!(self.scene, WALK_A | WALK_B)
+        matches!(self.scene, WALK_A | WALK_B | WALK_P)
     }
     fn arm(&self) -> Arm {
         self.blocks[self.index].arm
     }
+    fn probe_enabled(&self) -> bool {
+        self.scene == WAREHOUSE_CHECK && self.blocks[self.index].probe
+    }
+    fn variant(&self) -> Option<usize> {
+        match self.arm() {
+            Arm::Reference => Some(0),
+            Arm::FullStatic if self.scene == WAREHOUSE_CHECK => Some(0),
+            Arm::Full => Some(1),
+            Arm::Previous => Some(2),
+            _ => None,
+        }
+    }
+    fn primary_times(&self) -> (f64, f64) {
+        match self.scene {
+            WAREHOUSE_CHECK if self.blocks[0].arm == Arm::Reference => (WARMUP, PRESENT_TIME),
+            SOLID_CHECK | WAREHOUSE_CHECK => (CHECK_WARMUP, CHECK_TIME),
+            MALL_CHECK => (CHECK_WARMUP, MALL_TIME),
+            _ => (WARMUP, MEASURE),
+        }
+    }
     fn duration(&self) -> f64 {
-        let probe = self.blocks[self.index].probe;
+        let (warmup, seconds) = if self.blocks[self.index].probe {
+            (PROBE_WARMUP, PROBE)
+        } else {
+            self.primary_times()
+        };
         match self.phase {
-            Phase::Warmup => {
-                if probe {
-                    PROBE_WARMUP
-                } else {
-                    WARMUP
-                }
-            }
+            Phase::Warmup => warmup,
             Phase::Walk => WALK_SEGMENT,
-            _ => {
-                let seconds = if probe { PROBE } else { MEASURE };
-                if self.scene == MALL {
-                    seconds / 2.
-                } else {
-                    seconds
-                }
-            }
+            Phase::Yaw | Phase::Move => seconds / 2.,
+            Phase::Fixed => seconds,
         }
     }
     fn camera(&mut self, live: Pose, now: f64) -> Pose {
@@ -534,9 +623,10 @@ impl Run {
         } else {
             "main"
         };
-        let variant = match b.arm {
-            Arm::Reference => "A",
-            Arm::Full => "B",
+        let variant = match self.variant() {
+            Some(0) => "A",
+            Some(1) => "B",
+            Some(2) => "P",
             _ => "test",
         };
         format!(
@@ -581,7 +671,7 @@ impl Run {
         let moving = self.last.replace(view).is_some_and(|last| last != view);
         self.slot.record(dt, &sample, moving, translated);
         if self.phase != Phase::Warmup && !self.blocks[self.index].probe {
-            let i = usize::from(self.arm() == Arm::Full);
+            let i = self.variant().expect("main arm has a result column");
             self.totals[i] += 1;
             self.seconds[i] += dt;
         }
@@ -593,7 +683,8 @@ impl Run {
             self.activity.add(self.slot.work);
         }
         mark(self.close_slot(false));
-        if self.index + 1 == MAIN
+        if self.scene < SOLID_CHECK
+            && self.index + 1 == MAIN
             && self.blocks.len() > MAIN
             && matches!(self.phase, Phase::Fixed | Phase::Move)
         {
@@ -615,7 +706,7 @@ impl Run {
         }
         match self.phase {
             Phase::Warmup if self.walking() => self.phase = Phase::Walk,
-            Phase::Warmup if self.scene == MALL => self.phase = Phase::Yaw,
+            Phase::Warmup if matches!(self.scene, MALL | MALL_CHECK) => self.phase = Phase::Yaw,
             Phase::Warmup => self.phase = Phase::Fixed,
             Phase::Yaw => self.phase = Phase::Move,
             Phase::Walk => self.segment += 1,
@@ -681,8 +772,14 @@ impl Game<'_> {
         let renderer = self.renderer.as_ref().unwrap();
         let config = renderer.config();
         let settings = &self.settings.horizon;
+        let (warmup, measure) = run.primary_times();
+        let reference = match scene {
+            WAREHOUSE_CHECK if direct => "FullStatic",
+            MALL_CHECK | WALK_P => "previous",
+            _ => "e976bb861b",
+        };
         let header = format!(
-            "DX9 regression scene={} candidate={sha} reference=e976bb861b vp={vp} direct={direct} blocks={} warmup_s={WARMUP} measure_s={MEASURE} probe_warmup_s={PROBE_WARMUP} probe_s={PROBE} culling={} motion_enabled={} mobs_enabled={} precheck={} vanilla={vanilla} cave={} size={}x{} vsync={} distance={} adapter={}",
+            "DX9 regression scene={} candidate={sha} reference={reference} previous=f002782c3c vp={vp} direct={direct} blocks={} warmup_s={warmup} measure_s={measure} probe_warmup_s={PROBE_WARMUP} probe_s={PROBE} culling={} motion_enabled={} mobs_enabled={} precheck={} vanilla={vanilla} cave={} size={}x{} vsync={} distance={} adapter={}",
             SCENES[scene],
             run.blocks.len(),
             settings.entity_culling.name(),
@@ -750,7 +847,7 @@ impl Game<'_> {
             return;
         };
         if let Some(r) = self.renderer.as_mut() {
-            r.set_dx9_trial(Arm::Full);
+            r.set_dx9_trial(Arm::Full, None);
         }
         let complete = !run.interrupted
             && (run.finished || (run.walking() && run.totals.iter().sum::<u64>() > 0));
@@ -762,7 +859,7 @@ impl Game<'_> {
             &mut self.profile.perf,
             now,
             format!(
-                "DX9 regression result scene={} complete={complete} interrupted={} blocks={} a_frames={} a_s={:.3} a_fps={:.3} b_frames={} b_s={:.3} b_fps={:.3} anchor={:?}",
+                "DX9 regression result scene={} complete={complete} interrupted={} blocks={} a_frames={} a_s={:.3} a_fps={:.3} b_frames={} b_s={:.3} b_fps={:.3} p_frames={} p_s={:.3} p_fps={:.3} anchor={:?}",
                 SCENES[run.scene],
                 run.interrupted,
                 run.index + 1,
@@ -772,6 +869,9 @@ impl Game<'_> {
                 run.totals[1],
                 run.seconds[1],
                 fps(1),
+                run.totals[2],
+                run.seconds[2],
+                fps(2),
                 run.anchor
             ),
         );
@@ -792,6 +892,67 @@ mod tests {
             chunks: 9,
             entities: 42,
             upload_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn targeted_repeats_balance_order_exclude_queries_and_stop() {
+        use Arm::*;
+        for (scene, direct) in [
+            (SOLID_CHECK, true),
+            (SOLID_CHECK, false),
+            (WAREHOUSE_CHECK, true),
+            (WAREHOUSE_CHECK, false),
+        ] {
+            let mut run = Run::new(scene, direct, 0.);
+            let present = scene == WAREHOUSE_CHECK && !direct;
+            let n = 3;
+            let main = 12 * n;
+            let a = if scene == WAREHOUSE_CHECK && direct {
+                FullStatic
+            } else {
+                Reference
+            };
+            for row in run.blocks[..main].chunks_exact(n) {
+                assert_eq!(row.iter().filter(|b| b.arm == a).count(), 1);
+                assert_eq!(row.iter().filter(|b| b.arm == Full).count(), 1);
+                assert_eq!(row.iter().filter(|b| b.arm == Previous).count(), n - 2);
+            }
+            for column in 0..n {
+                for arm in [a, Full] {
+                    assert_eq!(
+                        run.blocks[column..main]
+                            .iter()
+                            .step_by(n)
+                            .filter(|b| b.arm == arm)
+                            .count(),
+                        12 / n
+                    );
+                }
+            }
+            let mut t = 0.;
+            loop {
+                assert_eq!(run.probe_enabled(), present && run.index >= main);
+                t += run.duration();
+                if run.frame(t, ([0.; 3], 0., 0., 0.), sample(), |_| {}) {
+                    break;
+                }
+                assert!(t < 1300.);
+            }
+            assert!(run.finished);
+            if present {
+                assert_eq!(t, 1224.);
+                assert_eq!(run.seconds, [300.; 3]);
+                for arm in [Reference, Full, NoResident] {
+                    assert_eq!(
+                        run.blocks[main..].iter().filter(|b| b.arm == arm).count(),
+                        6
+                    );
+                }
+            } else {
+                assert_eq!(t, 720.);
+                assert_eq!(run.seconds, [216.; 3]);
+            }
         }
     }
 
@@ -840,7 +1001,7 @@ mod tests {
                     }
                 }
                 let mut seconds = 0.;
-                let mut measured = [0; 2];
+                let mut measured = [0; 3];
                 for _ in 0..300 {
                     let idx = usize::from(run.arm() != Reference);
                     let expected = run.label();
@@ -858,7 +1019,7 @@ mod tests {
                     }
                 }
                 assert!(run.finished);
-                assert_eq!(run.seconds, [300., 300.]);
+                assert_eq!(run.seconds, [300., 300., 0.]);
                 assert_eq!(run.totals, measured);
                 assert_eq!(seconds, 636. + 12. * (run.blocks.len() - MAIN) as f64);
                 if scene != SOLID {
@@ -934,13 +1095,47 @@ mod tests {
         assert_eq!(run.blocks, blocks);
         assert!(run.finished);
         assert_eq!(measured, 84);
-        assert_eq!(run.seconds, [300.; 2]);
+        assert_eq!(run.seconds, [300., 300., 0.]);
         assert_eq!(time, 1644.);
     }
 
     #[test]
+    fn mall_recheck_repeats_both_camera_paths_for_the_previous_and_new_client() {
+        let mut run = Run::new(MALL_CHECK, true, 0.);
+        let mut t = 0.;
+        let mut views = Vec::new();
+        let eye = ([0.; 3], 0., 0.);
+        loop {
+            let p = run.camera(eye, t + 0.625);
+            if run.phase != Phase::Warmup {
+                assert!(!run.probe_enabled());
+                views.push((run.arm(), run.phase, p));
+            }
+            t += run.duration();
+            if run.frame(t, (p.0, p.1, p.2, 0.), sample(), |_| {}) {
+                break;
+            }
+            assert!(t < 645.);
+        }
+        assert_eq!(t, 640.);
+        assert_eq!(run.seconds, [0., 300., 300.]);
+        assert_eq!(views.len(), 40);
+        for pair in views.chunks_exact(4) {
+            assert_ne!(pair[0].0, pair[2].0);
+            assert_eq!(pair[0].1, Phase::Yaw);
+            assert_eq!(pair[1].1, Phase::Move);
+            assert_ne!(pair[0].2.0, pair[1].2.0);
+            assert_eq!(pair[0].2, pair[2].2);
+            assert_eq!(pair[1].2, pair[3].2);
+        }
+    }
+    #[test]
     fn walk_records_past_the_default_limit_without_taking_over_the_camera() {
-        for (scene, arm) in [(WALK_A, Arm::Reference), (WALK_B, Arm::Full)] {
+        for (scene, arm) in [
+            (WALK_A, Arm::Reference),
+            (WALK_B, Arm::Full),
+            (WALK_P, Arm::Previous),
+        ] {
             let mut run = Run::new(scene, true, 0.);
             for t in 1..=650 {
                 let p = ([t as f64, 10., 0.], t as f32, 50.);

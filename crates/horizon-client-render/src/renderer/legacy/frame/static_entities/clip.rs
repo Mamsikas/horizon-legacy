@@ -28,6 +28,22 @@ pub(super) fn build(vertices: &[dx::Vertex], budget: usize) -> Box<[Bounds]> {
     groups.into_boxed_slice()
 }
 
+/// Tight bound of the submitted section, computed once per mesh revision.
+/// A single containment test can accept hundreds of groups in a warehouse.
+pub(super) fn envelope(groups: &[Bounds]) -> Option<Bounds> {
+    if groups.len() < 8 {
+        return None;
+    }
+    groups
+        .iter()
+        .copied()
+        .reduce(|[lo, hi], [a, b]| [lo.min(a), hi.max(b)])
+}
+
+pub(super) fn fully_inside(bounds: Option<Bounds>, frustum: &Frustum, origin: Vec3) -> bool {
+    bounds.is_some_and(|[lo, hi]| frustum.contains(origin + lo, origin + hi))
+}
+
 /// A group crossing a material boundary bounds both pieces. Clip only the
 /// part belonging to this draw. Trim ends freely and bridge short holes.
 pub(super) fn visit<E>(
@@ -90,6 +106,20 @@ mod tests {
         )
         .unwrap();
         runs
+    }
+
+    #[test]
+    fn whole_section_rechecks_current_eye_and_covers_the_last_group() {
+        let view = Frustum::boxed(-Vec3::ONE, Vec3::ONE);
+        let mut groups = [[-Vec3::splat(0.5), Vec3::splat(0.5)]; 32];
+        let within = envelope(&groups);
+        assert!(fully_inside(within, &view, Vec3::ZERO));
+        assert!(!fully_inside(within, &view, Vec3::X));
+        assert!(!fully_inside(within, &view, Vec3::NAN));
+        assert!(!fully_inside(envelope(&[]), &view, Vec3::ZERO));
+        groups[31] = [Vec3::X * 3., Vec3::X * 4.];
+        assert!(!fully_inside(envelope(&groups), &view, Vec3::ZERO));
+        assert_eq!(runs(&groups, Vec3::ZERO, 0, 768), [(0, 744)]);
     }
 
     #[test]

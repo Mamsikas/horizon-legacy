@@ -25,6 +25,24 @@ pub struct ItemBufferStats {
     pub dynamic_binds: u64,
     pub dynamic_input: u64,
     pub present_gap_us: u64,
+    pub static_inside: u64,
+    pub empty_passes: u64,
+    pub end_scene_ns: u64,
+    pub present_call_ns: u64,
+    pub present_cpu_ns: u64,
+    pub present_cpu_n: u64,
+    pub gpu_issued: u64,
+    pub gpu_ready: u64,
+    pub gpu_frame_ns: u64,
+    pub gpu_entity_n: u64,
+    pub gpu_entity_ns: u64,
+    pub gpu_bad: u64,
+    pub gpu_unsupported: u64,
+    pub event_issued: u64,
+    pub event_n: u64,
+    pub event_pending: u64,
+    pub event_later: u64,
+    pub event_bad: u64,
     pub replay_quads: u64,
     pub uv_calls: u64,
     pub uv_hits: u64,
@@ -559,6 +577,12 @@ impl Cache {
         Ok(())
     }
 
+    pub(super) fn begin_frame(&mut self) {
+        self.packets.clear();
+        self.calls.clear();
+        self.frame = self.frame.wrapping_add(1);
+    }
+
     pub(super) fn prepare(
         &mut self,
         device: &mut dx::Device,
@@ -566,9 +590,7 @@ impl Cache {
         len: usize,
         #[cfg(feature = "legacy-d3d9-coverage-test")] trial: EntityTrial,
     ) -> Result<()> {
-        self.packets.clear();
-        self.calls.clear();
-        self.frame = self.frame.wrapping_add(1);
+        self.begin_frame();
         self.direct_items = device.has_user_quad_indices();
         #[cfg(feature = "legacy-d3d9-coverage-test")]
         if trial == EntityTrial::NoItemLayout {
@@ -1170,6 +1192,30 @@ mod tests {
             nearby_origin([i32::MAX; 3], std::iter::empty()),
             ([i32::MAX & !15; 3], false)
         );
+    }
+
+    #[test]
+    fn empty_pass_retires_both_resident_and_delayed_draws() {
+        let mut cache = Cache::new(4096);
+        let runs = [Run {
+            texture: 0,
+            first: 0,
+            count: 4,
+        }];
+        append(
+            &mut cache.packets,
+            &mut cache.calls,
+            Kind::Shelf,
+            0..1,
+            0,
+            &runs,
+        );
+        cache.packets.push(Packet::live(0, Kind::Item, 1, 1));
+        assert!(cache.has_packets());
+        let frame = cache.frame;
+        cache.begin_frame();
+        assert_eq!(cache.frame, frame + 1);
+        assert!(cache.calls.is_empty() && cache.packets.is_empty());
     }
 
     #[test]

@@ -18,10 +18,12 @@ mod submit_profile;
 pub use submit_profile::SubmitPass;
 #[cfg(windows)]
 mod device;
-#[cfg(all(windows, feature = "dev-diagnostics"))]
+#[cfg(all(windows, any(feature = "dev-diagnostics", feature = "entity-probe")))]
 mod gpu_profile;
 #[cfg(windows)]
 pub use device::*;
+#[cfg(all(windows, feature = "entity-probe"))]
+pub use gpu_profile::entity_probe::EntitySample;
 #[cfg(windows)]
 mod thread_time;
 #[cfg(windows)]
