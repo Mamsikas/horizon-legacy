@@ -209,16 +209,42 @@ impl Game<'_> {
 
     /// `ShelfRenderer`: three items face out, aligned to the bottom or centre.
     pub(super) fn shelf_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        for (key, entity) in self
+        let shelves = self
             .world
             .block_entities
-            .listed(horizon_client::block_entities::Listed::Shelf)
-        {
+            .listed(horizon_client::block_entities::Listed::Shelf);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let columns = self.dx9_block_model_columns(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let _shelf_span = columns
+            .as_ref()
+            .map(|_| horizon_client::spans::guard("eg_shelves"));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut walls = if columns.is_none() || shelves.size_hint().1 == Some(0) {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Shelf)
+        };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut cache = columns.as_ref().map(|_| {
+            let mut cache = self.dx9_shelves.borrow_mut();
+            cache.begin(self);
+            cache
+        });
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let initial = out.len();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut scene = self.dx9_scene.borrow_mut();
+        for (key, entity) in shelves {
             let BlockEntity::Shelf(shelf) = entity else {
                 continue;
             };
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));
             if at.distance_squared(camera) >= 64.0 * 64.0 {
+                continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if columns.is_some_and(|keep| !keep([key.0, key.1, key.2])) {
                 continue;
             }
             let block = self.world.block(key.0, key.1, key.2);
@@ -256,24 +282,24 @@ impl Game<'_> {
             );
             for (slot, stack) in shelf.items.iter().enumerate() {
                 let Some(stack) = stack else { continue };
-                let item = self.resolve_item(
-                    stack,
-                    DisplayContext::OnShelf,
-                    Some(&owner),
-                    seed.wrapping_add(slot as i32),
-                );
-                if item.is_empty() {
-                    continue;
-                }
-                let (lo, hi) = item.bounding_box();
-                let offset_y = -lo.y
-                    - if shelf.align_to_bottom {
-                        0.0
-                    } else {
-                        (hi.y - lo.y) / 2.0
-                    };
-                let pose =
-                    glam::Mat4::from_translation((at - camera).as_vec3() + glam::Vec3::splat(0.5))
+                let resolve = || {
+                    self.resolve_item(
+                        stack,
+                        DisplayContext::OnShelf,
+                        Some(&owner),
+                        seed.wrapping_add(slot as i32),
+                    )
+                };
+                let relative = (at - camera).as_vec3();
+                let place = |(lo, hi): (glam::Vec3, glam::Vec3), relative: glam::Vec3| {
+                    let offset_y = -lo.y
+                        - if shelf.align_to_bottom {
+                            0.0
+                        } else {
+                            (hi.y - lo.y) / 2.0
+                        };
+
+                    glam::Mat4::from_translation(relative + glam::Vec3::splat(0.5))
                         * glam::Mat4::from_rotation_y(yaw.to_radians())
                         * glam::Mat4::from_translation(glam::Vec3::new(
                             (slot as f32 - 1.0) * 0.3125,
@@ -281,8 +307,93 @@ impl Game<'_> {
                             -0.25,
                         ))
                         * glam::Mat4::from_scale(glam::Vec3::splat(0.25))
-                        * glam::Mat4::from_translation(glam::Vec3::new(0.0, offset_y, 0.0));
-                self.submit_item_world(&item, pose, light, out);
+                        * glam::Mat4::from_translation(glam::Vec3::new(0.0, offset_y, 0.0))
+                };
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if let Some(cache) = cache.as_mut() {
+                    let first = out.len();
+                    let result = cache.draw(
+                        self,
+                        stack,
+                        yaw,
+                        light,
+                        [key.0, key.1, key.2],
+                        relative,
+                        resolve,
+                        place,
+                        out,
+                    );
+                    // Each accepted slot appends at most one draw and its
+                    // ordering quad. Retire both before computing later offsets.
+                    if let Some(walls) = &mut walls
+                        && out.len() > first
+                    {
+                        if let Some(draw) = cache.draws.last().filter(|d| d.first == first) {
+                            if walls.draw(draw) {
+                                cache.draws.pop();
+                                out.truncate(first);
+                                continue;
+                            }
+                        } else if matches!(result, Err("special")) {
+                            // Special item renderers can exceed the declared model
+                            // bounds. Test only the geometry they actually emitted.
+                            let source = &out[first..];
+                            if let Some(view) = self.view_frustum.as_ref()
+                                && source.len() <= 8192
+                                && let Some((lo, hi)) =
+                                    horizon_client::voxel_occlusion::Culler::bounds(
+                                        [0.; 3], source, 0,
+                                    )
+                                && !view.intersects(
+                                    glam::DVec3::from_array(lo).as_vec3(),
+                                    glam::DVec3::from_array(hi).as_vec3(),
+                                )
+                            {
+                                if scene.active {
+                                    scene.current.shelf_view_hidden += 1;
+                                    scene.current.shelf_view_vertices += source.len() as u64;
+                                }
+                                out.truncate(first);
+                                continue;
+                            }
+                            if walls.mesh(source) {
+                                out.truncate(first);
+                                continue;
+                            }
+                        }
+                    }
+                    if scene.active && out.len() > first {
+                        // Keep counts in original vertices even when this
+                        // draw only reserves its position in the stream.
+                        let n = cache
+                            .draws
+                            .last()
+                            .filter(|d| d.first == first)
+                            .map_or(out.len() - first, |d| d.template.vertices.len());
+                        scene.current.shelf_items += 1;
+                        scene.current.shelf_vertices += n as u64;
+                        match result {
+                            Ok(true) => {
+                                scene.current.shelf_resolved_hits += 1;
+                                scene.current.shelf_resolved_vertices += n as u64;
+                            }
+                            Ok(false) => {}
+                            Err(reason) => scene.shelf_miss(&stack.item, reason, n),
+                        }
+                    }
+                    continue;
+                }
+                let item = resolve();
+                if !item.is_empty() {
+                    self.submit_item_world(&item, place(item.bounding_box(), relative), light, out);
+                }
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if scene.active {
+            scene.ranges[0] = initial..out.len();
+            if let Some(walls) = walls {
+                walls.report(&mut scene.current);
             }
         }
     }

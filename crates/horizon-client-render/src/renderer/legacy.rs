@@ -21,12 +21,15 @@ use std::{
 use winit::window::Window;
 mod atlas;
 mod compat;
+mod entity_timing;
 mod frame;
+pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
 mod resident;
 mod solid_cache;
 use atlas::{Pixels, Sprites};
+use entity_timing::EntityTiming;
 use mesh::{Arena, Section};
 
 pub struct Hud {
@@ -110,11 +113,16 @@ pub struct Renderer {
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
+    water_mask: Vec<dx::Vertex>,
+    entity_scratch: frame::entity_output::EntityScratch,
     entity_stage_stats: [u64; 2],
     entity_stage_warned: bool,
     entity_page_pending: bool,
+    // Live geometry retains its own threshold when items activate the page.
+    entity_page_items_only: bool,
     entity_ranges: [u64; 5],
     static_entities: frame::static_entities::Cache,
+    shelf_buffers: frame::shelf_buffers::Cache,
     gui_batches: frame::GuiBatches,
     gui_cache: frame::gui_cache::GuiCache,
     gui_vertices: Vec<dx::Vertex>,
@@ -124,6 +132,7 @@ pub struct Renderer {
     gui_commands: Vec<frame::GuiCommand>,
     gui_stats: [u64; 4],
     upload_cpu: Duration,
+    entity_timing: Option<EntityTiming>,
     timings: Vec<(&'static str, f32)>,
     profile_laps: crate::spans::Laps,
     texture_target_warned: bool,
@@ -138,10 +147,25 @@ pub struct Renderer {
     frames: u64,
     profile_window: (u64, f64, f64),
     worst_stages: Vec<(&'static str, f32)>,
-    stage_times: Vec<(String, f32)>,
+    stage_times: Vec<(&'static str, f32)>,
     shader_refusal: Option<(i32, String, Instant)>,
 }
 impl Renderer {
+    pub fn stage_dx9_shelves(
+        &mut self,
+        items: &mut Vec<ShelfDraw>,
+        profile: Option<[Range<usize>; 7]>,
+    ) {
+        self.shelf_buffers.stage(items, profile);
+    }
+    pub fn dx9_item_stats(&self) -> ItemBufferStats {
+        self.shelf_buffers.stats
+    }
+
+    pub(super) fn set_block_entity_ranges(&mut self, vertices: Option<[Range<usize>; 2]>) {
+        self.entity_timing = vertices.map(EntityTiming::new);
+    }
+
     #[cfg(feature = "legacy-d3d9-dev")]
     pub fn supports_benchmark(&self) -> bool {
         self.diagnostics && self.device.caps.software_vertices && !self.suspended
@@ -196,6 +220,7 @@ impl Renderer {
         _request: output::FrameRequest,
         _display: output::DisplayReading,
         sprite_layers: Option<&BTreeMap<String, u32>>,
+        model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let size = window.inner_size();
         let mut device = match previous {
@@ -221,12 +246,13 @@ impl Renderer {
             sprite_mips,
             animations,
         )?;
-        let atlas = Pixels::new(
+        let atlas = Pixels::with_model_windows(
             &mut device,
             hud_atlas.0,
             hud_atlas.1,
             hud_atlas.2,
             texture_budget / 4,
+            model_atlas,
         )?;
         let white = device.texture(1, 1, 1, &[255; 4])?;
         let forcefield = device.texture(forcefield.1, forcefield.1, 1, forcefield.0)?;
@@ -291,7 +317,7 @@ impl Renderer {
         } else {
             0
         };
-        let entity_page_pending = entity_staging && atlas.supports_entity_page(&device);
+        let entity_page_pending = atlas.supports_entity_page(&device);
         if dx::development_build() {
             log::info!(
                 "D3D9 entity quad staging enabled={entity_staging} software_vertices={} capacity_vertices={}",
@@ -400,11 +426,17 @@ impl Renderer {
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,
+            water_mask: Vec::new(),
+            entity_scratch: Default::default(),
             entity_stage_stats: [0; 2],
             entity_stage_warned: false,
             entity_page_pending,
+            entity_page_items_only: false,
             entity_ranges: [0; 5],
             static_entities: frame::static_entities::Cache::new(static_entity_budget),
+            shelf_buffers: frame::shelf_buffers::Cache::new(
+                (mesh_budget / 16).min(4 << 20) as usize
+            ),
             gui_batches: frame::GuiBatches::new(dx::DrawState::default()),
             gui_cache: frame::gui_cache::GuiCache::default(),
             gui_vertices: Vec::new(),
@@ -414,6 +446,7 @@ impl Renderer {
             gui_commands: Vec::new(),
             gui_stats: [0; 4],
             upload_cpu: Duration::ZERO,
+            entity_timing: None,
             timings: Vec::new(),
             profile_laps: crate::spans::laps(),
             texture_target_warned: false,

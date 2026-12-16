@@ -1,3 +1,4 @@
+mod clip;
 use super::*;
 use crate::block_entity_render::StaticSectionSnapshot;
 
@@ -21,6 +22,8 @@ struct Section {
 struct Buffer {
     mesh: dx::Mesh,
     ranges: Box<[DrawRange]>,
+    groups: Box<[[Vec3; 2]]>,
+    envelope: Option<[Vec3; 2]>,
 }
 
 struct DrawRange {
@@ -32,7 +35,9 @@ struct DrawRange {
 
 impl Buffer {
     fn bytes(&self) -> usize {
-        self.mesh.bytes() as usize + std::mem::size_of_val(self.ranges.as_ref())
+        self.mesh.bytes() as usize
+            + std::mem::size_of_val(self.ranges.as_ref())
+            + std::mem::size_of_val(self.groups.as_ref())
     }
 }
 
@@ -195,8 +200,18 @@ impl Renderer {
         frame: &Frame,
         section: &StaticSectionSnapshot,
         fog: Option<dx::Fog>,
+        frustum: &Frustum,
+        origin: Vec3,
     ) -> Result<()> {
+        let profile = self.shelf_buffers.profiling();
+        if profile {
+            self.shelf_buffers.stats.static_sections += 1;
+            self.shelf_buffers.stats.static_models += u64::from(section.entities);
+        }
         if !self.static_entities.enabled() {
+            if profile {
+                self.shelf_buffers.stats.static_fallback_sections += 1;
+            }
             return self.draw_entities(frame, &section.vertices, fog, 2);
         }
 
@@ -239,6 +254,9 @@ impl Renderer {
             .filter(|buffer| buffer.mesh.resident())
         else {
             self.static_entities.fallbacks += 1;
+            if profile {
+                self.shelf_buffers.stats.static_fallback_sections += 1;
+            }
             let _span = crate::spans::guard("d3d9_static_entity_fallback");
             if let Some(batches) = uncached {
                 return draw_pixels(
@@ -257,22 +275,54 @@ impl Renderer {
         self.hud.atlas.prepare(&mut self.device)?;
         let textures = self.hud.atlas.textures();
         let before = self.device.draws;
+        // The common case in front of rows of containers is a whole
+        // section inside the frustum. Keep the per-group path at edges.
+        let inside = clip::fully_inside(buffer.envelope, frustum, origin);
         for range in &buffer.ranges {
             let Some(texture) = &textures[range.page] else {
                 continue;
             };
-            self.device.state(
-                DrawState {
-                    fog,
-                    linear: self.linear,
-                    ..range.state
-                },
-                texture,
-                Some(&self.lightmap),
-            )?;
-            self.device.draw(&buffer.mesh, range.first, range.count)?;
+            let groups = if inside { &[][..] } else { &*buffer.groups };
+            let mut bound = false;
+            let mut sent = 0u32;
+            let mut draw = |first, count| -> Result<()> {
+                if !bound {
+                    self.device.state(
+                        DrawState {
+                            fog,
+                            linear: self.linear,
+                            ..range.state
+                        },
+                        texture,
+                        Some(&self.lightmap),
+                    )?;
+                    bound = true;
+                }
+                self.device.draw(&buffer.mesh, first, count)?;
+                sent += count;
+                Ok(())
+            };
+            if groups.is_empty() {
+                draw(range.first, range.count)?;
+            } else {
+                clip::visit(groups, frustum, origin, range.first, range.count, draw)?;
+            }
+            if profile {
+                let stats = &mut self.shelf_buffers.stats;
+                stats.static_ranges += 1;
+                stats.static_input += u64::from(range.count);
+                if !groups.is_empty() {
+                    stats.static_tested += u64::from(range.count);
+                }
+                stats.static_sent += u64::from(sent);
+                stats.static_skipped += u64::from(range.count - sent);
+            }
         }
-        self.static_entities.draws += self.device.draws - before;
+        let calls = self.device.draws - before;
+        self.static_entities.draws += calls;
+        if profile {
+            self.shelf_buffers.stats.static_draws += calls;
+        }
         Ok(())
     }
 
@@ -322,16 +372,29 @@ impl Renderer {
                 self.entity_stage_vertices
                     .extend_from_slice(&batch.vertices);
             }
+            // Only SWVP pays the transform cost on the CPU. Build bounds
+            // out of the remaining cache space after reserving the mesh.
+            let clip_groups = self.device.has_user_quad_indices();
+            let groups = if clip_groups {
+                clip::build(
+                    &self.entity_stage_vertices,
+                    cache.budget - cache.bytes - retained,
+                )
+            } else {
+                Box::default()
+            };
             let mesh = self.device.mesh(&self.entity_stage_vertices);
             self.entity_stage_vertices.clear();
             match mesh {
                 Ok(mesh) => {
-                    cache.bytes += retained;
+                    cache.bytes += retained + std::mem::size_of_val(groups.as_ref());
                     cache.uploaded_bytes += bytes as u64;
                     cache.uploads_left -= bytes;
                     buffer = Some(Buffer {
                         mesh,
                         ranges: ranges.into_boxed_slice(),
+                        envelope: clip::envelope(&groups),
+                        groups,
                     });
                 }
                 Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),

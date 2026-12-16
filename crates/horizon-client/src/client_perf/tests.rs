@@ -1018,3 +1018,51 @@ fn a_refused_server_request_is_a_warning_at_its_time_in_the_client_side() {
         ]
     );
 }
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[test]
+fn client_registry_counts_are_separate_for_both_boundaries_and_stop_modes() {
+    let scratch = Scratch::new("registry-counts");
+    let mut perf = ClientPerf::new(SLOW_FRAME_MS);
+    let snapshot = |n| {
+        vec![server_perf::world::LevelCounts {
+            dimension: "minecraft:overworld".into(),
+            entities: vec![("minecraft:glow_item_frame".into(), n)],
+            block_entities: vec![("minecraft:shelf".into(), n + 1)],
+            ..Default::default()
+        }]
+    };
+    for timed in [true, false] {
+        let options = StartOptions {
+            seconds: timed.then_some(2),
+            ..no_samples()
+        };
+        perf.stage_world(snapshot(3));
+        begin(&mut perf, 0., &scratch.0, &options);
+        assert!(!perf.window_ends(1.));
+        perf.stage_world(snapshot(8));
+        if timed {
+            assert!(perf.window_ends(2.));
+            perf.frame(2., 16., 5., None, None, WorldCounts::default);
+        } else {
+            assert!(perf.stop(2., R::Normal));
+        }
+        let saved = perf.take_saved(true).pop().unwrap().unwrap();
+        let capture = read(&saved.path);
+        assert_eq!(capture.world.len(), 2);
+        for (world, n) in capture.world.iter().zip([3, 8]) {
+            assert_eq!(world.side, Side::Client as i32);
+            let d = &world.dims[0];
+            assert_eq!(d.entities[0].count, n);
+            assert_eq!(
+                text(&capture, d.entities[0].r#type),
+                "minecraft:glow_item_frame"
+            );
+            assert_eq!(d.block_entities[0].count, n + 1);
+            assert_eq!(
+                text(&capture, d.block_entities[0].r#type),
+                "minecraft:shelf"
+            );
+        }
+    }
+}

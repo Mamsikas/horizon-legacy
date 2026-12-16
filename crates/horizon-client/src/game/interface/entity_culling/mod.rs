@@ -53,6 +53,30 @@ impl Game<'_> {
         hidden
     }
 
+    /// A deferred DX9 frame has one ordering quad in the live stream.
+    /// Use the extrema of the complete model for the ordinary mesh query.
+    /// In particular, the async camera-bounds overload omits the mesh margin.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub(super) fn dx9_frame_occlusion(
+        &self,
+        draw: &horizon_client::renderer::ShelfDraw,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let Some(bounds) = draw.occlusion_vertices() else {
+            return false;
+        };
+        debug_assert!(self.native_shaders.ray_reach.is_none() && !self.occlusion.shadow_casters.0);
+        if self.occlusion_hidden(Some(&bounds), 0, None) {
+            self.occlusion.record_vertices_culled(
+                self.settings.horizon.entity_culling,
+                draw.template.vertices.len(),
+            );
+            out.truncate(draw.first);
+        }
+        // The query has run, regardless of whether it found an occluder.
+        true
+    }
+
     /// Drops a culled model, vertices `start..`: to the ray scene's entity layer instead, when
     /// `culled_for_rays` keeps it and the layer reaches it.
     fn drop_culled(&self, vertices: &mut Vec<Vertex>, start: usize) {

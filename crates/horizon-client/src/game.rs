@@ -1174,6 +1174,10 @@ struct Game<'a> {
     hud_layer_next: Option<usize>,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    dx9_shelves: std::cell::RefCell<shelf_dx9::Cache>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    dx9_scene: std::cell::RefCell<dx9_scene::Scene>,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
         Option<(
@@ -5259,6 +5263,21 @@ impl Game<'_> {
         self.drain_transient_block_queue();
         self.prepare_entity_culling(camera);
         self.prepare_occlusion_culling(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.dx9_scene.get_mut().active {
+            let work = &mut self.dx9_scene.get_mut().current;
+            match self.settings.horizon.entity_culling {
+                EntityCullingMode::Off => work.off_frames += 1,
+                EntityCullingMode::Synchronous => work.sync_frames += 1,
+                EntityCullingMode::Asynchronous => {
+                    work.async_frames += 1;
+                    if let Some(culler) = self.occlusion.asynchronous() {
+                        work.async_worker_frames += 1;
+                        work.async_same_position += u64::from(culler.camera_is_stationary());
+                    }
+                }
+            }
+        }
         self.prepare_trims();
         self.begin_skinning();
         self.mark_entity(out.len(), "minecraft:entity_flame");
@@ -5336,6 +5355,10 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:item");
         self.dropped_item_geometry(camera, alpha, &mut out);
         self.mark_motion(out.len(), 0);
+        // These four renderers append block-owned items before ordinary
+        // block models. Keep the two spans separate without moving any draw.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let block_items = out.len();
         // `VaultRenderer`.
         self.mark_entity(out.len(), "");
         self.vault_geometry(camera, alpha, &mut out);
@@ -5344,6 +5367,8 @@ impl Game<'_> {
         self.campfire_geometry(camera, &mut out);
         self.brushable_geometry(camera, &mut out);
         self.shelf_geometry(camera, &mut out);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let block_items = block_items..out.len();
         self.mark_entity(out.len(), "minecraft:ominous_item_spawner");
         self.ominous_item_spawner_geometry(camera, alpha, &mut out);
         laps.lap("eg_items_misc");
@@ -5562,6 +5587,15 @@ impl Game<'_> {
                     Vec::new()
                 };
             let shadow_only_at: HashSet<[i32; 3]> = shadow_only.iter().map(|b| b.0).collect();
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let walls = if camera_list.is_empty() {
+                None
+            } else {
+                self.dx9_walls(camera, shelf_dx9::Pass::Blocks)
+                    .map(std::cell::RefCell::new)
+            };
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let count_blocks = self.dx9_scene.borrow().active;
             let dynamic_visible = |pos: [i32; 3], state: u32, lo: glam::DVec3, hi: glam::DVec3| {
                 if off_screen(state) || shadow_only_at.contains(&pos) {
                     return true;
@@ -5589,7 +5623,21 @@ impl Game<'_> {
                     Vec3::new(lo.x + 0.06, lo.y + 0.06, lo.z + 0.06),
                     Vec3::new(hi.x - 0.06, hi.y - 0.06, hi.z - 0.06),
                 );
-                !self.block_entity_occluded(bounds)
+                let hidden = self.block_entity_occluded(bounds);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if count_blocks {
+                    let mut stats = self.dx9_scene.borrow_mut();
+                    stats.current.block_wall_queries += 1;
+                    stats.current.block_wall_hidden += u64::from(hidden);
+                }
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !hidden
+                    && let Some(w) = &walls
+                    && w.borrow_mut().block(lo, hi)
+                {
+                    return false;
+                }
+                !hidden
             };
             let anim = |p: [i32; 3]| self.block_anim(p, alpha as f32);
             let scene = BlockEntityScene {
@@ -5699,6 +5747,17 @@ impl Game<'_> {
                 alpha as f32,
                 &mut out,
             );
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            {
+                let mut scene = self.dx9_scene.borrow_mut();
+                if scene.active {
+                    if let Some(w) = &walls {
+                        w.borrow().report(&mut scene.current);
+                    }
+                    scene.current.live_block_vertices = (out.len() - block_entities) as u64;
+                    scene.ranges[6] = block_entities..out.len();
+                }
+            }
             self.lit_block_entity(block_entities..out.len());
             self.mark_stage(out.len(), "DESTROY");
             for &(pos, stage) in &cracks {
@@ -5706,6 +5765,18 @@ impl Game<'_> {
                 self.res
                     .block_entity_render()
                     .render_breaking(&scene, pos, state.0, stage, &mut out);
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            drop(walls);
+            // Keep F3 attribution out of the vertex format and the batching key.
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if r.is_d3d9() {
+                let ranges = self
+                    .debug_lists_gpu_passes()
+                    .then_some([block_items, block_entities..out.len()]);
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_d3d9_block_entity_ranges(ranges);
+                }
             }
         }
         laps.lap("eg_block_entities");
@@ -8538,6 +8609,21 @@ impl Game<'_> {
             self.view_frustum
         };
         // Keep the buffer local while builders need mutable access to the game.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        {
+            self.dx9_shelves.get_mut().draws.clear();
+            let mode = self.settings.horizon.entity_culling;
+            self.dx9_shelves.get_mut().wall_eye = (!title
+                && mode != EntityCullingMode::Off
+                && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
+            .then(|| shelf_dx9::wall_eye(camera, bob * spin, yaw, pitch))
+            .flatten();
+            self.dx9_scene.get_mut().begin_frame(
+                !title
+                    && self.profile.perf.capturing()
+                    && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()),
+            );
+        }
         let mut entities = std::mem::take(&mut self.entity_vertices);
         entities.clear();
         let mut static_block_entities = std::sync::Arc::from([]);
@@ -8862,6 +8948,14 @@ impl Game<'_> {
                 });
                 self.native_shaders.hand_over(renderer);
                 renderer.stage_prepared_draws(&prepared_draws);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                {
+                    let scene = self.dx9_scene.get_mut();
+                    renderer.stage_dx9_shelves(
+                        &mut self.dx9_shelves.get_mut().draws,
+                        scene.active.then(|| scene.ranges.clone()),
+                    );
+                }
                 consume(renderer, &frame)
             }
             None => Err("renderer".into()),
@@ -10716,6 +10810,10 @@ impl<'a> Game<'a> {
             debug_renderers_version: None,
             hud_layer_next: None,
             mod_view_distances: Default::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            dx9_shelves: Default::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            dx9_scene: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
             fps: 0.0,

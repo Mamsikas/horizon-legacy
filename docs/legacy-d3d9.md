@@ -66,6 +66,7 @@ The DX9 performance work is tracked in TZ 3.
 | Native Windows/D3D9 facade | `crates/horizon-client-d3d9/src/`: COM, pointers, locked memory and Win32 stay here. Device/resources are !Send/!Sync and retain their owner. |
 | Backend selection | `horizon-client-render/src/renderer/unified.rs` runs Horizon's device search before opening the DX9 HAL fallback. The active backend owns its resources through the loading screen and world handoff. |
 | World renderer | `renderer/legacy.rs`, `legacy/frame.rs`, `legacy/compat.rs`: Frame consumption, lighting, state, unsupported capabilities. |
+| Shelf and frame items | `game/blocks/shelf_dx9.rs` and `game/entities/frames.rs` share local model templates within each display context. `legacy/frame/shelf_buffers.rs` submits visible shelf ranges in source order with live fallback. See the [shopping centre measurements](legacy-d3d9-perf.md#dx9-shelf-buffers-and-framed-items-in-the-shopping-centre). |
 | Geometry transfer | `legacy/mesh.rs`, `mesh/{convert,upload,arrival,compact,shadows}.rs`, `solid_cache.rs`, `resident.rs`: owned/bounded conversion, immutable arenas, visibility/index plans. |
 | CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `texture_pages.rs`, `shadow_queue.rs`: lossless shadows, original encoded layouts and bounded jobs. |
 | Textures / HUD | `legacy/atlas.rs`, `frame/gui_cache.rs`; D3D9 `atlas.rs`, `tiles.rs`, `animation.rs`, `screen.rs`, `gui_device.rs`, `texture_levels.rs`. |
@@ -217,6 +218,320 @@ route, distance, settings, warmup and world state. Start with scale 100%, two ch
 Fog Off and RGB565 on GMA; compare 75/50% separately for pixel-cost sensitivity.
 Benchmark loading and steady scenes separately, including p99/slow frames and memory.
 A host CPU microbenchmark can validate a kernel, not establish GMA gameplay FPS.
+
+### DX9 client entity counts
+
+A client capture stores `world` snapshots for the active dimension at start and
+stop. Read `dims[].entities` and `dims[].block_entities` by registry ID. The
+snapshots include off-camera objects. They use the client's existing entity
+families, excluding removed mobs, separate player tracking and parked dimensions.
+The per-frame health gauge still uses collection lengths.
+
+During capture, `DX9 scene` marks sum roughly one second of frames. Divide by
+`frames` for a per-frame average. `loaded_frames` includes invisible frames,
+`empty_invisible` is the subset without contents. `bodies`, `items`, `maps`,
+`paintings` and `stands` count sources with surviving geometry before atlas
+clipping. A frame can supply both a body and contents. These counts do not
+measure pixel visibility. `invisible_body_vertices` should always be zero.
+`DX9 frame_miss` and `DX9 shelf_miss` group item template misses by
+registry ID and reason. A cold template still uses the live draw on its
+first frame. `frame_resolved_vertices` and
+`shelf_resolved_vertices` count vertices reused after model selection.
+These are part of the corresponding item and shelf totals. Buffer
+residency is measured independently after the visibility checks.
+
+For each buffer path, `eligible` and `resident` count source vertices,
+`uploaded` counts vertices after atlas clipping and `draws` counts actual
+submissions from the resident path. Conversion time covers the live opaque
+and translucent scans. `vb_ns` includes driver time and filtering. Mixed
+live draws and common setup stay shared. Do not add nested timers.
+
+### Shelf and framed item back faces on SWVP
+
+SWVP keeps full-precision CPU copies for direct item submission on eligible
+pages. The copies share the resident page lifetime and cost at most 4 MiB
+of vertices and 256 KiB of plane descriptors. Upload scratch space doubles
+as packing space. Hardware VP and two-sided frame bodies use the original
+vertex buffers. A driver refusal or allocation failure keeps the original
+buffer path available.
+
+Only eligible single-sided item geometry can lose triangles. Classify both
+triangles of each quad after atlas clipping. Only discard the quad when
+both agree on an axis-aligned back face and the current projection centre
+is safely on its back side. Use the live pose and page origin every frame.
+Retain the original order and all vertex attributes. Keep two-sided frame
+bodies, special items and the driver's culling state unchanged. Check thin
+edges from both sides and while crossing an item's plane on native DX9.
+
+For each `item_` and `shelf_` prefix, `sent`, `direct`, `tested` and
+`skipped` count post-atlas vertices in resident runs. `direct` is the
+subset of `sent` drawn from user memory. `tested` counts inputs to the
+filter and `skipped` only credits savings for accepted output. An empty
+result costs no draw. `fallbacks` counts requested direct runs sent
+through the original vertex buffer. The `draws` and `vb_ns` counters
+cover both paths. `filter_ns` measures selection
+and packing inside submission. These CPU times include no GPU timestamps.
+
+### DX9 item stream
+
+Eligible shelf templates keep one quad in the live stream to preserve
+order and F3 boundaries. On a miss, the converter replaces this quad
+with the complete original template at the saved camera-relative
+translation and light. On both VP paths, eligible frames use the same scheme for bodies and items.
+
+On SWVP, consecutive compatible direct draws share a submission even if the
+source storage has gaps. Keep the original order, texture, world
+transform and material. Live draws break groups. Limit the unfiltered
+input to the smaller of the adapter limit and 512 KiB. A rejected call
+replays every original range through its resident buffer.
+
+The `shelf_vertices`, `shelf_eligible` and `shelf_resident` counters still
+refer to full models. `shelf_deferred` counts original vertices omitted
+from the initial stream, excluding the retained four per item.
+`shelf_restored` counts the subset that needed live expansion. The
+`shelf_joined` and `item_joined` counters count additional ranges in
+successful direct groups. A fully filtered range can be in a group, so
+use `draws` for the actual call count and check `sent`, `skipped` and
+`fallbacks` alongside frame times. HWVP keeps its original buffer path.
+
+### DX9 frame copies
+
+Frame occlusion runs whenever the original decision asks for it.
+Store each oriented template's exact local
+extrema and add the live translation in f32. Passing the resulting pair
+to the ordinary mesh query preserves the f64 camera addition and 0.05
+block margin in both synchronous and asynchronous mode. Do not use the
+async camera-bounds overload here. Keep full copies for unbounded or
+ineligible templates, shadow casters and ray layers. Invisible frames
+still omit their bodies. Maps keep their separate path.
+
+The `body_` and `item_` counts refer to full geometry after visibility.
+`deferred` counts omitted vertices, `restored` counts how many required
+expansion, and `bounds_queries` counts mesh checks with the two extrema
+before visibility rejection.
+
+During capture, `carts`, `cart_vertices`, `eg_minecarts` and `cart_convert_ns`
+separate minecart model count, geometry, preparation and conversion.
+`live_block_vertices` and `live_block_convert_ns` cover block models
+emitted into the dynamic stream before breaking overlays. The existing
+`eg_block_entities` lap includes more than just those live vertices.
+
+### DX9 minecarts and uniform faces
+
+On both VP paths, prepare a display block once per
+resolved state in the current cart pass. Its seed, default tint, terrain
+shade and atlas coordinates are common. Transform the original local positions with each cart's
+matrix and use its own light. The same kind can share its initial body
+pose. Preserve display offsets, rail motion, jitter, damage animation,
+chest rendering, TNT effects and both visibility tests. Limit retained
+display arrays to eight states and 128 KiB in total. On overflow the
+original builder still renders the model.
+
+The DX9 converter groups ordinary opaque faces with a uniform normal,
+colour and light at all four corners. The two-way table checks the bits of all four
+UV pairs and validates the current atlas tile before reuse. A different
+light only updates the lightmap coordinates. Changes to colour, normals
+or dimension lighting refresh the diffuse colour. Positions are live.
+The regular atlas code places tiles and clips seams. A run stops at
+state, page, overlay and geometry boundaries. Nonuniform faces keep
+the existing converter. Hardware timing is pending for HWVP.
+
+Measure preparation with `eg_minecarts` and conversion with `cart_convert_ns`,
+`stand_convert_ns` and `live_block_convert_ns` in the DX9 scene markers.
+The conversion times are included in `d3d9_dynamic_entity_convert`.
+
+* `cart_shared_vertices` counts repeated display vertices prepared from
+  an earlier model in the same pass. `cart_shared_poses` counts repeated
+  body poses. These precede final mesh occlusion. Check `carts` and
+  `cart_vertices` for the surviving models.
+* `flat_quads` includes misses. `flat_hits` counts whole faces using a
+  validated physical mapping. Subtract hits to find the fallback count,
+  including split polygons. The `cart_flat_hits`, `stand_flat_hits` and
+  `live_block_flat_hits` counters attribute hits to their source.
+
+### SWVP resident item layout
+
+On SWVP with direct draws, resident shelf and framed item textures
+can use the existing 2048² entity page, subject to the same device caps,
+texture budget, per-frame upload limit, padding and seam rules. Page pressure from
+resident items can trigger the allocation. In that case live geometry
+keeps its original atlas until it reaches its own activation threshold.
+Capacity misses use main pages. Pin each referenced buffer's compact
+tiles before placing more. Evict a buffer whose tiles have been recycled.
+A compact upload failure rebuilds delayed geometry on the main atlas
+before submission. Check for texture changes on turning away and back,
+replacing items and resetting the device.
+
+New buffers reuse a nearby origin when the first slot of a new buffer
+is within 16 blocks of it on all axes. Otherwise they start a group at
+the nearest section boundary. Full-precision vertices are written once
+in that local coordinate system. Draws still require an identical world
+transform, material and texture, in original order. Different origins
+can change the conservative margin of the item back-face test. Compare
+`tested`, `skipped` and `sent` as well as the draw counts.
+
+* For `shelf_` and `item_`, `packets` counts groups separated by source
+  boundaries, `texture_breaks` and `origin_breaks` count internal direct
+  batch boundaries. Subtract `both_breaks` once for their union. Fully
+  filtered runs can still form boundaries. Use `draws` for driver calls.
+* `compact` per source counts accepted direct vertices on the compact
+  page. `cross_page` counts transitions between different geometry buffers
+  inside successful direct batches. `shared_origin_vertices` counts
+  resident source vertices on pages reusing another page's origin.
+* `compact_available` counts frames with a compact layout at buffer
+  preparation. `stale_pages` counts discarded geometry buffers and
+  `layout_fallbacks` counts full resident replays on compact upload failure.
+  Compare the combined submission timer, per-source VB times and actual
+  frame times. The sub-timers overlap.
+
+### Static block entity ranges on SWVP
+
+On devices with direct SWVP draws, bound groups of 24 post-atlas
+vertices using remaining section cache space. For sections with at least
+eight groups, accept the entire mesh when its tight bounds lie fully
+inside the current frustum. Otherwise test individual groups against the current
+frustum and translation with a 1/32 block margin. Trim hidden ends,
+bridge interior gaps below 144 vertices and preserve material order.
+Missing metadata, uncertain geometry and HWVP retain full ranges.
+Inspect chests and banner poles at the screen edges and across a section
+boundary, including opening a chest and resetting the device.
+
+In a capture, `static_sections` and `static_models` describe selected
+source sections and models, including `static_fallback_sections`.
+For resident ranges compare `static_input` with `static_sent + static_skipped`,
+`static_tested` with input and `static_draws` with `static_ranges`.
+These are CPU counts and submitted vertices. The GPU can still hide
+pixels in the depth test. See the [mall trials](legacy-d3d9-perf.md#mall-visibility-swvp-14-december).
+
+### What the DX9 entity path owns
+
+* Horizon prepares the world, animation, model poses, draw distance,
+  frustum and ordinary Sync or Async decisions. The shared algorithms
+  live in `horizon-client-gameplay/src/{entity_occlusion,occlusion_culling}.rs`.
+  At upstream [1fe1560c28](https://github.com/horizon-rust/horizon/blob/1fe1560c288b7079fba168b0f5bb22f5ee3d4e90/crates/horizon-client-gameplay/src/entity_occlusion.rs#L225-L242)
+  all three Async query sites still skip translation. The worker still
+  [compares the exact eye position](https://github.com/horizon-rust/horizon/blob/1fe1560c288b7079fba168b0f5bb22f5ee3d4e90/crates/horizon-client-gameplay/src/occlusion_culling.rs#L905-L918).
+  Recheck those conditions at the next sync.
+* In `horizon-client/src/game.rs` the fork hooks into Horizon's CPU
+  preparation. `game/blocks/shelf_dx9`, the entity builders and the
+  DX9 timing hooks can reduce work before a vertex reaches the backend.
+  Guard these additions by Windows DX9 support and the active renderer.
+  Leave the common worker and the wgpu drawing path alone.
+* `horizon-client-render/src/renderer/unified.rs` dispatches to the
+  active backend. The DX9 implementation in `renderer/legacy/` converts
+  to physical atlas coordinates, groups draws and owns resident buffers.
+  `horizon-client-d3d9/src/device.rs` selects the VP mode, manages
+  the device and sends the actual draw calls.
+* HWVP performs vertex processing on the GPU. SWVP does it on the CPU.
+  Both rasterize on the GPU. Deferred expansion, shared cart poses,
+  face mapping and wall checks run before submission. Keep direct
+  user-memory draws, their item layout and the CPU selection of
+  individual back faces and static vertex ranges specific to SWVP.
+  Splitting a resident buffer to avoid GPU work can cost more driver
+  calls than it saves on HWVP.
+
+### Walls and shelves on DX9
+
+With vanilla models, test eligible shelf items against walls in both
+Sync and Async. Check emitted geometry of special items against the
+frustum. In Async, test surviving frame bodies, framed items and carts
+at a fixed eye. When the camera changes position, the motion switch
+enables checks of those groups, armour stands and eligible dynamic
+block models. A worker's pending result alone can never hide a model.
+Keep glowing outlines, ray layers and shadow casters on their original
+paths. Off bypasses the extra checks. If the Async worker failed to
+start, Horizon falls back to Sync and the extra Async checks stay off.
+
+Graphics → Direct3D 9 → Async Entity Culling in Motion is on by default.
+The setting applies immediately on both VP paths and persists as
+`d3d9AsyncMotionCulling` in `horizon-graphics.txt`. It leaves the global
+Entity Culling mode and preset unchanged. The control requires an active
+DX9 device, Async and the default models. Shelf, fixed-eye and ordinary
+frustum checks are independent of the switch.
+
+**Mob Culling Behind Walls** controls only the extra DX9 check on
+completed living models in Async. It defaults to on and saves as
+`d3d9AsyncMobCulling`. At a fixed eye only this switch is needed.
+During translation both it and **Async Entity Culling in Motion** must
+be on. Disabling the mob option leaves frames, carts, stands, shelves,
+ordinary Horizon culling and other block models unchanged. Both
+switches take effect immediately on SWVP and HWVP. Neither changes
+Sync, Off or the graphics preset.
+
+The mob pass uses the current frame's fully posed CPU mesh. Outlines,
+beams, GPU skinning and unsupported custom rendering stay on their
+existing paths. Each pass starts fresh. After unsuccessful tests, check
+the next model, then one in 2, 4, 8 and at most 16. A confirmed wall
+restores full checks immediately. An untested model keeps its ordinary
+visibility path. Compare `mob_wall_queries`, `mob_wall_skipped`,
+`mob_wall_hidden`, `mob_stock_hidden` and `mob_sent`. The 4,096-probe
+budget is separate. The conservative projection skips cells near the
+eye because using them as occluders could hide visible geometry.
+
+Horizon ties a worker's hidden answer to the exact camera position
+([8f5ba77ab3](https://github.com/horizon-rust/horizon/commit/8f5ba77ab3417fda211a591fdaef61283382cdb7)).
+It skips requests during translation because the next frame would
+usually discard them ([d87992bdf3](https://github.com/horizon-rust/horizon/commit/d87992bdf3937e530c8b870133cd9408b0ae9c68)).
+Turning at a fixed position still allows reuse. Frustum, distance and
+eligible section tests are separate. The extra DX9 checks run on the
+render thread and use the current eye, including bob. They never
+consume a previous frame's visibility result.
+
+Each pass starts with an empty 4 KiB direct-mapped block cache and its
+own lookup budget. The test visits the centre ray to skip open planes.
+Only a complete cross-section of ready full opaque blocks covering the
+entire padded model can prove occlusion. Unknown data, openings,
+pending edits or uploads, unsupported poses and exhausted budgets
+keep the draw. Inspect doors, screen edges,
+swapped items, banners, light changes and wall edits in motion.
+
+* `shelf_wall_probes` and `moving_wall_probes` include cache hits.
+  `lookups` counts calls to the readiness check. `exhausted` counts
+  passes that reached the budget. The shelf and block passes each have
+  4,096 probes, frames 3,072, carts and stands 1,024 each.
+* Add `shelf_view_vertices` and `shelf_wall_vertices` to the surviving
+  `shelf_vertices` for the original work. The view count covers special
+  items discarded after emission. `moving_vertices` covers source mesh
+  vertices saved in frames, carts and stands. `moving_blocks` counts
+  additional positive block queries before model emission. Historical
+  `moving_*` counters include fixed-eye frame and cart checks. Ordinary
+  block queries and positive answers remain separate.
+* Compare `async_same_position` with `async_worker_frames`. Sum
+  `moving_bodies`, `moving_items`, `moving_stands`, `moving_carts` and
+  `moving_blocks` to cross-check `moving_wall_hidden`. Counts are CPU
+  work, independent of pixels rejected by the GPU.
+
+See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
+
+### Entity release checks
+
+Use the standard client profiler above. Entity counts and timing marks
+are collected during a capture. F3 separates entities and block entities,
+and charges shared submission time once. All rows compete for the same
+eight positions in the timing list.
+
+The distribution uses the optimized Entity path on both VP modes. The
+comparison commands, 0.1 control path, test camera and temporary GPU
+queries were removed. The build uses the same feature selection as
+`main`. The two user settings still apply immediately in Async mode.
+
+For an in-game smoke test, check the following on both VP paths.
+
+- Review the warehouse, a dense shop and a clear view with F3. Verify the
+  sorting and totals after turning away from all visible entities.
+- Inspect boats on water, patterned banners placed and in hand, villager
+  arms, invisible frames with items, maps, moving lids and minecart poses.
+- Move past doors, wall edges, shelves and armour stands. Check opening
+  and closing a wall, visible outlines, beams, item swaps, model reloads
+  and lighting changes. Toggle each Async option separately.
+- Check steady frame times and long frames as well as average FPS. The
+  [HWVP follow-up](legacy-d3d9-perf.md#hwvp-warehouse-follow-up-16-december)
+  records the Radeon presentation stalls and a separate Windows trace plan.
+
+For the original comparisons see the
+[0.1 benchmark](legacy-d3d9-perf.md#entity-regression-suite-15-december)
+and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
+The paired hardware measurements used the identified test revisions.
 
 ## Build, CI and validation
 

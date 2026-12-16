@@ -34,13 +34,15 @@ impl Renderer {
         &mut self,
         batches: &[frame::Batch],
         tint: u32,
+        compact: bool,
         _stage: bool,
     ) -> Result<()> {
         if batches.is_empty() {
             return Ok(());
         }
-        self.hud.atlas.prepare(&mut self.device)?;
-        let textures = self.hud.atlas.textures();
+        let pixels = self.hud.atlas.entity_or_main(compact);
+        pixels.prepare(&mut self.device)?;
+        let textures = pixels.draw_textures();
         #[cfg(feature = "legacy-d3d9-dev")]
         let mut stream = None;
         #[cfg(feature = "legacy-d3d9-dev")]
@@ -65,7 +67,7 @@ impl Renderer {
         #[cfg(feature = "legacy-d3d9-dev")]
         let mut first = 0;
         for b in batches {
-            let Some(mask) = &textures[b.page] else {
+            let Some(mask) = textures.get(b.page) else {
                 continue;
             };
             self.device
@@ -89,12 +91,12 @@ impl Renderer {
 fn stage_glint_batches(
     device: &mut dx::Device,
     batches: &[frame::Batch],
-    masks: &[Option<dx::Texture>],
+    masks: &atlas::PixelTextures<'_>,
 ) -> Result<Option<(dx::StagedQuads, usize)>> {
     let mut slices = smallvec::SmallVec::<[&[dx::Vertex]; 8]>::new();
     let mut remaining = device.max_vertices();
     for b in batches {
-        if masks[b.page].is_none() || b.vertices.is_empty() {
+        if masks.get(b.page).is_none() || b.vertices.is_empty() {
             continue;
         }
         if b.vertices.len() > remaining || slices.try_reserve(1).is_err() {

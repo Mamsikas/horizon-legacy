@@ -101,6 +101,8 @@ pub(super) fn build_renderer(
         display,
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         Some(&assets.sprite_layers),
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        Some(atlas),
     ))?;
     if let Some(wgpu) = renderer.as_wgpu_mut() {
         let (prepared_vertices, prepared_ranges) =
@@ -212,6 +214,8 @@ pub(super) fn loading_renderer(
             ..Default::default()
         },
         previous.map(|r| r.display_reading()).unwrap_or_default(),
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        None,
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         None,
     ))?;

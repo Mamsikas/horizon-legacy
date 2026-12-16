@@ -69,6 +69,8 @@ pub struct ClientPerf {
     gpu_ms: Vec<f32>,
     /// When the running capture's window ends, and why it stops then.
     window: Option<(f64, StopReason)>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    snapshot: Vec<server_perf::world::LevelCounts>,
     /// The running capture's switches, which a side that joins it follows.
     running: Option<(StartOptions, Trigger)>,
     /// The server connection's byte counts while the window plays on one: the capture's own traffic.
@@ -98,6 +100,8 @@ impl ClientPerf {
             cpu_ms: Vec::new(),
             gpu_ms: Vec::new(),
             window: None,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            snapshot: Vec::new(),
             running: None,
             connection: None,
         }
@@ -106,6 +110,18 @@ impl ClientPerf {
     /// The connection whose bytes a capture records, or None in a world of the window's own.
     pub fn set_connection(&mut self, connection: Option<Arc<Counters>>) {
         self.connection = connection;
+    }
+
+    /// Supply registry counts at a client capture boundary. Consume them
+    /// exactly once, keeping the per-frame health sample allocation-free.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub fn stage_world(&mut self, levels: Vec<server_perf::world::LevelCounts>) {
+        self.snapshot = levels;
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub fn window_ends(&self, now: f64) -> bool {
+        self.window.is_some_and(|(end, _)| now >= end)
     }
 
     /// Seconds since the game began, the clock every other time here is on.
@@ -189,6 +205,9 @@ impl ClientPerf {
                 all_threads: options.threads == Threads::All,
             },
             block_names,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            levels: std::mem::take(&mut self.snapshot),
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
             levels: Vec::new(),
             wire: wire_of(self.connection.as_deref()),
             gpu: options.gpu.mode(),
@@ -240,6 +259,8 @@ impl ClientPerf {
         self.window = None;
         self.running = None;
         let end = CaptureEnd {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            levels: std::mem::take(&mut self.snapshot),
             gpu,
             bench,
             wire: wire_of(self.connection.as_deref()),

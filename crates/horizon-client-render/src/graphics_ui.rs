@@ -67,7 +67,9 @@ impl Page {
             Page::Shaders => "Shader packs, Horizon's and shaders/ folder ones, and their options.",
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
             #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-            Page::D3d9 => "Changes take effect after restarting the game.",
+            Page::D3d9 => {
+                "Vertex processing and color depth require a restart. Culling changes apply immediately."
+            }
             Page::Hdr => "Brighter-than-white output on an HDR display.",
         }
     }
@@ -131,6 +133,10 @@ pub enum H {
     D3d9VertexProcessing,
     #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
     D3d9ColorDepth,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    D3d9AsyncMotionCulling,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    D3d9AsyncMobCulling,
     TranslucentBatching,
 }
 
@@ -607,6 +613,16 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         None,
                         "16-bit saves bandwidth but may band. Falls back to 32-bit. Restart required.",
                     ),
+                    h(
+                        H::D3d9AsyncMotionCulling,
+                        Saves,
+                        "With Async Entity Culling, the CPU checks for entities behind walls when the camera changes position. This can cost time in open areas. Applies immediately.",
+                    ),
+                    h(
+                        H::D3d9AsyncMobCulling,
+                        Saves,
+                        "Extra checks for mobs with Async Entity Culling. Turn off in open areas to save CPU time. While moving, also requires Async Entity Culling in Motion. Applies immediately.",
+                    ),
                 ],
             )],
         ),
@@ -905,6 +921,15 @@ impl H {
             },
             H::FarDetail => labelled("Far Detail", g.far_detail.label()),
             H::CaveCulling => labelled("Cave Culling", on_off(g.cave_culling)),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            H::D3d9AsyncMotionCulling => labelled(
+                "Async Entity Culling in Motion",
+                on_off(g.d3d9_async_motion_culling),
+            ),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            H::D3d9AsyncMobCulling => {
+                labelled("Mob Culling Behind Walls", on_off(g.d3d9_async_mob_culling))
+            }
             // Greyed out where it isn't offered (`Item::blocked`): Off, as it is there, while
             // the saved value waits.
             H::GpuCulling => labelled(
@@ -1090,6 +1115,10 @@ impl H {
                 g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
             }
             H::CaveCulling => g.cave_culling = !g.cave_culling,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            H::D3d9AsyncMotionCulling => g.d3d9_async_motion_culling = !g.d3d9_async_motion_culling,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            H::D3d9AsyncMobCulling => g.d3d9_async_mob_culling = !g.d3d9_async_mob_culling,
             H::GpuCulling => g.gpu_culling = step(&GpuCullingMode::ALL, g.gpu_culling, back),
             H::EntityCulling => {
                 g.entity_culling = step(&EntityCullingMode::ALL, g.entity_culling, back)
@@ -1311,6 +1340,18 @@ impl Item {
             {
                 Some("Your GPU or graphics API doesn't support it.")
             }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            Item::Horizon(H::D3d9AsyncMotionCulling | H::D3d9AsyncMobCulling) => {
+                if !out.d3d9 {
+                    Some("Requires an active Direct3D 9 renderer.")
+                } else if s.horizon.entity_culling != EntityCullingMode::Asynchronous {
+                    Some("Set Entity Culling to Asynchronous under Performance.")
+                } else if !s.horizon.vanilla_models(&s.resource_packs) {
+                    Some("Only with the default resource pack.")
+                } else {
+                    None
+                }
+            }
             Item::Horizon(H::EntityCullingPrecheck)
                 if s.horizon.entity_culling != EntityCullingMode::Asynchronous =>
             {
@@ -1338,6 +1379,10 @@ impl Item {
         let g = &s.horizon;
         Some(match self {
             Item::Horizon(H::CaveCulling) => g.cave_culling,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            Item::Horizon(H::D3d9AsyncMotionCulling) => g.d3d9_async_motion_culling,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            Item::Horizon(H::D3d9AsyncMobCulling) => g.d3d9_async_mob_culling,
             Item::Horizon(H::OpaqueIce) => g.opaque_ice,
             Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
             Item::Horizon(H::CacheSigns) => g.cache_signs,
@@ -1457,7 +1502,12 @@ impl Item {
         let presetless = presetless
             || matches!(
                 self,
-                Item::Horizon(H::D3d9VertexProcessing | H::D3d9ColorDepth)
+                Item::Horizon(
+                    H::D3d9VertexProcessing
+                        | H::D3d9ColorDepth
+                        | H::D3d9AsyncMotionCulling
+                        | H::D3d9AsyncMobCulling
+                )
             );
         if !presetless {
             s.horizon.preset = Preset::Custom;
@@ -1845,8 +1895,49 @@ mod tests {
             [
                 (Page::D3d9, Item::Horizon(H::D3d9VertexProcessing)),
                 (Page::D3d9, Item::Horizon(H::D3d9ColorDepth)),
+                (Page::D3d9, Item::Horizon(H::D3d9AsyncMotionCulling)),
+                (Page::D3d9, Item::Horizon(H::D3d9AsyncMobCulling)),
             ]
         );
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn dx9_async_motion_switch_needs_the_live_device_and_never_changes_the_mode() {
+        let mut s = Settings::default();
+        let item = Item::Horizon(H::D3d9AsyncMotionCulling);
+        let mobs = Item::Horizon(H::D3d9AsyncMobCulling);
+        let dx9 = EffectiveOutput { d3d9: true, ..NONE };
+        let preset = s.horizon.preset;
+        for mode in [EntityCullingMode::Off, EntityCullingMode::Synchronous] {
+            s.horizon.entity_culling = mode;
+            assert!(item.blocked(&s, &dx9).is_some());
+            assert!(mobs.blocked(&s, &dx9).is_some());
+            item.cycle(&mut s, false, [854, 480], &dx9);
+            assert_eq!(item.switch(&s), Some(true));
+        }
+        s.horizon.entity_culling = EntityCullingMode::Asynchronous;
+        assert!(
+            item.blocked(
+                &s,
+                &EffectiveOutput {
+                    d3d9: false,
+                    ..NONE
+                }
+            )
+            .is_some()
+        );
+        assert!(item.blocked(&s, &dx9).is_none());
+        assert!(mobs.blocked(&s, &dx9).is_none());
+        mobs.cycle(&mut s, false, [854, 480], &dx9);
+        assert_eq!(mobs.switch(&s), Some(false));
+        assert_eq!(item.switch(&s), Some(true));
+        item.cycle(&mut s, false, [854, 480], &dx9);
+        assert_eq!(item.switch(&s), Some(false));
+        assert_eq!(s.horizon.entity_culling, EntityCullingMode::Asynchronous);
+        assert_eq!(s.horizon.preset, preset);
+        s.resource_packs.push("custom".to_string());
+        assert!(item.blocked(&s, &dx9).is_some());
     }
 
     #[cfg(all(windows, feature = "legacy-d3d9"))]
