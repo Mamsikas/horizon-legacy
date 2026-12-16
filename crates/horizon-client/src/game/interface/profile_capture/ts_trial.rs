@@ -131,10 +131,11 @@ enum Phase {
 }
 
 #[derive(Default)]
-struct FogProbe {
+struct SolidProbe {
     samples: u32,
     eligible: u64,
     changed: u64,
+    detail_tests: u64,
     passed: bool,
 }
 
@@ -145,6 +146,9 @@ struct Motion {
     shifted: u32,
     turned: u32,
     work: [u64; 4],
+    detail_frames: u32,
+    detail_tests: u64,
+    detail_removed: u64,
 }
 
 pub(super) struct Trial {
@@ -153,7 +157,7 @@ pub(super) struct Trial {
     phase: Phase,
     experiment: Experiment,
     next_sample: u32,
-    probe: FogProbe,
+    probe: SolidProbe,
     motion: Motion,
 }
 
@@ -182,7 +186,7 @@ impl Game<'_> {
         let fog = s.horizon.fog;
         let forced = !fog && self.dx9_trial_fog();
         let msg = format!(
-            "DX9 graphics phase={phase} fog_setting={fog} fog_override={forced} fog_effective={} render_chunks={} effective_chunks={} terrain_chunks={} fov={} vsync={} max_fps={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} {device}",
+            "DX9 graphics phase={phase} fog_setting={fog} fog_override={forced} fog_effective={} render_chunks={} effective_chunks={} terrain_chunks={} fov={} vsync={} max_fps={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} {device}",
             fog || forced,
             s.render_distance,
             self.effective_render_distance(),
@@ -193,7 +197,10 @@ impl Game<'_> {
             s.mipmap_levels,
             s.horizon.resolution_scale,
             s.horizon.cave_culling,
-            s.horizon.animated_textures
+            s.horizon.animated_textures,
+            s.horizon.entity_culling.name(),
+            s.horizon.d3d9_async_motion_culling,
+            s.horizon.d3d9_async_mob_culling,
         );
         log::info!("{msg}");
         self.profile.perf.mark(now, &msg);
@@ -262,7 +269,7 @@ impl Game<'_> {
                     phase: Phase::Warmup,
                     experiment,
                     next_sample: 0,
-                    probe: FogProbe::default(),
+                    probe: SolidProbe::default(),
                     motion: Motion::default(),
                 });
                 self.advance_ts_trial(started);
@@ -270,28 +277,28 @@ impl Game<'_> {
                 self.notify(lines::marked(experiment.command()));
                 if matches!(experiment, Experiment::SolidFog) {
                     self.notify(lines::dx9_fog_start());
+                } else if matches!(experiment, Experiment::SolidDetail) {
+                    self.notify(lines::dx9_detail_start());
                 }
             }
             Err(error) => self.notify(lines::error(&error.to_string())),
         }
     }
 
-    // Probe the real draw path across a camera cycle, not just shader availability.
+    // Verify that the actual B path ran across a camera cycle.
     // Warmup runs in B. Keep a short diagnostic profile when a comparison is impossible.
-    fn check_solid_fog(&mut self, now: f64) -> bool {
+    fn check_solid_trial(&mut self, now: f64) -> bool {
         let Some(trial) = &mut self.profile.ts_trial else {
             return true;
         };
-        if !matches!(trial.experiment, Experiment::SolidFog)
-            || trial.probe.passed
-            || trial.slot.is_none()
-        {
+        if !trial.experiment.moving_solid() || trial.probe.passed || trial.slot.is_none() {
             return true;
         }
         let elapsed = (now - trial.started) as u32;
         if elapsed < 10 {
             return false;
         }
+        let detail = matches!(trial.experiment, Experiment::SolidDetail);
         let probe = &mut trial.probe;
         if let Some(r) = &self.renderer
             && self.pending_uploads.is_empty()
@@ -300,10 +307,16 @@ impl Game<'_> {
         {
             let [_, cold, _, changed] = r.solid_motion_workload();
             if cold == 0 {
-                probe.changed += changed;
+                if detail {
+                    probe.detail_tests += r.solid_detail_workload()[0];
+                } else {
+                    probe.changed += changed;
+                }
                 if elapsed >= trial.next_sample {
                     probe.samples += 1;
-                    probe.eligible += r.solid_fog_workload()[0];
+                    if !detail {
+                        probe.eligible += r.solid_fog_workload()[0];
+                    }
                     trial.next_sample = elapsed + 1;
                 }
             }
@@ -313,6 +326,12 @@ impl Game<'_> {
         }
         let status = if probe.samples < 10 || elapsed >= trial.experiment.schedule().1 {
             "unready"
+        } else if detail {
+            if probe.detail_tests > 0 {
+                "ok"
+            } else {
+                "no_detail_tests"
+            }
         } else if probe.changed > 0 {
             "ok"
         } else if probe.eligible == 0 {
@@ -322,22 +341,33 @@ impl Game<'_> {
         };
         let passed = status == "ok";
         probe.passed = passed;
-        let msg = format!(
-            "DX9 fog probe status={status} samples={} sampled_eligible={} changed_draws={}",
-            probe.samples, probe.eligible, probe.changed
-        );
+        let msg = if detail {
+            format!(
+                "DX9 detail probe status={status} samples={} detail_tests={}",
+                probe.samples, probe.detail_tests
+            )
+        } else {
+            format!(
+                "DX9 fog probe status={status} samples={} sampled_eligible={} changed_draws={}",
+                probe.samples, probe.eligible, probe.changed
+            )
+        };
         log::info!("{msg}");
         self.profile.perf.mark(now, &msg);
         self.record_dx9_graphics(now, "probe");
         if !passed {
             let _ = self.stop_profile(StopReason::Normal);
-            self.notify(lines::dx9_fog_stopped(status));
+            self.notify(if detail {
+                lines::dx9_detail_stopped(status)
+            } else {
+                lines::dx9_fog_stopped(status)
+            });
         }
         passed
     }
 
     pub(super) fn advance_ts_trial(&mut self, now: f64) {
-        if !self.check_solid_fog(now) {
+        if !self.check_solid_trial(now) {
             return;
         }
         let Some(trial) = &mut self.profile.ts_trial else {
@@ -450,6 +480,15 @@ impl Game<'_> {
                 {
                     *sum += count;
                 }
+                if matches!(experiment, Experiment::SolidDetail) {
+                    // These existing counters are O(1). Sampling only the middle
+                    // of each second would miss some frustum crossings at low FPS.
+                    let [tests, removed] = renderer.solid_detail_workload();
+                    let m = &mut trial.motion;
+                    m.detail_frames += 1;
+                    m.detail_tests += tests;
+                    m.detail_removed += removed;
+                }
             }
             if matches!(trial.phase, Phase::Measure) && elapsed >= trial.next_sample {
                 // Avoid sampling just the two centre crossings of a ten-second sweep.
@@ -483,8 +522,16 @@ impl Game<'_> {
                             write!(msg, " fog_eligible={eligible} fog_eligible_vertices={eligible_vertices} fog_changed={changed} fog_changed_vertices={changed_vertices} fog_plan_bytes={plan_bytes}").unwrap();
                         }
                         if matches!(experiment, Experiment::SolidDetail) {
-                            let [tests, removed] = renderer.solid_detail_workload();
-                            write!(msg, " detail_tests={tests} detail_removed={removed}").unwrap();
+                            let m = &mut trial.motion;
+                            write!(
+                                msg,
+                                " detail_frames={} detail_tests_sum={} detail_removed_sum={}",
+                                m.detail_frames, m.detail_tests, m.detail_removed
+                            )
+                            .unwrap();
+                            m.detail_frames = 0;
+                            m.detail_tests = 0;
+                            m.detail_removed = 0;
                         }
                         if experiment.moving_solid() {
                             let m = &mut trial.motion;

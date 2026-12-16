@@ -279,10 +279,10 @@ and measured frames divided by measured seconds. The timing differences
 cannot establish the cost of switching shaders with zero observed switches.
 The analyzer now flags unexercised slots in these old profiles.
 
-## Moving Solid5 retest and Solid6
+## Moving Solid5 retest protocol
 
-Use `/profiler start client solid5_fog_ab` three times at the test-world
-viewpoint and once on the control server. The old `solid5_ab` spelling
+The retest used `/profiler start client solid5_fog_ab` at the test-world,
+server and mall viewpoints. The old `solid5_ab` spelling
 also starts this retest. The profile records the new name. Leave the player
 and mouse still with at least 1.5 blocks of clearance on each side.
 Both arms temporarily render with distance fog enabled using the regular
@@ -315,9 +315,60 @@ the aggregate comparison. The fog retest also requires confirmation of
 enabled fog in both arms and successful specialized draws in measured B
 intervals. Compare B minus A within the new capture.
 
-The separate `/profiler start client solid6_ab` compares the baseline
-against finer clipping with ordinary user fog settings. Both arms build
-the same index. B alone tests smaller boxes at both ends of surviving
+## Solid5 retest on GMA3150
+
+Keep A (Solid3 B). The per-draw specialization in B cost time in **all
+20 adjacent pairs**, including the twelve test-world pairs. All five profiles
+from `eb1abad305` contained eight complete slots with 60 measured seconds
+each. All 40 measurement markers confirmed fog enabled in both arms, a
+28–32 block distance ramp and software VP at 1024×600 RGB565, two chunks,
+100% world scale, FOV 70 and VSync off. The saved fog setting was off.
+
+| Scene | Solid + plan A / B (ms/frame) | Paired B minus A (ms/frame) | FPS A / B | Typical one-second p95 A / B (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Test world 1 | 9.672 / 9.885 | +0.234 | 44.54 / 43.94 | 26.44 / 26.71 |
+| Test world 2 | 9.433 / 9.648 | +0.221 | 44.72 / 43.87 | 26.28 / 26.44 |
+| Test world 3 | 9.403 / 9.678 | +0.276 | 44.52 / 43.92 | 26.47 / 26.65 |
+| Three world captures | 9.434 / 9.719 | +0.253 | 44.59 / 43.91 | 26.40 / 26.68 |
+| Server | 19.114 / 20.177 | +1.065 | 20.76 / 20.30 | 61.94 / 62.94 |
+| Mall | 26.660 / 28.226 | +1.597 | 6.05 / 5.96 | 173.48 / 174.76 |
+
+Times are medians of slot means. The paired column takes the median of
+differences within adjacent pairs. FPS uses total frames over measured
+seconds. The last column takes the median of slot medians of measured
+one-second p95 readings. Server and mall each have one capture.
+
+B specialized approximately 3.2, 29.4 and 31.1 draws per frame in the
+test world, server and mall respectively. Resident snapshots show those
+draws covered only 3.34%, 13.31% and 1.47% of eligible vertices. These
+counts indicate coverage, not pixel cost. Extra planning alone cost
+0.060, 0.148 and 0.188 ms/frame in matched pairs. Most of the increase
+appeared in the draw interval. The profiles cannot separate driver work
+from shader execution or establish the total cost of the Fog option.
+
+The sweep changes the visible packets and their distances. A reused a
+validated plan on about 14.7% of sampled frame steps in the world, 4.1%
+on the server and zero in the mall. The server recorded mesh uploads.
+No measured interval recorded frames with uncached mesh data. These runs
+do not establish sustained streaming performance.
+
+The mall profile had a median of 519 loaded entities in both arms. This
+count includes entities outside the view. In the mall A spent 38.22 ms preparing entities and 69.74 ms in the opaque
+entity pass including block entities, about 108 ms out of a 165 ms frame.
+These are disjoint render-thread intervals. Conversion and submission
+are nested inside the pass. Keep the mall as a separate high-load control.
+
+## Solid6 with the Entity release from main
+
+Use `/profiler start client solid6_ab` three times in the test world, once
+on the server and once in the mall. Both arms run the same Entity release
+from `ae1211cb0b` and TS2, with the user's normal graphics settings.
+This trial uses the same twelve-minute sweep described above. Leave the
+mouse and movement keys alone and allow 1.5 blocks of clearance on both sides.
+Here the moving frustum determines which packet ends are outside the screen.
+
+A uses the regular Solid3 edge test. Both arms build the same index.
+B alone tests smaller boxes at both ends of surviving
 draw ranges. Each parent holds up to four children covering at least two
 quads each except short tails. The same outward rounding, padded frustum
 and gap rule apply. Check extra tests, removed vertices, final submitted
@@ -325,3 +376,12 @@ vertices, draws, Solid plus planning time and frame p95. The additional
 index costs up to 24 KiB per indexed section. This comparison excludes
 its initial build cost. Only the analyzer retains support for reading
 the retired `solid6_abc` format.
+
+The first warmup verifies that B actually tested child bounds. A short
+capture with `no_detail_tests` or `unready` records the failed probe.
+Zero removed vertices with nonzero tests is a valid measurement of
+unproductive work. Each one-second mark records frame counts and sums of
+checks and clipped vertices for that interval. Final counts of submitted
+vertices are still snapshots. The report checks that only B executed child
+tests and reports entity preparation and the opaque pass separately.
+The settings markers include entity culling and both async preferences.

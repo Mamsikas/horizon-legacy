@@ -112,19 +112,70 @@ fn moving_slots_require_both_rotation_and_translation() {
     assert!(!motion_covered([0; 3], 0));
 }
 
+#[derive(Default)]
+struct DetailWork {
+    frames: u64,
+    tests: u64,
+    removed: u64,
+}
+
+impl DetailWork {
+    fn include(&mut self, value: impl Fn(&str) -> Option<u64>, cold: bool) {
+        if let [Some(n), Some(tests), Some(removed)] =
+            ["detail_frames", "detail_tests_sum", "detail_removed_sum"].map(&value)
+        {
+            // The sums cover the full interval even if its last frame was cold.
+            self.frames += n;
+            self.tests += tests;
+            self.removed += removed;
+        } else if !cold
+            && let [Some(tests), Some(removed)] = ["detail_tests", "detail_removed"].map(value)
+        {
+            // Earlier Solid6 A/B builds recorded a single resident frame.
+            self.frames += 1;
+            self.tests += tests;
+            self.removed += removed;
+        }
+    }
+}
+
+#[test]
+fn detail_counts_use_frame_totals_even_on_a_cold_boundary() {
+    let mut work = DetailWork::default();
+    for (name, cold) in [
+        (
+            "detail_frames=4 detail_tests_sum=20 detail_removed_sum=48",
+            true,
+        ),
+        (
+            "detail_frames=2 detail_tests_sum=4 detail_removed_sum=8",
+            false,
+        ),
+        ("detail_tests=3 detail_removed=12", false),
+        ("detail_tests=3 detail_removed=12", true),
+    ] {
+        work.include(|key| field_value(name, key)?.parse().ok(), cold);
+    }
+    assert_eq!((work.frames, work.tests, work.removed), (7, 27, 68));
+}
+
 fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     let capture = read_capture(&std::fs::read(path)?)?;
     println!("{}", path.display());
     let mut fog_probe = None;
+    let mut detail_probe = None;
     for m in capture.marks.iter().filter(|m| m.side() == Side::Client) {
         if m.name.starts_with("DX9 fog probe ") {
             fog_probe = field_value(&m.name, "status");
+            println!("{}", m.name);
+        } else if m.name.starts_with("DX9 detail probe ") {
+            detail_probe = field_value(&m.name, "status");
             println!("{}", m.name);
         } else if m.name.starts_with("DX9 graphics ") {
             println!("{}", m.name);
         }
     }
-    if fog_probe.is_some_and(|s| s != "ok") {
+    if fog_probe.or(detail_probe).is_some_and(|s| s != "ok") {
         println!("Warmup failed. Diagnostic capture only, no A/B comparison.");
         return Ok(());
     }
@@ -199,6 +250,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
     let mut solid_pairs: BTreeMap<usize, [Option<(f64, f64)>; 2]> = BTreeMap::new();
     let plan = ids.get("terrain indices/cold draws").copied();
     let entities = ids.get("entities").copied();
+    let prepare_entities = ids.get("pr_entities").copied();
     if solid_trial && plan.is_none() {
         return Err("missing Solid planning span".into());
     }
@@ -235,7 +287,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         };
         let mut frames = 0u64;
         let mut seconds = 0.;
-        let mut sums = [0.; 4];
+        let mut sums = [0.; 5];
         for block in capture.span_blocks.iter().filter(|b| {
             b.side() == Side::Client
                 && b.thread == thread
@@ -248,6 +300,9 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                 }
                 if Some(id) == entities {
                     sums[3] += f64::from(wall);
+                }
+                if Some(id) == prepare_entities {
+                    sums[4] += f64::from(wall);
                 }
                 if Some(id) == plan {
                     sums[2] += f64::from(wall);
@@ -263,7 +318,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             println!("slot {slot} {arm}: no complete measured blocks");
             continue;
         }
-        let [alpha, solid, planning, entity_ms] = sums.map(|s| s / frames as f64);
+        let [alpha, solid, planning, entity_ms, prepare_ms] = sums.map(|s| s / frames as f64);
         if experiment == "solid6_abc" {
             let phase = if turn { "turn" } else { "standing" };
             let group = slot
@@ -328,6 +383,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
         if solid_trial {
             if entities.is_some() {
                 println!("  entities {entity_ms:.3} ms/frame");
+                if prepare_entities.is_some() {
+                    println!(
+                        "  entity preparation {prepare_ms:.3} ms/frame, preparation + opaque pass {:.3} ms/frame",
+                        prepare_ms + entity_ms
+                    );
+                }
             }
             println!(
                 "  Solid plan/cold {planning:.3} ms/frame; combined {:.3} ms/frame",
@@ -351,7 +412,7 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
             }
             let mut motion = [0u64; 3];
             let mut activity = [0u64; 4];
-            let mut detail = [0u64; 2];
+            let mut detail = DetailWork::default();
             let mut fog_samples = 0u32;
             let mut fog_counts = [0u64; 5];
             let mut totals = [0u64; 3];
@@ -370,7 +431,8 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     && m.t < end
                     && m.name.starts_with("DX9 Solid work ")
             }) {
-                let value = |key| field_value(&m.name, key).and_then(|v| v.parse::<u64>().ok());
+                let value =
+                    |key: &str| field_value(&m.name, key).and_then(|v| v.parse::<u64>().ok());
                 if let [Some(draws), Some(vertices), Some(removed), Some(cold_bytes)] =
                     ["draws", "vertices", "plane_removed", "cold_bytes"].map(value)
                 {
@@ -391,13 +453,14 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     {
                         *sum += value(key).unwrap_or(0);
                     }
+                    if experiment == "solid6_ab" {
+                        detail.include(value, cold_bytes != 0);
+                    }
                     if cold_bytes != 0 {
                         cold += 1;
                         continue;
                     }
                     resident += 1;
-                    detail[0] += value("detail_tests").unwrap_or(0);
-                    detail[1] += value("detail_removed").unwrap_or(0);
                     if let [Some(interior), Some(bridged)] =
                         ["interior_removed", "bridged"].map(value)
                     {
@@ -482,10 +545,12 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     println!("  {changed} specialized draws over sampled intervals");
                 }
                 println!("  camera: {steps} frame steps, {shifted} translated, {turned} rotated");
-                if experiment == "solid6_ab" && resident != 0 {
-                    let [tests, removed] = detail.map(|x| x as f64 / f64::from(resident));
+                if detail.frames != 0 {
+                    let tests = detail.tests as f64 / detail.frames as f64;
+                    let removed = detail.removed as f64 / detail.frames as f64;
                     println!(
-                        "  {tests:.1} detail groups tested, {removed:.0} extra vertices clipped before coalescing"
+                        "  {} frames: {tests:.1} detail groups tested, {removed:.0} extra vertices clipped before coalescing per frame",
+                        detail.frames
                     );
                 }
                 if !motion_covered(motion, frames) || seconds < 10. || seconds % 10. != 0. {
@@ -505,8 +570,10 @@ fn report(path: &Path) -> Result<(), Box<dyn Error>> {
                     println!("  missing fog confirmation, excluded from comparison");
                     continue;
                 }
-                if experiment == "solid6_ab" && arm == "B" && detail[0] == 0 {
-                    println!("  no detail checks, excluded from comparison");
+                if experiment == "solid6_ab"
+                    && (detail.frames == 0 || (arm == "B") != (detail.tests != 0))
+                {
+                    println!("  missing or unexpected detail checks, excluded from comparison");
                     continue;
                 }
             }
