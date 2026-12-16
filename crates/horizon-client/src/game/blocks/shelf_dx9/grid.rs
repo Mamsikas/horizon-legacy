@@ -11,8 +11,6 @@ pub(super) struct Grid {
     cells: [u32; SLOTS],
     pub(super) left: usize,
     pub(super) lookups: usize,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub(super) near_skips: u64,
 }
 
 impl Grid {
@@ -30,8 +28,6 @@ impl Grid {
             cells: [0; SLOTS],
             left: budget,
             lookups: 0,
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            near_skips: 0,
         })
     }
 
@@ -100,12 +96,6 @@ impl Grid {
         let mut depth = (f64::from(p[axis]) + 0.5 - self.eye[axis]) * sign;
         // Never use a cell touching the eye or the near clip plane.
         if depth < 1. {
-            // A skipped plane may contain air. This is a reason for
-            // missing coverage, never evidence that a model was hidden.
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            {
-                self.near_skips += 1;
-            }
             depth += 1.;
             p[axis] += step;
         }

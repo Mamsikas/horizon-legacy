@@ -138,16 +138,6 @@ impl Renderer {
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub fn dx9_trial_device(&self) -> Option<(bool, bool)> {
-        self.as_d3d9().and_then(legacy::Renderer::dx9_trial_device)
-    }
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub fn set_dx9_trial(&mut self, trial: super::EntityTrial, probe: Option<bool>) {
-        if let Self::D3d9(renderer) = self {
-            renderer.set_dx9_trial(trial, probe);
-        }
-    }
     pub fn dx9_item_stats(&self) -> legacy::ItemBufferStats {
         self.as_d3d9()
             .map_or_else(Default::default, legacy::Renderer::dx9_item_stats)

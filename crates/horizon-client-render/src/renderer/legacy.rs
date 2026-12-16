@@ -120,10 +120,6 @@ pub struct Renderer {
     entity_page_pending: bool,
     // Live geometry retains its own threshold when items activate the page.
     entity_page_items_only: bool,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    trial: EntityTrial,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    last_present: Option<Instant>,
     entity_ranges: [u64; 5],
     static_entities: frame::static_entities::Cache,
     shelf_buffers: frame::shelf_buffers::Cache,
@@ -154,51 +150,14 @@ pub struct Renderer {
     stage_times: Vec<(&'static str, f32)>,
     shader_refusal: Option<(i32, String, Instant)>,
 }
-#[cfg(feature = "legacy-d3d9-coverage-test")]
-use super::EntityTrial;
 impl Renderer {
     pub fn stage_dx9_shelves(
         &mut self,
         items: &mut Vec<ShelfDraw>,
         profile: Option<[Range<usize>; 7]>,
     ) {
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        {
-            debug_assert!(!self.trial.live_items() || items.is_empty());
-            if profile.is_none() {
-                self.last_present = None;
-            }
-        }
         self.shelf_buffers.stage(items, profile);
     }
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub fn dx9_trial_device(&self) -> Option<(bool, bool)> {
-        Some((
-            self.device.caps.software_vertices,
-            self.device.has_user_quad_indices(),
-        ))
-    }
-
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub fn set_dx9_trial(&mut self, trial: EntityTrial, probe: Option<bool>) {
-        self.device.set_entity_probe(probe);
-        // A different converter must never inherit a section or compact
-        // page from its counterpart. Leave terrain and the device alone.
-        if (trial == EntityTrial::Reference) != (self.trial == EntityTrial::Reference) {
-            self.water_mask.clear();
-            self.static_entities.clear();
-            self.shelf_buffers.clear();
-            self.hud.atlas.drop_entity_page();
-            self.entity_page_items_only = false;
-            self.entity_page_pending = (trial != EntityTrial::Reference || self.entity_staging)
-                && self.hud.atlas.supports_entity_page(&self.device);
-        }
-        if (trial == EntityTrial::NoItemLayout) != (self.trial == EntityTrial::NoItemLayout) {
-            self.shelf_buffers.clear();
-        }
-        self.trial = trial;
-    }
-
     pub fn dx9_item_stats(&self) -> ItemBufferStats {
         self.shelf_buffers.stats
     }
@@ -473,10 +432,6 @@ impl Renderer {
             entity_stage_warned: false,
             entity_page_pending,
             entity_page_items_only: false,
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            trial: EntityTrial::Full,
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            last_present: None,
             entity_ranges: [0; 5],
             static_entities: frame::static_entities::Cache::new(static_entity_budget),
             shelf_buffers: frame::shelf_buffers::Cache::new(

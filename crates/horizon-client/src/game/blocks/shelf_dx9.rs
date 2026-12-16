@@ -26,7 +26,6 @@ const MAX_VERTICES: usize = 4 * 1024 * 1024 / size_of::<Vertex>();
 #[derive(Default)]
 pub(super) struct Cache {
     pub(super) wall_eye: Option<glam::DVec3>,
-    pub(super) defer: bool,
     pub(super) defer_bodies: bool,
     resolved: ResolvedTemplates,
     renderer: Weak<ItemRenderer>,
@@ -156,32 +155,6 @@ fn local_vertices(game: &Game<'_>, item: &mut ItemRenderState, pose: Mat4) -> Ve
     vertices
 }
 
-impl Game<'_> {
-    // The cache can replay a missing packet from its template on either VP
-    // path. The user-memory index table is only needed at submission.
-    pub(super) fn dx9_defer_items(&self) -> bool {
-        let Some(r) = self.renderer.as_ref() else {
-            return false;
-        };
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        if r.is_d3d9() {
-            return self.profile.dx9_plan().defer;
-        }
-        r.is_d3d9()
-    }
-
-    pub(super) fn dx9_share_carts(&self) -> bool {
-        let Some(r) = self.renderer.as_ref() else {
-            return false;
-        };
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        if r.is_d3d9() {
-            return self.profile.dx9_plan().carts;
-        }
-        r.is_d3d9()
-    }
-}
-
 // Keep one quad for ordering in the opaque stream. Template and light are
 // already in ShelfDraw. Save the exact original translation for a miss.
 fn deferred_translation(
@@ -285,7 +258,7 @@ impl Cache {
                 let translation = (pose * model.matrix).w_axis.truncate();
                 if template.eligible {
                     let draw = ShelfDraw {
-                        deferred: deferred_translation(self.defer, template, translation),
+                        deferred: template.can_defer().then_some(translation),
                         first: out.len(),
                         at,
                         offset: (place(model.bounds, Vec3::ZERO) * model.matrix)
@@ -341,7 +314,7 @@ impl Cache {
             light,
             out,
             placement,
-            self.defer,
+            true,
             ShelfTemplate::new,
         )?;
         if let Some(draw) = hit.draw {

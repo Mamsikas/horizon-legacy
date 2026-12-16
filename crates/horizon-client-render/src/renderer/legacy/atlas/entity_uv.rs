@@ -9,10 +9,6 @@ const MAX_TILES: u64 = 4;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct UvCache {
     slots: Vec<Option<Entry>>,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub(in crate::renderer::legacy) bypass: bool,
-    #[cfg(feature = "legacy-d3d9-coverage-test")]
-    pub(in crate::renderer::legacy) counts: [u64; 2],
 }
 
 struct Entry {
@@ -65,14 +61,6 @@ impl UvCache {
         quad: &[dx::Vertex; 4],
         mut emit: impl FnMut(usize, &[dx::Vertex], Option<FaceTile>),
     ) {
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        {
-            self.counts[0] += 1;
-            if self.bypass {
-                pixels.polygon_tiles(quad, emit);
-                return;
-            }
-        }
         if self.slots.is_empty() {
             self.slots.resize_with(ENTRIES, || None);
         }
@@ -83,10 +71,6 @@ impl UvCache {
             ^ uv[2][1].rotate_left(19);
         let slot =
             &mut self.slots[(hash.wrapping_mul(0x9e37_79b9) >> (32 - ENTRIES.ilog2())) as usize];
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        if slot.as_ref().is_some_and(|entry| entry.uv == uv) {
-            self.counts[1] += 1;
-        }
         if slot.as_ref().is_none_or(|entry| entry.uv != uv) {
             *slot = Some(Entry {
                 uv,

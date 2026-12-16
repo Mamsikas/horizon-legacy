@@ -140,23 +140,8 @@ impl Game<'_> {
             pass != Pass::Shelf && !self.occlusion.asynchronous()?.camera_is_stationary();
         let motion = self.settings.horizon.d3d9_async_motion_culling;
         let mobs = self.settings.horizon.d3d9_async_mob_culling;
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        let plan = self.profile.dx9_plan();
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        let (motion, mobs) = (motion && plan.motion, mobs && plan.mobs);
         if !pass.allowed(mode, translated, motion, mobs) {
             return None;
-        }
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        {
-            let selected = match pass {
-                Pass::Shelf => plan.shelves,
-                Pass::Mobs => true,
-                _ => plan.decor,
-            };
-            if !selected {
-                return None;
-            }
         }
         let probes = (pass == Pass::Mobs).then(MobProbes::default);
         if self.player.is_none()
@@ -258,10 +243,6 @@ impl<F: Fn([i32; 3]) -> bool> Walls<'_, F> {
             if let Some(schedule) = &self.probes {
                 work.mob_wall_skipped += schedule.skipped;
                 work.mob_wall_skipped_vertices += schedule.skipped_vertices;
-            }
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            {
-                work.mob_near_skips += self.grid.near_skips;
             }
             work.mob_wall_passes += 1;
             work.mob_wall_queries += self.queries;

@@ -1,14 +1,10 @@
 //! The gameplay-facing renderer. The Win7 distribution can choose its backend
 //! when opening a window. Single-renderer builds keep their concrete renderer.
 pub use crate::gfx::Frame;
-#[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-mod entity_trial;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 mod legacy;
 #[cfg(not(all(windows, feature = "legacy-d3d9")))]
 pub use crate::gfx::Renderer;
-#[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-pub use entity_trial::EntityTrial;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 pub use horizon_client_d3d9::benchmark as dx9_benchmark;
 #[cfg(all(windows, feature = "legacy-d3d9"))]

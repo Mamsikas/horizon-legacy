@@ -7901,19 +7901,6 @@ impl Game<'_> {
         // Initialise the grid only once a completed mesh needs a check.
         // An empty view can still have many loaded mobs.
         let mut mob_walls = None;
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        if matches!(
-            self.profile.dx9_arm(),
-            horizon_client::renderer::EntityTrial::Previous
-                | horizon_client::renderer::EntityTrial::Reference
-                | horizon_client::renderer::EntityTrial::ConvertOnly
-        ) && !self.mobs.is_empty()
-            && !skinning
-            && !listened
-            && mod_api::__private::mods().is_empty()
-        {
-            mob_walls = Some(self.dx9_walls(camera, super::shelf_dx9::Pass::Mobs));
-        }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let count_mobs = self.dx9_scene.borrow().active;
         // What custom entity model animations read of the frame.

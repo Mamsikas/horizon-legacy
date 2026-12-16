@@ -465,8 +465,8 @@ the next model, then one in 2, 4, 8 and at most 16. A confirmed wall
 restores full checks immediately. An untested model keeps its ordinary
 visibility path. Compare `mob_wall_queries`, `mob_wall_skipped`,
 `mob_wall_hidden`, `mob_stock_hidden` and `mob_sent`. The 4,096-probe
-budget is separate. `mob_near_skips` counts near cell centres passed
-over by the conservative projection. They can include air.
+budget is separate. The conservative projection skips cells near the
+eye because using them as occluders could hide visible geometry.
 
 Horizon ties a worker's hidden answer to the exact camera position
 ([8f5ba77ab3](https://github.com/horizon-rust/horizon/commit/8f5ba77ab3417fda211a591fdaef61283382cdb7)).
@@ -503,257 +503,35 @@ swapped items, banners, light changes and wall edits in motion.
 
 See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
 
-### HWVP warehouse check
+### Entity release checks
 
-The [16 December recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december)
-left two open questions in the warehouse. Rerun only this scene, once
-on the HD 4570 and once on the GT 310M, using the Windows 7 test build
-of this PR.
+Use the standard client profiler above. Entity counts and timing marks
+are collected during a capture. F3 separates entities and block entities,
+and charges shared submission time once. All rows compete for the same
+eight positions in the timing list.
 
-1. Use the same spot and first-person view looking at the chests.
-   Keep the default pack, 1366×768, nine chunks, uncapped FPS, VSync
-   off and Asynchronous Entity Culling with both DX9 switches on.
-   Wait for loading and camera motion to settle. Start in clear weather.
-2. Run `/profiler start client warehouse_hw`. Stay still. The test locks
-   the view, alternates variants and stops after about 17 min 36 s.
-   If it rains, clear it as usual if possible and let the test finish.
-   The test never changes weather, render quality or saved settings.
-3. Save the original `.hzperf` and the matching log for each machine.
-   Keep the two device names distinct. No manual stop or extra run of
-   the old commands is needed.
+The distribution uses the optimized Entity path on both VP modes. The
+comparison commands, 0.1 control path, test camera and temporary GPU
+queries were removed. The build uses the same feature selection as
+`main`. The two user settings still apply immediately in Async mode.
 
-Each of 12 rounds starts with an A/B pair without GPU queries, with
-2 s warm-up and 18 s measured per variant. A runs the 0.1 Entity path,
-B runs the current candidate. The order reverses in half the rounds.
-Each pair is followed by four diagnostic windows, each with 2 s warm-up
-and 10 s measured. Every variant occupies every position three times.
-Only the diagnostic windows enable GPU queries and time individual
-EndScene and Present calls.
+For an in-game smoke test, check the following on both VP paths.
 
-| Diagnostic | Entity preparation | DX9 conversion and submission |
-| --- | --- | --- |
-| A, `Reference` | 0.1 | 0.1 |
-| C, `ConvertOnly` | 0.1, full geometry | Current |
-| D, `NoResident` | Current | Current, with deferred items restored through the normal conversion path |
-| B, `Full` | Current | Current, including resident item buffers |
+- Review the warehouse, a dense shop and a clear view with F3. Verify the
+  sorting and totals after turning away from all visible entities.
+- Inspect boats on water, patterned banners placed and in hand, villager
+  arms, invisible frames with items, maps, moving lids and minecart poses.
+- Move past doors, wall edges, shelves and armour stands. Check opening
+  and closing a wall, visible outlines, beams, item swaps, model reloads
+  and lighting changes. Toggle each Async option separately.
+- Check steady frame times and long frames as well as average FPS. The
+  [HWVP follow-up](legacy-d3d9-perf.md#hwvp-warehouse-follow-up-16-december)
+  records the Radeon presentation stalls and a separate Windows trace plan.
 
-Compare A with C to hold the input path fixed and B with D to isolate
-resident buffers. C versus D also includes the work of restoring deferred
-items. Check object counts and input vertices when comparing these windows.
-The server and moving mobs can change during a capture.
-
-- `wet_frames` counts frames with nonzero precipitation intensity or
-  weather geometry. `weather_vertices` counts generated vertices. Any wet
-  frame, including warm-up, excludes the whole pair or the whole quartet
-  from dry comparisons. The two sets are assessed independently. Keep
-  all raw windows and use the `DX9 warehouse` marks with `dry=true`.
-  The final A/B totals include only complete dry pairs. Zero pairs means
-  no result. The duration stays fixed.
-- `slow_*` sums cover frames over 33.33 ms. Divide frame, CPU and entity
-  nanoseconds by `gt_30hz`. Use the corresponding sample counts for
-  finish spans, Present calls and thread CPU time. Missing samples carry
-  no timing information. `slow_without_finish_under_33` counts frames
-  whose remainder after subtracting the DX9 finish span fits the budget.
-  This is an accounting check. Removing a wait could move it elsewhere.
-- A sampled EVENT still pending after Present is checked at the start of
-  up to three subsequent renders, stopping when ready. Use
-  `event_later / event_poll1`, `event_pending2 / event_poll2` and
-  `event_pending3 / event_poll3` as conditional fractions. Warm-up discards
-  previous results. No query forces a flush or waits for completion.
-  These observations cannot determine the exact queue depth or screen
-  refresh cadence.
-
-### Entity regression recheck
-
-Keep the first-person view, resolution, pack, draw distance and power
-settings from the [December benchmark](legacy-d3d9-perf.md#entity-regression-suite-15-december).
-Use uncapped FPS, VSync off, Asynchronous Entity Culling and both DX9
-switches on. Let loading settle and give the laptop time to reach a
-stable temperature. Leave the player still in the automatic tests.
-The camera is locked for the two fixed views. The mall repeats the same
-yaw and translation for both variants. Moving the player interrupts
-those recordings. No test changes saved settings.
-
-| Scene | Command | Comparison and nominal duration |
-| --- | --- | --- |
-| Empty view, solid terrain | `/profiler start client solid_check` | 0.1, previous, candidate · 12 min |
-| Warehouse, direct SWVP | `/profiler start client warehouse_check` | Full static ranges, previous, candidate · 12 min |
-| Warehouse, buffered path including HWVP | `/profiler start client warehouse_check` | 0.1, previous, candidate · 16 min 48 s plus 3 min 36 s of diagnostics |
-| Shopping centre | `/profiler start client mall_check` | Previous and candidate · 10 min 40 s |
-| Server route, previous | `/profiler start client server_walk_p` | Wait 3 s and walk the usual route. Stop with `/profiler stop` |
-| Server route, candidate | `/profiler start client server_walk_b` | Repeat from the same point and stop at the same landmark |
-
-Repeat the original matrix with Solid on the GMA3150 and the other
-scenes on all three devices. Save each original profile and the matching
-client log. These tests compare paths in one executable. The P column
-(`Previous`) keeps the empty passes, eager mob grid and per-group static
-checks of `f002782c3c`. B (`Full`) includes the three changes under review.
-Check B against P even if both beat A. In the direct SWVP warehouse
-only, A (`FullStatic`) bypasses static clipping. The other three-way
-tests use the 0.1 Entity control as A. An absent column has zero
-measured frames. Do not include that column in an average.
-
-The three-way comparisons run each permutation twice. The Solid and
-direct SWVP warehouse blocks have 2 s warm-up and 18 s measured.
-The buffered warehouse uses 3 s and 25 s respectively. Its extra six
-rounds run A, B and B without resident item buffers, with 2 s warm-up
-and 10 s measured per block. These probes are excluded from the primary
-totals. In the mall ten balanced pairs use 2 s warm-up, 15 s turning in
-place and 15 s turning with translation. The route records ten-second
-segments until manual stop. Compare workload, frame tails and elapsed
-time along with FPS. The two walks are independent trips.
-
-* In an empty view, verify zero input, draws and eligible mobs.
-  `empty_passes` counts avoided dynamic conversions in B.
-  `mob_wall_passes` should stay zero when there is no eligible model.
-  Compare `geometry_ms`, `convert_ms` and `entities_ms`. A nested
-  conversion span is already part of the renderer's work.
-* In the warehouse and mall compare `static_input`, `static_sent`,
-  `static_skipped`, `static_draws` and `static_submit_ms`. The new
-  `static_inside` counts vertices covered by one containment test on
-  the current view. Only SWVP with user indices builds these bounds.
-  P and B must agree on visible ranges for the same input and camera.
-  Check the number of loaded, tested and hidden mobs too.
-* `present_ms` covers the DX9 finish span including EndScene and Present.
-  Only the separate buffered warehouse probes time the calls individually.
-  Divide `end_scene_ns` and `present_call_ns` by successful frames.
-  `present_cpu_ns / present_cpu_n` estimates CPU time charged to the
-  calling thread. Windows time accounting is coarse. Use whole blocks.
-* In the same probes, sample D3D9 queries every 16th frame, with no flush
-  or wait. Use `gpu_frame_ns / gpu_ready` for elapsed command-stream
-  time through EndScene and `gpu_entity_ns / gpu_entity_n` for the
-  opaque interval between solid and translucent terrain. These intervals
-  can include GPU idle time. Check `gpu_issued`, `gpu_bad` and
-  `gpu_unsupported`. Pending results are discarded at block boundaries.
-  A zero denominator means no measurement. An EVENT issued just before
-  Present may still be pending when it returns (`event_pending / event_n`)
-  or at the beginning of the next render (`event_later`). Check
-  `event_issued` and `event_bad`. These measurements do not establish
-  display cadence or the exact depth of the driver queue.
-
-Remove the branch-only profiler commands, reference code and `entity-probe`
-feature after the recheck. Keep the capture-only entity counts and F3
-timings.
-
-### DX9 entity regression suite
-
-[Measurements leading to this build](legacy-d3d9-perf.md#entity-coverage-on-both-vp-paths-15-december)
-
-Use the Win7 executable from the PR on each of the GMA3150 (SWVP),
-Radeon 4570 and GT 310M (HWVP). Run once per scene on each machine.
-Use first person, the default pack, uncapped FPS, VSync off, and the usual
-distances and resolution for that machine. Keep power and graphics settings
-stable. Set Entity Culling to Asynchronous and leave both Direct3D 9 switches
-on. Let chunk loading settle. Do not change settings during a capture.
-The test selects variants internally and never writes preferences.
-
-| Order | Scene | Command | Stop |
-| --- | --- | --- | --- |
-| 1 | Server warehouse facing the chests | `/profiler start client server_standing` | Automatic |
-| 2 | Single player facing opaque terrain with few or no entities | `/profiler start client single_standing` | Automatic after about 10 min 36 s |
-| 3 | Mall facing shelves, frames, carts and stands | `/profiler start client mall_standing` | Automatic |
-| 4a | Start of the server route, control | `/profiler start client server_walk_a` | `/profiler stop` at the landmark |
-| 4b | Same start, route, pace and end, candidate | `/profiler start client server_walk_b` | `/profiler stop` at the same landmark |
-
-For 1–3 stand still until the profile saves. The camera locks to the starting
-pose for each run. Only the mall moves the render eye. Player displacement
-over 0.05 blocks on any axis releases the camera and interrupts the test.
-Avoid server AFK kicks. For 4a and 4b wait three seconds at the start,
-then walk for roughly 150 seconds. Walking has no time limit or scripted
-camera. Save **five** original `.hzperf` files and the matching log per
-machine. Copy the log before restarting. Note any visual errors and the
-approximate time of a perceived hitch. A manual stop during standing
-preserves the data and reports an incomplete run.
-
-#### What the client compares
-
-A (`Reference`) runs the 0.1 Entity control from `e976bb861b` inside
-the current client. It uses live shelf and frame items, unshared cart
-poses, original polygon conversion, batching, foil and submission.
-It bypasses the new wall checks, resident item packets and static range
-filter. The boat depth fix, profiler, device, world, terrain and shared
-client code stay common. Use this to measure changes in the Entity path.
-A comparison of two entire releases would need separate executables.
-
-B (`Full`) uses the candidate for the actual device. On a reference
-transition reset the section and resident geometry caches and the compact
-entity page. The following warm-up has its own time and upload counts.
-The order is AB, BA, BA, AB, AB, BA. Each arm gets 3 s of warm-up per
-block and 6 × 50 measured seconds. In the mall each 50 s comprises
-25 s of turning in place and 25 s with the same yaw plus lateral motion.
-Each five-second period uses ±6° yaw and two ±0.18 block sweeps.
-The other standing tests keep the initial eye and angles throughout.
-
-The single-player test ends here. Warehouse and mall continue with
-four diagnostic rounds. Each round includes B twice, with controls
-interleaved among variants. Reverse each second round and rotate the
-order halfway through. Each entry adds 2 s of warm-up and 10 measured
-seconds (5 + 5 in the mall). Skip groups with no relevant work during
-measured B blocks and log `no_work`. The mall always exercises both
-switches separately. A switch without eligible objects gives no
-performance estimate. With every group active the warehouse takes
-26:36 on SWVP and 21:48 on HWVP, the mall 27:24 and 22:36 respectively,
-plus rounding to frame boundaries. Direct-memory probes require the
-device's actual user-index path.
-
-| Diagnostic arm vs Full | Change in this arm |
-| --- | --- |
-| `NoMotion` | Disable the extra translated-eye checks, including moving mobs. Mall only. |
-| `NoMobWalls` | Disable just the extra adaptive mob pass in both phases. |
-| `NoDecorWalls` | Disable additional frame, cart, stand and dynamic block checks. |
-| `NoShelfWalls` | Bypass the shelf wall pass including special-item bounds tested there. |
-| `LiveItems` | Use live shelf and frame paths, including their original visibility and copying work. |
-| `NoResident` | Keep templates and visibility, expand deferred packets into the ordinary converter. |
-| `EagerItems` | Emit complete source meshes. This also removes checks that need deferred bounds. |
-| `NoCartSharing` | Build cart models separately. |
-| `NoReplay` | Disable face replay and runs while retaining UV plans and uniform conversion. |
-| `NoFlat` | Use the ordinary converter on uniform faces. |
-| `NoUvPlans` | Map polygons directly on cache misses. |
-| `NoBatchReuse` | Allocate fresh ordered batch lists. |
-| `NoCompactFoil` | Map and draw glint on the main atlas. |
-| `StagedDynamic` | Use the staged dynamic stream on SWVP. |
-| `FullStatic` | Submit the complete original static ranges on SWVP. |
-| `ResidentItems` | Use resident vertex buffers instead of direct SWVP item submission. |
-| `NoItemFilter` | Send both sides through the direct SWVP item path. |
-| `NoItemJoin` | Keep individual direct SWVP item runs separate. |
-| `NoItemLayout` | Use main atlas placement and original local origins for SWVP items. |
-
-#### Reading the measurements
-
-Use the `DX9 regression` marks in the capture and log. Check SHA, actual
-VP and direct status, adapter, resolution, culling mode, switches, pack,
-worker availability, draw counts, and the final `complete` flag. The first
-header gives the maximum block count. The diagnostics mark gives the
-actual remaining number after checking B activity. Use only the end
-marks for measured phases. Warm-up, main, probes and route segments are
-distinct. A final partial walk segment belongs to that route. The result
-mark totals all measured main or walk frames and seconds, excluding probes.
-
-Compare total frames divided by total measured time, paired milliseconds
-per frame and consistency across rounds. Check the per-window frame,
-upload, `Present` and successful return interval (`gap`) distributions.
-The nearest-rank p50, p95, p99, p99.9, maximum, mean of the slowest 1%,
-absolute adjacent frame differences and counts over 16.67, 33.33 and
-50 ms describe client pacing. A DX9 API return cannot establish scan-out
-cadence. Keep sample counts and examine the specific slow frames. Do
-not average percentiles into a supposed whole-run percentile.
-
-Check `dynamic_draws`, `dynamic_binds`, `static_all_draws`, `static_binds`,
-`up_vertices`, `up_fallbacks`, `replay_quads`, `uv_calls`, `uv_hits`,
-`compact_foil`, `scratch_batches`, item and wall counters. Ordered markers
-make `dynamic_input` smaller than logical model vertex counts. Confirm
-that resident plus restored work, source counts and culling decisions
-explain any changes. Keep nested spans separate. Match the two walks by
-the first and last views of their ten-second segments, chunk loads, uploads
-and entity populations. Treat unmatched sections as different workloads.
-The diagnostic deltas overlap and cannot be summed. Flag a regression for
-a targeted repeat if work differs or the signs vary between rounds.
-
-Keep `legacy-d3d9-coverage-test` and the branch packaging switch temporary.
-Remove both and the reference modules before merging. Retain normal
-settings and conservative visibility rules. Review boats on water,
-patterned banners in hand and placed, villager arms, doorways, glowing
-outlines, guardian beams, moving items and wall edits on actual hardware.
+For the original comparisons see the
+[0.1 benchmark](legacy-d3d9-perf.md#entity-regression-suite-15-december)
+and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
+The paired hardware measurements used the identified test revisions.
 
 ## Build, CI and validation
 

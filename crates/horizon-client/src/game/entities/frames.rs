@@ -734,8 +734,6 @@ impl Game<'_> {
         let block_model_columns = self.dx9_block_model_columns(camera);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let dx9 = block_model_columns.is_some();
-        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-        let dx9 = dx9 && !self.profile.dx9_arm().live_items();
         #[cfg(not(all(windows, feature = "legacy-d3d9")))]
         let dx9 = false;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -758,9 +756,8 @@ impl Game<'_> {
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if dx9 {
-            let defer = self.dx9_defer_items()
-                && self.native_shaders.ray_reach.is_none()
-                && !self.occlusion.shadow_casters.0;
+            let defer =
+                self.native_shaders.ray_reach.is_none() && !self.occlusion.shadow_casters.0;
             let mut cache = self.dx9_shelves.borrow_mut();
             cache.defer_bodies = defer;
             cache.frames.defer = defer;
@@ -1141,14 +1138,6 @@ impl Game<'_> {
             }
             if item.cull {
                 self.cull_skinned(out, entity_start, skinned);
-            }
-            #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
-            if let Some(stats) = counts.as_mut()
-                && out.len() > entity_start
-            {
-                stats.current.items += 1;
-                stats.current.items_invisible += u64::from(item.invisible);
-                stats.current.item_vertices += (out.len() - entity_start) as u64;
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]

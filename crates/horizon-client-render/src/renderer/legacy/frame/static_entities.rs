@@ -277,22 +277,12 @@ impl Renderer {
         let before = self.device.draws;
         // The common case in front of rows of containers is a whole
         // section inside the frustum. Keep the per-group path at edges.
-        #[cfg(feature = "legacy-d3d9-coverage-test")]
-        let fast = !matches!(self.trial, EntityTrial::Previous | EntityTrial::FullStatic);
-        #[cfg(not(feature = "legacy-d3d9-coverage-test"))]
-        let fast = true;
-        let inside = fast && clip::fully_inside(buffer.envelope, frustum, origin);
+        let inside = clip::fully_inside(buffer.envelope, frustum, origin);
         for range in &buffer.ranges {
             let Some(texture) = &textures[range.page] else {
                 continue;
             };
             let groups = if inside { &[][..] } else { &*buffer.groups };
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            let groups = if matches!(self.trial, EntityTrial::Reference | EntityTrial::FullStatic) {
-                &[][..]
-            } else {
-                groups
-            };
             let mut bound = false;
             let mut sent = 0u32;
             let mut draw = |first, count| -> Result<()> {
@@ -320,10 +310,6 @@ impl Renderer {
             if profile {
                 let stats = &mut self.shelf_buffers.stats;
                 stats.static_ranges += 1;
-                #[cfg(feature = "legacy-d3d9-coverage-test")]
-                if inside {
-                    stats.static_inside += u64::from(range.count);
-                }
                 stats.static_input += u64::from(range.count);
                 if !groups.is_empty() {
                     stats.static_tested += u64::from(range.count);
@@ -389,8 +375,6 @@ impl Renderer {
             // Only SWVP pays the transform cost on the CPU. Build bounds
             // out of the remaining cache space after reserving the mesh.
             let clip_groups = self.device.has_user_quad_indices();
-            #[cfg(feature = "legacy-d3d9-coverage-test")]
-            let clip_groups = clip_groups && self.trial != EntityTrial::Reference;
             let groups = if clip_groups {
                 clip::build(
                     &self.entity_stage_vertices,

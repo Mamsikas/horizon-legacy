@@ -4846,7 +4846,7 @@ sustained 30 Hz output or identify a driver bottleneck. The control
 suite reports per-window frame and successful Present return intervals,
 finish and upload tails without adding GPU fences.
 
-[Regression protocol and coverage limits](legacy-d3d9.md#dx9-entity-regression-suite)
+[Regression protocol and coverage limits](https://github.com/Mamsikas/horizon-legacy/blob/f002782c3c21e9dd8d8fa455a4e43de35bed87d0/docs/legacy-d3d9.md#dx9-entity-regression-suite)
 
 ### Entity regression suite, 15 December
 
@@ -5003,7 +5003,7 @@ camera result. Host checks covered 343,735 material ranges across
 different camera positions. All 123,375 fully contained ranges matched
 the previous submission. This is a geometry check only.
 
-[Targeted comparison protocol](legacy-d3d9.md#entity-regression-recheck)
+[Targeted comparison protocol](https://github.com/Mamsikas/horizon-legacy/blob/c37890871cce033a039f84d78e406da49758f7b9/docs/legacy-d3d9.md#entity-regression-recheck)
 
 ### Entity regression recheck, 16 December
 
@@ -5056,7 +5056,7 @@ single manual trip per version, including its final partial window.
   instead of 8,840. Submission fell from 3.125 to 2.724 ms, faster in
   every round. B matched the full-range control (2.749 ms) and retained
   the edge checks. In the mall the same span fell from 2.458 to 2.295 ms.
-* **Keep the HWVP warehouse open.** B won all twelve rounds against A
+* **Recheck the HWVP warehouse.** B won all twelve rounds against A
   on the Radeon. The count over 33.33 ms rose from 4 to 148. Eleven of
   twelve B windows included a frame above 50 ms. In the worst frame of
   each of those windows DX9 finish took 38.35–42.28 ms. P already had
@@ -5138,4 +5138,78 @@ wait is consistent with queued work, but these data cannot identify a
 specific driver cause or measure scan-out. Disabling resident buffers
 alone left 61 Radeon frames over 33.33 ms in the dry probes.
 
-[Focused HWVP warehouse protocol](legacy-d3d9.md#hwvp-warehouse-check)
+[Focused HWVP warehouse protocol](https://github.com/Mamsikas/horizon-legacy/blob/e5aac8e333409ed8e44167a4c9e65274a02787cc/docs/legacy-d3d9.md#hwvp-warehouse-check)
+
+### HWVP warehouse follow-up, 16 December
+
+Both laptops completed all 12 pairs and 12 diagnostic sets in dry weather on [`e5aac8e333`](https://github.com/Mamsikas/horizon-legacy/commit/e5aac8e333409ed8e44167a4c9e65274a02787cc). The primary comparison used 18 seconds per variant per pair with GPU queries disabled. A is the 0.1 Entity path and B is the current candidate. Times read A → B. Frame p99 is the median of window percentiles.
+
+| GPU | A FPS | B FPS | Change | B wins | Entity time, ms | Frame p99, ms | Frames over 33.33 ms | Frames over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD 4570 | 61.069 | 66.271 | +8.52% | 12/12 | 8.291 → 5.741 | 21.84 → 37.09 | 0/13,197 → 160/14,321 | 0 → 39 |
+| GT 310M | 79.944 | 79.871 | −0.09% | 8/12 | 5.342 → 3.958 | 15.06 → 14.72 | 0/17,274 → 0/17,258 | 0 → 0 |
+
+- **GT 310M** showed no consistent throughput loss on this run. The previous −1.64% result did not repeat.
+- **HD 4570** was faster on average but less consistent. Its 160 long B frames averaged 48.47 ms, including 35.68 ms in DX9 frame completion. The rest of the frame took at most 33.33 ms in 158 of those frames. The second half contained 139 of the 160 long frames.
+
+#### Warehouse diagnostics and time inside Present
+
+Each diagnostic variant ran 12 times for 10 seconds. C uses 0.1 geometry preparation with the current converter. D keeps the current preparation and restores deferred items through the ordinary converter with resident item buffers disabled. GPU times measure the opaque entity interval, which may include idle time. The extra probes can change frame pacing. The main table above excludes all diagnostic windows.
+
+| GPU | Variant | FPS | Entity time, ms | Present, ms | GPU opaque, ms | Frames over 33.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HD 4570 | A | 61.077 | 8.287 | 0.633 | 0.731 | 0/7,335 |
+| HD 4570 | C | 63.774 | 7.376 | 0.842 | 0.742 | 35/7,660 |
+| HD 4570 | D | 65.252 | 6.237 | 1.560 | 0.654 | 168/7,839 |
+| HD 4570 | B | 65.841 | 5.718 | 2.095 | 0.594 | 248/7,905 |
+| GT 310M | A | 79.682 | 5.321 | 2.720 | 0.469 | 0/9,569 |
+| GT 310M | C | 79.765 | 4.988 | 2.962 | 0.471 | 0/9,578 |
+| GT 310M | D | 79.548 | 4.222 | 3.831 | 0.429 | 0/9,552 |
+| GT 310M | B | 79.771 | 3.897 | 4.190 | 0.400 | 0/9,578 |
+
+In the 248 long Radeon B diagnostic frames, Present averaged 31.82 ms of 44.58 ms. Windows charged about 0.19 ms per call to the calling thread. EndScene averaged 0.002 ms. The stall occurs inside Present and persists with resident buffers disabled. These measurements cannot distinguish GPU queueing, driver scheduling or display timing. They do not measure scan-out.
+
+The two captures accounted for 151,863 frames including warm-up. Both
+reported 72 completed blocks with no interruptions and no precipitation.
+The GT 310M log matched all 315 test marks. The HD 4570 capture supplied
+the complete marks without a separate log. The cameras stayed fixed at
+the same warehouse position. The Radeon used a 70° field of view and
+the GeForce used 90°. Compare variants within each device.
+
+The extra D3D9 EVENT was still pending at the start of the second
+subsequent render in 224 of 446 follow-up polls for Radeon B. None of
+those 224 samples was pending at the third poll. For GeForce B all 589
+third polls were pending. The GeForce control had 587 pending out of
+588 third polls despite having no main frames over 33.33 ms. A pending
+poll alone cannot explain the Radeon stalls. No query forced a flush.
+
+#### Investigating DX9 presentation separately
+
+Keep the display investigation independent of the Entity switches.
+The release path still presents the windowed swap chain with its previous
+settings. The measurements locate the delay inside the API. Its cause
+remains open.
+
+1. Reproduce the warehouse view with the same driver, resolution,
+   refresh rate, desktop composition state and power settings. Record
+   the OS and WDDM versions. On the Radeon warm up for at least nine
+   minutes before the trace. The second half of this test had more
+   long frames. Also capture a smooth interval for comparison.
+2. On a WDDM system use a Windows Performance Toolkit version compatible
+   with that Windows installation. Record a short local
+   [GPUView trace](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/using-gpuview)
+   around the stalls. A 20–30 second trace is a useful start.
+   If available, include thread switch stacks and load matching symbols
+   in Windows Performance Analyzer. Keep traces private because they
+   may include details about other processes.
+3. Match CPU calls to D3D9 Present events. Check when the thread stopped
+   running, what woke it, which command buffers were queued and executing,
+   and whether there was a gap in GPU work. Inspect DWM, flip or blit and
+   refresh events where the OS and driver expose them. Distinguish time
+   spent waiting from time spent ready to run.
+4. Correlate stutters with the presentation timeline. A successful Present
+   can return before display. GPU timestamps can include idle intervals.
+   Without vendor symbols the trace may identify a driver module and
+   waiting stack without exposing its private functions. For a per-draw
+   breakdown, instrument DX9 submission separately in a development build
+   and compare its overhead against an uninstrumented capture.

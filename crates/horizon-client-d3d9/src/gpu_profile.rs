@@ -1,11 +1,6 @@
 //! Sample the HAL command stream without flushing it or waiting for a query.
-#[cfg(feature = "entity-probe")]
-pub(crate) mod entity_probe;
-#[cfg(feature = "dev-diagnostics")]
 use crate::{SubmitPass, benchmark};
-use std::mem::size_of;
-#[cfg(feature = "dev-diagnostics")]
-use std::time::Instant;
+use std::{mem::size_of, time::Instant};
 use windows::{
     Win32::{
         Foundation::{S_FALSE, S_OK},
@@ -14,16 +9,11 @@ use windows::{
     core::Interface,
 };
 
-#[cfg(feature = "dev-diagnostics")]
 const SAMPLE_PERIOD: u64 = 64;
-#[cfg(feature = "dev-diagnostics")]
 const RING_SIZE: usize = 3;
-#[cfg(feature = "dev-diagnostics")]
 const TIMESTAMP_POLL_DELAY: u64 = 2;
-#[cfg(feature = "dev-diagnostics")]
 const MAX_PENDING: u64 = SAMPLE_PERIOD * RING_SIZE as u64;
 
-#[cfg(feature = "dev-diagnostics")]
 #[derive(Default)]
 pub(super) struct Probe {
     initialized: bool,
@@ -32,14 +22,12 @@ pub(super) struct Probe {
     active: Option<usize>,
 }
 
-#[cfg(feature = "dev-diagnostics")]
 struct Slot {
     queries: Queries,
     pending: Option<Pending>,
     solid_marks: u8,
 }
 
-#[cfg(feature = "dev-diagnostics")]
 struct Pending {
     frame: u64,
     bench: Option<benchmark::Slot>,
@@ -182,7 +170,6 @@ fn read<T: Default>(query: &IDirect3DQuery9) -> windows::core::Result<Option<T>>
     }
 }
 
-#[cfg(feature = "dev-diagnostics")]
 impl Slot {
     fn poll(&mut self, frame: u64) {
         let Some(sample) = &mut self.pending else {
@@ -224,7 +211,6 @@ impl Slot {
     }
 }
 
-#[cfg(feature = "dev-diagnostics")]
 impl Probe {
     pub(super) fn begin(&mut self, device: &IDirect3DDevice9) {
         if !self.initialized {

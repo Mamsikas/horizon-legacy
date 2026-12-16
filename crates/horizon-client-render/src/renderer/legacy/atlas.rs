@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(feature = "legacy-d3d9-coverage-test")]
-mod control_0_1;
 use std::cell::{Ref, RefCell};
 mod beam;
 mod entity_uv;
