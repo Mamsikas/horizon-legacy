@@ -4,6 +4,9 @@
 //! `MinecartItem` placement, `VehicleEntity` breaking, the chest, hopper,
 //! furnace and TNT variants, saving, and `AbstractMinecartRenderer`'s old
 //! rail-following render with the display block.
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[path = "minecarts/dx9.rs"]
+mod dx9;
 #[cfg(test)]
 #[path = "minecarts/lifetime_tests.rs"]
 mod lifetime_tests;
@@ -2109,6 +2112,23 @@ impl Game<'_> {
         // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's mean
         // edge, scaled by the view scale.
         let range = (WIDTH + HEIGHT + WIDTH) / 3.0 * 64.0 * self.view_scale();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut walls = if self.carts.is_empty() {
+            None
+        } else {
+            self.dx9_walls(camera, super::shelf_dx9::Pass::Carts)
+        };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut stat = self.dx9_scene.borrow().active.then(|| {
+            (
+                out.len(),
+                0u64,
+                horizon_client::spans::guard("eg_minecarts"),
+            )
+        });
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut shared = (self.carts.len() > 1 && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
+            .then(dx9::Models::default);
         for c in &self.carts {
             let Some(model) = self.cart_models.models.get(&c.kind) else {
                 continue;
@@ -2252,7 +2272,17 @@ impl Game<'_> {
                         * glam::Mat4::from_translation(glam::Vec3::splat(-0.5));
                     let flash = c.kind == CartKind::Tnt && c.fuse > -1 && (c.fuse / 5) % 2 == 0;
                     let start = out.len();
-                    self.block_model_vertices(state, 0, m, packed, false, out);
+                    #[cfg(all(windows, feature = "legacy-d3d9"))]
+                    let ready = shared.as_mut().is_some_and(|models| {
+                        models.display(state, m, packed, out, |v| {
+                            self.block_model_vertices(state, 0, glam::Mat4::IDENTITY, 0, false, v);
+                        })
+                    });
+                    #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+                    let ready = false;
+                    if !ready {
+                        self.block_model_vertices(state, 0, m, packed, false, out);
+                    }
                     if flash {
                         // submitWhiteSolidBlock: OverlayTexture.u(1.0) on the cart's own light.
                         for v in &mut out[start..] {
@@ -2262,9 +2292,47 @@ impl Game<'_> {
                 }
             }
             let m = base * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
-            let poses = Poses::new(model);
-            horizon_client::mobs::render::draw(model, m, &poses, uv, 0xFFFF_FFFF, packed, 0, out);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let poses = shared
+                .as_mut()
+                .map(|models| models.poses(c.kind, || Poses::new(model)));
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+            let poses: Option<&Poses> = None;
+            let owned;
+            let poses = if let Some(poses) = poses {
+                poses
+            } else {
+                owned = Poses::new(model);
+                &owned
+            };
+            horizon_client::mobs::render::draw(model, m, poses, uv, 0xFFFF_FFFF, packed, 0, out);
             self.finish_lit_entity(culling, c, out, entity_start);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if (culling.checks_vertices()
+                || culling == super::entity_culling::EntityCullDecision::Pending)
+                && let Some(w) = &mut walls
+                && w.mesh(&out[entity_start..])
+            {
+                out.truncate(entity_start);
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some((_, count, _)) = &mut stat {
+                *count += u64::from(out.len() > entity_start);
+            }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((first, count, _guard)) = stat {
+            let mut scene = self.dx9_scene.borrow_mut();
+            if let Some(models) = shared {
+                scene.current.cart_shared_vertices = models.shared_vertices;
+                scene.current.cart_shared_poses = models.shared_poses;
+            }
+            scene.current.carts = count;
+            scene.current.cart_vertices = (out.len() - first) as u64;
+            scene.ranges[5] = first..out.len();
+            if let Some(w) = &walls {
+                w.report(&mut scene.current);
+            }
         }
     }
     /// The model of a block drawn by its block-entity renderer, as a chest

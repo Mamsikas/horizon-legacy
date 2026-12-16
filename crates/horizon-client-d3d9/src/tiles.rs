@@ -2,6 +2,7 @@
 //! virtual atlas coordinates; immutable tiles compress, patched tiles stay raw.
 enum Tile {
     Empty,
+    Window([u32; 4]),
     Packed(Vec<u8>),
     Raw(Vec<u8>),
 }
@@ -13,6 +14,8 @@ pub struct TileImage {
     pub columns: u32,
     pub rows: u32,
     tiles: Vec<Tile>,
+    // Only original tiles touched by a registered sprite have entries.
+    windows: std::collections::BTreeMap<usize, Vec<usize>>,
     presence_revision: u64,
 }
 impl TileImage {
@@ -71,9 +74,53 @@ impl TileImage {
             columns,
             rows,
             tiles,
+            windows: Default::default(),
             presence_revision: 0,
         })
     }
+    /// A differently aligned view of the same native texels. A layered model
+    /// face that fits here keeps its original triangle diagonal on every pass.
+    pub fn register_window(&mut self, rect: [u32; 4]) {
+        let [x, y, w, h] = rect;
+        if w == 0
+            || h == 0
+            || w > self.tile
+            || h > self.tile
+            || x.checked_add(w).is_none_or(|end| end > self.width)
+            || y.checked_add(h).is_none_or(|end| end > self.height)
+        {
+            return;
+        }
+        let lo = [x / self.tile, y / self.tile];
+        let hi = [(x + w - 1) / self.tile, (y + h - 1) / self.tile];
+        if lo == hi {
+            return;
+        }
+        let id = self.tiles.len();
+        self.tiles.push(Tile::Window(rect));
+        for row in lo[1]..=hi[1] {
+            for col in lo[0]..=hi[0] {
+                self.windows
+                    .entry((row * self.columns + col) as usize)
+                    .or_default()
+                    .push(id);
+            }
+        }
+    }
+
+    pub fn window_for(
+        &self,
+        first: usize,
+        contains: impl Fn([u32; 4]) -> bool,
+    ) -> Option<(usize, [u32; 2])> {
+        self.windows.get(&first)?.iter().find_map(|&id| {
+            let Tile::Window(rect) = self.tiles[id] else {
+                unreachable!()
+            };
+            contains(rect).then_some((id, [rect[0], rect[1]]))
+        })
+    }
+
     pub fn cell(&self) -> u32 {
         self.tile + self.padding * 2
     }
@@ -103,12 +150,16 @@ impl TileImage {
         self.presence_revision
     }
     pub fn bytes(&self) -> usize {
-        self.tiles.capacity() * size_of::<Tile>()
+        self.windows
+            .values()
+            .map(|ids| ids.capacity() * size_of::<usize>() + size_of::<(usize, Vec<usize>)>())
+            .sum::<usize>()
+            + self.tiles.capacity() * size_of::<Tile>()
             + self
                 .tiles
                 .iter()
                 .map(|t| match t {
-                    Tile::Empty => 0,
+                    Tile::Empty | Tile::Window(_) => 0,
                     Tile::Packed(v) | Tile::Raw(v) => v.capacity(),
                 })
                 .sum::<usize>()
@@ -117,6 +168,33 @@ impl TileImage {
         out.resize((self.cell() * self.cell() * 4) as usize, 0);
         match &self.tiles[id] {
             Tile::Empty => out.fill(0),
+            Tile::Window([x, y, w, h]) => {
+                let pad = self.padding;
+                let left = x.saturating_sub(pad);
+                let top = y.saturating_sub(pad);
+                let width = (x + w).saturating_add(pad).min(self.width) - left;
+                let height = (y + h).saturating_add(pad).min(self.height) - top;
+                let native = self.copy_rect([left, top, width, height])?;
+                let cell = self.cell();
+                let row_bytes = cell as usize * 4;
+                let inset = pad.saturating_sub(*x) as usize * 4;
+                for (row, dest) in out.chunks_exact_mut(row_bytes).enumerate() {
+                    let sy = (*y + row as u32)
+                        .saturating_sub(pad)
+                        .clamp(top, top + height - 1)
+                        - top;
+                    let begin = (sy * width * 4) as usize;
+                    let source = &native[begin..begin + width as usize * 4];
+                    let end = inset + source.len();
+                    for pixel in dest[..inset].chunks_exact_mut(4) {
+                        pixel.copy_from_slice(&source[..4]);
+                    }
+                    dest[inset..end].copy_from_slice(source);
+                    for pixel in dest[end..].chunks_exact_mut(4) {
+                        pixel.copy_from_slice(&source[source.len() - 4..]);
+                    }
+                }
+            }
             Tile::Packed(bytes) => {
                 let len =
                     lz4_flex::block::decompress_into(bytes, out).map_err(|e| e.to_string())?;
@@ -225,12 +303,52 @@ impl TileImage {
                 dirty.push(id);
             }
         }
+        // Original dirty tiles already include both neighbours of a changed
+        // gutter. Only revisit the windows indexed by those tiles.
+        if !self.windows.is_empty() {
+            let original = dirty.len();
+            for i in 0..original {
+                if let Some(ids) = self.windows.get(&dirty[i]) {
+                    for &id in ids {
+                        if !dirty[original..].contains(&id) {
+                            dirty.push(id);
+                        }
+                    }
+                }
+            }
+        }
         Ok(dirty)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_window_keeps_native_pixels_gutters_and_patches_across_both_seams() {
+        let mut rgba: Vec<u8> = (0..9 * 7 * 4).map(|n| n as u8).collect();
+        let mut image = TileImage::new(&rgba, 9, 7, 4, 1).unwrap();
+        let first = image.len();
+        image.register_window([2, 3, 4, 4]);
+        image.register_window([0, 0, 2, 2]); // fits the original tile
+        assert_eq!(image.len(), first + 1);
+        assert_eq!(
+            image.window_for(0, |r| r == [2, 3, 4, 4]),
+            Some((first, [2, 3]))
+        );
+        assert_eq!(image.window_for(2, |_| true), None);
+        assert!(image.patch(6, 6, 1, 1, &[17; 4]).unwrap().contains(&first));
+        rgba[(6 * 9 + 6) * 4..(6 * 9 + 7) * 4].fill(17);
+        let mut cell = Vec::new();
+        image.decode(first, &mut cell).unwrap();
+        for row in 0..6 {
+            for col in 0..6 {
+                let from = ((row + 2).min(6) * 9 + col + 1) * 4;
+                let to = (row * 6 + col) * 4;
+                assert_eq!(&cell[to..to + 4], &rgba[from..from + 4]);
+            }
+        }
+    }
 
     #[test]
     fn copy_rect_uses_native_texels_across_tiles_after_a_patch() {

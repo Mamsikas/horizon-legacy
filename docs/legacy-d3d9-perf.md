@@ -4077,3 +4077,1139 @@ was verified on the recovered dev build. The distribution candidate's
 startup, visual checks and movement performance require a native run.
 These captures quantify steady rendering. They contain little mesh arrival
 work for evaluating the port of upstream `96d758bf25`.
+
+### DX9 entity rendering for 0.2
+
+Control client `819189ca67` compared the 0.1 renderer (`e976bb861b`) with
+the selected entity changes in one executable. These measurements precede
+the removal of the control code and the F3 split. Standing used four pairs
+of 75-second samples with three seconds of warmup per sample. The walk
+used one manually driven pair per machine, about 150 seconds per variant.
+
+| CPU / GPU | VP | Warehouse FPS | Walk FPS | Warehouse dynamic conversion (ms/frame) |
+| --- | --- | ---: | ---: | ---: |
+| N455 / GMA3150 | SWVP | 15.986 → 17.651 (+10.42%) | 16.171 → 16.896 (+4.48%) | 5.614 → 1.843 |
+| 640M / GeForce 310M | HWVP | 83.908 → 84.092 (+0.22%) | 84.009 → 87.358 (+3.99%) | 1.855 → 1.505 |
+| M320 / Mobility Radeon 4570 | HWVP | 67.476 → 70.491 (+4.47%) | 61.195 → 64.909 (+6.07%) | 2.668 → 1.344 |
+
+All four warehouse pairs favored the new path on the GMA and Radeon.
+Excluding the Radeon pair with camera movement gives +4.61%. The GeForce
+warehouse result and the GMA solid-only control (44.932 → 45.094 FPS)
+were within the variation between pairs. Mean time for the slowest 0.1%
+of warehouse frames increased on all three machines. The slowest 1% of
+walk frames improved on all three, though route and server load can vary.
+
+Both VP modes reuse face attributes, UV mappings and batch storage.
+SWVP additionally submits eligible dynamic quads from user memory with a
+buffered fallback. HWVP keeps its vertex buffer path. F3 breaks down the
+previous DX9 entities CPU time by source, including cached sections under
+block entities. In mixed frames, setup and submission of shared batches
+appear once on a separate line. Late effects and hand rendering retain
+their existing timing scope.
+
+### DX9 shelf contents
+
+Shelves, vaults, campfires and brushable blocks append item geometry
+between dropped items and ominous item spawners. F3 attributes the first
+four to block entities without moving any draws. F3 measures DX9 pass CPU
+time. The nested profile span `eg_shelves` measures preparation inside
+`eg_items_misc`. Adding the child to its parent would count that work twice.
+
+Shelf contents use the same loaded columns as DX9 block models and keep
+the existing 64-block limit. Only quad models with known bounds can fail
+the camera test. Special models still render normally. This does not test
+occlusion by walls. Both VP modes use the same CPU path.
+
+A plain, unmodified stack with one unconditional, untinted model can reuse
+its local bounds and a vertex template per facing. The cache holds up to
+1024 item IDs and 4 MiB of vertices. A different item renderer, atlas
+revision or dimension lighting mode invalidates the entries. Visibility,
+placement, view translation and light stay live, including emission.
+
+### Shelf and moving-camera decisions for 0.2
+
+Client `c4fe922d52` on the GMA3150 recorded six complete captures. Each
+used four windows, each with 0.5 s of warmup and at least 7 s of measurement.
+The two shelf comparisons kept EE9 enabled in both arms. These are
+within-build comparisons, separate from the earlier 0.1 controls.
+
+| Scene | Order | FPS | Shelf preparation (ms/frame) | Shelf vertices/frame |
+| --- | --- | ---: | ---: | ---: |
+| Roof, looking straight up | ABBA | 12.182 → 73.375 | 28.010 → 2.221 | 64,832 → 864 |
+| Shopping centre, run 1 | BCCB | 7.376 → 8.309 | 20.156 → 6.222 | 43,952 → 43,952 |
+| Shopping centre, run 2 | CBBC | 6.799 → 7.584 | 20.010 → 6.204 | 43,952 → 43,952 |
+
+A drew shelf contents within the original distance. B added column and
+frustum tests. On the roof, the frustum rejected 243 of 252 items per
+frame, including 231 before model resolution. C also reused template
+vertices. Inside, 60 items were outside active columns and 30 more missed
+the frustum. C reused 141 of the 162 remaining items (36,104 vertices)
+and resolved 21 live. Pooled preparation fell from 20.086 to 6.213 ms
+per frame. Both checks and the template cache stay enabled.
+
+The shopping-centre captures still averaged 46.2–46.4 ms per frame for
+the DX9 `entities` pass and 32.5–35.1 ms for `terrain solid`. The first
+includes both entity types. Its conversion and submission spans include
+the shelf draws along with other models. These captures cannot isolate
+the GPU time of shelf draws. The two runs also differed in GUI and HUD
+work, so compare variants within each run.
+
+EE9 copied groups of eight converted faces only when the full input,
+including camera-relative positions, matched. The old stationary warehouse
+runs saved 0.083 ms/frame in conversion. In three later warehouse runs the
+render eye moved laterally by ±0.18 blocks, twice per measured window.
+The orders were ABBA, BAAB and ABBA, with EE9 enabled only in B. None of
+1,902,712 tested faces could be copied across the 726 measured B frames.
+The conversion cost increased by 0.1931, 0.1923 and 0.1952 ms/frame.
+Pooled FPS moved from 17.245 to 17.196. The consistent cost and zero hits
+on translation outweigh the small stationary saving. Remove the exact
+block cache and keep ordered face runs that read live positions.
+
+### DX9 shelf buffers and framed items in the shopping centre
+
+Build `b2f545a995` recorded three complete client captures on the GMA3150
+with software VP at 1024×600. The player reconnected between captures.
+The same starting pose, ±0.18-block lateral motion and ±6° yaw sweep
+were used in each window. All 2,679 measured frames changed eye position.
+Each run included four rounds of four variants, with 0.5 s of warmup
+and at least 7 s measured per window. Rounds were ABDC, BCAD, CDBA, DACB.
+The second run reversed the entire sequence.
+
+A included the accepted shelf culling and shared CPU templates from
+`f1a4f0209a`. B added shelf vertex buffers, C added item frame templates,
+and D added both. All arms kept EE9 off. FPS uses total measured frames
+divided by elapsed time between the measurement and end marks. The pooled
+row weights by measured duration. These results compare against A in the
+same executable. They do not measure the change since 0.1.
+
+| Capture UTC on 2026-12-12 | A FPS | B FPS | C FPS | D FPS | D vs A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 15:55:42 | 7.218 | 8.290 | 7.410 | 8.495 | +17.69% |
+| 15:59:38 | 7.405 | 8.340 | 7.526 | 8.535 | +15.26% |
+| 16:03:38 | 7.365 | 8.279 | 7.506 | 8.505 | +15.48% |
+| Pooled | 7.329 | 8.303 | 7.481 | 8.512 | +16.13% |
+
+| Mean ms/frame unless noted | A | B | C | D |
+| --- | ---: | ---: | ---: | ---: |
+| Measured frames | 620 | 704 | 634 | 721 |
+| Elapsed time per frame | 136.44 | 120.44 | 133.68 | 117.49 |
+| p99 frame duration | 148.84 | 129.28 | 144.68 | 128.62 |
+| Entity geometry | 18.41 | 18.37 | 15.82 | 15.84 |
+| Framed items within geometry | 5.21 | 5.19 | 2.61 | 2.64 |
+| DX9 entities pass including block entities | 54.21 | 39.92 | 54.14 | 40.00 |
+| Dynamic entity conversion | 26.04 | 13.49 | 25.97 | 13.55 |
+| Dynamic entity submission | 26.57 | 25.01 | 26.60 | 25.02 |
+| Terrain solid | 32.47 | 32.53 | 32.51 | 32.48 |
+
+Each client frame appeared in the slow-frame records at this frame rate.
+The p99 uses nearest rank over frame wall times in the measured windows,
+excluding warmups. The DX9 spans include time spent waiting in the driver.
+Nested timings overlap. There were no per-pass GPU timestamps.
+
+Keep both changes. B beat A by 13.28% overall. C beat A by 2.07% and
+D beat B by 2.51%. Both additions improved FPS in each of the 12 rounds,
+including when combined. Inside D, 22,051 of 30,703 framed item draws
+reused CPU templates, representing 57.61% of their source vertices.
+The FIXED context has its own cache of up to 1024 models and 4 MiB of
+vertices. The key includes orientation and scale. Translation and light
+are applied on replay. Animated, foil, special and conditional models
+stay live. Maps keep their separate renderer.
+
+All variants prepared 43,952 shelf vertices per frame. B and D used
+resident buffers for 36,104 (82.14%) with zero new uploads in measured
+windows. This tests warm reuse. The fallback CPU stream is still built.
+The buffer lookup and draw-list span within conversion averaged 0.068 ms.
+The shelf buffers took 13, 43 and 44 draws per frame respectively, stable
+within each connection. The stream order and buffer layout determine
+which adjacent ranges can merge. The captures do not identify individual
+batch breaks. Avoid reordering live items to chase a lower draw count.
+
+Both VP modes use full-precision shelf buffers capped at the smaller of
+4 MiB and 1/16 of the mesh budget. A frame can upload up to 512 KiB.
+Slots depend on the template, block, placement and light. Visibility
+and the world transform are recomputed every frame. On misses, capacity
+pressure or allocation failure the dynamic path draws the missing items.
+Device resets, atlas presence changes and world clears invalidate buffers.
+
+Process resident memory at the end of the three captures was 497.2,
+527.0 and 549.7 MiB. The growth between connections is unattributed.
+A through D shared one process with retained caches, so these samples
+cannot measure memory per variant or establish a leak. These captures
+also do not establish HWVP speed, cold upload cost or visual correctness.
+
+### DX9 frame bodies and framed item buffers in the shopping centre
+
+Three complete GMA3150 SWVP captures on `45590e3585` used the same initial
+pose and repeated the lateral motion and turn. All 162 trial marks matched
+the log, including 48 measured windows. The camera moved in all 2,862
+measured frames. Each arm had four seven-second windows per run. The
+half-second warmups are excluded. FPS is frames divided by elapsed time.
+
+| Variant | Run 1 | Run 2 | Run 3 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, previous caches with the invisible frame skip | 8.368 | 8.358 | 8.248 | 8.325 | — | 140.11 |
+| B, frame body templates and buffers | 8.585 | 8.546 | 7.801 | 8.311 | −0.16% | 198.99 |
+| C, framed item buffers | 8.559 | 8.507 | 8.413 | 8.493 | +2.02% | 135.23 |
+| D, both | 8.759 | 8.784 | 8.548 | 8.697 | +4.47% | 137.22 |
+
+Keep both. D beat A, B and C in each of the 12 rounds. D versus C
+isolates the body path with item buffers active and gained 2.40%.
+B beat A in 11 rounds. The second window of run 3 (B) fell to 5.971 FPS.
+At 9.6–14.6 seconds the system CPU gauge exceeded the process gauge by
+0.92–0.99 logical cores. Solid terrain averaged 51.0 ms in the window
+against 35.3–35.8 ms in the other B windows of that run. The capture
+cannot identify which other process was busy. The table retains all data.
+Excluding that entire four-arm round as a sensitivity check gives B +2.24%,
+C +1.98% and D +4.62% versus A.
+
+A to D reduced elapsed time from 120.12 to 114.98 ms/frame, frame scan
+from 1.53 to 0.68 ms and dynamic conversion from 13.77 to 9.53 ms.
+Dynamic submission rose from 25.12 to 25.49 ms. Nested timers overlap.
+D used resident buffers for 3,407,800 body vertices (100%) and 4,842,624
+of 8,404,864 item vertices (57.62%), without new uploads in these windows.
+This measures warm reuse on SWVP. Hardware VP and visible output need
+separate checks.
+
+All six world snapshots contain 434 frames, 42 armour stands, 20 hopper
+minecarts, 17 paintings and 1,032 block entities including 267 shelves.
+Across 3,101 frames including warmup, all 73 invisible frames were occupied.
+Their bodies contributed zero vertices and their contents produced 93,362
+nonempty item draws before DX9 batching. There were no maps or empty
+invisible frames to test. In D, 6.57 stands and 11 paintings on average
+survived culling. Their CPU preparation plus live conversion averaged 0.99
+and 0.20 ms respectively, excluding shared submission. Twelve uncached
+framed items contributed 4,840 vertices per measured frame. Across the
+full files, potion items accounted for 71.2% of uncached item vertices.
+
+### Live model selection for items in frames and on shelves
+
+Three complete N455 / GMA3150 HAL SWVP captures on `7b476007cd` used the
+same initial pose in the mall on December 13. The previous frame test
+started at a different pose. Compare within this series only. Each file
+has four balanced rounds with the same camera motion in every arm. All
+2,929 measured frames include camera translation. Pool frames over elapsed
+measured time, retaining all 48 windows. The last column uses the 99th
+percentile of frame wall times in the measured windows.
+
+| Variant | Run 1 FPS | Run 2 FPS | Run 3 FPS | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, previous frame and shelf buffers | 8.269 | 8.420 | 8.398 | 8.362 | — | 128.71 |
+| B, reuse after frame item selection | 8.508 | 8.658 | 8.645 | 8.603 | +2.88% | 126.22 |
+| C, reuse after shelf item selection | 8.565 | 8.728 | 8.734 | 8.676 | +3.75% | 127.02 |
+| D, both | 8.813 | 9.011 | 9.011 | 8.945 | +6.97% | 121.02 |
+
+Keep D. B and C each beat A in all 12 rounds. D beat A, B and C in
+all 12, saving 6.86–8.63 ms/frame over A by round. Mean elapsed time fell
+from 119.58 to 111.79 ms/frame. Framed item preparation fell from 2.63
+to 1.29 ms, shelf preparation from 6.20 to 4.25 ms and dynamic conversion
+from 10.22 to 6.78 ms. Total submission fell from 26.99 to 26.54 ms.
+Submission includes driver work and waits. Timers overlap.
+
+The additional path selects the model and tints live and reuses the local
+vertices only if the result matches. In D, another 4,790 framed item and
+6,984 shelf vertices per frame used templates. On shelves this covered
+three potions at 576 vertices each and nine splash potions at 584 each.
+Nine special banners still used the live path. Resident buffer coverage
+of source vertices rose from 57.15% to 99.55% for framed items and from
+81.67% to 97.98% for shelves. Mean visible item counts stayed close to
+42 and 158 respectively. All 73 invisible frames emitted zero body
+vertices. This measures warm reuse with a moving camera. It does not
+isolate first-appearance costs or establish a result for HWVP.
+
+### Early back faces for DX9 items on SWVP
+
+The three December 13 mall profiles on `421a2a418b` match the Chell 1.8b
+GMA3150 HAL SWVP log, including all 162 trial marks. Every file completed
+four balanced rounds at the same viewpoint. All 3,070 measured frames
+include lateral translation. The client loaded 436 frames, including 73
+invisible frames with no body geometry. Do not combine this series with
+the earlier model trial at a different viewpoint.
+
+| Variant | Run 1 FPS | Run 2 FPS | Run 3 FPS | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, resident buffers | 8.871 | 8.957 | 8.956 | 8.928 | — | 124.05 |
+| B, direct submission | 8.932 | 8.942 | 8.981 | 8.952 | +0.26% | 122.20 |
+| C, B with shelf filtering | 9.144 | 9.170 | 9.225 | 9.180 | +2.82% | 118.58 |
+| D, C with framed item filtering | 9.245 | 9.257 | 9.317 | 9.273 | +3.87% | 116.94 |
+
+Keep D. D beat A, B and C in all 12 rounds. Mean elapsed time fell from
+112.01 to 107.84 ms/frame, with dynamic submission down from 27.09 to
+23.23 ms. C over B gained 2.55% and D over C gained 1.02%, each in 12
+of 12 rounds. B alone beat A in six rounds. The first A window included
+a 210.85 ms frame. The table retains every frame. Omitting the entire
+first four-arm round gives B +0.02% and D +3.58% over A. Direct submission
+enables filtering but has no clear separate win here.
+
+| D, post-atlas resident vertices | Tested | Skipped | Skipped per frame | Filter ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Shelves | 31,924,656 | 12,682,356 (39.73%) | 16,176 | 1.083 |
+| Framed items | 7,154,416 | 2,885,504 (40.33%) | 3,680 | 0.295 |
+
+All direct calls succeeded. In D, 15,567,860 vertices were skipped out of
+39,079,072 tested (39.84%). Mean shelf item counts were 151.53 in A and
+151.56 in D. Framed items averaged 38.68 in both. The additional filter
+time is already inside the submission measurements. The experiment used
+the same memory for all arms, so it does not measure incremental memory
+pressure, cold setup or native raster correctness. HWVP was unchanged.
+
+### Deferred shelf copies and ordered direct draws on SWVP
+
+All 162 marks in the December 13 10:43, 10:46 and 10:49 UTC mall
+captures match the GMA3150 SWVP log for `b8d8ed049e`. The four balanced
+rounds per file contain 3,421 measured frames across all three runs.
+Every measured frame included lateral camera translation. The viewpoint
+differs from the preceding back-face trial. Compare within this series.
+
+| Variant | Run 1 FPS | Run 2 FPS | Run 3 FPS | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, both back-face filters | 9.919 | 10.008 | 9.928 | 9.952 | — | 109.25 |
+| B, defer shelf copies | 10.174 | 10.239 | 10.182 | 10.198 | +2.48% | 110.55 |
+| C, group direct draws | 10.062 | 9.905 | 10.000 | 9.989 | +0.37% | 158.65 |
+| D, both | 10.263 | 10.350 | 10.276 | 10.296 | +3.46% | 105.12 |
+
+Keep D. Elapsed time fell from 100.48 to 97.12 ms/frame. D beat A in
+all 12 rounds and B in 11 (+0.96% pooled over B). B beat A in 11 and C
+beat A in 10. All frames are included. In run 2 the C window of round 1
+overlapped two samples with almost one logical CPU of additional system
+load outside the process. Omitting that whole four-arm round gives
+C +1.28% and D +3.51% over A. The samples cannot identify the process.
+
+D avoided copying 33,980,996 shelf vertices (39,014/frame). None needed
+restoration during measurement. Shelf preparation dropped from 4.01 to
+2.16 ms/frame. Shelf draws fell from 54.73 to 38.30 per frame and
+framed item draws from 12.25 to 9.61. All direct submissions succeeded.
+D joined 14,327 extra shelf ranges and 2,334 extra framed item ranges.
+Fully filtered ranges explain why joined ranges and saved calls can differ.
+Shelf items averaged 148.36 in A and 148.39 in D, framed items 32.93 and
+32.92. All 73 invisible frames contributed zero body vertices.
+
+Inclusive dynamic conversion fell from 6.41 to 5.77 ms/frame and
+submission from 21.07 to 20.21 ms/frame. These are CPU measurements
+including driver waits. The captures do not test cold misses, visual
+equivalence, or HWVP.
+
+### Deferred frame copies on SWVP
+
+The three December 13 11:36, 11:40 and 11:44 UTC mall captures from
+`777a497150` match all 162 trial marks in the N455/GMA3150 log. All
+3,460 measured frames used lateral camera motion. Each capture completed
+four balanced rounds with the same starting eye and view.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, accepted stream changes | 10.197 | 10.232 | 10.238 | 10.222 | — | 108.64 |
+| B, framed item copies | 9.993 | 10.286 | 10.302 | 10.194 | −0.28% | 156.81 |
+| C, body copies | 10.257 | 9.857 | 10.283 | 10.132 | −0.89% | 152.47 |
+| D, both | 10.280 | 10.313 | 10.320 | 10.304 | +0.80% | 105.00 |
+
+Keep D. Elapsed time fell from 97.83 to 97.05 ms/frame. D beat A in
+11/12 rounds and B and C in 10/12 apiece. Item preparation was faster
+in all 12 comparisons of B against A and D against C. The frame scan
+was faster in 11/12 comparisons of C against A and D against B.
+The table includes every window. During B in run 1 and C in run 2
+the system used up to 0.95 and 0.97 logical cores outside the process.
+Omitting the two entire rounds with mean outside load above 0.25 cores
+gives B +0.50%, C +0.41% and D +0.87% over A. CPU samples alone cannot
+identify the cause.
+
+D deferred 7,589,672 framed item vertices and 3,891,048 body vertices.
+Misses restored 16,836 item vertices and zero body vertices. The remaining
+saving was 13,117 copied vertices/frame. Item preparation fell from 1.008
+to 0.583 ms and the frame scan from 0.659 to 0.539 ms. D made 27,892 item
+and 46,322 body bounds queries. All arms drew 53 bodies per frame and
+about 32.92 items, including 20.92 in invisible frames. The 73 invisible
+frames contributed no body geometry. Maps and HWVP were untested.
+
+All 20 hopper minecarts survived the visibility checks every frame. In D
+their 4,960 vertices cost 1.556 ms in preparation and 2.078 ms in DX9
+conversion. Another 10,225 live block-entity vertices cost 2.259 ms in
+conversion. Dynamic submission includes additional driver time common
+to multiple sources and cannot be divided by these vertex counts.
+
+### Shared cart models and uniform faces on SWVP
+
+All five December 13 mall profiles from `cdf7422b35` match all 270
+trial marks in the Chell 1.8b GMA3150 log. The same starting eye and
+angles, alternating orders and continuous lateral motion cover 5,823
+measured frames across 80 windows. Rates use frames divided by elapsed
+measurement time. The table includes every window.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | FPS 4 | FPS 5 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, accepted frame copies | 10.157 | 10.283 | 9.913 | 10.274 | 9.932 | 10.112 | — | 116.13 |
+| B, shared carts | 10.268 | 10.308 | 9.951 | 10.060 | 9.994 | 10.116 | +0.04% | 120.71 |
+| C, uniform faces | 10.505 | 10.671 | 10.289 | 10.684 | 10.289 | 10.487 | +3.71% | 113.43 |
+| D, both | 10.695 | 10.717 | 10.349 | 10.740 | 10.354 | 10.571 | +4.54% | 111.21 |
+
+Keep D. Time fell from 98.89 to 94.60 ms/frame. C and D each beat A
+in 20/20 rounds. B beat A in 17/20 rounds. D beat C in 19/20 rounds
+and all five files (+0.80% pooled). The C window of round 1 in run 1
+and the B window of round 2 in run 4 coincided with high system CPU
+load outside the process. As a sensitivity check, excluding both entire
+rounds with mean outside load above 0.25 cores leaves B +0.43%,
+C +3.75% and D +4.32% over A. CPU samples cannot identify the cause.
+
+Cart preparation improved in all 20 comparisons for both B vs A and
+D vs C. D reused 19 poses and 2,432 display vertices per frame. All
+20 hopper minecarts still supplied 4,960 vertices/frame. Their CPU
+preparation fell from 1.556 to 1.086 ms. D hit 6,330,990 of 7,240,924
+uniform faces (87.43%) under translation. Total conversion fell from
+6.272 to 3.052 ms, including carts (2.073 to 1.099), stands (1.319 to
+0.359) and live block entities (2.268 to 1.108).
+
+Dynamic submission in D still takes 21.14 ms/frame including 10.22 ms
+for resident shelf items and 2.70 ms for framed items. Their selection
+and packing takes 1.32 ms within those times. They send 23,254 and
+5,364 vertices/frame in 44.18 and 22.13 draws respectively. No direct
+submission failed. All 73 invisible frames emitted zero body vertices.
+These timings include CPU driver waits. Native raster correctness and
+HWVP were outside this series.
+
+### SWVP resident item layout
+
+Four December 13 shopping centre captures from `bb4310f862` match
+all 216 marks in the N455/GMA3150 log. The player stayed put and the
+render eye translated on all 4,949 measured frames. All 64 windows
+completed. Each file used four balanced rounds, with reversed order
+in the second and fourth files. Rates include every measured frame.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | FPS 4 | Pooled FPS | vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, shared models and faces | 10.784 | 10.983 | 10.760 | 11.031 | 10.890 | — | 111.00 |
+| B, compact textures | 10.919 | 11.031 | 10.847 | 11.122 | 10.980 | +0.83% | 107.62 |
+| C, shared origins | 10.915 | 11.035 | 10.838 | 11.096 | 10.971 | +0.75% | 108.40 |
+| D, both | 11.032 | 11.173 | 10.916 | 11.235 | 11.089 | +1.83% | 106.81 |
+
+Keep D. It beat A in 16/16 rounds and each of B and C in 15/16.
+Both changes separately improved FPS in every file. The dynamic
+submission timer improved in all 16 comparisons for each change with
+the other switch both on and off. D cut mean frame time from 91.83
+to 90.18 ms. The slowest measured frame was 133.61 ms in D, even
+though its nearest-rank p99 improved.
+
+| Per measured frame | A | B | C | D |
+| --- | ---: | ---: | ---: | ---: |
+| Shelf item calls | 11.59 | 9.59 | 9.26 | 7.67 |
+| Framed item calls | 9.71 | 6.63 | 7.55 | 2.09 |
+| Texture breaks | 7.47 | 0 | 7.47 | 0 |
+| Origin breaks | 10.19 | 10.21 | 3.15 | 3.11 |
+| Direct item vertices sent | 28,867 | 28,870 | 27,738 | 27,743 |
+| Shelf and framed item submission, ms | 10.64 | 10.16 | 10.11 | 9.55 |
+| All dynamic submission, ms | 18.59 | 17.88 | 18.12 | 17.38 |
+
+D used compact textures for all 34,678,300 directly submitted item
+vertices. It joined 13,712 geometry-buffer transitions and reused
+nearby origins for 19,837,088 source vertices. The origin also changes
+the conservative back-face margin. D sent about 1,125 fewer vertices
+per frame than A while drawing 143.96 vs 143.94 shelf items and 32.76
+framed items in both arms. All 73 invisible frames emitted zero body
+vertices. No direct or layout fallback or stale page was recorded.
+Verify tile recycling and image quality separately on native DX9.
+
+All arms rebuilt the resident buffers before each measurement. Every
+warm-up uploaded 47,184 vertices. Mean cumulative buffer preparation
+over a warm-up was 23.17 / 24.37 / 23.34 / 24.19 ms for A/B/C/D.
+Including the warm-up frames gives D +1.55% over A. The geometry
+reset retains atlas contents and does not measure a cold atlas.
+
+The five preceding live captures and these four captures share the
+same initial camera position and angles. The previous D averaged 66.31
+item calls per frame and this A averaged 21.30. Upload history can
+change buffer origins, adjacency and tile placement. Only the layout
+trial reset the geometry every window. The series cannot isolate the
+cause of that difference. Use within-capture comparisons for speedups.
+
+### SWVP item plane tests
+
+The three December 14 GMA3150 captures from `8453bec535` completed all
+48 windows, matching 162 log markers. The starting eye and angles agree
+across the three captures without adjustment. The player stayed still
+and the render eye translated on all 3,623 measured frames (3,910 with
+warm-up). A disconnect and device resets in the log fall between tests.
+This view differs from the layout trial, so compare within this build.
+
+| Arm | FPS 1 | FPS 2 | FPS 3 | Pooled FPS | vs A | Wins vs A | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A, accepted layout | 10.573 | 10.721 | 10.803 | 10.699 | — | — | 101.87 |
+| B, local cells | 10.626 | 10.695 | 10.794 | 10.705 | +0.061% | 5/12 | 101.00 |
+| C, tilted planes | 10.617 | 10.722 | 10.807 | 10.715 | +0.153% | 6/12 | 100.39 |
+| D, both | 10.614 | 10.721 | 10.790 | 10.708 | +0.089% | 7/12 | 100.17 |
+
+Keep A. Both new checks ran, with zero untracked planes, stale pages,
+direct or layout fallbacks. B classified about 12,320 candidate quads
+per frame and C only 56. D tested 49,507 vertices and sent 28,709
+versus 49,494 and 28,885 in A. A's existing test already skipped
+20,608 vertices per frame. D sent only 0.61% fewer than A. Selection
+and packing rose from 1.293 to 1.315 ms, inside a combined resident
+item submission time of 10.577 vs 10.533 ms. Cumulative classification
+during warm-up averaged 4.30 / 9.69 / 4.45 / 9.89 ms for A/B/C/D.
+The arm-switch reclassification was specific to this trial.
+
+The first A window spent 1.43 ms/frame on framed item preparation
+versus 0.69 over the other eleven A windows. Keeping every measurement
+gives the rates above. Removing the entire first four-way round as a
+sensitivity check gives B −0.12%, C +0.05% and D −0.002% versus A.
+The small differences do not justify the extra code or setup.
+
+With resident buffers retained between windows, 104,183,536 out of
+104,333,944 directly submitted item vertices used the compact atlas.
+A averaged 10.96 item draws. All 73 invisible frames emitted zero body
+vertices. A still spent 8.61 ms on resident shelf items, 2.33 ms on
+shelf preparation and 3.25 ms on block entity preparation. The block
+entity pass includes several sources and cannot attribute those timings
+to a single model type.
+
+### Mall visibility, SWVP, 14 December
+
+Build `ca36f21475`, GMA3150. All 601 trial markers matched the log. Seven
+normal captures contained 13,225 frames, 12,569 after warm-up. The first
+six used the same camera anchor, vanilla models and a saved Async setting.
+Every indoor window measured 4.5 s of yaw, then 4.5 s of the same yaw
+with lateral movement. Rates use total measured frames over elapsed
+time within each condition. All rounds are included.
+
+| Renderer | Turn in place, FPS | Moving eye, FPS | Static draws, moving |
+| --- | ---: | ---: | ---: |
+| Culling off | 10.611 | 10.641 | 39.17 |
+| Sync | 11.320 | 11.317 | 39.21 |
+| Async | 11.504 | 10.449 | 39.18 |
+| Coverage A, Async | 11.393 | 10.552 | 39.14 |
+| B, shelf wall scan | 11.454 | 10.501 | 39.20 |
+| C, static buffer clipping | 11.506 | 10.649 | 33.44 |
+| D, B and C | 11.422 | 10.608 | 33.45 |
+
+**Modes.** Async beat Sync in 18/18 fixed-eye rounds. Sync beat Async
+in 18/18 translated rounds, median difference 6.08 ms. One translated
+Async window averaged 126.62 ms with solid terrain at 49.48 ms versus
+about 37 ms normally. Use paired medians alongside pooled FPS. The
+worker was present, but its position guard passed in 0/854 translated
+Async frames and 939/939 fixed-eye frames. Ordinary block wall checks
+hid 103.7 models per frame at a fixed eye and zero when translated.
+Frame bodies rose from 21.2 to 59.7 and live block vertices from 6,401
+to 11,034. Sync retained 21 bodies and hid 104.2 block models while
+moving. A change in camera angle alone cannot explain the difference.
+
+**Keep C.** With the same Async mode, the static submission timer fell
+in 24/24 C versus A phase pairs, by 0.086 ms in yaw and 0.097 ms moving
+on average. D beat B on this timer in 23/24 pairs. C trimmed 379
+vertices per moving frame. Whole-frame gains were smaller than the
+pooled percentages suggest. Median savings were 0.257 and 0.116 ms.
+Two unusually slow windows in the last run affected both A and B.
+C beat A on frame time in 9/12 yaw and 8/12 translated rounds.
+
+**Remove the full B scan.** Moving, it tested 142.7 shelf items using
+2,234 voxel probes per frame and hid 10.75 items (5,659 source
+vertices). Shelf preparation grew from 2.30 to 3.87 ms. The resident
+shelf timer fell from 9.04 to 7.78 ms. B won only 1/12 moving rounds
+against A and D won 1/12 against C. There were no exhausted shelf
+budgets, stale pages or direct draw fallbacks.
+
+**Roof diagnostic.** Looking down through the roof, Off, Sync and Async
+gave 15.09, 18.19 and 17.97 FPS. Both changes together reached 19.38
+with Sync and 19.09 with Async. All 36 queried shelf items were hidden
+in 109 probes, avoiding 5,820 submitted vertices. Static clipping took
+3,176 vertices to 1,584. There was no isolated B or C roof arm. Facing
+the sky, Sync and Async were near 77.5 FPS. Nine pink banner shelf items
+still generated 864 vertices every frame, even facing up. Special item
+renderers bypass the ordinary quad bounds check. The whole shelf pass,
+including scanning and resolution, took about 2.23 ms facing up. The
+capture cannot assign that whole cost to the banners.
+
+### SWVP wall checks, 14 December
+
+GMA3150, build `68704e923f`, vanilla models and cave culling on. The
+four completed profiles match the log, including all 307 trial markers
+and 10 terrain snapshots. There were 7,899 frames, 7,565 measured.
+The indoor captures at 13:46:13, 13:49:11 and 13:52:07 UTC had the same
+anchor and four balanced rounds each. They kept Async throughout.
+Each window paired 4.5 s turning in place with 4.5 s turning and sliding
+sideways. Rates include all measured frames and elapsed time.
+
+| Variant | Turning, FPS | Moving, FPS | Geometry, ms moving | Convert, ms moving | Dynamic submit, ms moving |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A, accepted static clipping | 11.589 | 10.889 | 8.93 | 3.20 | 19.85 |
+| B, shelf checks | 11.721 | 11.002 | 9.46 | 3.06 | 17.98 |
+| C, translated eye checks | 11.575 | 12.077 | 9.36 | 0.98 | 13.75 |
+| D, both | 11.839 | 12.374 | 9.89 | 0.84 | 11.67 |
+
+**Keep both.** D beat A in 12/12 translated rounds, saving a median
+10.88 ms per frame. The three A to D pairs were 10.838 to 12.364,
+10.926 to 12.381 and 10.902 to 12.378 FPS. C beat A in 12/12 translated
+rounds and did no extra work at a fixed eye. The shelf pass won 11/12
+rounds against A in each phase and 12/12 against C in each phase.
+D versus C saved a median 2.06 ms turning and 1.92 ms moving. These
+comparisons measure the same scene. The earlier Sync runs used a
+different build and camera.
+
+The worker was present in every indoor frame. The same-position guard
+passed in all 2,554 fixed-eye frames and none of the 2,530 translated
+ones. D saved 32 frame bodies, 19.69 contents, 20 carts, 15.22 stands
+and 82.05 dynamic block queries per moving frame, 168.95 positives in
+255.65 checks. Some of those checks concern different parts of one
+entity. The first four groups saved 15,422 source vertices. Live block
+vertices fell from 10,311 to 6,057. The shelf pass saved another 20.74
+items and 6,745 source vertices, with 228 world lookups per frame.
+There were no exhausted budgets, stale pages, invisible frame body
+vertices or layout fallbacks. At a fixed eye D still drew 20 carts and
+23.70 framed items per frame. The indoor registry snapshots contained
+436 frames, 46 armour stands, 20 hopper minecarts and 17 paintings.
+There were no ordinary living mobs in those snapshots.
+
+**Roof.** One capture at 13:40:12 UTC, five seconds per direction and
+variant. Looking down, the shelf pass raised Sync from 18.75 to 20.22
+FPS and Async from 18.49 to 19.84. It hid 36 shelf items behind blocks
+using 73 probes and seven world lookups per frame. The frustum removed
+nine special items (864 vertices) in both directions. No shelf items
+remained. Sync still submitted 48 live block vertices and zero framed
+items, Async 156 and 7.8 respectively with shelves enabled. This short
+stationary trial does not measure either mode in motion.
+
+**Terrain handoff.** Eye Y = −10.096. All five down snapshots had 24
+selected sections, 140 resident ranges, zero cold draws and 79,904 of
+79,904 vertices attributed. The final solid and cutout intervals were
+intersected with their source section slices once per direction.
+
+| Section base Y | Contributing sections | Vertices looking down | Vertices looking up |
+| ---: | ---: | ---: | ---: |
+| −16 | 4 down, 1 up | 9,528 | 384 |
+| −32 | 11 | 60,916 | 0 |
+| −48 | 1 | 364 | 0 |
+| −64 | 6 | 9,096 | 0 |
+
+70,376 vertices (88.1%) came from sections strictly below the camera's
+16-block band. The solid span was 25.14–25.36 ms down and 0.19 ms up.
+This establishes submitted geometry, not visible pixels or individual
+floors. Software vertex processing precedes depth rejection. Inspect
+the section graph's face connectivity and the ranges retained by
+`SolidCache::update`. The diagnostic did not change terrain selection.
+
+In `renderer/legacy/frame.rs`, Cave Culling calls `start_occlusion`
+and feeds the section graph to `sections.walk`. The graph in
+`gfx/occlusion.rs` follows connections between open faces of 16³ sections.
+An opening elsewhere in a section can keep sections under an opaque
+roof reachable. The current section can also contain geometry below the
+eye. `renderer/legacy/compat.rs` reports GPU occlusion unavailable.
+For Solid, trace which entry and exit faces admit each lower section,
+whether the graph is current and which selected groups reach the final
+draw ranges. Compare the same roof with and without Cave Culling, and
+count geometry after cluster clipping. Keep dirty sections and uncertain
+paths visible. No changes to terrain are part of the entity trials.
+
+### Async and Sync in the mall and around mobs, 14 December
+
+GMA3150 SWVP, 1024 × 600, build `6607adf056`, vanilla, Cave Culling on,
+precheck 64, motion enabled. All five captures completed. The 450 trial
+markers matched the log, including 10,200 frames with 9,516 measured.
+The first three captures at 14:45:05, 14:47:51 and 14:50:51 UTC used
+one mall pose. The 14:57:58 and 15:00:16 captures tested a group of
+68 cows behind a wall and in view. The two mob scenes have four rounds
+each in a single recording. They do not represent four independent runs.
+
+In this build A was accepted Async, B accepted Sync, C extended Async
+and D extended Sync. Both controls included the shelf test. A already
+included the translated eye checks for frames, carts, stands and dynamic
+block models. The mall extension checked surviving decorations and
+other small models. The mob extension instead checked complete posed
+CPU models including equipment. Rates use total frames over elapsed
+time. Wins compare four-arm rounds within a capture and phase.
+Positive median savings mean that C took less time than A.
+
+| Scene | Camera | A FPS | B FPS | C FPS | D FPS | C vs A | C wins | Median saved, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mall | Turn | 12.054 | 11.962 | 12.336 | 12.048 | +2.34% | 9/12 | 2.21 |
+| Mall | Move | 12.335 | 12.194 | 12.432 | 12.092 | +0.78% | 2/12 | −0.31 |
+| Behind wall | Turn | 24.706 | 24.045 | 25.888 | 24.294 | +4.78% | 4/4 | 1.84 |
+| Behind wall | Move | 20.104 | 24.026 | 23.963 | 23.986 | +19.19% | 4/4 | 7.74 |
+| In view | Turn | 19.898 | 19.671 | 19.210 | 19.172 | −3.46% | 0/4 | −1.85 |
+| In view | Move | 20.421 | 19.724 | 19.826 | 19.096 | −2.91% | 0/4 | −1.61 |
+
+**Mall.** With a fixed eye C rejected 18.52 cart models and
+9.90 framed items per frame in the added pass, with 6,913 fewer source
+vertices across carts, frames and stands. Dynamic conversion fell
+from 1.79 to 0.78 ms and dynamic submission from 12.65 to 10.53 ms,
+while geometry preparation rose from 8.79 to 9.61 ms. Retest the two
+largest contributors by themselves. During motion A already removed
+168.88 components or block queries per frame. The new painting pass
+saved just 80 vertices at the cost of 265 world lookups. No boats,
+cushions or drops were hidden. Retire these extra passes. Do not extend
+Sync. Its extra tests found no additional hidden models in the mall.
+
+All windows remain included. In the first moving A window the rate
+fell to 9.95 FPS, Solid rose to 38.54 ms and system CPU outside the
+process averaged 0.81 cores. C in that round managed 12.43 FPS, 31.38 ms
+and 0.10 cores respectively. This accounts for the sign change between
+the mean and paired median. It does not identify another process.
+With the existing motion checks A beat B in 11/12 moving rounds.
+
+**Mobs.** When moving behind the wall A and C both built 16,320
+vertices per frame. C rejected 67.60 of the 68 models, leaving about
+96 vertices. Conversion fell from 1.88 to 0.04 ms, submission from
+6.00 to 0.10 ms. Ordinary Sync already reached 24.03 FPS in this
+scene. At a fixed eye A still submitted 16.94 models, C only 0.17.
+With the group visible C made 68 extra queries and hid zero models.
+The moving mob preparation span rose from 4.48 to 5.60 ms. D also
+lost all four visible rounds in each phase against B. Keep the full
+Async scan only as a test reference. Compare a per-pass limit on
+unsuccessful probes against it. Keep Sync on its existing path.
+No outline, beam, device fallback or exhausted mob budget was observed.
+Validate those exceptions separately. This data says nothing about
+the HWVP cost of the new checks.
+
+### Entity coverage on both VP paths, 15 December
+
+**Inputs.** `6f2d40d398`, four captures per adapter. All 720 experiment
+marks matched the logs. Both clients used vanilla models, Async, a
+precheck limit of 64, cave culling and the motion switch. All eight
+files closed normally. Scene counters covered 44,369 frames, including
+32,744 measured frames. There were no invisible-frame body vertices,
+layout fallbacks or unaccounted mob vertices in measured windows. The
+test switched to Sync only for B in the mob trials. Each cell below is
+total frames divided by total measured time across four windows.
+
+**Mall.** The comparator is the previous per-device policy at
+`679df3c1c7`. It already has the three CPU changes and shelf and
+translated-camera checks on SWVP. This series does not compare against
+release 0.1. Turn means yaw at a fixed eye. Move adds translation.
+
+| Wall trial, FPS | A previous | B CPU | C + shelves | D + decor | D / A | D / C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA3150 turn | 10.930 | 11.082 | 11.258 | 11.667 | +6.75% | +3.64% |
+| GMA3150 move | 11.667 | 10.544 | 10.711 | 11.718 | +0.44% | +9.40% |
+| Radeon 4570 turn | 54.422 | 68.694 | 69.765 | 69.991 | +28.61% | +0.32% |
+| Radeon 4570 move | 47.797 | 61.143 | 62.708 | 68.954 | +44.27% | +9.96% |
+
+On Radeon, D won all four rounds against A in each phase. While moving,
+geometry fell from 5.53 to 4.13 ms, conversion from 3.05 to 0.52 ms,
+dynamic submit from 0.74 to 0.33 ms. D rejected 20 shelf draws and
+222.9 additional decoration candidates per frame. On GMA3150, D won
+4/4 against A at a fixed eye and 2/4 moving. Both SWVP arms already
+performed about 169 decoration rejections per translated frame.
+D beat C in 4/4 moving rounds on each adapter.
+
+The CPU trial disabled extra wall checks. Each percentage gives full
+CPU preparation relative to the same path without that one change.
+
+| Full vs omitted | GMA3150 turn | GMA3150 move | 4570 turn | 4570 move |
+| --- | ---: | ---: | ---: | ---: |
+| Deferred copies | +5.25% | +1.89% | +10.59% | +9.28% |
+| Shared cart poses | +0.34% | −0.11% | +1.33% | +0.52% |
+| Uniform face conversion | +2.10% | +3.25% | +2.65% | +6.65% |
+
+Keep shared preparation in the regression build. Deferral and uniform
+conversion won 4/4 in both phases on both machines. Cart sharing won
+3/4 per phase on GMA3150 and reduced moving geometry from 9.32 to
+8.92 ms, but the FPS result there is inconclusive. Retest it in the
+full path. Keep user-memory submission and the related item layout,
+side tests and static range clipping specific to SWVP.
+
+**Living models.** A uses ordinary Async. B uses Sync. C adds current
+frame checks with backoff to Async. D tries every eligible model.
+
+| Group, FPS | A | B | C | D | C / A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GMA3150 wall, turn | 25.385 | 24.166 | 26.549 | 26.280 | +4.59% |
+| GMA3150 wall, move | 20.426 | 24.023 | 24.398 | 24.148 | +19.45% |
+| GMA3150 visible, turn | 20.184 | 19.738 | 19.830 | 19.631 | −1.76% |
+| GMA3150 visible, move | 20.870 | 19.716 | 20.690 | 18.798 | −0.86% |
+| 4570 wall, turn | 89.651 | 90.280 | 91.988 | 90.521 | +2.61% |
+| 4570 wall, move | 87.205 | 90.334 | 89.375 | 88.710 | +2.49% |
+| 4570 visible, turn | 73.296 | 73.408 | 73.621 | 73.870 | +0.44% |
+| 4570 visible, move | 74.135 | 73.893 | 73.722 | 74.222 | −0.56% |
+
+GMA3150 C rejected 67.65 of 68 models per moving frame behind the wall,
+winning 4/4 against A. In open space it tried eight instead of 68 and
+rejected zero. D lost 9.93% against A moving in the open. Keep C with a
+live independent opt-out. Drop D.
+
+**Radeon exception.** In the 11:31:37 UTC capture, moving Sync rejected
+65.95 of 66 models. The extra C and D passes both rejected **zero**.
+C tried eight and D tried all 66. Neither ran out of budget. Do not
+attribute the +2.49% to successful mob rejection. A test with a one-block
+wall reproduced the difference using the two recorded eye positions
+and 181 shifts per position. If the wall started at x = −97, its centre
+was 0.76 blocks ahead of the Radeon eye and 1.12 ahead of the GMA eye.
+DX9 skips centres closer than one block to avoid near-plane errors.
+Moving the synthetic wall one cell farther made both tests succeed.
+The capture cannot establish the actual wall cells. Keep the safety
+margin and count near skips in the control build. Prefer at least one
+clear block between camera and wall for a future targeted wall test.
+
+**GT 310M pacing report.** `frameskiping.hzperf` was a separate client
+capture on the i7 M 640. It recorded 2,024 frames in 21.896 s or 92.44
+FPS. The 21 health samples ranged from 69 to 118 FPS. The worst frame
+took 38.92 ms. Its update span contained 14.96 ms in the upload queue.
+Geometry took 2.26 ms, the entities pass 0.74 ms and the DX9 finish
+span 0.60 ms in that frame. Only three recorded frame durations
+exceeded 33.33 ms. The average finish span was 1.19 ms. This file has
+no GPU timings or scan-out trace. CPU spikes alone cannot confirm
+sustained 30 Hz output or identify a driver bottleneck. The control
+suite reports per-window frame and successful Present return intervals,
+finish and upload tails without adding GPU fences.
+
+[Regression protocol and coverage limits](https://github.com/Mamsikas/horizon-legacy/blob/f002782c3c21e9dd8d8fa455a4e43de35bed87d0/docs/legacy-d3d9.md#dx9-entity-regression-suite)
+
+### Entity regression suite, 15 December
+
+The [test client](https://github.com/Mamsikas/horizon-legacy/commit/f002782c3c21e9dd8d8fa455a4e43de35bed87d0) recorded 13 complete
+profiles. All 2,444 regression marks matched the three logs. There
+were 489,356 frames including 50,523 warm-up, 202,711 standing,
+49,806 walking and 186,316 diagnostic frames. The interrupted attempt
+in the GMA log has no corresponding submitted profile. All measured
+frames reported a successful presentation. No direct-draw fallbacks,
+layout fallbacks, invisible frame body vertices or exhausted mob
+budgets were recorded.
+
+| CPU | GPU | Vertex processing | Resolution | Distance |
+| --- | --- | --- | --- | ---: |
+| Intel Atom N455 | Intel GMA 3150 | Software | 1024×600 | 2 chunks |
+| AMD Athlon II M320 | Mobility Radeon HD 4570 | Hardware | 1366×768 | 9 chunks |
+| Intel Core i7-640M | GeForce GT 310M | Hardware | 1366×768 | 9 chunks |
+
+All runs used the default models, uncapped FPS, VSync off, Async Entity
+Culling and both DX9 switches enabled. Standing tests alternated six
+pairs of 50-second windows, with a separate three-second warm-up before
+each window. Each shopping centre window split evenly between turning
+in place and turning with lateral movement. The two server walks per
+laptop were manual trips of about 150 seconds each. Route, server load
+and chunk arrivals can differ. Only the GMA ran the single-player Solid
+control. The extra tables use “mall” for the shopping centre. Compare variants on the same laptop.
+
+A runs the 0.1 Entity path (`e976bb861b`). B runs the optimized path
+in the same executable. Both share the device, terrain, boat depth fix
+and profiler. FPS uses total measured frames divided by elapsed time.
+Entity time combines CPU geometry preparation and the opaque DX9 entity
+pass, including block entities. It excludes later translucent work.
+The last two columns read A → B. P99 is the median of the per-window 99th percentiles. Smaller times are better.
+
+| GPU | Scene | A FPS | B FPS | Change | Entity time, ms | Frame p99, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | 15.647 | 17.932 | +14.60% | 22.54 → 14.42 | 71.24 → 62.44 |
+| GMA 3150 | Solid terrain | 44.544 | 44.266 | −0.62% | 0.51 → 0.55 | 29.09 → 28.93 |
+| GMA 3150 | Shopping centre | 5.493 | 11.612 | +111.38% | 111.88 → 24.82 | 204.21 → 94.77 |
+| GMA 3150 | Server walk | 16.441 | 17.320 | +5.35% | 11.34 → 8.83 | 103.74 → 96.02 |
+| HD 4570 | Warehouse | 58.893 | 64.230 | +9.06% | 8.36 → 5.69 | 24.39 → 23.68 |
+| HD 4570 | Solid terrain | — | — | Unmeasured | — | — |
+| HD 4570 | Shopping centre | 23.819 | 72.726 | +205.33% | 29.81 → 5.67 | 52.00 → 22.05 |
+| HD 4570 | Server walk | 55.437 | 68.737 | +23.99% | 7.36 → 4.76 | 38.31 → 28.62 |
+| GT 310M | Warehouse | 77.675 | 77.348 | −0.42% | 6.01 → 4.35 | 16.02 → 15.12 |
+| GT 310M | Solid terrain | — | — | Unmeasured | — | — |
+| GT 310M | Shopping centre | 40.612 | 120.710 | +197.23% | 17.58 → 3.33 | 29.73 → 12.66 |
+| GT 310M | Server walk | 81.082 | 94.501 | +16.55% | 5.60 → 3.67 | 21.33 → 17.59 |
+
+The following table isolates the two phases of the shopping centre
+captures. Both phases improved in all six pairs on all three devices.
+
+| GPU | Camera | A FPS | B FPS | Change | Entity time, ms | Frame p99, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Turn in place | 5.705 | 11.648 | +104.18% | 105.19 → 24.27 | 185.78 → 94.77 |
+| GMA 3150 | Turn and move | 5.282 | 11.576 | +119.17% | 119.12 → 25.37 | 205.98 → 95.26 |
+| HD 4570 | Turn in place | 25.014 | 73.013 | +191.88% | 27.87 → 5.53 | 48.73 → 21.82 |
+| HD 4570 | Turn and move | 22.624 | 72.440 | +220.19% | 31.95 → 5.82 | 53.92 → 22.19 |
+| GT 310M | Turn in place | 43.929 | 120.802 | +175.00% | 16.12 → 3.20 | 27.79 → 12.57 |
+| GT 310M | Turn and move | 37.296 | 120.618 | +223.41% | 19.30 → 3.46 | 31.57 → 12.78 |
+
+The slowest frames still matter. P99.9 follows the same per-window
+convention. The long-frame percentage is the fraction of all measured
+frames over 33.33 ms. DX9 finish includes EndScene and Present.
+
+| GPU | Scene | A → B frames | A → B seconds | B wins | Mean frame, ms | Frame p99.9, ms | Frames over 33.33 ms | DX9 finish, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | 4,697 → 5,382 | 300.2 → 300.1 | 6/6 | 63.91 → 55.77 | 78.74 → 71.74 | 100.000 → 100.000% | 0.69 → 0.58 |
+| GMA 3150 | Solid terrain | 13,366 → 13,282 | 300.1 → 300.0 | 2/6 | 22.45 → 22.59 | 57.27 → 62.10 | 0.569 → 0.934% | 0.48 → 0.48 |
+| GMA 3150 | Shopping centre | 1,654 → 3,490 | 301.1 → 300.6 | 6/6 | 182.04 → 86.12 | 260.94 → 99.63 | 100.000 → 100.000% | 0.69 → 0.52 |
+| GMA 3150 | Server walk | 2,476 → 2,599 | 150.6 → 150.1 | Manual | 60.82 → 57.74 | 114.61 → 106.68 | 94.184 → 93.651% | 0.77 → 0.84 |
+| HD 4570 | Warehouse | 17,671 → 19,272 | 300.1 → 300.0 | 6/6 | 16.98 → 15.57 | 29.39 → 27.70 | 0.017 → 0.047% | 0.82 → 2.14 |
+| HD 4570 | Shopping centre | 7,152 → 21,823 | 300.3 → 300.1 | 6/6 | 41.98 → 13.75 | 59.33 → 27.47 | 97.903 → 0.027% | 0.66 → 1.15 |
+| HD 4570 | Server walk | 8,268 → 10,394 | 149.1 → 151.2 | Manual | 18.04 → 14.55 | 45.81 → 38.79 | 2.697 → 0.548% | 1.33 → 1.56 |
+| GT 310M | Warehouse | 23,305 → 23,207 | 300.0 → 300.0 | 3/6 | 12.87 → 12.93 | 18.07 → 16.91 | 0.000 → 0.000% | 1.90 → 3.65 |
+| GT 310M | Shopping centre | 12,190 → 36,220 | 300.2 → 300.1 | 6/6 | 24.62 → 8.28 | 31.67 → 13.93 | 0.041 → 0.000% | 0.58 → 1.49 |
+| GT 310M | Server walk | 11,972 → 14,097 | 147.7 → 149.2 | Manual | 12.33 → 10.58 | 30.59 → 24.37 | 0.134 → 0.028% | 1.21 → 1.59 |
+
+#### Negative averages and controls
+
+* **GMA Solid.** B won two pairs. The average frame took 0.14 ms
+  longer, with a median paired difference of 0.06 ms. The entity
+  spans rose by 0.036 ms, including 0.021 ms in conversion. The increase
+  recurred in all six pairs despite zero input vertices and zero draws.
+  Nine mobs were loaded and none were in view. The extra mob pass was
+  initialized each frame and queried zero meshes. Frames over 33.33 ms
+  increased from 76/13,366 to 124/13,282. Two B windows and one A
+  window had p99 above 40 ms. The small fixed cost alone cannot
+  explain those spikes.
+* **GT 310M warehouse.** B won three pairs. Mean frame time increased
+  by 0.055 ms. Entity work fell in every pair, from 6.014 to 4.350 ms
+  overall. DX9 finish rose from 1.903 to 3.654 ms. The first A window
+  ran at 81.91 FPS and the last at 75.41. The last three pairs differ
+  by −0.02% pooled. The table includes all six. Median window p99 of
+  successful Present return gaps fell from 16.02 to 15.12 ms. The
+  longest gap increased from 23.21 to 31.98 ms. These measurements
+  cannot separate driver CPU work, queue backpressure and display
+  cadence.
+* **GMA static ranges.** On the warehouse view clipping saved 72 of
+  8,840 vertices per frame. The static submission timer rose from
+  4.472 to 4.588 ms in the isolated comparison, with the same sign in
+  4/4 rounds. In the shopping centre clipping saved about 414 of 3,809
+  vertices and the same timer fell from 2.761 to 2.708 ms, also in
+  4/4 rounds. Whole-frame FPS in the latter probe fell by 0.41%.
+  Retest both views with the whole-section containment check.
+* **Radeon warehouse.** Six paired wins and improved typical p99.
+  There were nine frames above 33.33 ms with B and three with A.
+  The longest frame increased from 45.86 to 49.90 ms. Check the
+  tail again before treating the higher mean rate as a general gain.
+
+#### Individual changes
+
+Each cell shows the FPS change between B and a variant with one optimization group disabled. A positive number favours keeping it.
+Each measured variant ran four times and B ran twice per round.
+These ten-second probes are independent of the main FPS table.
+Dashes mean the comparison did not run. Effects overlap and cannot
+be added. A small change can reflect timing noise or a lack of relevant
+work. For example, no eligible mobs were tested in the shopping centre.
+
+| Optimization enabled in B | GMA warehouse | GMA mall | 4570 warehouse | 4570 mall | 310M warehouse | 310M mall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Item templates and visibility | +9.96% | +80.15% | +4.66% | +140.40% | +0.61% | +154.45% |
+| Resident item buffers | +1.20% | +18.42% | +0.77% | +39.27% | +0.18% | +31.73% |
+| Deferred expansion | +2.34% | +6.01% | +0.49% | +12.65% | +0.19% | +0.90% |
+| Wall checks for frames, carts, stands and blocks | +2.38% | +7.83% | +0.44% | +8.97% | +0.27% | +1.72% |
+| Shelf visibility behind walls | — | +1.57% | — | +2.45% | — | +0.51% |
+| Async checks in motion | — | +4.75% | — | +6.85% | — | +1.45% |
+| Mob checks behind walls | −0.48% | +0.01% | +0.04% | +1.72% | −0.23% | −0.07% |
+| Shared cart poses | — | +0.80% | — | +2.15% | +0.12% | −0.04% |
+| Face reuse and ordered runs | +2.83% | +0.00% | +0.11% | −1.59% | −0.13% | +0.07% |
+| Uniform faces | −0.19% | +1.30% | −0.02% | +0.10% | −0.04% | −0.12% |
+| Atlas clipping plans | +1.18% | +2.41% | +0.27% | +0.64% | −0.05% | −0.05% |
+| Batch storage reuse | +0.58% | +0.90% | −0.13% | +0.90% | +0.07% | +0.01% |
+| Compact glint | +0.17% | — | — | — | — | — |
+| Direct SWVP draws | +0.67% | +0.20% | — | — | — | — |
+| Static range clipping | −0.43% | −0.41% | — | — | — | — |
+| Direct SWVP item draws | −0.06% | +4.11% | — | — | — | — |
+| Item back-face rejection | −0.17% | +5.66% | — | — | — | — |
+| Joining item draws | +0.06% | +0.12% | — | — | — | — |
+| Compact item layout | +2.15% | +5.73% | — | — | — | — |
+
+The wall checks on mobs rejected 0.99, 1.42 and 4.48 models per
+walking frame on the GMA, Radeon and GeForce respectively. Walking
+has no isolated switch control. On the GMA the main warehouse and
+mall B windows averaged zero replayed ordinary quads while uniform
+faces had 1,033 and about 1,576 hits per frame. A positive replay
+probe in that setting is insufficient evidence of a replay benefit.
+
+The follow-up build tests three changes. B skips empty dynamic
+passes, starts mob checks with the first eligible mesh and accepts an
+entire static mesh when its current projected bounds are fully inside
+the frustum. The latter avoids the group loop without reusing an old
+camera result. Host checks covered 343,735 material ranges across
+different camera positions. All 123,375 fully contained ranges matched
+the previous submission. This is a geometry check only.
+
+[Targeted comparison protocol](https://github.com/Mamsikas/horizon-legacy/blob/c37890871cce033a039f84d78e406da49758f7b9/docs/legacy-d3d9.md#entity-regression-recheck)
+
+### Entity regression recheck, 16 December
+
+All 13 captures from [c37890871c](https://github.com/Mamsikas/horizon-legacy/commit/c37890871cce033a039f84d78e406da49758f7b9)
+completed normally. All 1,302 regression marks matched the three logs.
+Of 401,098 frames, 293,510 belonged to the standing comparisons, 53,624
+to the manual routes, 20,097 to driver diagnostics and 33,867 to warm-up.
+Each frame had a successful Present. Only the first two groups contribute
+to the following comparison. The hardware and settings match 15 December.
+
+P runs the previous candidate (`f002782c3c`). B skips empty dynamic
+passes and prepares extra mob checks on demand on both VP paths.
+The direct SWVP path also accepts fully visible static sections together.
+**A is the 0.1 Entity control except on the GMA warehouse row**, where
+it uses B with full static draw ranges. The mall and route compare only
+P and B. Compare each row within this capture series. Camera alignment
+and server load can differ from 15 December.
+
+FPS is total frames divided by total elapsed time. Entity time covers
+preparation and the opaque entity pass, including block entities, and
+excludes later translucent draws. Frame p99 and p99.9 use medians of
+window percentiles. Wins count faster paired rounds. A route is a
+single manual trip per version, including its final partial window.
+
+| GPU | Scene | A FPS | P FPS | B FPS | A → B | P → B | B wins vs P | Entity ms, P → B | Frame p99 ms, P → B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | 18.826 | 18.664 | 18.836 | +0.05% | +0.92% | 11/12 | 12.706 → 12.297 | 59.84 → 58.61 |
+| GMA 3150 | Solid terrain | 46.212 | 46.146 | 46.463 | +0.54% | +0.69% | 10/12 | 0.542 → 0.504 | 28.83 → 28.12 |
+| GMA 3150 | Shopping centre | — | 11.331 | 11.324 | — | −0.06% | 6/10 | 24.804 → 24.632 | 95.49 → 96.15 |
+| GMA 3150 | Server walk | — | 17.975 | 18.215 | — | +1.33% | Manual | 6.772 → 6.458 | 93.81 → 91.52 |
+| HD 4570 | Warehouse | 63.053 | 66.867 | 66.893 | +6.09% | +0.04% | 6/12 | 5.464 → 5.494 | 39.45 → 29.06 |
+| HD 4570 | Shopping centre | — | 72.722 | 72.853 | — | +0.18% | 6/10 | 5.522 → 5.533 | 21.45 → 21.52 |
+| HD 4570 | Server walk | — | 67.765 | 68.474 | — | +1.05% | Manual | 4.984 → 4.942 | 28.80 → 28.69 |
+| GT 310M | Warehouse | 79.902 | 78.673 | 78.592 | −1.64% | −0.10% | 7/12 | 4.384 → 4.370 | 14.75 → 14.57 |
+| GT 310M | Shopping centre | — | 117.259 | 117.944 | — | +0.58% | 6/10 | 4.294 → 4.291 | 13.20 → 13.07 |
+| GT 310M | Server walk | — | 94.832 | 94.798 | — | −0.04% | Manual | 3.614 → 3.590 | 17.94 → 16.84 |
+
+#### Decisions
+
+* **Keep the empty-pass and mob changes.** In the GMA Solid control all
+  three variants had nine loaded mobs, none in view and zero dynamic
+  vertices or draws. B skipped two conversions per frame, reduced extra
+  mob passes from one to zero and saved entity time in 12/12 pairs
+  against P. B beat A on FPS in six of twelve rounds. This clears the
+  previous fixed overhead. The total FPS difference is inconclusive.
+  The few frames over 50 ms remain in the table. The largest recorded
+  spans in those B frames were control or renderer work outside Entity.
+* **Keep SWVP containment.** In the warehouse both P and B sent 8,768
+  of 8,840 static vertices with ten draws. B tested 72 vertices individually
+  instead of 8,840. Submission fell from 3.125 to 2.724 ms, faster in
+  every round. B matched the full-range control (2.749 ms) and retained
+  the edge checks. In the mall the same span fell from 2.458 to 2.295 ms.
+* **Recheck the HWVP warehouse.** B won all twelve rounds against A
+  on the Radeon. The count over 33.33 ms rose from 4 to 148. Eleven of
+  twelve B windows included a frame above 50 ms. In the worst frame of
+  each of those windows DX9 finish took 38.35–42.28 ms. P already had
+  183 frames over 33.33 ms. The previous day's shorter tail did not repeat.
+* **GT 310M.** B won two of twelve rounds against A. It lost 1.98% in
+  the first half and 1.30% in the second. Entity time fell by 1.79 ms,
+  while DX9 finish rose by 1.94 ms and the whole frame took 0.21 ms
+  longer. P and B were close and B had the better typical p99. Neither
+  variant had frames over 33.33 ms in the main comparison.
+* **Other scenes.** No consistent P to B slowdown appeared in the mall
+  or on the routes. GT 310M turning in place gained 2.03%, while turning
+  with translation lost 0.84% and won four of ten rounds. These are
+  small, mixed differences. The independent walks covered about 687–701
+  blocks each as estimated from the ten-second segment endpoints.
+
+#### Frame timing and counts
+
+The finish column includes EndScene and Present. The last two columns
+count frames across the entire comparison, with no percentile averaging.
+
+| GPU | Scene | Version | Frames | Seconds | Mean frame, ms | Entity, ms | Finish, ms | p99, ms | p99.9, ms | >33.33 ms | >50 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | A | 4,073 | 216.3 | 53.118 | 12.313 | 0.591 | 58.619 | 62.659 | 4,073 | 4,072 |
+| GMA 3150 | Warehouse | P | 4,035 | 216.2 | 53.579 | 12.706 | 0.589 | 59.837 | 64.851 | 4,035 | 4,035 |
+| GMA 3150 | Warehouse | B | 4,076 | 216.4 | 53.088 | 12.297 | 0.587 | 58.614 | 62.761 | 4,076 | 4,074 |
+| GMA 3150 | Solid terrain | A | 9,988 | 216.1 | 21.640 | 0.507 | 0.481 | 28.750 | 48.795 | 72 | 6 |
+| GMA 3150 | Solid terrain | P | 9,975 | 216.2 | 21.671 | 0.542 | 0.479 | 28.832 | 44.707 | 60 | 1 |
+| GMA 3150 | Solid terrain | B | 10,042 | 216.1 | 21.523 | 0.504 | 0.479 | 28.123 | 52.272 | 35 | 9 |
+| GMA 3150 | Shopping centre | P | 3,410 | 300.9 | 88.254 | 24.804 | 0.527 | 95.486 | 97.486 | 3,410 | 3,410 |
+| GMA 3150 | Shopping centre | B | 3,406 | 300.8 | 88.307 | 24.632 | 0.529 | 96.150 | 97.276 | 3,406 | 3,406 |
+| GMA 3150 | Server walk | P | 2,662 | 148.1 | 55.631 | 6.772 | 0.778 | 93.805 | 100.937 | 2,553 | 1,565 |
+| GMA 3150 | Server walk | B | 2,748 | 150.9 | 54.899 | 6.458 | 0.729 | 91.523 | 93.128 | 2,554 | 1,542 |
+| HD 4570 | Warehouse | A | 18,921 | 300.1 | 15.860 | 7.928 | 0.780 | 20.803 | 24.500 | 4 | 0 |
+| HD 4570 | Warehouse | P | 20,065 | 300.1 | 14.955 | 5.464 | 2.297 | 39.454 | 52.192 | 183 | 89 |
+| HD 4570 | Warehouse | B | 20,073 | 300.1 | 14.949 | 5.494 | 2.155 | 29.060 | 52.051 | 148 | 76 |
+| HD 4570 | Shopping centre | P | 21,828 | 300.2 | 13.751 | 5.522 | 0.965 | 21.450 | 24.009 | 0 | 0 |
+| HD 4570 | Shopping centre | B | 21,867 | 300.2 | 13.726 | 5.533 | 0.968 | 21.525 | 24.277 | 1 | 0 |
+| HD 4570 | Server walk | P | 9,839 | 145.2 | 14.757 | 4.984 | 1.330 | 28.795 | 42.251 | 66 | 2 |
+| HD 4570 | Server walk | B | 9,914 | 144.8 | 14.604 | 4.942 | 1.360 | 28.692 | 37.931 | 41 | 3 |
+| GT 310M | Warehouse | A | 23,977 | 300.1 | 12.515 | 6.163 | 0.994 | 15.186 | 16.968 | 0 | 0 |
+| GT 310M | Warehouse | P | 23,607 | 300.1 | 12.711 | 4.384 | 2.892 | 14.751 | 16.316 | 0 | 0 |
+| GT 310M | Warehouse | B | 23,584 | 300.1 | 12.724 | 4.370 | 2.930 | 14.566 | 15.847 | 0 | 0 |
+| GT 310M | Shopping centre | P | 35,188 | 300.1 | 8.528 | 4.294 | 0.637 | 13.203 | 14.538 | 0 | 0 |
+| GT 310M | Shopping centre | B | 35,395 | 300.1 | 8.479 | 4.291 | 0.599 | 13.067 | 14.244 | 0 | 0 |
+| GT 310M | Server walk | P | 14,133 | 149.0 | 10.545 | 3.614 | 1.734 | 17.937 | 23.294 | 7 | 4 |
+| GT 310M | Server walk | B | 14,328 | 151.1 | 10.549 | 3.590 | 1.789 | 16.843 | 21.775 | 3 | 1 |
+
+#### Weather and HWVP diagnostics
+
+Both main warehouse tests ended at about 1,008 s. Five-second weather
+preparation spans, the one-second FPS series and the user's observations
+put the Radeon rain at approximately 1,110–1,135 s and the GeForce rain
+at 1,060 s through the end. Both were confined to diagnostics. Keep
+complete triples only. For the Radeon use dry rounds 1, 2, 5 and 6.
+For the GeForce use dry round 1 and report rainy rounds 3–6 separately.
+Mixed rounds are excluded here. On the GeForce the one dry triple has
+only ten measured seconds per variant.
+
+| GPU | Weather | Arm | FPS | Present, ms | Thread, ms | GPU frame, ms | GPU opaque, ms | Samples | >33.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD 4570 | Dry | A | 62.793 | 0.750 | 0.354 | 14.134 | 0.651 | 154 | 0 |
+| HD 4570 | Dry | B | 65.602 | 2.606 | 0.327 | 13.528 | 0.499 | 162 | 82 |
+| HD 4570 | Dry | B without resident item buffers | 65.268 | 1.971 | 0.418 | 13.606 | 0.608 | 162 | 61 |
+| GT 310M | Dry | A | 78.273 | 1.201 | 0.060 | 11.493 | 0.522 | 48 | 0 |
+| GT 310M | Dry | B | 78.281 | 2.965 | 0.139 | 11.462 | 0.450 | 48 | 0 |
+| GT 310M | Dry | B without resident item buffers | 78.057 | 2.609 | 0.080 | 11.400 | 0.481 | 48 | 0 |
+| GT 310M | Rain | A | 41.211 | 8.541 | 0.047 | 23.416 | 0.561 | 100 | 2 |
+| GT 310M | Rain | B | 41.509 | 11.343 | 0.038 | 23.177 | 0.503 | 100 | 0 |
+| GT 310M | Rain | B without resident item buffers | 41.311 | 10.871 | 0.075 | 23.159 | 0.549 | 100 | 0 |
+
+Present is wall time inside the actual call. Thread time uses coarse
+Windows CPU accounting on the calling thread. EndScene averaged
+0.001–0.002 ms. GPU timestamps measure elapsed time in the command
+stream and may include idle time. The event was pending immediately
+after Present for all dry samples. It was still pending at the next
+render for 146/162 Radeon B samples and 48/48 GeForce B samples.
+All three GeForce variants recorded the same pending counts. A longer
+wait is consistent with queued work, but these data cannot identify a
+specific driver cause or measure scan-out. Disabling resident buffers
+alone left 61 Radeon frames over 33.33 ms in the dry probes.
+
+[Focused HWVP warehouse protocol](https://github.com/Mamsikas/horizon-legacy/blob/e5aac8e333409ed8e44167a4c9e65274a02787cc/docs/legacy-d3d9.md#hwvp-warehouse-check)
+
+### HWVP warehouse follow-up, 16 December
+
+Both laptops completed all 12 pairs and 12 diagnostic sets in dry weather on [`e5aac8e333`](https://github.com/Mamsikas/horizon-legacy/commit/e5aac8e333409ed8e44167a4c9e65274a02787cc). The primary comparison used 18 seconds per variant per pair with GPU queries disabled. A is the 0.1 Entity path and B is the current candidate. Times read A → B. Frame p99 is the median of window percentiles.
+
+| GPU | A FPS | B FPS | Change | B wins | Entity time, ms | Frame p99, ms | Frames over 33.33 ms | Frames over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD 4570 | 61.069 | 66.271 | +8.52% | 12/12 | 8.291 → 5.741 | 21.84 → 37.09 | 0/13,197 → 160/14,321 | 0 → 39 |
+| GT 310M | 79.944 | 79.871 | −0.09% | 8/12 | 5.342 → 3.958 | 15.06 → 14.72 | 0/17,274 → 0/17,258 | 0 → 0 |
+
+- **GT 310M** showed no consistent throughput loss on this run. The previous −1.64% result did not repeat.
+- **HD 4570** was faster on average but less consistent. Its 160 long B frames averaged 48.47 ms, including 35.68 ms in DX9 frame completion. The rest of the frame took at most 33.33 ms in 158 of those frames. The second half contained 139 of the 160 long frames.
+
+#### Warehouse diagnostics and time inside Present
+
+Each diagnostic variant ran 12 times for 10 seconds. C uses 0.1 geometry preparation with the current converter. D keeps the current preparation and restores deferred items through the ordinary converter with resident item buffers disabled. GPU times measure the opaque entity interval, which may include idle time. The extra probes can change frame pacing. The main table above excludes all diagnostic windows.
+
+| GPU | Variant | FPS | Entity time, ms | Present, ms | GPU opaque, ms | Frames over 33.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HD 4570 | A | 61.077 | 8.287 | 0.633 | 0.731 | 0/7,335 |
+| HD 4570 | C | 63.774 | 7.376 | 0.842 | 0.742 | 35/7,660 |
+| HD 4570 | D | 65.252 | 6.237 | 1.560 | 0.654 | 168/7,839 |
+| HD 4570 | B | 65.841 | 5.718 | 2.095 | 0.594 | 248/7,905 |
+| GT 310M | A | 79.682 | 5.321 | 2.720 | 0.469 | 0/9,569 |
+| GT 310M | C | 79.765 | 4.988 | 2.962 | 0.471 | 0/9,578 |
+| GT 310M | D | 79.548 | 4.222 | 3.831 | 0.429 | 0/9,552 |
+| GT 310M | B | 79.771 | 3.897 | 4.190 | 0.400 | 0/9,578 |
+
+In the 248 long Radeon B diagnostic frames, Present averaged 31.82 ms of 44.58 ms. Windows charged about 0.19 ms per call to the calling thread. EndScene averaged 0.002 ms. The stall occurs inside Present and persists with resident buffers disabled. These measurements cannot distinguish GPU queueing, driver scheduling or display timing. They do not measure scan-out.
+
+The two captures accounted for 151,863 frames including warm-up. Both
+reported 72 completed blocks with no interruptions and no precipitation.
+The GT 310M log matched all 315 test marks. The HD 4570 capture supplied
+the complete marks without a separate log. The cameras stayed fixed at
+the same warehouse position. The Radeon used a 70° field of view and
+the GeForce used 90°. Compare variants within each device.
+
+The extra D3D9 EVENT was still pending at the start of the second
+subsequent render in 224 of 446 follow-up polls for Radeon B. None of
+those 224 samples was pending at the third poll. For GeForce B all 589
+third polls were pending. The GeForce control had 587 pending out of
+588 third polls despite having no main frames over 33.33 ms. A pending
+poll alone cannot explain the Radeon stalls. No query forced a flush.
+
+#### Investigating DX9 presentation separately
+
+Keep the display investigation independent of the Entity switches.
+The release path still presents the windowed swap chain with its previous
+settings. The measurements locate the delay inside the API. Its cause
+remains open.
+
+1. Reproduce the warehouse view with the same driver, resolution,
+   refresh rate, desktop composition state and power settings. Record
+   the OS and WDDM versions. On the Radeon warm up for at least nine
+   minutes before the trace. The second half of this test had more
+   long frames. Also capture a smooth interval for comparison.
+2. On a WDDM system use a Windows Performance Toolkit version compatible
+   with that Windows installation. Record a short local
+   [GPUView trace](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/using-gpuview)
+   around the stalls. A 20–30 second trace is a useful start.
+   If available, include thread switch stacks and load matching symbols
+   in Windows Performance Analyzer. Keep traces private because they
+   may include details about other processes.
+3. Match CPU calls to D3D9 Present events. Check when the thread stopped
+   running, what woke it, which command buffers were queued and executing,
+   and whether there was a gap in GPU work. Inspect DWM, flip or blit and
+   refresh events where the OS and driver expose them. Distinguish time
+   spent waiting from time spent ready to run.
+4. Correlate stutters with the presentation timeline. A successful Present
+   can return before display. GPU timestamps can include idle intervals.
+   Without vendor symbols the trace may identify a driver module and
+   waiting stack without exposing its private functions. For a per-draw
+   breakdown, instrument DX9 submission separately in a development build
+   and compare its overhead against an uninstrumented capture.

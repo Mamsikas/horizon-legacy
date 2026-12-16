@@ -974,6 +974,7 @@ impl Renderer {
         #[cfg(feature = "legacy-d3d9-dev")]
         self.visible_pack.invalidate();
         self.static_entities.clear();
+        self.shelf_buffers.clear();
         self.pending_sections.clear();
         if let Some(worker) = &mut self.compactor {
             worker.cancel_uploads();

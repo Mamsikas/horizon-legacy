@@ -1007,6 +1007,13 @@ pub struct Graphics {
     /// Direct3D9 device choices; apply on the next client start.
     #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
     pub d3d9: horizon_client_d3d9::Preferences,
+    /// Extra current-frame proofs while an Async camera translates.
+    /// Runtime-only renderer choice. Does not recreate the D3D9 device.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub d3d9_async_motion_culling: bool,
+    /// Extra checks on complete living models, also at a fixed eye.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub d3d9_async_mob_culling: bool,
     /// Backend hold after a GPU search watchdog timeout (`gfx::safe_start`): applied in memory
     /// without overwriting [`Graphics::api`] (`graphicsApi`) in `horizon-graphics.txt`, and
     /// dropped when the graphics driver changes (`watchdog_driver`) or `api` is changed.
@@ -1083,6 +1090,10 @@ impl Default for Graphics {
             api: GraphicsApi::default(),
             #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
             d3d9: horizon_client_d3d9::Preferences::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            d3d9_async_motion_culling: true,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            d3d9_async_mob_culling: true,
             watchdog_api: None,
             watchdog_driver: None,
             translucent_batching: true,
@@ -1183,6 +1194,12 @@ impl Graphics {
                 "caveCulling" => g.cave_culling = flag(g.cave_culling),
                 "gpuCulling" => g.gpu_culling = GpuCullingMode::parse(value, g.gpu_culling),
                 "entityCulling" => g.entity_culling = EntityCullingMode::parse(value),
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                "d3d9AsyncMotionCulling" => {
+                    g.d3d9_async_motion_culling = flag(g.d3d9_async_motion_culling)
+                }
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                "d3d9AsyncMobCulling" => g.d3d9_async_mob_culling = flag(g.d3d9_async_mob_culling),
                 "entityCullingPrecheck" => {
                     g.entity_culling_precheck = number(g.entity_culling_precheck).min(512)
                 }
@@ -1386,6 +1403,14 @@ impl Graphics {
                 self.d3d9.color_depth.name()
             );
         }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        {
+            text += &format!(
+                "d3d9AsyncMotionCulling:{}\n",
+                self.d3d9_async_motion_culling
+            );
+            text += &format!("d3d9AsyncMobCulling:{}\n", self.d3d9_async_mob_culling);
+        }
         if let Some(driver) = &self.safe_start {
             text += &format!("safeStart:{driver}\n");
         }
@@ -1479,6 +1504,31 @@ mod tests {
     use super::*;
 
     #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
+    #[test]
+    fn async_motion_keeps_the_saved_preference_independent_of_the_culling_mode() {
+        for text in ["", "d3d9AsyncMotionCulling:invalid", "entityCulling:off"] {
+            assert!(Graphics::parse(text).d3d9_async_motion_culling);
+            assert!(Graphics::parse(text).d3d9_async_mob_culling);
+        }
+        for mode in EntityCullingMode::ALL {
+            for enabled in [true, false] {
+                let g = Graphics {
+                    entity_culling: mode,
+                    d3d9_async_motion_culling: enabled,
+                    d3d9_async_mob_culling: !enabled,
+                    ..Graphics::default()
+                };
+                let saved = Graphics::parse(&g.serialize());
+                assert_eq!(saved.d3d9_async_mob_culling, !enabled);
+                assert_eq!(
+                    (saved.entity_culling, saved.d3d9_async_motion_culling),
+                    (mode, enabled)
+                );
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
     #[test]
     fn d3d9_device_preferences_survive_round_trip_and_invalid_values() {
         use horizon_client_d3d9::{ColorDepth, Preferences, VertexProcessing};
@@ -1835,6 +1885,10 @@ mod tests {
             shader_pack: "Golden Hour".into(),
             #[cfg(all(windows, any(feature = "legacy-d3d9", feature = "win7-wgpu")))]
             d3d9: horizon_client_d3d9::Preferences::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            d3d9_async_motion_culling: false,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            d3d9_async_mob_culling: false,
         };
         assert_eq!(Graphics::parse(&g.serialize()), g);
         // 4x MSAA replaces FXAA, TAA and its upscaling, in a file that names them too.

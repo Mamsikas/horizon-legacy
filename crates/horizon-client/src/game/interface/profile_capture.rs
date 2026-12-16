@@ -665,6 +665,8 @@ impl Game<'_> {
             horizon_client::telemetry::gpu_name().as_deref(),
         );
         start.mods = self.perf_mods();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.stage_dx9_world();
         let t = self.profile.perf.now();
         let path =
             self.profile
@@ -683,6 +685,10 @@ impl Game<'_> {
                 dx9_benchmark::SECONDS
             );
             self.advance_dx9_benchmark(t);
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        {
+            *self.dx9_scene.get_mut() = Default::default();
         }
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
@@ -771,6 +777,17 @@ impl Game<'_> {
         }
     }
 
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    fn stage_dx9_world(&mut self) {
+        if !self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+            return;
+        }
+        // The client's loaded world only. Parked server dimensions do not
+        // contribute to the eye's scene. Keep players in their own gauge.
+        let levels = self.dx9_loaded_counts();
+        self.profile.perf.stage_world(vec![levels]);
+    }
+
     /// Ends the window's capture and, when the server thread joined it, the server's side too.
     fn stop_profile(&mut self, reason: StopReason) -> Result<()> {
         self.stop_profile_with(reason, Vec::new())
@@ -779,8 +796,14 @@ impl Game<'_> {
     fn stop_profile_with(&mut self, reason: StopReason, bench: Vec<BenchResult>) -> Result<()> {
         if self.profile.perf.capturing() {
             self.take_memory_snapshot("stop");
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            self.stage_dx9_world();
         }
         let t = self.profile.perf.now();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.dx9_scene
+            .get_mut()
+            .flush(&mut self.profile.perf, t, true);
         if self.profile.stopped_after.is_none() {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
         }
@@ -1207,6 +1230,12 @@ impl Game<'_> {
             .as_ref()
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.profile.perf.set_connection(connection);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.record_dx9_scene(t);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.profile.perf.window_ends(t) {
+            self.stage_dx9_world();
+        }
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
         self.profile.perf.frame_with_gpu(

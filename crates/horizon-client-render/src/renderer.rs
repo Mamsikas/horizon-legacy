@@ -15,6 +15,8 @@ pub use horizon_client_d3d9::{SolidMode, TsMode, TsTiming, system_cpu_ticks};
     not(all(target_vendor = "win7", feature = "win7-wgpu"))
 ))]
 pub use legacy::Renderer;
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub use legacy::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
 mod unified;
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
