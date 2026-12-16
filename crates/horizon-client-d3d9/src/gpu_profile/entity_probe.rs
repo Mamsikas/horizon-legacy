@@ -1,4 +1,4 @@
-//! Only active during warehouse_check diagnostics. Sample every 16th frame.
+//! Only active during warehouse diagnostics. Sample every 16th frame.
 //! Read queries without a flush. Defer pending results to later frames.
 use super::*;
 use crate::SubmitPass;
@@ -20,6 +20,11 @@ pub struct EntitySample {
     pub event_n: u64,
     pub event_pending: u64,
     pub event_later: u64,
+    pub event_poll1: u64,
+    pub event_poll2: u64,
+    pub event_poll3: u64,
+    pub event_pending2: u64,
+    pub event_pending3: u64,
     pub event_bad: u64,
 }
 
@@ -33,7 +38,7 @@ pub(crate) struct Probe {
     active: bool,
     marks: u8,
     waiting: Option<u64>,
-    check_event: bool,
+    next_event_poll: u8,
 }
 
 impl Probe {
@@ -52,7 +57,7 @@ impl Probe {
             active: false,
             marks: 0,
             waiting: None,
-            check_event: false,
+            next_event_poll: 0,
         }
     }
 
@@ -67,12 +72,12 @@ impl Probe {
         if !self.was_measuring {
             self.frame = 0;
             self.waiting = None;
-            self.check_event = false;
+            self.next_event_poll = 0;
             self.was_measuring = true;
         }
         self.frame += 1;
-        if self.check_event {
-            self.poll_event(false);
+        if self.next_event_poll != 0 {
+            self.poll_event(self.next_event_poll);
         }
         if let Some(first) = self.waiting
             && self.frame - first >= 2
@@ -145,21 +150,31 @@ impl Probe {
 
     pub(crate) fn after_present(&mut self) {
         if self.sample.event_issued == 1 {
-            self.poll_event(true);
+            self.poll_event(0);
         }
     }
 
-    fn poll_event(&mut self, immediate: bool) {
-        self.check_event = false;
+    // Record when a completion first becomes observable to the client.
+    // Do not flush, wait, or carry polls across arms.
+    fn poll_event(&mut self, age: u8) {
+        self.next_event_poll = 0;
         let Some(q) = &self.event else { return };
         match q.read(false) {
             Ok(value) => {
-                if immediate {
-                    self.sample.event_n = 1;
-                    self.sample.event_pending = u64::from(value.is_none());
-                    self.check_event = value.is_none();
-                } else {
-                    self.sample.event_later = u64::from(value.is_none());
+                let s = &mut self.sample;
+                let (polls, pending) = match age {
+                    0 => (&mut s.event_n, &mut s.event_pending),
+                    1 => (&mut s.event_poll1, &mut s.event_later),
+                    2 => (&mut s.event_poll2, &mut s.event_pending2),
+                    3 => (&mut s.event_poll3, &mut s.event_pending3),
+                    _ => unreachable!(),
+                };
+                *polls = 1;
+                if value.is_none() {
+                    *pending = 1;
+                    if age < 3 {
+                        self.next_event_poll = age + 1;
+                    }
                 }
             }
             Err(_) => {

@@ -503,6 +503,66 @@ swapped items, banners, light changes and wall edits in motion.
 
 See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swvp-wall-checks-14-december).
 
+### HWVP warehouse check
+
+The [16 December recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december)
+left two open questions in the warehouse. Rerun only this scene, once
+on the HD 4570 and once on the GT 310M, using the Windows 7 test build
+of this PR.
+
+1. Use the same spot and first-person view looking at the chests.
+   Keep the default pack, 1366×768, nine chunks, uncapped FPS, VSync
+   off and Asynchronous Entity Culling with both DX9 switches on.
+   Wait for loading and camera motion to settle. Start in clear weather.
+2. Run `/profiler start client warehouse_hw`. Stay still. The test locks
+   the view, alternates variants and stops after about 17 min 36 s.
+   If it rains, clear it as usual if possible and let the test finish.
+   The test never changes weather, render quality or saved settings.
+3. Save the original `.hzperf` and the matching log for each machine.
+   Keep the two device names distinct. No manual stop or extra run of
+   the old commands is needed.
+
+Each of 12 rounds starts with an A/B pair without GPU queries, with
+2 s warm-up and 18 s measured per variant. A runs the 0.1 Entity path,
+B runs the current candidate. The order reverses in half the rounds.
+Each pair is followed by four diagnostic windows, each with 2 s warm-up
+and 10 s measured. Every variant occupies every position three times.
+Only the diagnostic windows enable GPU queries and time individual
+EndScene and Present calls.
+
+| Diagnostic | Entity preparation | DX9 conversion and submission |
+| --- | --- | --- |
+| A, `Reference` | 0.1 | 0.1 |
+| C, `ConvertOnly` | 0.1, full geometry | Current |
+| D, `NoResident` | Current | Current, with deferred items restored through the normal conversion path |
+| B, `Full` | Current | Current, including resident item buffers |
+
+Compare A with C to hold the input path fixed and B with D to isolate
+resident buffers. C versus D also includes the work of restoring deferred
+items. Check object counts and input vertices when comparing these windows.
+The server and moving mobs can change during a capture.
+
+- `wet_frames` counts frames with nonzero precipitation intensity or
+  weather geometry. `weather_vertices` counts generated vertices. Any wet
+  frame, including warm-up, excludes the whole pair or the whole quartet
+  from dry comparisons. The two sets are assessed independently. Keep
+  all raw windows and use the `DX9 warehouse` marks with `dry=true`.
+  The final A/B totals include only complete dry pairs. Zero pairs means
+  no result. The duration stays fixed.
+- `slow_*` sums cover frames over 33.33 ms. Divide frame, CPU and entity
+  nanoseconds by `gt_30hz`. Use the corresponding sample counts for
+  finish spans, Present calls and thread CPU time. Missing samples carry
+  no timing information. `slow_without_finish_under_33` counts frames
+  whose remainder after subtracting the DX9 finish span fits the budget.
+  This is an accounting check. Removing a wait could move it elsewhere.
+- A sampled EVENT still pending after Present is checked at the start of
+  up to three subsequent renders, stopping when ready. Use
+  `event_later / event_poll1`, `event_pending2 / event_poll2` and
+  `event_pending3 / event_poll3` as conditional fractions. Warm-up discards
+  previous results. No query forces a flush or waits for completion.
+  These observations cannot determine the exact queue depth or screen
+  refresh cadence.
+
 ### Entity regression recheck
 
 Keep the first-person view, resolution, pack, draw distance and power

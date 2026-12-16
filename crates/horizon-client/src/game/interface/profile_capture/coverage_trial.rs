@@ -17,8 +17,12 @@ pub(in crate::game) struct Plan {
 impl Plan {
     fn for_arm(arm: Arm) -> Self {
         use Arm::*;
-        if arm == Reference {
-            return Self::default();
+        if matches!(arm, Reference | ConvertOnly) {
+            // Only the converter changes. Both arms emit complete quads.
+            return Self {
+                flat: arm == ConvertOnly,
+                ..Self::default()
+            };
         }
         Self {
             defer: !arm.live_items() && arm != EagerItems,
@@ -47,7 +51,7 @@ impl Profile {
     }
 }
 
-pub(super) const SCENES: [&str; 9] = [
+pub(super) const SCENES: [&str; 10] = [
     "server_standing",
     "single_standing",
     "mall_standing",
@@ -57,11 +61,13 @@ pub(super) const SCENES: [&str; 9] = [
     "warehouse_check",
     "mall_check",
     "server_walk_p",
+    "warehouse_hw",
 ];
 const SOLID_CHECK: usize = 5;
 const WAREHOUSE_CHECK: usize = 6;
 const MALL_CHECK: usize = 7;
 const WALK_P: usize = 8;
+const WAREHOUSE_HW: usize = 9;
 const MALL_TIME: f64 = 30.;
 const CHECK_TIME: f64 = 18.;
 const CHECK_WARMUP: f64 = 2.;
@@ -128,6 +134,31 @@ fn triples([a, b, c]: [Arm; 3], repeats: usize, probe: bool) -> Vec<Block> {
 fn schedule(scene: usize, direct: bool) -> Vec<Block> {
     use Arm::*;
     let mut blocks = Vec::new();
+    if scene == WAREHOUSE_HW {
+        // Interleave each uninstrumented pair with its own diagnostic
+        // quartet. A change at the end of a capture (e.g. rain) can no
+        // longer affect all of the GPU measurements at once.
+        let arms = [Reference, Full, ConvertOnly, NoResident];
+        for i in 0..12 {
+            let pair = if matches!(i % 4, 0 | 3) {
+                [Reference, Full]
+            } else {
+                [Full, Reference]
+            };
+            blocks.extend(pair.map(|arm| Block {
+                arm,
+                round: i + 1,
+                probe: false,
+            }));
+            // Williams square balances positions and directed transitions.
+            blocks.extend([0, 1, 3, 2].map(|j| Block {
+                arm: arms[(i + j) % 4],
+                round: i + 1,
+                probe: true,
+            }));
+        }
+        return blocks;
+    }
     if matches!(scene, SOLID_CHECK | WAREHOUSE_CHECK) {
         let control = if scene == WAREHOUSE_CHECK && direct {
             FullStatic
@@ -239,7 +270,7 @@ fn schedule(scene: usize, direct: bool) -> Vec<Block> {
 fn exercised(arm: Arm, w: &Work) -> bool {
     use Arm::*;
     match arm {
-        Reference | Previous | Full | NoMobWalls | NoMotion => true,
+        Reference | ConvertOnly | Previous | Full | NoMobWalls | NoMotion => true,
         NoCartSharing => w.carts + w.moving_carts + w.cart_shared_poses > 0,
         NoShelfWalls => w.shelf_wall_queries + w.shelf_items + w.shelf_view_hidden > 0,
         NoDecorWalls => w.moving_wall_queries > 0,
@@ -375,8 +406,65 @@ pub(crate) fn commands(mut tree: Dispatcher) -> Dispatcher {
     tree
 }
 
+// Retain paired measurements for the same long frames. Marginal p99s of
+// different passes need not refer to the same frames.
+#[derive(Default)]
+struct Slow {
+    finish_n: u64,
+    finish_ns: u64,
+    under_budget: u64,
+    entity_ns: u64,
+    frame_ns: u64,
+    cpu_ns: u64,
+    end_ns: u64,
+    call_n: u64,
+    call_ns: u64,
+    thread_n: u64,
+    thread_ns: u64,
+}
+
+impl Slow {
+    fn record(&mut self, dt: f64, sample: &Sample<'_>, finish: Option<f32>, entity_ms: f64) {
+        if (dt * 1000.) as f32 <= 1000. / 30. {
+            return;
+        }
+        if let Some(ms) = finish {
+            self.finish_n += 1;
+            self.finish_ns += (ms * 1e6) as u64;
+            self.under_budget += u64::from(dt - f64::from(ms) / 1000. <= 1. / 30.);
+        }
+        self.entity_ns += (entity_ms * 1e6) as u64;
+        self.frame_ns += (dt * 1e9) as u64;
+        self.cpu_ns += (sample.cpu_ms * 1e6) as u64;
+        let w = &sample.work;
+        self.end_ns += w.end_scene_ns;
+        self.call_n += u64::from(w.present_call_ns != 0 || w.present_cpu_n != 0);
+        self.call_ns += w.present_call_ns;
+        self.thread_n += w.present_cpu_n;
+        self.thread_ns += w.present_cpu_ns;
+    }
+
+    fn report(&self) -> String {
+        format!(
+            " slow_frame_ns={} slow_cpu_ns={} slow_entity_ns={} slow_finish_n={} slow_finish_ns={} slow_without_finish_under_33={} slow_end_ns={} slow_call_n={} slow_call_ns={} slow_thread_n={} slow_thread_ns={}",
+            self.frame_ns,
+            self.cpu_ns,
+            self.entity_ns,
+            self.finish_n,
+            self.finish_ns,
+            self.under_budget,
+            self.end_ns,
+            self.call_n,
+            self.call_ns,
+            self.thread_n,
+            self.thread_ns
+        )
+    }
+}
+
 #[derive(Default)]
 struct Counts {
+    slow: Slow,
     frames: u64,
     seconds: f64,
     moving: u64,
@@ -431,6 +519,7 @@ impl Counts {
             self.translated_hidden += work.shelf_wall_vertices;
         }
         self.work.add(work);
+        let before = self.geometry + self.entity_ms;
         for span in spans {
             let ms = f64::from(span.ms);
             match span.name {
@@ -455,6 +544,12 @@ impl Counts {
                 _ => {}
             }
         }
+        self.slow.record(
+            seconds,
+            sample,
+            present,
+            self.geometry + self.entity_ms - before,
+        );
         self.present_ms += f64::from(present.unwrap_or_default());
         self.upload_ms += f64::from(upload);
         self.cadence
@@ -499,12 +594,23 @@ impl Counts {
                     self.upload_bytes,
                     self.chunks,
                     self.loaded,
-                    self.cadence.report()
+                    self.cadence.report() + &self.slow.report()
                 )
         )
     }
 }
+// Commit a whole A/B pair only after its final frame. Reports always
+// retain all raw windows, including rainy ones and incomplete pairs.
+#[derive(Default)]
+struct Warehouse {
+    wet: bool,
+    pending: [(u64, f64); 2],
+    dry_pairs: u32,
+    dry_quartets: u32,
+}
+
 pub(super) struct Run {
+    warehouse: Warehouse,
     scene: usize,
     blocks: Vec<Block>,
     index: usize,
@@ -528,6 +634,7 @@ impl Run {
         Self {
             scene,
             blocks: schedule(scene, direct),
+            warehouse: Warehouse::default(),
             index: 0,
             segment: 0,
             phase: Phase::Warmup,
@@ -551,7 +658,7 @@ impl Run {
         self.blocks[self.index].arm
     }
     fn probe_enabled(&self) -> bool {
-        self.scene == WAREHOUSE_CHECK && self.blocks[self.index].probe
+        matches!(self.scene, WAREHOUSE_CHECK | WAREHOUSE_HW) && self.blocks[self.index].probe
     }
     fn variant(&self) -> Option<usize> {
         match self.arm() {
@@ -565,7 +672,7 @@ impl Run {
     fn primary_times(&self) -> (f64, f64) {
         match self.scene {
             WAREHOUSE_CHECK if self.blocks[0].arm == Arm::Reference => (WARMUP, PRESENT_TIME),
-            SOLID_CHECK | WAREHOUSE_CHECK => (CHECK_WARMUP, CHECK_TIME),
+            SOLID_CHECK | WAREHOUSE_CHECK | WAREHOUSE_HW => (CHECK_WARMUP, CHECK_TIME),
             MALL_CHECK => (CHECK_WARMUP, MALL_TIME),
             _ => (WARMUP, MEASURE),
         }
@@ -624,6 +731,8 @@ impl Run {
             "main"
         };
         let variant = match self.variant() {
+            _ if self.scene == WAREHOUSE_HW && b.arm == Arm::ConvertOnly => "C",
+            _ if self.scene == WAREHOUSE_HW && b.arm == Arm::NoResident => "D",
             Some(0) => "A",
             Some(1) => "B",
             Some(2) => "P",
@@ -670,10 +779,19 @@ impl Run {
         let translated = self.last.is_some_and(|last| last.0 != view.0);
         let moving = self.last.replace(view).is_some_and(|last| last != view);
         self.slot.record(dt, &sample, moving, translated);
-        if self.phase != Phase::Warmup && !self.blocks[self.index].probe {
+        if self.scene == WAREHOUSE_HW {
+            self.warehouse.wet |= sample.work.wet_frames != 0;
+        }
+        let block = self.blocks[self.index];
+        if self.phase != Phase::Warmup && !block.probe {
             let i = self.variant().expect("main arm has a result column");
-            self.totals[i] += 1;
-            self.seconds[i] += dt;
+            if self.scene == WAREHOUSE_HW {
+                self.warehouse.pending[i].0 += 1;
+                self.warehouse.pending[i].1 += dt;
+            } else {
+                self.totals[i] += 1;
+                self.seconds[i] += dt;
+            }
         }
         if now - self.started < self.duration() {
             return false;
@@ -683,6 +801,30 @@ impl Run {
             self.activity.add(self.slot.work);
         }
         mark(self.close_slot(false));
+        if self.scene == WAREHOUSE_HW
+            && self.phase == Phase::Fixed
+            && self
+                .blocks
+                .get(self.index + 1)
+                .is_none_or(|b| b.probe != block.probe)
+        {
+            let dry = !std::mem::take(&mut self.warehouse.wet);
+            let pair = std::mem::take(&mut self.warehouse.pending);
+            let stage = if block.probe { "probe" } else { "main" };
+            mark(format!(
+                "DX9 warehouse round={} stage={stage} dry={dry}",
+                block.round
+            ));
+            if dry && block.probe {
+                self.warehouse.dry_quartets += 1;
+            } else if dry {
+                self.warehouse.dry_pairs += 1;
+                for (i, (frames, dt)) in pair.into_iter().enumerate() {
+                    self.totals[i] += frames;
+                    self.seconds[i] += dt;
+                }
+            }
+        }
         if self.scene < SOLID_CHECK
             && self.index + 1 == MAIN
             && self.blocks.len() > MAIN
@@ -854,6 +996,16 @@ impl Game<'_> {
         if run.slot.frames != 0 {
             mark(&mut self.profile.perf, now, run.close_slot(true));
         }
+        if run.scene == WAREHOUSE_HW {
+            mark(
+                &mut self.profile.perf,
+                now,
+                format!(
+                    "DX9 warehouse dry_pairs={} dry_quartets={}",
+                    run.warehouse.dry_pairs, run.warehouse.dry_quartets
+                ),
+            );
+        }
         let fps = |i: usize| run.totals[i] as f64 / run.seconds[i].max(1e-6);
         mark(
             &mut self.profile.perf,
@@ -893,6 +1045,110 @@ mod tests {
             entities: 42,
             upload_bytes: 0,
         }
+    }
+
+    #[test]
+    fn warehouse_keeps_queries_out_of_pairs_and_balances_converter_controls() {
+        use Arm::*;
+        let mut run = Run::new(WAREHOUSE_HW, false, 0.);
+        assert_eq!(run.blocks.len(), 72);
+        for group in run.blocks.chunks_exact(6) {
+            assert_eq!(group[0].round, group[5].round);
+            assert!(group[..2].iter().all(|b| !b.probe));
+            assert!(group[2..].iter().all(|b| b.probe));
+            for arm in [Reference, Full] {
+                assert!(group[..2].iter().any(|b| b.arm == arm));
+            }
+            for arm in [Reference, Full, ConvertOnly, NoResident] {
+                assert!(group[2..].iter().any(|b| b.arm == arm));
+            }
+        }
+        for arm in [Reference, Full, ConvertOnly, NoResident] {
+            for pos in 0..6 {
+                let visits = run
+                    .blocks
+                    .chunks_exact(6)
+                    .filter(|b| b[pos].arm == arm)
+                    .count();
+                let expected = if pos >= 2 {
+                    3
+                } else if matches!(arm, Reference | Full) {
+                    6
+                } else {
+                    0
+                };
+                assert_eq!(visits, expected);
+            }
+            for next in [Reference, Full, ConvertOnly, NoResident] {
+                let n = run
+                    .blocks
+                    .chunks_exact(6)
+                    .flat_map(|b| b[2..].windows(2))
+                    .filter(|w| w[0].arm == arm && w[1].arm == next)
+                    .count();
+                assert_eq!(n, if arm == next { 0 } else { 3 });
+            }
+        }
+        let mut t = 0.;
+        loop {
+            assert_eq!(run.probe_enabled(), run.index % 6 >= 2);
+            t += run.duration();
+            if run.frame(t, ([0.; 3], 0., 0., 0.), sample(), |_| {}) {
+                break;
+            }
+            assert!(t < 1056.);
+        }
+        assert_eq!(t, 1056.);
+        assert_eq!(run.seconds, [216., 216., 0.]);
+        assert_eq!(run.warehouse.dry_pairs, 12);
+        assert_eq!(run.warehouse.dry_quartets, 12);
+    }
+
+    #[test]
+    fn warehouse_excludes_the_whole_wet_set_and_keeps_the_other_set() {
+        let mut run = Run::new(WAREHOUSE_HW, false, 0.);
+        let mut marks = Vec::new();
+        let mut t = 0.;
+        loop {
+            // Rain in B, then in the next quartet's final warmup.
+            let wet = (run.index == 1 && run.phase == Phase::Fixed)
+                || (run.index == 11 && run.phase == Phase::Warmup);
+            let mut s = sample();
+            s.work.wet_frames = u64::from(wet);
+            t += run.duration();
+            if run.frame(t, ([0.; 3], 0., 0., 0.), s, |m| marks.push(m)) {
+                break;
+            }
+        }
+        assert_eq!(run.totals, [11, 11, 0]);
+        assert_eq!(run.seconds, [198., 198., 0.]);
+        assert_eq!(run.warehouse.dry_pairs, 11);
+        assert_eq!(run.warehouse.dry_quartets, 11);
+        let wet: Vec<_> = marks
+            .iter()
+            .filter(|s| s.ends_with("dry=false"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            wet,
+            [
+                "DX9 warehouse round=1 stage=main dry=false",
+                "DX9 warehouse round=2 stage=probe dry=false"
+            ]
+        );
+        assert_eq!(
+            marks
+                .iter()
+                .filter(|s| s.contains(" wet_frames=1 "))
+                .count(),
+            2
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|s| s.contains("variant=C arm=ConvertOnly"))
+        );
+        assert!(marks.iter().any(|s| s.contains("variant=D arm=NoResident")));
     }
 
     #[test]
@@ -1171,6 +1427,14 @@ mod tests {
     fn reference_bypasses_markers_and_the_two_switches_are_independent() {
         use Arm::*;
         assert_eq!(Plan::for_arm(Reference), Plan::default());
+        assert!(ConvertOnly.live_items());
+        assert_eq!(
+            Plan::for_arm(ConvertOnly),
+            Plan {
+                flat: true,
+                ..Plan::default()
+            }
+        );
         let all = Plan::for_arm(Full);
         assert!(
             all.motion
@@ -1191,6 +1455,50 @@ mod tests {
         );
         assert!(!Plan::for_arm(LiveItems).defer);
         assert!(!Plan::for_arm(EagerItems).defer);
+    }
+
+    #[test]
+    fn slow_frame_and_its_present_cost_stay_paired() {
+        let mut slot = Counts::default();
+        let spans = [
+            Span {
+                name: "entity_geometry",
+                ms: 2.,
+                depth: 0,
+                cpu_ms: 2.,
+            },
+            Span {
+                name: "entities",
+                ms: 3.,
+                depth: 0,
+                cpu_ms: 3.,
+            },
+            Span {
+                name: "d3d9_present",
+                ms: 40.,
+                depth: 0,
+                cpu_ms: 1.,
+            },
+        ];
+        let mut s = sample();
+        s.spans = &spans;
+        s.work.present_call_ns = 39_000_000;
+        s.work.end_scene_ns = 7_000;
+        s.work.present_cpu_ns = 1_000_000;
+        s.work.present_cpu_n = 1;
+        slot.record(0.052, &s, false, false);
+        slot.record(0.040, &sample(), false, false);
+        s.spans = &spans[..2];
+        slot.record(0.016, &s, false, false);
+        assert_eq!(slot.cadence.over[1], 2);
+        assert_eq!(slot.slow.finish_n, 1);
+        assert_eq!(slot.slow.under_budget, 1);
+        assert_eq!(slot.slow.entity_ns, 5_000_000);
+        assert_eq!(slot.slow.call_ns, 39_000_000);
+        assert_eq!(slot.slow.end_ns, 7_000);
+        assert_eq!(slot.slow.thread_ns, 1_000_000);
+        assert_eq!(slot.slow.thread_n, 1);
+        assert!(slot.report().contains(" slow_finish_ns=40000000 "));
     }
 
     #[test]

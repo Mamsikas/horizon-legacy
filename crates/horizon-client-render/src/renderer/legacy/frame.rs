@@ -339,6 +339,11 @@ impl Renderer {
                 stats.event_n = probe.event_n;
                 stats.event_pending = probe.event_pending;
                 stats.event_later = probe.event_later;
+                stats.event_poll1 = probe.event_poll1;
+                stats.event_poll2 = probe.event_poll2;
+                stats.event_poll3 = probe.event_poll3;
+                stats.event_pending2 = probe.event_pending2;
+                stats.event_pending3 = probe.event_pending3;
                 stats.event_bad = probe.event_bad;
             }
             let end = wait + self.last_wait;

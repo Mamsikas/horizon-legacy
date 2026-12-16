@@ -7906,6 +7906,7 @@ impl Game<'_> {
             self.profile.dx9_arm(),
             horizon_client::renderer::EntityTrial::Previous
                 | horizon_client::renderer::EntityTrial::Reference
+                | horizon_client::renderer::EntityTrial::ConvertOnly
         ) && !self.mobs.is_empty()
             && !skinning
             && !listened

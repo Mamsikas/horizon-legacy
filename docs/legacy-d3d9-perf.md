@@ -4995,7 +4995,7 @@ mall B windows averaged zero replayed ordinary quads while uniform
 faces had 1,033 and about 1,576 hits per frame. A positive replay
 probe in that setting is insufficient evidence of a replay benefit.
 
-The following changes need fresh measurements. B skips empty dynamic
+The follow-up build tests three changes. B skips empty dynamic
 passes, starts mob checks with the first eligible mesh and accepts an
 entire static mesh when its current projected bounds are fully inside
 the frustum. The latter avoids the group loop without reusing an old
@@ -5004,3 +5004,138 @@ different camera positions. All 123,375 fully contained ranges matched
 the previous submission. This is a geometry check only.
 
 [Targeted comparison protocol](legacy-d3d9.md#entity-regression-recheck)
+
+### Entity regression recheck, 16 December
+
+All 13 captures from [c37890871c](https://github.com/Mamsikas/horizon-legacy/commit/c37890871cce033a039f84d78e406da49758f7b9)
+completed normally. All 1,302 regression marks matched the three logs.
+Of 401,098 frames, 293,510 belonged to the standing comparisons, 53,624
+to the manual routes, 20,097 to driver diagnostics and 33,867 to warm-up.
+Each frame had a successful Present. Only the first two groups contribute
+to the following comparison. The hardware and settings match 15 December.
+
+P runs the previous candidate (`f002782c3c`). B skips empty dynamic
+passes and prepares extra mob checks on demand on both VP paths.
+The direct SWVP path also accepts fully visible static sections together.
+**A is the 0.1 Entity control except on the GMA warehouse row**, where
+it uses B with full static draw ranges. The mall and route compare only
+P and B. Compare each row within this capture series. Camera alignment
+and server load can differ from 15 December.
+
+FPS is total frames divided by total elapsed time. Entity time covers
+preparation and the opaque entity pass, including block entities, and
+excludes later translucent draws. Frame p99 and p99.9 use medians of
+window percentiles. Wins count faster paired rounds. A route is a
+single manual trip per version, including its final partial window.
+
+| GPU | Scene | A FPS | P FPS | B FPS | A → B | P → B | B wins vs P | Entity ms, P → B | Frame p99 ms, P → B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | 18.826 | 18.664 | 18.836 | +0.05% | +0.92% | 11/12 | 12.706 → 12.297 | 59.84 → 58.61 |
+| GMA 3150 | Solid terrain | 46.212 | 46.146 | 46.463 | +0.54% | +0.69% | 10/12 | 0.542 → 0.504 | 28.83 → 28.12 |
+| GMA 3150 | Shopping centre | — | 11.331 | 11.324 | — | −0.06% | 6/10 | 24.804 → 24.632 | 95.49 → 96.15 |
+| GMA 3150 | Server walk | — | 17.975 | 18.215 | — | +1.33% | Manual | 6.772 → 6.458 | 93.81 → 91.52 |
+| HD 4570 | Warehouse | 63.053 | 66.867 | 66.893 | +6.09% | +0.04% | 6/12 | 5.464 → 5.494 | 39.45 → 29.06 |
+| HD 4570 | Shopping centre | — | 72.722 | 72.853 | — | +0.18% | 6/10 | 5.522 → 5.533 | 21.45 → 21.52 |
+| HD 4570 | Server walk | — | 67.765 | 68.474 | — | +1.05% | Manual | 4.984 → 4.942 | 28.80 → 28.69 |
+| GT 310M | Warehouse | 79.902 | 78.673 | 78.592 | −1.64% | −0.10% | 7/12 | 4.384 → 4.370 | 14.75 → 14.57 |
+| GT 310M | Shopping centre | — | 117.259 | 117.944 | — | +0.58% | 6/10 | 4.294 → 4.291 | 13.20 → 13.07 |
+| GT 310M | Server walk | — | 94.832 | 94.798 | — | −0.04% | Manual | 3.614 → 3.590 | 17.94 → 16.84 |
+
+#### Decisions
+
+* **Keep the empty-pass and mob changes.** In the GMA Solid control all
+  three variants had nine loaded mobs, none in view and zero dynamic
+  vertices or draws. B skipped two conversions per frame, reduced extra
+  mob passes from one to zero and saved entity time in 12/12 pairs
+  against P. B beat A on FPS in six of twelve rounds. This clears the
+  previous fixed overhead. The total FPS difference is inconclusive.
+  The few frames over 50 ms remain in the table. The largest recorded
+  spans in those B frames were control or renderer work outside Entity.
+* **Keep SWVP containment.** In the warehouse both P and B sent 8,768
+  of 8,840 static vertices with ten draws. B tested 72 vertices individually
+  instead of 8,840. Submission fell from 3.125 to 2.724 ms, faster in
+  every round. B matched the full-range control (2.749 ms) and retained
+  the edge checks. In the mall the same span fell from 2.458 to 2.295 ms.
+* **Keep the HWVP warehouse open.** B won all twelve rounds against A
+  on the Radeon. The count over 33.33 ms rose from 4 to 148. Eleven of
+  twelve B windows included a frame above 50 ms. In the worst frame of
+  each of those windows DX9 finish took 38.35–42.28 ms. P already had
+  183 frames over 33.33 ms. The previous day's shorter tail did not repeat.
+* **GT 310M.** B won two of twelve rounds against A. It lost 1.98% in
+  the first half and 1.30% in the second. Entity time fell by 1.79 ms,
+  while DX9 finish rose by 1.94 ms and the whole frame took 0.21 ms
+  longer. P and B were close and B had the better typical p99. Neither
+  variant had frames over 33.33 ms in the main comparison.
+* **Other scenes.** No consistent P to B slowdown appeared in the mall
+  or on the routes. GT 310M turning in place gained 2.03%, while turning
+  with translation lost 0.84% and won four of ten rounds. These are
+  small, mixed differences. The independent walks covered about 687–701
+  blocks each as estimated from the ten-second segment endpoints.
+
+#### Frame timing and counts
+
+The finish column includes EndScene and Present. The last two columns
+count frames across the entire comparison, with no percentile averaging.
+
+| GPU | Scene | Version | Frames | Seconds | Mean frame, ms | Entity, ms | Finish, ms | p99, ms | p99.9, ms | >33.33 ms | >50 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA 3150 | Warehouse | A | 4,073 | 216.3 | 53.118 | 12.313 | 0.591 | 58.619 | 62.659 | 4,073 | 4,072 |
+| GMA 3150 | Warehouse | P | 4,035 | 216.2 | 53.579 | 12.706 | 0.589 | 59.837 | 64.851 | 4,035 | 4,035 |
+| GMA 3150 | Warehouse | B | 4,076 | 216.4 | 53.088 | 12.297 | 0.587 | 58.614 | 62.761 | 4,076 | 4,074 |
+| GMA 3150 | Solid terrain | A | 9,988 | 216.1 | 21.640 | 0.507 | 0.481 | 28.750 | 48.795 | 72 | 6 |
+| GMA 3150 | Solid terrain | P | 9,975 | 216.2 | 21.671 | 0.542 | 0.479 | 28.832 | 44.707 | 60 | 1 |
+| GMA 3150 | Solid terrain | B | 10,042 | 216.1 | 21.523 | 0.504 | 0.479 | 28.123 | 52.272 | 35 | 9 |
+| GMA 3150 | Shopping centre | P | 3,410 | 300.9 | 88.254 | 24.804 | 0.527 | 95.486 | 97.486 | 3,410 | 3,410 |
+| GMA 3150 | Shopping centre | B | 3,406 | 300.8 | 88.307 | 24.632 | 0.529 | 96.150 | 97.276 | 3,406 | 3,406 |
+| GMA 3150 | Server walk | P | 2,662 | 148.1 | 55.631 | 6.772 | 0.778 | 93.805 | 100.937 | 2,553 | 1,565 |
+| GMA 3150 | Server walk | B | 2,748 | 150.9 | 54.899 | 6.458 | 0.729 | 91.523 | 93.128 | 2,554 | 1,542 |
+| HD 4570 | Warehouse | A | 18,921 | 300.1 | 15.860 | 7.928 | 0.780 | 20.803 | 24.500 | 4 | 0 |
+| HD 4570 | Warehouse | P | 20,065 | 300.1 | 14.955 | 5.464 | 2.297 | 39.454 | 52.192 | 183 | 89 |
+| HD 4570 | Warehouse | B | 20,073 | 300.1 | 14.949 | 5.494 | 2.155 | 29.060 | 52.051 | 148 | 76 |
+| HD 4570 | Shopping centre | P | 21,828 | 300.2 | 13.751 | 5.522 | 0.965 | 21.450 | 24.009 | 0 | 0 |
+| HD 4570 | Shopping centre | B | 21,867 | 300.2 | 13.726 | 5.533 | 0.968 | 21.525 | 24.277 | 1 | 0 |
+| HD 4570 | Server walk | P | 9,839 | 145.2 | 14.757 | 4.984 | 1.330 | 28.795 | 42.251 | 66 | 2 |
+| HD 4570 | Server walk | B | 9,914 | 144.8 | 14.604 | 4.942 | 1.360 | 28.692 | 37.931 | 41 | 3 |
+| GT 310M | Warehouse | A | 23,977 | 300.1 | 12.515 | 6.163 | 0.994 | 15.186 | 16.968 | 0 | 0 |
+| GT 310M | Warehouse | P | 23,607 | 300.1 | 12.711 | 4.384 | 2.892 | 14.751 | 16.316 | 0 | 0 |
+| GT 310M | Warehouse | B | 23,584 | 300.1 | 12.724 | 4.370 | 2.930 | 14.566 | 15.847 | 0 | 0 |
+| GT 310M | Shopping centre | P | 35,188 | 300.1 | 8.528 | 4.294 | 0.637 | 13.203 | 14.538 | 0 | 0 |
+| GT 310M | Shopping centre | B | 35,395 | 300.1 | 8.479 | 4.291 | 0.599 | 13.067 | 14.244 | 0 | 0 |
+| GT 310M | Server walk | P | 14,133 | 149.0 | 10.545 | 3.614 | 1.734 | 17.937 | 23.294 | 7 | 4 |
+| GT 310M | Server walk | B | 14,328 | 151.1 | 10.549 | 3.590 | 1.789 | 16.843 | 21.775 | 3 | 1 |
+
+#### Weather and HWVP diagnostics
+
+Both main warehouse tests ended at about 1,008 s. Five-second weather
+preparation spans, the one-second FPS series and the user's observations
+put the Radeon rain at approximately 1,110–1,135 s and the GeForce rain
+at 1,060 s through the end. Both were confined to diagnostics. Keep
+complete triples only. For the Radeon use dry rounds 1, 2, 5 and 6.
+For the GeForce use dry round 1 and report rainy rounds 3–6 separately.
+Mixed rounds are excluded here. On the GeForce the one dry triple has
+only ten measured seconds per variant.
+
+| GPU | Weather | Arm | FPS | Present, ms | Thread, ms | GPU frame, ms | GPU opaque, ms | Samples | >33.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD 4570 | Dry | A | 62.793 | 0.750 | 0.354 | 14.134 | 0.651 | 154 | 0 |
+| HD 4570 | Dry | B | 65.602 | 2.606 | 0.327 | 13.528 | 0.499 | 162 | 82 |
+| HD 4570 | Dry | B without resident item buffers | 65.268 | 1.971 | 0.418 | 13.606 | 0.608 | 162 | 61 |
+| GT 310M | Dry | A | 78.273 | 1.201 | 0.060 | 11.493 | 0.522 | 48 | 0 |
+| GT 310M | Dry | B | 78.281 | 2.965 | 0.139 | 11.462 | 0.450 | 48 | 0 |
+| GT 310M | Dry | B without resident item buffers | 78.057 | 2.609 | 0.080 | 11.400 | 0.481 | 48 | 0 |
+| GT 310M | Rain | A | 41.211 | 8.541 | 0.047 | 23.416 | 0.561 | 100 | 2 |
+| GT 310M | Rain | B | 41.509 | 11.343 | 0.038 | 23.177 | 0.503 | 100 | 0 |
+| GT 310M | Rain | B without resident item buffers | 41.311 | 10.871 | 0.075 | 23.159 | 0.549 | 100 | 0 |
+
+Present is wall time inside the actual call. Thread time uses coarse
+Windows CPU accounting on the calling thread. EndScene averaged
+0.001–0.002 ms. GPU timestamps measure elapsed time in the command
+stream and may include idle time. The event was pending immediately
+after Present for all dry samples. It was still pending at the next
+render for 146/162 Radeon B samples and 48/48 GeForce B samples.
+All three GeForce variants recorded the same pending counts. A longer
+wait is consistent with queued work, but these data cannot identify a
+specific driver cause or measure scan-out. Disabling resident buffers
+alone left 61 Radeon frames over 33.33 ms in the dry probes.
+
+[Focused HWVP warehouse protocol](legacy-d3d9.md#hwvp-warehouse-check)

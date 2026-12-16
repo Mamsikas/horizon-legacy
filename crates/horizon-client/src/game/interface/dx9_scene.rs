@@ -45,6 +45,13 @@ metrics!(
     event_n,
     event_pending,
     event_later,
+    event_poll1,
+    event_poll2,
+    event_poll3,
+    event_pending2,
+    event_pending3,
+    wet_frames,
+    weather_vertices,
     event_bad,
     replay_quads,
     uv_calls,
@@ -294,6 +301,11 @@ impl Scene {
         w.event_n = stats.event_n;
         w.event_pending = stats.event_pending;
         w.event_later = stats.event_later;
+        w.event_poll1 = stats.event_poll1;
+        w.event_poll2 = stats.event_poll2;
+        w.event_poll3 = stats.event_poll3;
+        w.event_pending2 = stats.event_pending2;
+        w.event_pending3 = stats.event_pending3;
         w.event_bad = stats.event_bad;
         w.replay_quads = stats.replay_quads;
         w.uv_calls = stats.uv_calls;

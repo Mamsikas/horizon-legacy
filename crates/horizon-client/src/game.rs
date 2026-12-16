@@ -8754,6 +8754,14 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        #[cfg(all(windows, feature = "legacy-d3d9-coverage-test"))]
+        if self.dx9_scene.get_mut().active {
+            // Include fade-in/out and rain above a roof even with no nearby drops.
+            let wet = !weather.is_empty() || self.view_weather(alpha as f32).0 > 0.;
+            let work = &mut self.dx9_scene.get_mut().current;
+            work.wet_frames = u64::from(wet);
+            work.weather_vertices = weather.len() as u64;
+        }
         let border = (!title)
             .then(|| self.border_draw(camera.to_array(), alpha as f32))
             .flatten();
