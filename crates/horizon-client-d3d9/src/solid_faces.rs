@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
-const TIGHT_GAP: u32 = 128;
+pub(super) const TIGHT_GAP: u32 = 128;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -15,12 +15,14 @@ pub enum SolidMode {
     Fine,
     Tight,
     Interior,
-    #[default]
     Edges,
     Contained,
     DrawFog,
     EdgeControl,
+    #[default]
     DetailEdges,
+    ScreenGap,
+    DirectPlan,
 }
 
 impl SolidMode {
@@ -35,6 +37,8 @@ impl SolidMode {
             x if x == Self::DrawFog as u8 => Self::DrawFog,
             x if x == Self::EdgeControl as u8 => Self::EdgeControl,
             x if x == Self::DetailEdges as u8 => Self::DetailEdges,
+            x if x == Self::ScreenGap as u8 => Self::ScreenGap,
+            x if x == Self::DirectPlan as u8 => Self::DirectPlan,
             _ => Self::default(),
         }
     }
@@ -43,9 +47,13 @@ impl SolidMode {
         matches!(self, Self::Edges | Self::Contained | Self::DrawFog) || self.builds_detail()
     }
 
-    /// One immutable layout throughout both arms of Solid6.
+    /// All Solid6 and Solid7 arms share the same resident layout.
     pub fn builds_detail(self) -> bool {
-        matches!(self, Self::EdgeControl | Self::DetailEdges)
+        self == Self::EdgeControl || self.clips_detail()
+    }
+
+    pub fn clips_detail(self) -> bool {
+        matches!(self, Self::DetailEdges | Self::ScreenGap | Self::DirectPlan)
     }
 
     pub fn split_threshold(self, original: Option<u32>) -> Option<u32> {

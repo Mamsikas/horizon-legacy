@@ -261,6 +261,19 @@ pub(super) fn dx9_detail_stopped(status: &str) -> Notice {
     ))
 }
 
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_sweep_start() -> Notice {
+    say(tr("horizon.perf.dx9_sweep_start", &[]))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_sweep_stopped(status: &str) -> Notice {
+    fail(tr(
+        "horizon.perf.dx9_sweep_stopped",
+        &[Text::literal(status)],
+    ))
+}
+
 pub(super) fn marked(name: &str) -> Notice {
     bar("horizon.perf.marked", &[Text::literal(name)])
 }

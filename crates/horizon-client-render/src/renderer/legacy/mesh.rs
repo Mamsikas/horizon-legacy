@@ -146,10 +146,13 @@ impl Renderer {
         ]
     }
 
-    pub fn solid_detail_workload(&self) -> [u64; 2] {
+    pub fn solid_detail_workload(&self) -> [u64; 5] {
         [
             self.solid_cache.detail_tests,
             self.solid_cache.detail_trimmed,
+            self.solid_cache.gap_tests,
+            self.solid_cache.interior_trimmed,
+            u64::from(self.solid_cache.direct),
         ]
     }
 

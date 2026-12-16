@@ -16,8 +16,8 @@ and the server control. Distinguish local camera motion from streaming new
 chunks. A claim about streaming needs a traversal with actual mesh arrivals.
 Keep full geometry, fog and the intended visual output in both arms.
 
-The current baseline keeps the Solid1 plane index, Solid2 gap rule and
-Solid3 edge bounds. They act on the visible ranges for the current camera.
+The current baseline keeps the Solid1 plane index, Solid2 gap rule,
+Solid3 edge bounds and Solid6 detail groups. They act on the visible ranges for the current camera.
 The renderer checks section revisions, residency, device state and resulting
 ranges before it can reuse a plan. A new view can produce the same ranges.
 The exact-view shortcut from the original Solid6 trial has been removed.
@@ -360,8 +360,8 @@ are nested inside the pass. Keep the mall as a separate high-load control.
 
 ## Solid6 with the Entity release from main
 
-Use `/profiler start client solid6_ab` three times in the test world, once
-on the server and once in the mall. Both arms run the same Entity release
+The `/profiler start client solid6_ab` captures cover the test world,
+the server and the mall once each. Both arms run the same Entity release
 from `ae1211cb0b` and TS2, with the user's normal graphics settings.
 This trial uses the same twelve-minute sweep described above. Leave the
 mouse and movement keys alone and allow 1.5 blocks of clearance on both sides.
@@ -385,3 +385,80 @@ checks and clipped vertices for that interval. Final counts of submitted
 vertices are still snapshots. The report checks that only B executed child
 tests and reports entity preparation and the opaque pass separately.
 The settings markers include entity culling and both async preferences.
+
+## Solid6 measurements on GMA3150
+
+Adopt B as the new moving-view baseline on software VP. All three captures
+from `7883657303` completed four adjacent pairs with 60 measured seconds
+per slot. The log and capture markers agree on RGB565 at 1024×600, FOV 70,
+two chunks, software VP, fog off, Async Entity culling and both async
+preferences on. All measured camera steps translated and rotated.
+
+| Scene (UTC start) | Solid + plan A / B (ms/frame) | Median paired B minus A (ms/frame) | Faster pairs | FPS A / B | Typical one-second p95 A / B (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Test world (18:37:49) | 7.830 / 7.711 | −0.126 | 4/4 | 47.775 / 48.279 | 24.77 / 24.64 |
+| Server (18:52:00) | 16.429 / 16.305 | −0.132 | 3/4 | 24.104 / 24.283 | 49.16 / 49.02 |
+| Mall (19:04:45) | 23.580 / 23.357 | −0.224 | 4/4 | 15.788 / 15.821 | 69.61 / 69.64 |
+
+Times use the same aggregation as Solid5 above. B added 0.056, 0.121 and
+0.159 ms/frame to planning respectively. The paired draw savings were
+0.181, 0.252 and 0.385 ms/frame. B removed about 508, 1,460 and 1,895
+vertices per frame before coalescing. Mean submitted vertices in resident
+snapshots fell from 22,472 to 22,060, 45,729 to 44,177 and 66,153 to 64,306.
+In the mall the entity preparation and opaque pass together occupied about
+20.08 ms of a 63.19 ms B frame with 519 loaded entities. The effect on
+whole-frame time was small. The earlier fog capture used a different
+build and graphics settings, so it cannot isolate any single change.
+
+| Scene | A plan hits / frames | B plan hits / frames | Additional resident detail index (bytes) |
+| --- | ---: | ---: | ---: |
+| Test world | 1,869 / 11,465 | 925 / 11,586 | 245,568 |
+| Server | 244 / 5,785 | 88 / 5,828 | 601,344 |
+| Mall | 22 / 3,789 | 0 / 3,797 | 416,640 |
+
+Both arms built the same index. These results do not price its initial
+construction or sustained chunk streaming. A hit skips preparing the
+whole set of batches after clipping. It still requires checking visibility
+and submitting the terrain. The hit fraction alone cannot establish value.
+
+## Solid7 and independent plan reuse check
+
+Run `/profiler start client solid7_abc` once in each of the three locations
+with the usual settings. Keep the player still with 1.5 blocks of clearance
+on either side. The renderer moves the camera along the same ten-second
+sweep in all arms. Stopping or disconnecting restores the normal camera
+and Solid6 B. No arm switch requests a mesh reload.
+
+| Arm | Change from the normal client | Comparison |
+| --- | --- | --- |
+| A | Solid6 B with full plan reuse | Shared control |
+| B | Search inside each remaining packet for one off-screen run of at least 128 vertices | B minus A |
+| C | Same clipping as A, rebuild batches directly in visible order every frame | C minus A |
+
+B uses the existing smaller boxes. A visible probe rules out every start
+that would have to cross it to qualify. A hidden probe expands until the
+run meets a visible or unknown box. The longest qualifying run produces at
+most one gap per packet. The first and last surviving groups stay intact.
+The same padded frustum and slice mapping apply. The earlier Route C trial
+used much coarser clusters and a 512-vertex minimum. Measure how many
+vertices reach the driver and how many calls the finer splits add.
+
+C skips saving section stamps, sorting and comparing the full plan and
+looking up trims by binary search. It consumes the current frame's trims
+in sequence. Resident vertex buffers, clipping, revisions, cold-frame
+fallback, fog, materials and draw coalescing remain active. A and C should
+produce identical geometry at a given pose. The nested spans
+`d3d9_solid_validate` (final sort and comparison) and `d3d9_solid_batch`
+(batch construction on misses, including any cold draws) are included
+in `terrain indices/cold draws`. Do not add them again. Use C minus A to
+evaluate the net cost including work avoided on hits.
+
+Each 12-minute capture contains four triples in order BAC, CAB, ACB, BCA.
+Each arm has the same mean slot position. The first 15 seconds of each
+minute allow warmup and readiness checks. The analyzer retains four complete
+ten-second cycles from each slot, 160 seconds per arm. It checks motion,
+detail work, interior checks in B and bypassed frames in C. Zero removed
+vertices with real checks is a valid result. A missing B comparison can
+still leave four valid C/A pairs, and vice versa. Review the paired deltas,
+frame time, p95, uploads and draw counts. Repeat a location if results are
+ambiguous enough to affect the decision.

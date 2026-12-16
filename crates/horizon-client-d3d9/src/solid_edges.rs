@@ -1,5 +1,5 @@
-//! Outward-rounded section-local bounds for trimming the ends of solid packets.
-use crate::Vertex;
+//! Outward-rounded section-local bounds for trimming solid packets.
+use crate::{Vertex, solid_faces::TIGHT_GAP};
 use glam::Vec3;
 use std::ops::Range;
 
@@ -47,6 +47,45 @@ fn quantize(vertices: &[Vertex]) -> Bounds {
         return UNKNOWN;
     }
     [lo, hi].map(|p| p.to_array().map(|v| (v as i16 + 64) as u8))
+}
+
+#[inline]
+fn rejected(bounds: Bounds, outside: &mut impl FnMut([Vec3; 2]) -> bool) -> bool {
+    bounds[0][0] <= bounds[1][0]
+        && outside(bounds.map(|p| Vec3::from_array(p.map(|v| f32::from(v) * 0.125 - 8.))))
+}
+
+// Probe the last possible cell of a minimum-length run. If it is visible,
+// no earlier start in this interval can work. Otherwise expand in both
+// directions, then skip the first visible cell. No cell is visited twice.
+fn longest_run(
+    mut start: u32,
+    end: u32,
+    mut need: u32,
+    mut hidden: impl FnMut(u32) -> bool,
+) -> Range<u32> {
+    let mut best = 0..0;
+    while start + need <= end {
+        let probe = start + need - 1;
+        if !hidden(probe) {
+            start = probe + 1;
+            continue;
+        }
+        let mut lo = probe;
+        let mut hi = probe + 1;
+        while lo > start && hidden(lo - 1) {
+            lo -= 1;
+        }
+        while hi < end && hidden(hi) {
+            hi += 1;
+        }
+        if hi - lo >= need {
+            best = lo..hi;
+            need = hi - lo + 1;
+        }
+        start = hi + 1;
+    }
+    best
 }
 
 impl SolidEdges {
@@ -139,6 +178,33 @@ impl SolidEdges {
         Self::refine_boxes(rows.as_flattened(), groups.shift - 2, range, outside)
     }
 
+    /// One interior split at most. Reuse the Solid6 leaves and leave the
+    /// first and last surviving cells (possibly partial) untouched.
+    pub fn screen_gap(
+        &self,
+        groups: EdgeGroups,
+        kept: &Range<u32>,
+        mut outside: impl FnMut([Vec3; 2]) -> bool,
+    ) -> (Range<u32>, u32) {
+        if kept.len() < TIGHT_GAP as usize + 8 || groups.is_empty() {
+            return (0..0, 0);
+        }
+        let start = usize::from(groups.first);
+        let Some(rows) = self.children.get(start..start + usize::from(groups.count)) else {
+            return (0..0, 0);
+        };
+        let boxes = rows.as_flattened();
+        let shift = groups.shift - 2;
+        let first = (kept.start >> shift) + 1;
+        let end = (kept.end - 1) >> shift;
+        let mut tests = 0;
+        let gap = longest_run(first, end, TIGHT_GAP.div_ceil(1 << shift), |i| {
+            tests += 1;
+            rejected(boxes[i as usize], &mut outside)
+        });
+        (gap.start << shift..gap.end << shift, tests)
+    }
+
     fn refine_boxes(
         boxes: &[Bounds],
         shift: u8,
@@ -152,9 +218,7 @@ impl SolidEdges {
         let mut tests = 0;
         let mut rejected = |index: u32| {
             tests += 1;
-            let bounds = boxes[index as usize];
-            bounds[0][0] <= bounds[1][0]
-                && outside(bounds.map(|p| Vec3::from_array(p.map(|v| f32::from(v) * 0.125 - 8.))))
+            rejected(boxes[index as usize], &mut outside)
         };
         while rejected(left) {
             if left == right {
@@ -183,6 +247,49 @@ mod tests {
             color: 0,
             light: [0.; 2],
             uv: [0.; 2],
+        }
+    }
+
+    #[test]
+    fn sparse_probes_find_the_longest_complete_run_once() {
+        for mask in 0..4096u32 {
+            for need in 1..=13 {
+                let mut seen = 0;
+                let gap = longest_run(2, 14, need, |i| {
+                    let bit = 1 << (i - 2);
+                    assert_eq!(seen & bit, 0);
+                    seen |= bit;
+                    mask & bit != 0
+                });
+                let mut best = 0..0;
+                let mut lo = 2;
+                for i in 2..14 {
+                    if mask & (1 << (i - 2)) == 0 {
+                        lo = i + 1;
+                    } else if i + 1 - lo >= need && i + 1 - lo > best.end - best.start {
+                        best = lo..i + 1;
+                    }
+                }
+                assert_eq!(gap, best);
+            }
+        }
+    }
+
+    #[test]
+    fn screen_gap_keeps_partial_edges_unknown_bounds_and_grazing_groups() {
+        let mut vertices = vec![vertex(3.); 196];
+        let outside = |[lo, _]: [Vec3; 2]| lo.x > 2.;
+        for (x, expected) in [(3., 8..192), (2., 0..0), (f32::NAN, 0..0), (40., 0..0)] {
+            vertices[90] = vertex(x);
+            let mut edges = SolidEdges::default();
+            let base = edges.append(&vertices);
+            let groups = edges.append_groups(&vertices, true);
+            assert_eq!(edges.screen_gap(groups, &(4..196), outside).0, expected);
+            if x == 3. {
+                assert_eq!(edges.screen_gap(groups, &(4..140), outside).0, 8..136);
+            }
+            assert_eq!(edges.screen_gap(groups, &(4..136), outside), (0..0, 0));
+            assert_eq!(edges.screen_gap(base, &(4..196), outside).0, 0..0);
         }
     }
 

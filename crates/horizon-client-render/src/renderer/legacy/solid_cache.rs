@@ -43,6 +43,8 @@ pub(super) struct SolidCache {
     pub(super) edge_tests: u64,
     pub(super) detail_trimmed: u64,
     pub(super) detail_tests: u64,
+    pub(super) gap_tests: u64,
+    pub(super) direct: bool,
     pub(super) parent_tests: u64,
     pub(super) contained_packets: u64,
     generation: Option<(u64, u64)>,
@@ -50,6 +52,7 @@ pub(super) struct SolidCache {
 impl SolidCache {
     pub fn invalidate(&mut self) {
         self.generation = None;
+        self.direct = false;
     }
 
     pub fn bytes(&self) -> usize {
@@ -72,7 +75,20 @@ impl SolidCache {
     pub fn trimmed_vertices(&self) -> u64 {
         self.trimmed_vertices
     }
-    pub fn packet_trims(&self, slot: u32) -> &[Trim] {
+    pub fn packet_trims(&self, slot: u32, cursor: &mut usize) -> &[Trim] {
+        // Direct mode builds and consumes trims in the same visible-section
+        // order. No previous-frame lookup or canonical ordering is needed.
+        if self.direct {
+            let start = *cursor;
+            while self
+                .probe_trims
+                .get(*cursor)
+                .is_some_and(|t| t.slot == slot)
+            {
+                *cursor += 1;
+            }
+            return &self.probe_trims[start..*cursor];
+        }
         if self.generation.is_none() {
             return &[];
         }
@@ -90,7 +106,10 @@ impl SolidCache {
         fog: Option<dx::Fog>,
         clip: Option<Clip<'_>>,
     ) -> bool {
-        let detail = clip.is_some_and(|c| c.mode == dx::SolidMode::DetailEdges);
+        let detail = clip.is_some_and(|c| c.mode.clips_detail());
+        let screen_gap = clip.is_some_and(|c| c.mode == dx::SolidMode::ScreenGap);
+        let direct = clip.is_some_and(|c| c.mode == dx::SolidMode::DirectPlan);
+        self.direct = false;
         let face_bands = sides && clip.is_some_and(|c| c.mode != dx::SolidMode::Fine);
         let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());
         let hierarchy = edges && clip.is_some_and(|c| c.mode == dx::SolidMode::Contained);
@@ -100,6 +119,7 @@ impl SolidCache {
         self.edge_trimmed = 0;
         self.edge_tests = 0;
         self.detail_tests = 0;
+        self.gap_tests = 0;
         self.detail_trimmed = 0;
         self.parent_tests = 0;
         self.contained_packets = 0;
@@ -126,6 +146,7 @@ impl SolidCache {
                 self.edge_trimmed = 0;
                 self.edge_tests = 0;
                 self.detail_tests = 0;
+                self.gap_tests = 0;
                 self.detail_trimmed = 0;
                 self.parent_tests = 0;
                 self.contained_packets = 0;
@@ -152,7 +173,12 @@ impl SolidCache {
                 revision: section.revision,
                 ranges: [[0; 2]; 14],
                 count: 0,
-                fog: section_fog(sections, v, fog),
+                // Direct mode resolves the fog program only when building the batch.
+                fog: if direct {
+                    dx::FogProgram::Dual
+                } else {
+                    section_fog(sections, v, fog)
+                },
                 buckets,
             };
             if sides {
@@ -221,6 +247,7 @@ impl SolidCache {
                         range = packet.face_bands.trim(packet.bucket, eye, range);
                         self.face_trimmed += (count - range.len()) as u64;
                     }
+                    let mut gap = 0..0;
                     if !contained && let Some((clipper, offset)) = edge {
                         let before = range.len();
                         let outside =
@@ -242,15 +269,22 @@ impl SolidCache {
                             self.detail_trimmed += (before - kept.len()) as u64;
                             self.detail_tests += u64::from(tests);
                             range = kept;
+                            if screen_gap {
+                                let (hidden, checks) = section.edge_boxes.screen_gap(
+                                    packet.edge_groups,
+                                    &range,
+                                    outside,
+                                );
+                                self.gap_tests += u64::from(checks);
+                                gap = hidden;
+                            }
                         }
                     }
-                    let gap = if by_plane && interior {
-                        packet
+                    if by_plane && interior {
+                        gap = packet
                             .face_bands
-                            .interior_gap(packet.bucket, eye, range.clone())
-                    } else {
-                        0..0
-                    };
+                            .interior_gap(packet.bucket, eye, range.clone());
+                    }
                     if range.len() != packet.count as usize || !gap.is_empty() {
                         self.interior_trimmed += gap.len() as u64;
                         self.trimmed_vertices +=
@@ -267,7 +301,17 @@ impl SolidCache {
                 }
                 self.parent_tests += u64::from(parents.tested.count_ones());
             }
-            self.probe.push(stamp);
+            if !direct {
+                self.probe.push(stamp);
+            }
+        }
+        // Nested in terrain indices/cold draws. This measures the final sort
+        // and comparison, not stamp construction or the savings on a hit.
+        let _validate = crate::spans::guard("d3d9_solid_validate");
+        if direct {
+            self.generation = None;
+            self.direct = true;
+            return false;
         }
         // Resident slots identify data, not distance. No lossy fingerprint is
         // allowed to hide a changed section, camera-facing range or reset.
@@ -441,6 +485,33 @@ pub(super) fn section_fog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_trims_follow_visible_order_and_clear_on_invalidation() {
+        let mut cache = SolidCache {
+            direct: true,
+            ..Default::default()
+        };
+        for (slot, packet) in [(9, 0), (9, 3), (2, 1), (7, 2)] {
+            cache.probe_trims.push(Trim {
+                slot,
+                packet,
+                window: dx::SolidWindow {
+                    kept: 4..32,
+                    gap: 0..0,
+                },
+            });
+        }
+        let mut cursor = 0;
+        for (slot, expected) in [(9, &[0, 3][..]), (4, &[]), (2, &[1]), (7, &[2])] {
+            let trims = cache.packet_trims(slot, &mut cursor);
+            assert!(trims.iter().all(|t| t.slot == slot));
+            assert!(trims.iter().map(|t| t.packet).eq(expected.iter().copied()));
+        }
+        assert_eq!(cursor, cache.probe_trims.len());
+        cache.invalidate();
+        assert!(cache.packet_trims(9, &mut 0).is_empty());
+    }
 
     #[test]
     fn only_fully_contained_finite_parent_boxes_skip_child_tests() {

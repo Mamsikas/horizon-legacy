@@ -15,6 +15,7 @@ pub(super) enum Experiment {
     SolidContained,
     SolidFog,
     SolidDetail,
+    SolidSweep,
 }
 impl Experiment {
     pub(super) fn parse(command: &str) -> Option<Self> {
@@ -25,6 +26,7 @@ impl Experiment {
             "ts2_strafe" => Some(Self::Strafe),
             "solid5_fog_ab" | "solid5_ab" => Some(Self::SolidFog),
             "solid6_ab" => Some(Self::SolidDetail),
+            "solid7_abc" => Some(Self::SolidSweep),
             "solid4_ab" => Some(Self::SolidContained),
             "solid3_ab" => Some(Self::SolidEdges),
             "solid2_abc" => Some(Self::SolidGaps),
@@ -44,6 +46,7 @@ impl Experiment {
             Self::SolidContained => "solid4_ab",
             Self::SolidFog => "solid5_fog_ab",
             Self::SolidDetail => "solid6_ab",
+            Self::SolidSweep => "solid7_abc",
         }
     }
     fn solid(self) -> bool {
@@ -55,11 +58,25 @@ impl Experiment {
                 | Self::SolidContained
                 | Self::SolidFog
                 | Self::SolidDetail
+                | Self::SolidSweep
         )
     }
 
     fn moving_solid(self) -> bool {
-        matches!(self, Self::SolidFog | Self::SolidDetail)
+        matches!(self, Self::SolidFog) || self.detail()
+    }
+
+    fn detail(self) -> bool {
+        matches!(self, Self::SolidDetail | Self::SolidSweep)
+    }
+
+    fn warmup(self) -> u32 {
+        // Solid7 can use the normal resident mesh from the first slot.
+        if matches!(self, Self::SolidSweep) {
+            15
+        } else {
+            WARMUP
+        }
     }
 
     fn modes(self, index: usize) -> (TsMode, SolidMode) {
@@ -69,6 +86,14 @@ impl Experiment {
                 ([TsMode::Spatial, TsMode::ViewTrim][index], SolidMode::Fine)
             }
             Self::SolidFaces => (TsMode::ViewTrim, [SolidMode::Fine, SolidMode::Faces][index]),
+            Self::SolidSweep => (
+                TsMode::ViewTrim,
+                [
+                    SolidMode::DetailEdges,
+                    SolidMode::ScreenGap,
+                    SolidMode::DirectPlan,
+                ][index],
+            ),
             Self::SolidDetail => (
                 TsMode::ViewTrim,
                 [SolidMode::EdgeControl, SolidMode::DetailEdges][index],
@@ -94,6 +119,9 @@ impl Experiment {
 
     fn schedule(self) -> (&'static [usize], u32) {
         match self {
+            // Four matched triples. Both experiments share A. Reverse each
+            // order once so every arm has the same mean time in the run.
+            Self::SolidSweep => (&[1, 0, 2, 2, 0, 1, 0, 2, 1, 1, 2, 0], 60),
             // Rotate the three arms through early, middle and late positions.
             // All slots start at the same phase of the five-second profiler blocks.
             Self::SolidGaps => (&[0, 1, 2, 1, 2, 0, 2, 0, 1], 65),
@@ -149,6 +177,9 @@ struct Motion {
     detail_frames: u32,
     detail_tests: u64,
     detail_removed: u64,
+    gap_tests: u64,
+    gap_removed: u64,
+    direct_frames: u64,
 }
 
 pub(super) struct Trial {
@@ -279,6 +310,8 @@ impl Game<'_> {
                     self.notify(lines::dx9_fog_start());
                 } else if matches!(experiment, Experiment::SolidDetail) {
                     self.notify(lines::dx9_detail_start());
+                } else if matches!(experiment, Experiment::SolidSweep) {
+                    self.notify(lines::dx9_sweep_start());
                 }
             }
             Err(error) => self.notify(lines::error(&error.to_string())),
@@ -295,10 +328,11 @@ impl Game<'_> {
             return true;
         }
         let elapsed = (now - trial.started) as u32;
-        if elapsed < 10 {
+        let sweep = matches!(trial.experiment, Experiment::SolidSweep);
+        if elapsed < if sweep { 2 } else { 10 } {
             return false;
         }
-        let detail = matches!(trial.experiment, Experiment::SolidDetail);
+        let detail = trial.experiment.detail();
         let probe = &mut trial.probe;
         if let Some(r) = &self.renderer
             && self.pending_uploads.is_empty()
@@ -321,7 +355,9 @@ impl Game<'_> {
                 }
             }
         }
-        if elapsed < WARMUP || (probe.samples < 10 && elapsed < 70) {
+        if elapsed < trial.experiment.warmup()
+            || (probe.samples < 10 && elapsed < if sweep { 19 } else { 70 })
+        {
             return false;
         }
         let status = if probe.samples < 10 || elapsed >= trial.experiment.schedule().1 {
@@ -357,7 +393,9 @@ impl Game<'_> {
         self.record_dx9_graphics(now, "probe");
         if !passed {
             let _ = self.stop_profile(StopReason::Normal);
-            self.notify(if detail {
+            self.notify(if sweep {
+                lines::dx9_sweep_stopped(status)
+            } else if detail {
                 lines::dx9_detail_stopped(status)
             } else {
                 lines::dx9_fog_stopped(status)
@@ -393,17 +431,18 @@ impl Game<'_> {
             }
             // These trials use the same mesh in both arms. Keep arena
             // placement paired after the initial load; ordinary world edits still apply.
-            if slot == 0
-                || !matches!(
-                    experiment,
-                    Experiment::SolidContained | Experiment::SolidFog | Experiment::SolidDetail
-                )
+            if !experiment.detail()
+                && (slot == 0
+                    || !matches!(
+                        experiment,
+                        Experiment::SolidContained | Experiment::SolidFog
+                    ))
             {
                 self.all_sections_changed();
             }
             "warmup"
         } else if matches!(trial.phase, Phase::Warmup)
-            && elapsed % slot_seconds >= WARMUP
+            && elapsed % slot_seconds >= experiment.warmup()
             && self.pending_uploads.is_empty()
             && !self.streaming.busy()
             && self.renderer.as_ref().is_some_and(|r| r.ts_uploads_ready())
@@ -418,7 +457,7 @@ impl Game<'_> {
                         r.solid_face_bytes(),
                         r.solid_edge_bytes()
                     );
-                    if matches!(experiment, Experiment::SolidDetail) {
+                    if experiment.detail() {
                         write!(msg, " detail_bytes={}", r.solid_detail_bytes()).unwrap();
                     }
                     log::info!("{msg}");
@@ -480,14 +519,18 @@ impl Game<'_> {
                 {
                     *sum += count;
                 }
-                if matches!(experiment, Experiment::SolidDetail) {
+                if experiment.detail() {
                     // These existing counters are O(1). Sampling only the middle
                     // of each second would miss some frustum crossings at low FPS.
-                    let [tests, removed] = renderer.solid_detail_workload();
+                    let [tests, removed, gap_tests, gap_removed, direct] =
+                        renderer.solid_detail_workload();
                     let m = &mut trial.motion;
                     m.detail_frames += 1;
                     m.detail_tests += tests;
                     m.detail_removed += removed;
+                    m.gap_tests += gap_tests;
+                    m.gap_removed += gap_removed;
+                    m.direct_frames += direct;
                 }
             }
             if matches!(trial.phase, Phase::Measure) && elapsed >= trial.next_sample {
@@ -521,7 +564,7 @@ impl Game<'_> {
                             ] = renderer.solid_fog_workload();
                             write!(msg, " fog_eligible={eligible} fog_eligible_vertices={eligible_vertices} fog_changed={changed} fog_changed_vertices={changed_vertices} fog_plan_bytes={plan_bytes}").unwrap();
                         }
-                        if matches!(experiment, Experiment::SolidDetail) {
+                        if experiment.detail() {
                             let m = &mut trial.motion;
                             write!(
                                 msg,
@@ -529,6 +572,16 @@ impl Game<'_> {
                                 m.detail_frames, m.detail_tests, m.detail_removed
                             )
                             .unwrap();
+                            if matches!(experiment, Experiment::SolidSweep) {
+                                write!(
+                                    msg,
+                                    " gap_tests_sum={} gap_removed_sum={} direct_frames={}",
+                                    std::mem::take(&mut m.gap_tests),
+                                    std::mem::take(&mut m.gap_removed),
+                                    std::mem::take(&mut m.direct_frames),
+                                )
+                                .unwrap();
+                            }
                             m.detail_frames = 0;
                             m.detail_tests = 0;
                             m.detail_removed = 0;
@@ -582,11 +635,8 @@ impl Game<'_> {
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                let reload_solid = renderer.set_solid_mode(SolidMode::default())
-                    && !matches!(
-                        trial.experiment,
-                        Experiment::SolidContained | Experiment::SolidFog
-                    );
+                let reload_solid =
+                    renderer.set_solid_mode(SolidMode::default()) && !trial.experiment.detail();
                 if renderer.set_ts_mode(TsMode::ViewTrim) || reload_solid {
                     self.all_sections_changed();
                 }

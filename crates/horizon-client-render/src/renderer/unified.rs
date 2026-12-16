@@ -286,9 +286,9 @@ impl Renderer {
         self.as_d3d9()
             .map_or([0; 4], legacy::Renderer::solid_motion_workload)
     }
-    pub fn solid_detail_workload(&self) -> [u64; 2] {
+    pub fn solid_detail_workload(&self) -> [u64; 5] {
         self.as_d3d9()
-            .map_or([0; 2], legacy::Renderer::solid_detail_workload)
+            .map_or([0; 5], legacy::Renderer::solid_detail_workload)
     }
     pub fn dx9_profile_graphics(&self) -> Option<String> {
         self.as_d3d9().map(legacy::Renderer::dx9_profile_graphics)

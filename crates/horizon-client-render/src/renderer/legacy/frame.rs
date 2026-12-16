@@ -700,6 +700,8 @@ impl Renderer {
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
             if !self.solid_reused {
+                let _batch = crate::spans::guard("d3d9_solid_batch");
+                let mut trim_cursor = 0;
                 let min_gap = solid_mode.split_threshold(self.device.solid_gap_min_vertices());
                 let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
@@ -740,7 +742,11 @@ impl Renderer {
                         runs.push(0..u32::MAX);
                     }
                     let buckets = self.solid_cache.buckets(visible_index);
-                    let mut trims = self.solid_cache.packet_trims(v.slot).iter().peekable();
+                    let mut trims = self
+                        .solid_cache
+                        .packet_trims(v.slot, &mut trim_cursor)
+                        .iter()
+                        .peekable();
                     for (i, packet) in section.solid.iter().enumerate() {
                         let trim = trims.next_if(|trim| trim.packet == i);
                         if buckets & (1 << packet.bucket) == 0

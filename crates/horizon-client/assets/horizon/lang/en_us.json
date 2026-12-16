@@ -1171,6 +1171,8 @@
   "horizon.debug.pass_detail.part": "%s › %s: %s ms",
   "horizon.debug.pass_detail.counters": "%s: %s fragments, %s per pixel, %s vertices, %s of %s triangles kept",
   "horizon.debug.pass_detail.no_counters": "GPU counters: Vulkan only",
+  "horizon.perf.dx9_sweep_start": "Solid7 tests clipping and draw plan reuse. The camera moves automatically for 12 minutes. Leave 1.5 blocks clear on each side.",
+  "horizon.perf.dx9_sweep_stopped": "Solid7 stopped during warmup (%s). Send the short profile and log.",
   "horizon.perf.dx9_detail_start": "Solid6 tests finer clipping at the screen edges. The camera moves automatically. Leave room on both sides.",
   "horizon.perf.dx9_detail_stopped": "Solid6 stopped during warmup (%s). Send the short profile and log.",
   "horizon.perf.dx9_fog_start": "Solid5 enables fog in both arms and moves the camera. Your settings stay unchanged.",
