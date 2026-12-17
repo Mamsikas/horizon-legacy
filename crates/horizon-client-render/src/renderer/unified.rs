@@ -243,6 +243,17 @@ impl Renderer {
             .into_iter()
             .flat_map(|r| r.lod_detail_columns())
     }
+    pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
+        match self {
+            Self::D3d9(r) => r.take_terrain_window(enable),
+            _ => None,
+        }
+    }
+    pub fn terrain_inventory(&self) -> String {
+        self.as_d3d9()
+            .map(legacy::Renderer::terrain_inventory)
+            .unwrap_or_default()
+    }
     pub fn ts_uploads_ready(&self) -> bool {
         self.as_d3d9()
             .is_some_and(legacy::Renderer::ts_uploads_ready)

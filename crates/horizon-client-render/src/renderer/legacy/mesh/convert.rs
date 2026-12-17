@@ -31,11 +31,12 @@ pub(in super::super) struct Scratch {
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
     pub(in super::super) solid_mode: Arc<std::sync::atomic::AtomicU8>,
-    pub(super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
+    pub(in super::super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
     honey: Option<honey::Layers>,
     software_vertices: bool,
 }
 pub(in super::super) struct Converted {
+    pub modes: [u8; 2],
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
     pub edge_boxes: dx::SolidEdges,
@@ -138,13 +139,13 @@ impl Scratch {
         vertices.clear();
         vertices.reserve(mesh.solid.len() + mesh.translucent.len());
         let offset = section_offset(key);
+        let solid_mode = dx::SolidMode::load(&self.solid_mode);
+        let clip_clusters = solid_mode.clips_clusters(self.software_vertices);
         let mut solid_bounds =
-            (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
+            (clip_clusters && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
-        let solid_mode = dx::SolidMode::load(&self.solid_mode);
-        let build_faces =
-            self.software_vertices && thresholds.is_some() && solid_mode != dx::SolidMode::Fine;
+        let build_faces = thresholds.is_some() && solid_mode.uses_face_bands();
         for (i, part) in self
             .groups
             .iter()
@@ -199,7 +200,7 @@ impl Scratch {
             }
         }
         let mut edge_boxes = dx::SolidEdges::default();
-        if self.software_vertices && solid_mode.uses_edge_index() && !solid.is_empty() {
+        if solid_mode.uses_edge_index() && !solid.is_empty() {
             let _span = crate::spans::guard("d3d9_solid_edge_index");
             for packet in &mut solid {
                 let first = packet.first as usize;
@@ -209,7 +210,7 @@ impl Scratch {
                 );
             }
         }
-        if self.software_vertices {
+        if clip_clusters {
             // Fine boxes use the remaining section budget and follow vertex order.
             for packet in &mut solid {
                 let width = fine_cluster_vertices(packet.count) as usize;
@@ -279,7 +280,7 @@ impl Scratch {
             let plan = dx::AlphaPlan::build_measured(
                 &self.groups[..pages],
                 vertices,
-                ts_mode == dx::TsMode::ViewTrim as u8 && self.software_vertices,
+                ts_mode == dx::TsMode::ViewTrim as u8,
                 crate::spans::recording_here(),
             )?;
             Alpha::Spatial(Box::new(plan))
@@ -299,6 +300,7 @@ impl Scratch {
         });
         phases.lap("d3d9_mesh_shadow");
         Ok(Converted {
+            modes: [ts_mode, solid_mode as u8],
             solid,
             solid_bounds,
             solid_clusters: solid_clusters.into_boxed_slice(),

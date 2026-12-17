@@ -1,4 +1,4 @@
-# DX9 Solid trial on software vertex processing
+# DX9 Solid trials
 
 The three standing TS2 test-world captures measured 8.68–8.99 ms/frame in
 `terrain solid` and 0.39–0.40 ms in `terrain indices/cold draws` with TS2
@@ -462,3 +462,91 @@ vertices with real checks is a valid result. A missing B comparison can
 still leave four valid C/A pairs, and vice versa. Review the paired deltas,
 frame time, p95, uploads and draw counts. Repeat a location if results are
 ambiguous enough to affect the decision.
+
+## Terrain regression suite on SWVP and HWVP
+
+The reference is the terrain policy on main at
+`ae1211cb0b95ed4ac32db5074ef6f349a6430620`, including Entity. A and B run
+in the same executable. Common instrumentation, data structures and dispatch
+glue are shared. This comparison isolates terrain policy changes. A separate
+stock executable would be needed to price the common code.
+
+Run `/profiler start client terrain_auto` once per location. Use the test
+world on N455/GMA3150 and the warehouse and mall on each of N455/GMA3150,
+640M/310M and M320/4570. Stand in the usual spot and leave 1.5 blocks
+clear to either side. Keep graphics, view direction, resolution and power
+settings fixed. Leave block face culling on. A binding FPS cap or VSync can
+hide throughput changes. Inspect the recorded effective settings and actual
+VP mode. No settings are saved or forced.
+
+The schedule is `ABBA CDEFGHBIJ JIBHGFEDC ABBA`. It takes 21 min 40 s.
+Each 50 s slot rebuilds meshes, allows 20 s of warmup and records three
+ten-second camera cycles. An arm that misses readiness cannot supply a full
+window. Rebuilds include consecutive identical arms. The first and last
+ABBA groups give four locally paired B minus A differences with balanced
+ordering. The two mirrored passes in between diagnose individual steps.
+Their B slots are controls for nearby variants only.
+
+| Arm | Translucency | Solid | Contrast |
+| --- | --- | --- | --- |
+| A | Main page order and honey handling | Main per-device policy | Reference |
+| B | Spatial with view clipping | Detail edges and plan reuse | B−A total |
+| C | Spatial order | Main per-device policy | C−A TS order and batching |
+| D | Spatial with view clipping | Main per-device policy | D−C TS view clipping |
+| E | Same as D | Fine clusters on both devices | E−D HWVP clusters, SWVP repeat control |
+| F | Same as D | E plus face bands | F−E face planes |
+| G | Same as D | F with 128-vertex gap threshold | G−F splitting |
+| H | Same as D | G plus edge groups | H−G edges |
+| I | Same as B | B with direct planning | I−B net cache benefit when positive |
+| J | Same as B | B with interior probes | J−B optional gaps |
+
+B minus H tests detail edges. Interpret a step only when its counters
+show work in that scene. Two samples per step are diagnostic. Repeat any
+small or inconsistent result before choosing a device-specific policy.
+The reference keeps the old SWVP cluster clipper and 512-vertex threshold.
+On HWVP it skips both as main did. B uses the same conservative visibility
+and range construction on both paths. HWVP retains compact vertex buffers
+and cached multi-range index buffers. SWVP keeps direct ranges. Inspect
+Solid index uploads when assessing HWVP.
+
+### Server walk
+
+Use `/profiler start client terrain_walk_a` and
+`/profiler start client terrain_walk_b` for two separate traversals from
+the same starting position. End each with `/profiler stop client`.
+The capture starts immediately. A readiness message after the initial
+reload (at least ten seconds) marks the first measured window. Walk about
+150 seconds at the same speed, route and direction. Neither command
+moves the camera or changes policy en route. Leave normal streaming,
+entities and edits active. The two runs share no deterministic replay.
+Compare route distance, section crossings, uploads, cold frames and
+population before drawing conclusions. Stop, disconnect or normal
+completion restores the default policy and drops diagnostic counters.
+
+### Reading evidence
+
+Open [the offline report](../tools/d3d9/terrain-report.html) as a local
+HTML file in a browser with DecompressionStream. Select one or several
+finished v1 profiles, or exactly the two walks for a paired report. It
+also reads the previous Solid7 captures. No network or game assets are
+needed. The Rust `dx9_ts` example remains available for Solid7.
+
+The report compares complete five-second blocks, including slow frames
+and uploads after warmup. The walk uses equal numbers of blocks. The
+slot table reports mean frame times and the median of short-window p95
+and p99 values. Each primary delta is the median of four paired differences.
+Preserve individual differences, Entity, Present and upload figures when
+judging a result. Watch for stale layouts, inactive stages, altered graphics,
+missing motion, hidden frames or resets. The detailed TS order/clip clocks
+are sampled during warmup only. Measured slots retain stage spans and
+constant-cost counters. Solid vertices and bridged gaps are end-of-block
+snapshots of resident batches. Counts of cuts precede range coalescing.
+
+The DX9 CPU counter sums render-thread kernel plus user time from
+GetThreadTimes around begin and draw submission, ending before Present.
+Windows accounting is coarse, so only interpret it over many frames.
+Encode, Present and section-upload intervals are elapsed times. Driver
+waits can contribute to those elapsed times. Neither driver worker CPU
+nor GPU execution is isolated by these measurements. The cache-validation
+and batch spans nest inside planning. The aggregate terrain time adds
+cache maintenance, planning, Solid drawing and translucency once each.

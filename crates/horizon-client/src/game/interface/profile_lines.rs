@@ -274,6 +274,26 @@ pub(super) fn dx9_sweep_stopped(status: &str) -> Notice {
     ))
 }
 
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_auto() -> Notice {
+    say(tr("horizon.perf.terrain_auto", &[]))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_wait() -> Notice {
+    say(tr("horizon.perf.terrain_wait", &[]))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_go() -> Notice {
+    say(tr("horizon.perf.terrain_go", &[]))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_unready() -> Notice {
+    fail(tr("horizon.perf.terrain_unready", &[]))
+}
+
 pub(super) fn marked(name: &str) -> Notice {
     bar("horizon.perf.marked", &[Text::literal(name)])
 }

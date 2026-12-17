@@ -134,7 +134,11 @@ impl Experiment {
     }
 }
 
-type Pose = (glam::DVec3, f32, f32);
+pub(super) type Pose = (glam::DVec3, f32, f32);
+
+pub(super) fn sweep(elapsed: f64, base: Pose) -> Pose {
+    route(Experiment::SolidSweep, elapsed, base)
+}
 
 fn route(experiment: Experiment, elapsed: f64, (mut eye, yaw, pitch): Pose) -> Pose {
     // Every moving slot spans whole ten-second cycles, independent of frame rate.
@@ -240,6 +244,9 @@ impl Game<'_> {
     /// A render-only offset. Dropping the trial on completion or cancellation
     /// restores the ordinary camera without moving or rotating the player.
     pub(in crate::game) fn ts_trial_view(&mut self, base: Pose) -> Pose {
+        if let Some(trial) = &mut self.profile.terrain {
+            return trial.view(self.profile.perf.now(), base);
+        }
         if let Some(trial) = &mut self.profile.ts_trial
             && (matches!(trial.experiment, Experiment::Turn | Experiment::Strafe)
                 || trial.experiment.moving_solid())
@@ -264,7 +271,7 @@ impl Game<'_> {
     }
 
     pub(in crate::game) fn finish_ts_on_logout(&mut self) {
-        if self.profile.ts_trial.is_some() {
+        if self.profile.ts_trial.is_some() || self.profile.terrain.is_some() {
             let _ = self.stop_profile(StopReason::Disconnected);
         }
     }
@@ -405,6 +412,10 @@ impl Game<'_> {
     }
 
     pub(super) fn advance_ts_trial(&mut self, now: f64) {
+        if self.profile.terrain.is_some() {
+            self.advance_terrain_trial(now);
+            return;
+        }
         if !self.check_solid_trial(now) {
             return;
         }
@@ -629,6 +640,7 @@ impl Game<'_> {
     }
 
     pub(super) fn end_ts_trial(&mut self) {
+        self.end_terrain_trial();
         if let Some(trial) = self.profile.ts_trial.take() {
             self.profile
                 .stopped_after

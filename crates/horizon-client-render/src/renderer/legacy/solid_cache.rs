@@ -110,7 +110,7 @@ impl SolidCache {
         let screen_gap = clip.is_some_and(|c| c.mode == dx::SolidMode::ScreenGap);
         let direct = clip.is_some_and(|c| c.mode == dx::SolidMode::DirectPlan);
         self.direct = false;
-        let face_bands = sides && clip.is_some_and(|c| c.mode != dx::SolidMode::Fine);
+        let face_bands = sides && clip.is_some_and(|c| c.mode.uses_face_bands());
         let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());
         let hierarchy = edges && clip.is_some_and(|c| c.mode == dx::SolidMode::Contained);
         let interior = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Interior);

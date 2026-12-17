@@ -23,12 +23,15 @@ pub enum SolidMode {
     DetailEdges,
     ScreenGap,
     DirectPlan,
+    // Compare the existing SWVP cluster clipper on HWVP, before face bands.
+    Clusters,
 }
 
 impl SolidMode {
     pub fn load(cell: &AtomicU8) -> Self {
         match cell.load(Ordering::Relaxed) {
             x if x == Self::Fine as u8 => Self::Fine,
+            x if x == Self::Clusters as u8 => Self::Clusters,
             x if x == Self::Tight as u8 => Self::Tight,
             x if x == Self::Interior as u8 => Self::Interior,
             x if x == Self::Faces as u8 => Self::Faces,
@@ -43,6 +46,16 @@ impl SolidMode {
         }
     }
 
+    /// Fine is the pre-branch reference. Main clipped clusters only on SWVP.
+    /// Mesh construction and frame planning must agree on this decision.
+    pub fn clips_clusters(self, software: bool) -> bool {
+        software || self != Self::Fine
+    }
+
+    pub fn uses_face_bands(self) -> bool {
+        !matches!(self, Self::Fine | Self::Clusters)
+    }
+
     pub fn uses_edge_index(self) -> bool {
         matches!(self, Self::Edges | Self::Contained | Self::DrawFog) || self.builds_detail()
     }
@@ -54,6 +67,15 @@ impl SolidMode {
 
     pub fn clips_detail(self) -> bool {
         matches!(self, Self::DetailEdges | Self::ScreenGap | Self::DirectPlan)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn terrain_gap(self, software: bool, original: Option<u32>) -> Option<u32> {
+        if !software && self.clips_clusters(false) {
+            self.split_threshold(Some(crate::SOLID_GAP_VERTICES))
+        } else {
+            self.split_threshold(original)
+        }
     }
 
     pub fn split_threshold(self, original: Option<u32>) -> Option<u32> {
@@ -295,6 +317,23 @@ impl SolidWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vp_changes_submission_but_not_optimized_visibility() {
+        use SolidMode::*;
+        assert!(!Fine.clips_clusters(false));
+        assert!(Fine.clips_clusters(true));
+        assert_eq!(Fine.terrain_gap(false, None), None);
+        assert_eq!(Fine.terrain_gap(true, Some(512)), Some(512));
+        assert!(!Clusters.uses_face_bands());
+        for mode in [Clusters, Faces, Tight, Edges, DetailEdges, ScreenGap, DirectPlan] {
+            assert!(mode.clips_clusters(false) && mode.clips_clusters(true));
+            assert_eq!(mode.terrain_gap(false, None), mode.terrain_gap(true, Some(512)));
+            assert_eq!(mode.uses_face_bands(), mode != Clusters);
+            assert_eq!(mode.terrain_gap(true, None), None);
+        }
+        assert_eq!(DetailEdges.terrain_gap(false, None), Some(128));
+    }
     fn face(axis: usize, positive: bool, p: f32) -> [Vertex; 4] {
         [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[a, b]| {
             let mut pos = [p; 3];

@@ -1,0 +1,113 @@
+//! Opt-in counters for the DX9 terrain regression suite. No GPU queries.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Window {
+    frames: u64,
+    hidden: u64,
+    cpu_frames: u64,
+    cpu: Duration,
+    encode: Duration,
+    present: Duration,
+    upload: Duration,
+    sections: u64,
+    draws: u64,
+    binds: u64,
+    mesh: u64,
+    indices: u64,
+    pub(super) solid_indices: u64,
+    solid: u64,
+    hits: u64,
+    cold: u64,
+    direct: u64,
+    faces: u64,
+    edge_tests: u64,
+    edge_cut: u64,
+    detail_tests: u64,
+    detail_cut: u64,
+    gap_tests: u64,
+    gap_cut: u64,
+    alpha: [u64; 4],
+}
+
+impl Renderer {
+    pub(super) fn record_terrain_frame(&mut self, shown: bool, cpu: Option<Duration>) {
+        let Some(w) = &mut self.terrain_probe else {
+            return;
+        };
+        w.frames += 1;
+        w.hidden += u64::from(!shown);
+        if let Some(cpu) = cpu {
+            w.cpu_frames += 1;
+            w.cpu += cpu;
+        }
+        w.encode += self.last_encode;
+        w.present += self.last_wait;
+        w.upload += self.upload_cpu;
+        w.sections += self.drawn_sections as u64;
+        w.draws += self.device.draws;
+        w.binds += self.device.binds;
+        w.mesh += self.device.mesh_uploads;
+        w.indices += self.device.index_uploads;
+        w.solid += self.solid_draws;
+        w.hits += u64::from(self.solid_reused);
+        w.cold += u64::from(self.uncached_mesh_bytes > 0);
+        let c = &self.solid_cache;
+        w.direct += u64::from(c.direct);
+        w.faces += c.face_trimmed;
+        w.edge_tests += c.edge_tests;
+        w.edge_cut += c.edge_trimmed;
+        w.detail_tests += c.detail_tests;
+        w.detail_cut += c.detail_trimmed;
+        w.gap_tests += c.gap_tests;
+        w.gap_cut += c.interior_trimmed;
+        for (total, sample) in w.alpha.iter_mut().zip(self.translucent_stats) {
+            *total += sample;
+        }
+    }
+
+    // Read and reset in one operation. Only allocate the marker once per block.
+    pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
+        let w = std::mem::replace(&mut self.terrain_probe, enable.then(Window::default))?;
+        let [draws, vertices, _, cold_bytes, _, bridged, ..] = self.solid_workload();
+        Some(format!(
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} sample_draws={draws} sample_vertices={vertices} sample_cold={cold_bytes} sample_bridged={bridged} resets={}",
+            w.frames, w.hidden, w.cpu_frames, w.cpu.as_nanos(), w.encode.as_nanos(),
+            w.present.as_nanos(), w.upload.as_nanos(), w.sections, w.draws, w.binds,
+            w.mesh, w.indices, w.solid_indices, w.solid, w.hits, w.cold, w.direct,
+            w.faces, w.edge_tests, w.edge_cut, w.detail_tests, w.detail_cut, w.gap_tests,
+            w.gap_cut, w.alpha[0], w.alpha[1], w.alpha[2], w.alpha[3], self.device.resets,
+        ))
+    }
+
+    /// Called outside measurement, after pending uploads have drained.
+    pub fn terrain_inventory(&self) -> String {
+        use std::sync::atomic::Ordering;
+        let expected = [
+            self.convert_scratch.ts_mode.load(Ordering::Relaxed),
+            self.convert_scratch.solid_mode.load(Ordering::Relaxed),
+        ];
+        let mut stale = 0usize;
+        let mut pages = 0usize;
+        let mut spatial = 0usize;
+        let mut bounds = 0usize;
+        let mut solid = 0usize;
+        for section in self.sections.values() {
+            stale += usize::from(section.modes != expected);
+            solid += usize::from(!section.solid.is_empty());
+            bounds += usize::from(section.solid_bounds.is_some());
+            match &section.translucent {
+                mesh::Alpha::Pages(_) => pages += 1,
+                mesh::Alpha::Spatial(_) => spatial += 1,
+                mesh::Alpha::Empty => {}
+            }
+        }
+        let (clip, timed, order, index) = self.ts_plan_inventory();
+        format!(
+            "stale={stale} solid={solid} bounds={bounds} pages={pages} spatial={spatial} clip_bytes={clip} timed={timed} order_ns={} clip_ns={} face_bytes={} edge_bytes={} detail_bytes={} mesh_bytes={} gpu_bytes={} plan_bytes={} resets={}",
+            order.as_nanos(), index.as_nanos(), self.solid_face_bytes(), self.solid_edge_bytes(),
+            self.solid_detail_bytes(), self.mesh_bytes, self.gpu_mesh_bytes,
+            self.solid_cache.bytes(), self.device.resets,
+        )
+    }
+}

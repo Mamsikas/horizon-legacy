@@ -54,6 +54,7 @@ impl Alpha {
     }
 }
 pub(super) struct Section {
+    pub modes: [u8; 2],
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
     pub edge_boxes: dx::SolidEdges,
@@ -656,6 +657,7 @@ impl Renderer {
             ready.shadow = Arc::new(self.convert_scratch.compress(&ready.shadow).unwrap());
         }
         let convert::Converted {
+            modes,
             solid,
             solid_bounds,
             solid_clusters,
@@ -686,6 +688,7 @@ impl Renderer {
         self.sections.insert(
             key,
             Section {
+                modes,
                 solid,
                 solid_bounds,
                 solid_clusters,
@@ -1236,6 +1239,7 @@ mod tests {
         let moved = [-2, 5, 3];
         let neighbour = ([-1, 5, 3], 20);
         let mut section = Section {
+            modes: [0; 2],
             solid: Vec::new(),
             solid_bounds: None,
             solid_clusters: Box::default(),

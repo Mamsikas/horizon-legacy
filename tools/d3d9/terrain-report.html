@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Horizon DX9 · Профили ландшафта</title>
+<style>
+*{box-sizing:border-box}body{background:#10161c;color:#e0e7eb;font:16px/1.55 system-ui,sans-serif;max-width:1450px;margin:3vw auto;padding:1.3rem}
+h1{font-weight:600;letter-spacing:-.04em;margin:0;font-size:clamp(1.5rem,3vw,2.4rem)}
+small{color:#77d6bb;letter-spacing:.09em;font-weight:650}
+p{max-width:86ch;color:#acbdc8}input{font:inherit;max-width:100%}
+input::file-selector-button{background:#79e3c0;color:#0d2c26;border:0;border-radius:5px;padding:.7rem 1rem;margin-right:.8rem;font-weight:650;cursor:pointer}
+pre{padding:1.2rem;border:1px solid #33414e;background:#141f28;border-radius:8px;overflow:auto;tab-size:12;line-height:1.65}
+summary{cursor:pointer;color:#99d9f2}b{color:#fff}
+</style>
+<small>HORIZON / DIRECT3D 9</small>
+<h1>Сравнение профилей ландшафта</h1>
+<p>Выберите файлы Solid7, один автоматический тест или пару A и B одного маршрута. Обработка идёт локально. Данные остаются в браузере.</p>
+<input type="file" id="files" multiple accept=".hzperf" aria-label="Профили Horizon">
+<pre id="report" aria-live="polite">Выберите профили .hzperf</pre>
+<details><summary>Как читать результат</summary>
+<p>В сводке показаны медианы парных разностей в миллисекундах на кадр. Для B−A отрицательное время означает ускорение. В Solid7 вариант C обходит кэш, поэтому положительная разность C−A по планированию означает выигрыш кэша. Сверяйте её с полным временем кадра и разбросом между парами.</p>
+<p><b>frame</b> — среднее время кадра, <b>tail</b> и <b>p99</b> — медианы p95 и p99 коротких окон. Для Solid7 используется p95 из HealthSample. <b>cpu</b> — время потока рендера во время кодирования DX9 по GetThreadTimes. <b>encode</b>, <b>present</b> и <b>upload</b> измерены по настенным часам. Драйвер может ждать GPU. <b>validate</b> и <b>batch</b> входят в <b>plan</b>. Время terrain складывается из terrain cache, plan, solid и ts.</p>
+<p><b>hits</b> и <b>cold</b> в процентах кадров. <b>indices</b> и <b>mesh</b> в байтах на кадр. <b>vertices</b> — выборка вершин резидентных пакетов Solid, <b>alpha</b> — вершины TS. <b>faces</b>, <b>edge</b>, <b>detail</b>, <b>gap</b> — вершины до объединения диапазонов. <b>rss</b> — память процесса в МБ.</p>
+</details>
+<script>
+'use strict'
+// Offline reader for the v1 Capture fields in horizon-perf-format. No network access.
+const ORDER = 'ABBACDEFGHBIJJIBHGFEDCABBA'
+const S7 = 'BACCABACBBCA'
+const decoder = new TextDecoder()
+const fmt = (n, p=3) => Number.isFinite(n) ? n.toFixed(p) : '—'
+const diff = n => (n > 0 ? '+' : '') + fmt(n)
+const sum = (rows, k) => rows.reduce((n, r) => n + Number(r[k] || 0), 0)
+function median(values) {
+  const a = values.filter(Number.isFinite).sort((a,b) => a-b)
+  const i = Math.floor(a.length / 2)
+  return a.length % 2 ? a[i] : (a[i-1] + a[i]) / 2
+}
+function check(ok, message) {
+  if (!ok) throw new Error(message)
+}
+
+class Proto {
+  constructor(bytes) {
+    this.data = bytes
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+    this.i = 0
+  }
+  variable() {
+    let n = 0
+    for (let m = 1, i = 0; i < 10; m *= 128, i++) {
+      const b = this.view.getUint8(this.i++)
+      n += (b & 127) * m
+      if (b < 128) return n
+    }
+    throw new Error('Неверный varint')
+  }
+  float() {
+    const n = this.view.getFloat32(this.i, true)
+    this.i += 4
+    return n
+  }
+  *fields() {
+    while (this.i < this.data.length) {
+      const tag = this.variable()
+      const id = tag >>> 3
+      switch (tag & 7) {
+        case 0: yield [id, this.variable()]; break
+        case 1: yield [id, this.view.getFloat64(this.i,true)]; this.i += 8; break
+        case 2: {
+          const len = this.variable()
+          const end = this.i + len
+          check(end <= this.data.length, 'Оборванное поле')
+          yield [id,this.data.subarray(this.i,end)]
+          this.i = end
+          break
+        }
+        case 5: yield [id,this.float()]; break
+        default: throw new Error('Неподдерживаемое поле protobuf')
+      }
+    }
+  }
+}
+const fields = bytes => bytes ? Object.fromEntries(new Proto(bytes).fields()) : {}
+function unpack(bytes, type) {
+  if (!bytes) return []
+  const r = new Proto(bytes), values = []
+  while (r.i < bytes.length) values.push(r[type]())
+  return values
+}
+function capture(bytes) {
+  let format, start, stop
+  const strings = new Map(), marks = [], health = [], spans = []
+  for (const [id,v] of new Proto(bytes).fields()) {
+    if (id === 1) format = v
+    if (![2,3,7,9,13,23].includes(id)) continue
+    const f = fields(v)
+    if (f[1] !== 1) continue
+    if (id === 2) start = f
+    if (id === 3) strings.set(f[2] || 0,decoder.decode(f[3]))
+    if (id === 7) {
+      const name = decoder.decode(f[3])
+      if (!name.startsWith('DX9 ')) continue
+      const kv = Object.fromEntries([...name.matchAll(/(?:^|\s)(\w+)=([^\s]+)/g)].map(m => [m[1],m[2]]))
+      marks.push({...kv, t:f[2]||0, name})
+    }
+    if (id === 9) health.push({t:f[2]||0,p95:f[10],p99:f[11],rss:f[17],entities:f[25]||0})
+    if (id === 13) spans.push(f)
+    if (id === 23) stop = f
+  }
+  check(format === 1 && start && stop, 'Нужен завершённый профиль клиента .hzperf v1')
+  check(!fields(stop[4])[6], 'Профайлер потерял сообщения')
+  const machine = fields(start[7]), build = fields(start[6])
+  const host = [machine[4],machine[10],build[4],build[2]].map(v=>decoder.decode(v)).join(' / ')
+  const blocks = []
+  for (const f of spans) {
+    if (strings.get(f[2]||0) !== 'Render thread') continue
+    const ids = unpack(f[7],'variable'), wall = unpack(f[9],'float')
+    check(ids.length === wall.length, 'Неполные интервалы Render thread')
+    const times = Object.create(null)
+    ids.forEach((id,i) => {
+      const key = strings.get(id)
+      times[key] = (times[key]||0) + wall[i]
+    })
+    blocks.push({start:f[4]||0, seconds:f[5], n:f[6]||0, times})
+  }
+  check(blocks.length, 'Нет интервалов Render thread')
+  return {host,marks,blocks,health,stop:stop[2],reason:stop[3]}
+}
+
+function times(c, begin, end) {
+  const blocks = c.blocks.filter(b => b.start >= begin && b.start + b.seconds <= end)
+  const n = sum(blocks,'n'), seconds = sum(blocks,'seconds')
+  const health = c.health.filter(h => h.t > begin && h.t <= end)
+  const ms = key => sum(blocks.map(b=>b.times),key) / n
+  const plan = ms('terrain indices/cold draws'), solid = ms('terrain solid')
+  const ts = ms('terrain translucent')
+  return {
+    n, seconds, plan, solid, ts, terrain:ms('terrain cache')+plan+solid+ts,
+    validate:ms('d3d9_solid_validate'), batch:ms('d3d9_solid_batch'),
+    entities:ms('entities'), prep:ms('pr_entities'), present:ms('d3d9_present'),
+    frame:1000*seconds/n, tail:median(health.map(h=>h.p95)),
+    rss:median(health.map(h=>h.rss)), population:median(health.map(h=>h.entities)),
+  }
+}
+
+function graphics(m) {
+  if (!m) return ''
+  return ['software_vp','size','sides','world_scale','color_bits','render_chunks',
+    'effective_chunks','terrain_chunks','fov','vsync','max_fps','mipmaps','fog_effective',
+    'cave_culling','entity_culling','async_motion','async_mobs','animated_textures']
+    .map(k=>k+'='+m[k]).join(' ')
+}
+const within = (rows, key, expected) => rows.every(b=>Number(b[key])===expected)
+function oldSlot(c, slot, arm) {
+  const from = (slot-1)*60+20, to = from+40
+  const at = m => Number(m.slot) === slot && m.arm === arm
+  const hit = name => c.marks.find(m => at(m) && m.name.startsWith(name))
+  const m = c.marks.find(m=>at(m) && m.trial==='solid7_abc' && m.phase==='measure')
+  check(m && m.t <= from && c.stop >= to, 'неполный слот')
+  const g = graphics(hit('DX9 graphics phase=measure '))
+  const x = times(c,from,to)
+  const work = c.marks.filter(r=>r.name.startsWith('DX9 Solid work ') && at(r) && r.t >= from && r.t < to)
+  const total = k=>sum(work,k)
+  const frames = total('detail_frames'), direct = total('direct_frames'), hits = total('reused_frames')
+  check(g && x.seconds===40 && x.n>0 && total('detail_tests_sum')>0, 'нет данных по движению или детализации')
+  check(Math.min(total('shifted'),total('turned')) >= .9*Math.max(x.n,total('view_steps')), 'неполное движение')
+  check(arm==='B' ? total('gap_tests_sum')>0 : !total('gap_tests_sum'), 'не совпал режим проверок')
+  check(arm==='C' ? direct>0 && direct<=frames && !hits && direct+total('cold_frames')>=frames : !direct,
+    'не подтверждён режим кэша')
+  return {...x,slot,arm,g,hits:100*hits/frames,cold:100*total('cold_frames')/frames,
+    vertices:sum(work,'vertices')/work.length,draws:sum(work,'draws')/work.length,
+    mesh:total('mesh_upload_bytes')/frames, gap:total('gap_removed_sum')/frames}
+}
+
+function newSlot(c, slot, arm, limit=Infinity) {
+  const at = m => Number(m.slot) === slot && m.arm === arm
+  const find = name => c.marks.find(m => at(m) && m.name.startsWith(name))
+  const start = find('DX9 terrain measure '), inv = find('DX9 terrain inventory ')
+  const g = graphics(find('DX9 graphics phase=terrain '))
+  check(start && inv && g, 'нет полного прогрева')
+  const auto = start.kind==='auto'
+  const hw = g.includes('software_vp=false')
+  const needsBoxes = !hw || !'ACD'.includes(arm)
+  if (inv.solid !== undefined) {
+    check(Number(inv.bounds)===(needsBoxes ? Number(inv.solid) : 0), 'не совпал индекс границ секций')
+  }
+  const from = Number(start.from)
+  const work = c.marks.filter(m => at(m) && m.name.startsWith('DX9 terrain block ')).slice(0,limit)
+  check(work.length && (!auto || (work.length===6 && from===(slot-1)*50+20)), 'неполное окно')
+  check(work.every((b,i)=>Number(b.end)===from+5*(i+1) && Number(b.late)<1), 'разрыв окна')
+  check(!Number(inv.stale) && !(arm==='A' ? Number(inv.spatial) : Number(inv.pages)), 'смешаны меши разных вариантов')
+  check(within(work,'hidden',0) && within(work,'resets',Number(inv.resets)), 'потеря устройства или скрытые кадры')
+  const total = k=>sum(work,k)
+  const n = total('frames')
+  check(n && total('cpu_frames')===n && Math.abs(total('n')-n)<=Math.max(2,.01*n), 'неполный счётчик CPU')
+  if (auto) check(Math.min(total('shifted'),total('turned')) >= .9*Math.max(n,total('steps')), 'камера не двигалась')
+  check(arm==='I' ? total('direct')>0 && !total('hits') && total('direct')+total('cold')>=n : !total('direct'),
+    'не совпал режим кэша')
+  const x = times(c, from, from+work.length*5)
+  check(x.n>0 && x.seconds===work.length*5, 'нет полных интервалов Render thread')
+  const per = k=>total(k)/n
+  const resident = work.filter(w=>Number(w.sample_cold)===0)
+  return {...x,slot,arm,g,auto,blocks:work.length,frame:total('wall_ms')/total('n'),
+    cpu:per('cpu_ns')/1e6,encode:per('encode_ns')/1e6,present:per('present_ns')/1e6,
+    upload:per('upload_ns')/1e6,tail:median(work.map(b=>Number(b.p95))),
+    p99:median(work.map(b=>Number(b.p99))),slow:100*per('over50'),
+    hits:100*per('hits'),cold:100*per('cold'),sections:per('sections'),draws:per('solid_draws'),
+    vertices:sum(resident,'sample_vertices')/resident.length,mesh:per('mesh_bytes'),
+    indices:per('solid_ib'),alpha:per('ts_vertices'),alphaDraws:per('ts_draws'),
+    faces:per('faces'),edge:per('edge_cut'),detail:per('detail_cut'),gap:per('gap_cut'),
+    tests:per('detail_tests'),probes:per('gap_tests'),clip:Number(inv.clip_bytes),
+    distance:total('distance'),crossings:total('crossings'),population:per('entities'),
+    busy:per('backlog'),chunks:per('chunks'),work}
+}
+
+function pairs(rows, ids, label, print, cache=false) {
+  const ps = ids.map(([i,j])=>[rows.get(i),rows.get(j)]).filter(([l,r])=>l && r && l.g===r.g)
+  if (!ps.length) return print(label+'   нет сопоставимых пар')
+  const deltas = key=>ps.map(([l,r])=>r[key]-l[key])
+  const d = key=>median(deltas(key))
+  const pct = key=>median(ps.map(([l,r])=>100*(r[key]/l[key]-1)))
+  print(label+'   '+ps.length+'/'+ids.length+'   Δкадр '+diff(d('frame'))+' мс   ΔFPS '+fmt(median(ps.map(([l,r])=>100*(l.frame/r.frame-1))),2)+'%   Δp95 '+diff(d('tail')))
+  if (Number.isFinite(d('cpu'))) {
+    print('   ΔCPU DX9 '+diff(d('cpu'))+' мс ('+fmt(pct('cpu'),2)+'%)   Δencode '+diff(d('encode'))+
+      '   ΔPresent '+diff(d('present'))+'   ΔIB Solid '+fmt(d('indices'),0)+' Б/кадр')
+  }
+  print('   Δterrain '+diff(d('terrain'))+'   Δплан '+diff(d('plan'))+'   ΔSolid '+diff(d('solid'))+
+    '   ΔTS '+diff(d('ts'))+'   ΔEntity '+diff(d('entities')))
+  for (const k of cache ? ['plan','frame'] : ['cpu','frame']) {
+    const ds = deltas(k)
+    if (ds.length && ds.every(Number.isFinite)) print('   '+k+'   '+ds.map(diff).join('   '))
+  }
+  if (cache) {
+    const ds = deltas('plan')
+    print('   Кэш · медиана попаданий '+fmt(median(ps.map(([a])=>a.hits)),1)+'%   Δвалидация '+diff(d('validate'))+'   Δсборка '+diff(d('batch')))
+    const consistent = ds.every(v=>v>0) || ds.every(v=>v<0)
+    const call = ps.length<4 || !consistent ? 'Нет устойчивого знака во всех четырёх парах'
+      : d('plan')>0 ? 'Кэш сокращал планирование во всех парах' : 'Прямое построение быстрее во всех парах'
+    print('   '+call+'. Положительное Δплан означает выигрыш кэша.')
+  }
+  if (Math.abs(d('population'))>Math.max(5,.1*median(ps.map(([a])=>a.population)))) print('   Внимание, состав сцены заметно изменился.')
+  if (ps.some(([l,r])=>l.auto===false && Math.abs(r.distance-l.distance)>Math.max(5,.1*l.distance)))
+    print('   Длина маршрутов различается. Вывод об изменении скорости ненадёжен.')
+}
+function report(c, print) {
+  print(c.host)
+  const suite = c.marks.find(m=>m.name.startsWith('DX9 terrain suite '))
+  const old = !suite
+  if (old) {
+    check(c.marks.some(m=>m.trial==='solid7_abc'), 'Ожидается Solid7 или terrain_auto / terrain_walk')
+    check(c.marks.some(m=>m.name.startsWith('DX9 detail probe ') && m.status==='ok'), 'Solid7 не прошёл прогрев')
+  } else {
+    check(suite.v==='1','Неподдерживаемая версия теста')
+    print('main '+suite.main)
+  }
+  if (c.reason!==1) print('Внимание, запись прервана. Учитываются только полные окна.')
+  const walk = !old && suite.auto==='false'
+  const order = old ? S7 : walk ? c.marks.find(m=>m.name.startsWith('DX9 terrain warmup '))?.arm : ORDER
+  check(order,'Нет начала замера')
+  const rows = new Map()
+  for (let i=0;i<order.length;i++) {
+    try {
+      const r = (old ? oldSlot : newSlot)(c,i+1,order[i])
+      rows.set(i+1,r)
+    } catch (e) { print('Пропуск '+(i+1)+order[i]+' · '+e.message) }
+  }
+  check(rows.size,'Нет пригодных окон')
+  const values = Array.from(rows.values())
+  const settings = new Set(values.map(r=>r.g))
+  for (const s of settings) print(s)
+  if (settings.size>1) print('Настройки менялись. Исключены пары с разными параметрами.')
+  if (old) {
+    const group = arm=>Array.from({length:4},(_,i)=>3*i+1+order.slice(3*i,3*i+3).indexOf(arm))
+    const compare = arm=>group('A').map((a,i)=>[a,group(arm)[i]])
+    pairs(rows,compare('C'),'Кэш Solid7 · C без кэша минус A',print,true)
+    pairs(rows,compare('B'),'Проверка внутренних разрывов · B минус A',print)
+  } else if (!walk) {
+    pairs(rows,[[1,2],[4,3],[23,24],[26,25]],'Основное сравнение · B минус A',print)
+    const steps = [
+      [4,5,'C−A пространственный порядок TS'],[5,6,'D−C отсечение TS'],
+      [6,7,'E−D кластеры HWVP или контроль SWVP'],[7,8,'F−E плоскости граней'],
+      [8,9,'G−F порог 128'],[9,10,'H−G края'],[10,11,'B−H детализация'],
+      [11,12,'I−B без кэша'],[11,13,'J−B внутренние разрывы']
+    ]
+    for (const [l,r,title] of steps) pairs(rows,[[l,r],[27-l,27-r]],title,print)
+    if (values.some(r=>r.g.includes('sides=false'))) print('Отключено отсечение граней. Проверки плоскостей и краёв не показательны.')
+    if (values.some(r=>r.g.includes('vsync=true'))) print('Включена вертикальная синхронизация. Проверьте потолок FPS.')
+    if (!values.some(r=>r.faces)) print('По плоскостям не удалено ни одной вершины.')
+    if (!values.some(r=>r.edge)) print('На краях не удалено ни одной вершины.')
+    if (!values.some(r=>r.clip)) print('Нет индекса отсечения TS. Эффект этого шага не измерен.')
+    if (!values.some(r=>r.tests)) print('Нет проверок детализации.')
+    if (!values.some(r=>r.probes)) print('Нет проверок внутренних разрывов.')
+  } else {
+    const r = values[0]
+    print('Ходьба '+r.arm+' · '+r.seconds+' с · '+fmt(r.distance,1)+' блока · границ секций '+r.crossings+
+      ' · секций/кадр '+fmt(r.sections,1)+' · чанков '+fmt(r.chunks,1)+' · очередь '+fmt(r.busy,1))
+    if (!r.distance) print('Движение не зарегистрировано.')
+    if (r.seconds<120) print('Короткая ходьба. Проверьте старт и окончание записи.')
+  }
+  print('')
+  const cols = old ? ['frame','tail','plan','validate','batch','solid','ts','entities','present','hits','cold','draws','vertices','mesh','gap','rss']
+    : ['frame','tail','p99','cpu','encode','present','upload','plan','solid','ts','entities','hits','cold','draws','vertices','indices','mesh','alpha','alphaDraws','faces','edge','detail','gap','rss']
+  print('слот\t'+cols.join('\t'))
+  for (const r of values) print(r.slot+r.arm+'\t'+cols.map(k=>fmt(r[k],Math.abs(r[k])>=1000 ? 0 : 3)).join('\t'))
+  if (walk) return {c,r:values[0]}
+}
+
+function walkPair(walks, print) {
+  if (walks.length!==2) return
+  const a = walks.find(w=>w.r.arm==='A'), b = walks.find(w=>w.r.arm==='B')
+  if (!a || !b || a.c.host!==b.c.host || a.r.g!==b.r.g) return print('Для ходьбы нужны A и B на одной машине и одинаковые настройки.')
+  const count = Math.min(a.r.blocks,b.r.blocks)
+  const rows = new Map([[1,newSlot(a.c,1,'A',count)],[2,newSlot(b.c,1,'B',count)]])
+  print('\nХодьба · первые '+(count*5)+' с обоих маршрутов. Одно наблюдение, возможны различия нагрузки.')
+  pairs(rows,[[1,2]],'B минус A',print)
+}
+
+// Bound inflation even if a malformed gzip file was selected.
+async function inflate(file) {
+  check(typeof DecompressionStream!=='undefined','Нужен браузер с поддержкой DecompressionStream')
+  const reader = file.stream().pipeThrough(new DecompressionStream('gzip')).getReader()
+  const parts = []
+  let length = 0
+  for (;;) {
+    const {done,value} = await reader.read()
+    if (done) break
+    length += value.length
+    if (length>128*1024*1024) {
+      await reader.cancel()
+      throw new Error('Распакованный профиль больше 128 МБ')
+    }
+    parts.push(value)
+  }
+  const data = new Uint8Array(length)
+  let at = 0
+  for (const part of parts) {
+    data.set(part,at)
+    at += part.length
+  }
+  return data
+}
+
+const picker = document.querySelector('#files')
+const out = document.querySelector('#report')
+picker.onchange = async () => {
+  picker.disabled = true
+  out.textContent = 'Чтение…'
+  const lines = [], walks = []
+  const print = v=>lines.push(v)
+  try {
+    for (const file of picker.files) {
+      print('── '+file.name+' ──')
+      try {
+        const w = report(capture(await inflate(file)),print)
+        if (w) walks.push(w)
+      } catch (e) { print('Ошибка · '+e.message) }
+      print('')
+      out.textContent = lines.join('\n')
+    }
+    walkPair(walks,print)
+  } catch (e) { print('Ошибка · '+e.message) }
+  finally {
+    out.textContent = lines.join('\n')
+    picker.disabled = false
+  }
+}
+</script>
+</html>

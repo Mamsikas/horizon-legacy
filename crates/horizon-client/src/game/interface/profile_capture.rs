@@ -3,6 +3,9 @@ use super::Game;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[path = "profile_capture/ts_trial.rs"]
 mod ts_trial;
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[path = "profile_capture/terrain_trial.rs"]
+mod terrain_trial;
 use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
@@ -173,6 +176,9 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "solid5_fog_ab",
             "solid6_ab",
             "solid7_abc",
+            "terrain_auto",
+            "terrain_walk_a",
+            "terrain_walk_b",
         ] {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
@@ -218,6 +224,8 @@ pub(super) struct Profile {
     dx9_benchmark: Option<Dx9Benchmark>,
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     ts_trial: Option<ts_trial::Trial>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    terrain: Option<terrain_trial::Trial>,
     /// The file the running capture was asked to write by `trace` or `HORIZON_TRACE`.
     trace_file: Option<String>,
     hardware_warmed: bool,
@@ -260,6 +268,8 @@ impl Profile {
             dx9_benchmark: None,
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             ts_trial: None,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            terrain: None,
             trace_file: None,
             hardware_warmed: false,
             env_tried: false,
@@ -946,9 +956,13 @@ impl Game<'_> {
         if let [_, action, side, experiment] = literals.as_slice()
             && action == "start"
             && side == "client"
-            && let Some(experiment) = ts_trial::Experiment::parse(experiment)
         {
-            return self.start_ts_trial(experiment);
+            if let Some(test) = terrain_trial::Test::parse(experiment) {
+                return self.start_terrain_trial(test);
+            }
+            if let Some(experiment) = ts_trial::Experiment::parse(experiment) {
+                return self.start_ts_trial(experiment);
+            }
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
@@ -1239,6 +1253,16 @@ impl Game<'_> {
         }
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some(trial) = &mut self.profile.terrain {
+            trial.frame(
+                wall_ms,
+                cpu_ms,
+                entities,
+                self.world.chunks.len(),
+                self.pending_uploads.len(),
+            );
+        }
         self.profile.perf.frame_with_gpu(
             t,
             wall_ms,

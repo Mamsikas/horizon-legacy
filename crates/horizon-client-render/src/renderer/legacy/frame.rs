@@ -263,6 +263,7 @@ impl Renderer {
         if let Some(error) = self.pending_error.take() {
             return Err(error.into());
         }
+        let cpu_start = self.terrain_probe.as_ref().and_then(|_| dx::thread_cpu_time());
         let started = Instant::now();
         self.device.profile_begin_frame();
         self.profile_laps = crate::spans::laps();
@@ -309,6 +310,7 @@ impl Renderer {
             return Err(error);
         }
         self.last_encode = started.elapsed();
+        let encode_cpu = cpu_start.and_then(|start| dx::thread_cpu_time()?.checked_sub(start));
         let wait = Instant::now();
         self.device.profile_pass(dx::SubmitPass::Present);
         let finished = self.device.finish();
@@ -316,6 +318,9 @@ impl Renderer {
         let shown = finished?;
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
+        if self.terrain_probe.is_some() {
+            self.record_terrain_frame(shown, encode_cpu);
+        }
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;
         // F3 sums these disjoint intervals. last_encode already covers the
@@ -670,15 +675,14 @@ impl Renderer {
                 } else {
                     0
                 };
-            let clip = self
-                .device
-                .caps
-                .software_vertices
+            let software = self.device.caps.software_vertices;
+            let clip = solid_mode
+                .clips_clusters(software)
                 .then_some(solid_cache::Clip {
                     frustum: &frustum,
                     camera: frame.camera,
                     layout: self.layout,
-                    fine_clusters: self.device.fine_solid_clusters(),
+                    fine_clusters: !software || self.device.fine_solid_clusters(),
                     mode: solid_mode,
                 });
             self.solid_reused = self.solid_cache.update(
@@ -699,10 +703,12 @@ impl Renderer {
             self.drawn_sections = visible.len();
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
+            let index_start = self.device.index_uploads;
             if !self.solid_reused {
                 let _batch = crate::spans::guard("d3d9_solid_batch");
                 let mut trim_cursor = 0;
-                let min_gap = solid_mode.split_threshold(self.device.solid_gap_min_vertices());
+                let min_gap =
+                    solid_mode.terrain_gap(software, self.device.solid_gap_min_vertices());
                 let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
@@ -926,6 +932,9 @@ impl Renderer {
                 if dense {
                     cached_bytes += batch.cached_bytes();
                 }
+            }
+            if let Some(window) = &mut self.terrain_probe {
+                window.solid_indices += self.device.index_uploads.saturating_sub(index_start);
             }
             self.solid_draws = self.device.draws - before;
             self.section_draws = self.solid_draws as usize;

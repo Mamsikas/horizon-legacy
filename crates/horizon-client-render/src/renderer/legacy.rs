@@ -28,6 +28,7 @@ mod glint;
 mod mesh;
 mod resident;
 mod solid_cache;
+mod terrain_probe;
 use atlas::{Pixels, Sprites};
 use entity_timing::EntityTiming;
 use mesh::{Arena, Section};
@@ -115,6 +116,7 @@ pub struct Renderer {
     translucent_stats: [u64; 4],
     ts_scratch: Vec<dx::AlphaDraw>,
     ts_timing: Option<dx::TsTiming>,
+    terrain_probe: Option<terrain_probe::Window>,
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
@@ -444,6 +446,7 @@ impl Renderer {
             translucent_stats: [0; 4],
             ts_scratch: Vec::new(),
             ts_timing: None,
+            terrain_probe: None,
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,

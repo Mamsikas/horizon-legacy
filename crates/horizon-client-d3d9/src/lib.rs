@@ -3,7 +3,7 @@
 pub const fn development_build() -> bool {
     cfg!(feature = "dev-diagnostics")
 }
-#[cfg(any(windows, feature = "dev-diagnostics"))]
+#[cfg(any(windows, test, feature = "dev-diagnostics"))]
 const SOLID_GAP_VERTICES: u32 = 512;
 #[cfg(feature = "dev-diagnostics")]
 pub mod benchmark;
