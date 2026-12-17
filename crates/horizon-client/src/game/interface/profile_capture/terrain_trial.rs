@@ -2,11 +2,13 @@
 //! The walk never supplies a camera transform or changes arms in flight.
 use super::*;
 use horizon_client::renderer::{SolidMode, TsMode};
+use horizon_client::streaming::job_stats;
 use ts_trial::Pose;
 
 // Four adjacent A/B pairs plus two mirrored passes through the individual steps.
-// B next to H and I is a local control, not extra weight in the main comparison.
-const ORDER: &[u8] = b"ABBACDEFGHBIJJIBHGFEDCABBA";
+// K I B J sweep all four combinations of direct planning and screen gaps.
+// Only the outer ABBA groups contribute to the primary comparison.
+const ORDER: &[u8] = b"ABBACDEFGHKIBJJBIKHGFEDCABBA";
 const SLOT: u32 = 50;
 const WARM: u32 = 20;
 const BLOCK: u32 = 5;
@@ -41,7 +43,7 @@ fn modes(arm: char) -> (TsMode, SolidMode) {
     use SolidMode::*;
     match arm {
         'A' => (TsMode::Pages, Fine),
-        'B' => (TsMode::ViewTrim, DetailEdges),
+        'B' => (TsMode::ViewTrim, DirectScreenGap),
         'C' => (TsMode::Spatial, Fine),
         'D' => (TsMode::ViewTrim, Fine),
         'E' => (TsMode::ViewTrim, Clusters),
@@ -50,8 +52,39 @@ fn modes(arm: char) -> (TsMode, SolidMode) {
         'H' => (TsMode::ViewTrim, Edges),
         'I' => (TsMode::ViewTrim, DirectPlan),
         'J' => (TsMode::ViewTrim, ScreenGap),
+        'K' => (TsMode::ViewTrim, DetailEdges),
         _ => unreachable!(),
     }
+}
+
+fn keep_mesh(previous: char, next: char) -> bool {
+    // Rebuild between passes (J to J), and in every primary A/B slot.
+    if previous == '-' || previous == next {
+        return false;
+    }
+    let (old_ts, old) = modes(previous);
+    let (ts, mode) = modes(next);
+    old_ts == ts && old != mode && old.mesh_layout() == mode.mesh_layout()
+}
+
+// Streaming's CPU clock is available on Win7 x64. Never turn an absent
+// worker clock into a measured zero. Counts remain valid on both targets.
+fn mesh_jobs() -> String {
+    let (_, ns, count) = job_stats::take()
+        .into_iter()
+        .find(|(kind, _, _)| *kind == "mesh")
+        .expect("streaming mesh counter");
+    let cpu = if cfg!(target_arch = "x86_64") && (count == 0 || ns > 0) {
+        ns.to_string()
+    } else {
+        "na".to_owned()
+    };
+    format!("mesh_jobs={count} worker_ns={cpu}")
+}
+
+struct Rebuild {
+    started: f64,
+    requested: usize,
 }
 
 #[derive(Default)]
@@ -66,6 +99,9 @@ struct Block {
     turned: u32,
     crossings: u32,
     distance: f64,
+    samples: u32,
+    vertices: u64,
+    bridged: u64,
 }
 
 pub(super) struct Trial {
@@ -74,8 +110,10 @@ pub(super) struct Trial {
     slot: usize,
     arm: char,
     prepared: bool,
+    rebuild: Option<Rebuild>,
     measuring: bool,
     next: u32,
+    next_snapshot: f64,
     previous: Option<Pose>,
     block: Block,
 }
@@ -87,7 +125,9 @@ impl Trial {
         } else {
             base
         };
-        if self.measuring && let Some(prev) = self.previous.replace(pose) {
+        if self.measuring
+            && let Some(prev) = self.previous.replace(pose)
+        {
             let b = &mut self.block;
             b.steps += 1;
             b.shifted += u32::from(prev.0 != pose.0);
@@ -117,12 +157,17 @@ impl Trial {
     }
 
     fn tag(&self) -> String {
-        let kind = if self.test == Test::Auto { "auto" } else { "walk" };
+        let kind = if self.test == Test::Auto {
+            "auto"
+        } else {
+            "walk"
+        };
         format!("slot={} arm={} kind={kind}", self.slot + 1, self.arm)
     }
 
     fn sample(&mut self, elapsed: f64, window: String) -> String {
         let tag = self.tag();
+        let jobs = mesh_jobs();
         let b = &mut self.block;
         b.wall.sort_unstable_by(f32::total_cmp);
         let n = b.wall.len();
@@ -132,16 +177,33 @@ impl Trial {
         };
         let wall = b.wall.iter().map(|&v| f64::from(v)).sum::<f64>();
         let line = format!(
-            "DX9 terrain block {tag} end={} late={:.3} n={n} wall_ms={wall:.3} frame_cpu_ms={:.3} p95={:.3} p99={:.3} worst={:.3} over50={} over100={} entities={} chunks={} backlog={} steps={} shifted={} turned={} distance={:.3} crossings={} {window}",
-            self.next, elapsed - f64::from(self.next), b.cpu, pct(95), pct(99), pct(100),
+            "DX9 terrain block {tag} end={} late={:.3} n={n} wall_ms={wall:.3} frame_cpu_ms={:.3} p95={:.3} p99={:.3} worst={:.3} over50={} over100={} entities={} chunks={} backlog={} steps={} shifted={} turned={} distance={:.3} crossings={} samples={} vertex_sum={} bridged_sum={} {jobs} {window}",
+            self.next,
+            elapsed - f64::from(self.next),
+            b.cpu,
+            pct(95),
+            pct(99),
+            pct(100),
             b.wall.iter().filter(|&&v| v > 50.0).count(),
             b.wall.iter().filter(|&&v| v > 100.0).count(),
-            b.entities, b.chunks, b.backlog, b.steps, b.shifted, b.turned,
-            b.distance, b.crossings,
+            b.entities,
+            b.chunks,
+            b.backlog,
+            b.steps,
+            b.shifted,
+            b.turned,
+            b.distance,
+            b.crossings,
+            b.samples,
+            b.vertices,
+            b.bridged,
         );
         b.wall.clear();
         let wall = std::mem::take(&mut b.wall);
-        *b = Block { wall, ..Default::default() };
+        *b = Block {
+            wall,
+            ..Default::default()
+        };
         self.next += BLOCK;
         line
     }
@@ -172,6 +234,7 @@ impl Game<'_> {
             self.notify(lines::error(&e.to_string()));
             return;
         }
+        job_stats::enable(true);
         let now = self.profile.perf.now();
         self.profile.terrain = Some(Trial {
             test,
@@ -179,17 +242,23 @@ impl Game<'_> {
             slot: usize::MAX,
             arm: '-',
             prepared: false,
+            rebuild: None,
             measuring: false,
             next: 0,
+            next_snapshot: 0.0,
             previous: None,
             block: Block::default(),
         });
         self.terrain_mark(now, format!(
-            "DX9 terrain suite v=1 main=ae1211cb0b95ed4ac32db5074ef6f349a6430620 auto={auto} slot_s={SLOT} warm_s={WARM} block_s={BLOCK}"
+            "DX9 terrain suite v=2 main=ae1211cb0b95ed4ac32db5074ef6f349a6430620 auto={auto} slot_s={SLOT} warm_s={WARM} block_s={BLOCK}"
         ));
         self.advance_terrain_trial(now);
         self.notify(lines::started(Some(ProfileSide::Client)));
-        self.notify(if auto { lines::terrain_auto() } else { lines::terrain_wait() });
+        self.notify(if auto {
+            lines::terrain_auto()
+        } else {
+            lines::terrain_wait()
+        });
     }
 
     pub(super) fn advance_terrain_trial(&mut self, now: f64) {
@@ -201,8 +270,25 @@ impl Game<'_> {
         let auto = t.test == Test::Auto;
         let slot = if auto { (second / SLOT) as usize } else { 0 };
         let switched = t.slot != slot;
+        // Five-second boundaries always see the middle of the sweep. Sample
+        // resident batches at different angles, outside DX9 encode timing.
+        if t.measuring && elapsed >= t.next_snapshot && second < t.next {
+            t.next_snapshot = f64::from(second) + if elapsed.fract() < 0.5 { 0.5 } else { 1.5 };
+            if let Some(r) = &self.renderer {
+                let [_, vertices, _, cold, _, bridged, ..] = r.solid_workload();
+                if cold == 0 {
+                    t.block.samples += 1;
+                    t.block.vertices += vertices;
+                    t.block.bridged += bridged;
+                }
+            }
+        }
         if t.measuring && second >= t.next {
-            if let Some(window) = self.renderer.as_mut().and_then(|r| r.take_terrain_window(!switched)) {
+            if let Some(window) = self
+                .renderer
+                .as_mut()
+                .and_then(|r| r.take_terrain_window(!switched))
+            {
                 let line = t.sample(elapsed, window);
                 self.terrain_mark(now, line);
             }
@@ -214,6 +300,7 @@ impl Game<'_> {
         };
         let begin = slot as u32 * SLOT;
         if switched {
+            let reuse = keep_mesh(t.arm, arm);
             t.slot = slot;
             t.arm = arm;
             t.measuring = false;
@@ -222,23 +309,60 @@ impl Game<'_> {
             t.block = Block::default();
             let (ts, solid) = modes(arm);
             if let Some(r) = &mut self.renderer {
-                r.take_terrain_window(false);
-                r.take_ts_timing(true);
+                r.take_terrain_window(!reuse);
+                r.take_ts_timing(reuse);
                 r.set_solid_mode(solid);
                 r.set_ts_mode(ts);
             }
-            // Rebuild at every boundary, even for consecutive identical arms.
-            self.all_sections_changed();
-            self.terrain_mark(now, format!(
-                "DX9 terrain warmup {} ts={} solid={solid:?}", t.tag(), ts as u8
-            ));
+            t.rebuild = (!reuse).then(|| {
+                let _ = job_stats::take();
+                let started = self.profile.perf.now();
+                self.all_sections_changed();
+                Rebuild {
+                    started,
+                    requested: self.world.dirty_sections.len(),
+                }
+            });
+            self.terrain_mark(
+                now,
+                format!(
+                    "DX9 terrain warmup {} ts={} solid={solid:?} keep_mesh={reuse}",
+                    t.tag(),
+                    ts as u8
+                ),
+            );
         } else if !t.measuring {
             let ready_at = if auto { 15 } else { 10 };
-            if !t.prepared && second >= begin + ready_at
+            let probe = second >= begin + ready_at;
+            let drained = !t.prepared
+                && (probe || t.rebuild.is_some())
                 && self.pending_uploads.is_empty()
+                && (probe || self.world.dirty_sections.is_empty())
                 && !self.streaming.busy()
+                && self.renderer.as_ref().is_some_and(|r| r.ts_uploads_ready());
+            if drained
+                && let Some(reload) = t.rebuild.take()
                 && let Some(r) = &mut self.renderer
-                && r.ts_uploads_ready()
+                && let Some(window) = r.take_terrain_window(false)
+            {
+                // This is the first drained frame, not the fixed warmup duration.
+                // Flag any residual dirty sections instead of claiming completion.
+                r.take_ts_timing(true);
+                self.terrain_mark(
+                    now,
+                    format!(
+                        "DX9 terrain rebuild {} requested={} dirty={} elapsed_ms={:.3} {} {window}",
+                        t.tag(),
+                        reload.requested,
+                        self.world.dirty_sections.len(),
+                        (now - reload.started) * 1000.0,
+                        mesh_jobs(),
+                    ),
+                );
+            }
+            if drained
+                && probe
+                && let Some(r) = &mut self.renderer
             {
                 let timing = r.take_ts_timing(false);
                 let inventory = r.terrain_inventory();
@@ -251,15 +375,29 @@ impl Game<'_> {
                 ));
                 self.record_dx9_graphics(now, &format!("terrain {tag}"));
             }
-            if t.prepared && (!auto || second >= begin + WARM) {
+            // Align the manual walk with the profiler's five-second span blocks
+            // even if the initial uploads take longer than ten seconds.
+            let start = if auto {
+                second >= begin + WARM
+            } else {
+                second.is_multiple_of(BLOCK)
+            };
+            if t.prepared && start {
+                let _ = job_stats::take();
                 t.measuring = true;
-                t.next = if auto { begin + WARM + BLOCK } else { second + BLOCK };
+                t.next = if auto {
+                    begin + WARM + BLOCK
+                } else {
+                    second + BLOCK
+                };
+                t.next_snapshot = f64::from(second) + 0.5;
                 if let Some(r) = &mut self.renderer {
                     r.take_terrain_window(true);
                 }
-                self.terrain_mark(now, format!(
-                    "DX9 terrain measure {} from={second}", t.tag()
-                ));
+                self.terrain_mark(
+                    now,
+                    format!("DX9 terrain measure {} from={second}", t.tag()),
+                );
                 if !auto {
                     self.notify(lines::terrain_go());
                 }
@@ -275,7 +413,11 @@ impl Game<'_> {
 
     pub(super) fn end_terrain_trial(&mut self) {
         if let Some(t) = self.profile.terrain.take() {
-            self.profile.stopped_after.get_or_insert_with(|| self.profile.perf.now() - t.started);
+            job_stats::enable(false);
+            let _ = job_stats::take();
+            self.profile
+                .stopped_after
+                .get_or_insert_with(|| self.profile.perf.now() - t.started);
             if let Some(r) = &mut self.renderer {
                 r.take_ts_timing(false);
                 r.take_terrain_window(false);
@@ -295,9 +437,9 @@ mod tests {
     #[test]
     fn paired_and_mirrored_across_full_camera_cycles() {
         assert!(ORDER.iter().eq(ORDER.iter().rev()));
-        assert_eq!(ORDER.len(), 26);
+        assert_eq!(ORDER.len(), 28);
         assert_eq!((SLOT - WARM) % 10, 0);
-        for &i in &[0, 2, 22, 24] {
+        for &i in &[0, 2, 24, 26] {
             assert!(matches!(&ORDER[i..i + 2], b"AB" | b"BA"));
         }
         for &arm in ORDER {
@@ -306,5 +448,13 @@ mod tests {
         assert_eq!(Test::WalkA.arm(100), Some('A'));
         assert_eq!(Test::WalkB.arm(100), Some('B'));
         assert_eq!(modes('B').1, SolidMode::default());
+        let kept: Vec<_> = ORDER
+            .windows(2)
+            .filter(|w| keep_mesh(w[0] as char, w[1] as char))
+            .map(|w| [w[0], w[1]])
+            .collect();
+        assert_eq!(kept, [*b"KI", *b"IB", *b"BJ", *b"JB", *b"BI", *b"IK"]);
+        assert!(!keep_mesh('-', 'A'));
+        assert!(!keep_mesh('-', 'B'));
     }
 }

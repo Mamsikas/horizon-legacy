@@ -594,6 +594,11 @@ impl Renderer {
                 continue;
             }
             self.pending_sections.remove(&ready.key);
+            if let Some(w) = &mut self.terrain_probe {
+                w.staged += 1;
+                w.queue += ready.queue;
+                w.conversion += ready.conversion;
+            }
             let queue_ms = ready.queue.as_secs_f64() * 1000.0;
             let conversion_ms = ready.conversion.as_secs_f64() * 1000.0;
             self.stage_profile[0] += 1.0;
@@ -628,6 +633,7 @@ impl Renderer {
             self.revision = self.revision.wrapping_add(1);
             return Ok(());
         }
+        let conversion = self.terrain_probe.as_ref().map(|_| Instant::now());
         let ready = self.convert_scratch.prepare(
             &self.sprites.layout,
             key,
@@ -635,6 +641,10 @@ impl Renderer {
             self.device.compact_vertices(),
             self.compactor.is_some(),
         )?;
+        if let (Some(w), Some(start)) = (&mut self.terrain_probe, conversion) {
+            w.synchronous += 1;
+            w.sync_conversion += start.elapsed();
+        }
         let gpu = self.apply_converted(key, ready);
         let mut batch = dx::UploadBatch::new(self.device.max_vertices())?;
         self.queue_arrival(&mut batch, key, &gpu)?;

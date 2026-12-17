@@ -1171,7 +1171,7 @@
   "horizon.debug.pass_detail.part": "%s › %s: %s ms",
   "horizon.debug.pass_detail.counters": "%s: %s fragments, %s per pixel, %s vertices, %s of %s triangles kept",
   "horizon.debug.pass_detail.no_counters": "GPU counters: Vulkan only",
-  "horizon.perf.terrain_auto": "DX9 terrain test runs for 21 min 40 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
+  "horizon.perf.terrain_auto": "DX9 terrain test runs for 23 min 20 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
   "horizon.perf.terrain_wait": "Preparing DX9 terrain. Wait here for GO.",
   "horizon.perf.terrain_go": "GO! Walk your route, then run /profiler stop client.",
   "horizon.perf.terrain_unready": "The terrain did not finish loading. Save the profile and retry once the area has loaded.",

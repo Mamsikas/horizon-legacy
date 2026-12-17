@@ -463,6 +463,31 @@ still leave four valid C/A pairs, and vice versa. Review the paired deltas,
 frame time, p95, uploads and draw counts. Repeat a location if results are
 ambiguous enough to affect the decision.
 
+### Solid7 results on N455 / GMA3150
+
+The three December 17 captures ran on SWVP, 1024×600, 16-bit, two chunks
+with side culling enabled, fog and VSync disabled. All 36 slots passed
+motion and workload checks. Rows are medians of four within-triple
+differences, in elapsed milliseconds per frame. Hits are medians of the
+four A percentages. A negative difference favours the tested change.
+
+| Scene (UTC) | Plan hits A | Plan C−A | Frame C−A | Plan B−A | Solid draw B−A | Plan + draw B−A |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Test world 10:43:49 | 7.6% | −0.030 | −0.016 | +0.090 | −0.128 | −0.038 |
+| Warehouse 11:10:39 | 1.6% | −0.058 | +0.198 | +0.151 | −0.211 | −0.062 |
+| Mall 10:56:42 | 0.0% | −0.066 | −0.552 | +0.249 | −0.546 | −0.301 |
+
+Direct planning won all twelve planning comparisons. At the highest hit
+rate, batch construction cost an extra 0.007 ms/frame while the final
+sort and comparison alone saved 0.018 ms/frame. Whole-frame effects
+varied. Warehouse C−A ranged from −0.481 to +0.618 ms, with different
+mesh upload volumes. Some of the mall improvement coincided with faster
+Entity work. These captures isolate neither GPU time nor pure DX9 CPU.
+
+Interior probes reduced plan plus draw time in 11 of 12 pairs. The two
+changes were tested separately. Terrain v2 combines them in the normal
+client and B. The combination and its HWVP cost need hardware results.
+
 ## Terrain regression suite on SWVP and HWVP
 
 The reference is the terrain policy on main at
@@ -479,10 +504,9 @@ settings fixed. Leave block face culling on. A binding FPS cap or VSync can
 hide throughput changes. Inspect the recorded effective settings and actual
 VP mode. No settings are saved or forced.
 
-The schedule is `ABBA CDEFGHBIJ JIBHGFEDC ABBA`. It takes 21 min 40 s.
-Each 50 s slot rebuilds meshes, allows 20 s of warmup and records three
-ten-second camera cycles. An arm that misses readiness cannot supply a full
-window. Rebuilds include consecutive identical arms. The first and last
+The v2 schedule is `ABBA CDEFGHKIBJ JBIKHGFEDC ABBA`. It takes 23 min 20 s.
+Each 50 s slot allows 20 s of warmup and records three ten-second camera
+cycles. An arm that misses readiness cannot supply a full window. The first and last
 ABBA groups give four locally paired B minus A differences with balanced
 ordering. The two mirrored passes in between diagnose individual steps.
 Their B slots are controls for nearby variants only.
@@ -490,17 +514,19 @@ Their B slots are controls for nearby variants only.
 | Arm | Translucency | Solid | Contrast |
 | --- | --- | --- | --- |
 | A | Main page order and honey handling | Main per-device policy | Reference |
-| B | Spatial with view clipping | Detail edges and plan reuse | B−A total |
+| B | Spatial with view clipping | Direct planning with interior probes | B−A total |
 | C | Spatial order | Main per-device policy | C−A TS order and batching |
 | D | Spatial with view clipping | Main per-device policy | D−C TS view clipping |
 | E | Same as D | Fine clusters on both devices | E−D HWVP clusters, SWVP repeat control |
 | F | Same as D | E plus face bands | F−E face planes |
 | G | Same as D | F with 128-vertex gap threshold | G−F splitting |
 | H | Same as D | G plus edge groups | H−G edges |
-| I | Same as B | B with direct planning | I−B net cache benefit when positive |
-| J | Same as B | B with interior probes | J−B optional gaps |
+| I | Same as B | Direct planning without interior probes | B−I probes without reuse |
+| J | Same as B | Reuse with interior probes | B−J direct planning with probes |
+| K | Same as B | Reuse without interior probes | K−H detail edges |
 
-B minus H tests detail edges. Interpret a step only when its counters
+I−K repeats Solid7 C−A, J−K repeats Solid7 B−A and B−K tests the combination.
+Interpret a step only when its counters
 show work in that scene. Two samples per step are diagnostic. Repeat any
 small or inconsistent result before choosing a device-specific policy.
 The reference keeps the old SWVP cluster clipper and 512-vertex threshold.
@@ -508,6 +534,25 @@ On HWVP it skips both as main did. B uses the same conservative visibility
 and range construction on both paths. HWVP retains compact vertex buffers
 and cached multi-range index buffers. SWVP keeps direct ranges. Inspect
 Solid index uploads when assessing HWVP.
+
+### Mesh construction and streaming
+
+Every primary A/B slot triggers a full reload of loaded, lit sections.
+The report separately compares the four paired resets with matching
+graphics and requested section counts. Time to readiness ends on the first
+frame where dirty sections, streaming, pending uploads and DX9 staging have
+drained. A residual dirty set disqualifies that reset. This is frame-granular
+latency including scheduling and submission. It does not wait for GPU idle.
+
+Only the transitions within K→I→B→J and J→B→I→K retain the same mesh layout
+and arena placement. The middle J→J boundary starts with a fresh rebuild.
+All natural section edits and chunk arrivals remain active in every window.
+Section counts, mesh worker CPU (Win7 x64), DX9 staging conversion, queue
+time, synchronous conversion and upload bytes are captured during reloads
+and during normal measurement, including walks. Win7 x86 reports mesh job
+counts with worker CPU unavailable. Conversion timers measure elapsed
+work on accepted sections. Synchronous conversion is included in render
+thread upload time. Worker tasks may overlap.
 
 ### Server walk
 
@@ -527,8 +572,9 @@ completion restores the default policy and drops diagnostic counters.
 
 Open [the offline report](../tools/d3d9/terrain-report.html) as a local
 HTML file in a browser with DecompressionStream. Select one or several
-finished v1 profiles, or exactly the two walks for a paired report. It
-also reads the previous Solid7 captures. No network or game assets are
+finished profiles, or exactly the two walks for a paired report. It
+also reads Solid7 and Terrain v1 (B used plan reuse without interior probes).
+Walks from different suite versions cannot be paired. No network or game assets are
 needed. The Rust `dx9_ts` example remains available for Solid7.
 
 The report compares complete five-second blocks, including slow frames
@@ -539,8 +585,9 @@ Preserve individual differences, Entity, Present and upload figures when
 judging a result. Watch for stale layouts, inactive stages, altered graphics,
 missing motion, hidden frames or resets. The detailed TS order/clip clocks
 are sampled during warmup only. Measured slots retain stage spans and
-constant-cost counters. Solid vertices and bridged gaps are end-of-block
-snapshots of resident batches. Counts of cuts precede range coalescing.
+constant-cost counters. Solid vertices and bridged gaps are sampled once
+per second across the sweep, outside DX9 encode time. Counts of cuts precede
+range coalescing.
 
 The DX9 CPU counter sums render-thread kernel plus user time from
 GetThreadTimes around begin and draw submission, ending before Present.

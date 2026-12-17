@@ -19,12 +19,13 @@ pub enum SolidMode {
     Contained,
     DrawFog,
     EdgeControl,
-    #[default]
     DetailEdges,
     ScreenGap,
     DirectPlan,
     // Compare the existing SWVP cluster clipper on HWVP, before face bands.
     Clusters,
+    #[default]
+    DirectScreenGap,
 }
 
 impl SolidMode {
@@ -42,6 +43,7 @@ impl SolidMode {
             x if x == Self::DetailEdges as u8 => Self::DetailEdges,
             x if x == Self::ScreenGap as u8 => Self::ScreenGap,
             x if x == Self::DirectPlan as u8 => Self::DirectPlan,
+            x if x == Self::DirectScreenGap as u8 => Self::DirectScreenGap,
             _ => Self::default(),
         }
     }
@@ -66,7 +68,25 @@ impl SolidMode {
     }
 
     pub fn clips_detail(self) -> bool {
-        matches!(self, Self::DetailEdges | Self::ScreenGap | Self::DirectPlan)
+        self == Self::DetailEdges || self.direct_plan() || self.screen_gaps()
+    }
+
+    pub fn direct_plan(self) -> bool {
+        matches!(self, Self::DirectPlan | Self::DirectScreenGap)
+    }
+
+    pub fn screen_gaps(self) -> bool {
+        matches!(self, Self::ScreenGap | Self::DirectScreenGap)
+    }
+
+    /// The four planning policies use exactly the same resident geometry.
+    /// A trial can change those two decisions without rebuilding the world.
+    pub fn mesh_layout(self) -> Self {
+        if self.clips_detail() {
+            Self::DetailEdges
+        } else {
+            self
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -326,14 +346,47 @@ mod tests {
         assert_eq!(Fine.terrain_gap(false, None), None);
         assert_eq!(Fine.terrain_gap(true, Some(512)), Some(512));
         assert!(!Clusters.uses_face_bands());
-        for mode in [Clusters, Faces, Tight, Edges, DetailEdges, ScreenGap, DirectPlan] {
+        for mode in [
+            Clusters,
+            Faces,
+            Tight,
+            Edges,
+            DetailEdges,
+            ScreenGap,
+            DirectPlan,
+            DirectScreenGap,
+        ] {
             assert!(mode.clips_clusters(false) && mode.clips_clusters(true));
-            assert_eq!(mode.terrain_gap(false, None), mode.terrain_gap(true, Some(512)));
+            assert_eq!(
+                mode.terrain_gap(false, None),
+                mode.terrain_gap(true, Some(512))
+            );
             assert_eq!(mode.uses_face_bands(), mode != Clusters);
             assert_eq!(mode.terrain_gap(true, None), None);
         }
         assert_eq!(DetailEdges.terrain_gap(false, None), Some(128));
     }
+
+    #[test]
+    fn planning_and_gap_detection_vary_independently_on_one_layout() {
+        use SolidMode::*;
+        assert_eq!(SolidMode::default(), DirectScreenGap);
+        for (mode, direct, gaps) in [
+            (DetailEdges, false, false),
+            (DirectPlan, true, false),
+            (ScreenGap, false, true),
+            (DirectScreenGap, true, true),
+        ] {
+            assert_eq!(SolidMode::load(&AtomicU8::new(mode as u8)), mode);
+            assert_eq!(mode.direct_plan(), direct);
+            assert_eq!(mode.screen_gaps(), gaps);
+            assert!(mode.clips_detail() && mode.builds_detail() && mode.uses_edge_index());
+            assert_eq!(mode.mesh_layout(), DetailEdges);
+        }
+        assert_ne!(Edges.mesh_layout(), DetailEdges);
+        assert_ne!(Fine.mesh_layout(), DetailEdges);
+    }
+
     fn face(axis: usize, positive: bool, p: f32) -> [Vertex; 4] {
         [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[a, b]| {
             let mut pos = [p; 3];

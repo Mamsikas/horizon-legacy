@@ -1,5 +1,5 @@
-//! Reuse solid draw plans when actual visible sections and facing ranges agree.
-//! Camera position/rotation alone are not a change to immutable geometry.
+//! Plan visible solid ranges. The normal path consumes trims in visible order.
+//! The reference modes can also compare immutable plans across frames.
 use super::*;
 
 const ALL_BUCKETS: u8 = (1 << 7) - 1;
@@ -107,8 +107,8 @@ impl SolidCache {
         clip: Option<Clip<'_>>,
     ) -> bool {
         let detail = clip.is_some_and(|c| c.mode.clips_detail());
-        let screen_gap = clip.is_some_and(|c| c.mode == dx::SolidMode::ScreenGap);
-        let direct = clip.is_some_and(|c| c.mode == dx::SolidMode::DirectPlan);
+        let screen_gap = clip.is_some_and(|c| c.mode.screen_gaps());
+        let direct = clip.is_some_and(|c| c.mode.direct_plan());
         self.direct = false;
         let face_bands = sides && clip.is_some_and(|c| c.mode.uses_face_bands());
         let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());

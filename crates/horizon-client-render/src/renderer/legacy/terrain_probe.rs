@@ -10,6 +10,11 @@ pub(super) struct Window {
     encode: Duration,
     present: Duration,
     upload: Duration,
+    pub(super) staged: u64,
+    pub(super) queue: Duration,
+    pub(super) conversion: Duration,
+    pub(super) synchronous: u64,
+    pub(super) sync_conversion: Duration,
     sections: u64,
     draws: u64,
     binds: u64,
@@ -69,14 +74,42 @@ impl Renderer {
     // Read and reset in one operation. Only allocate the marker once per block.
     pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
         let w = std::mem::replace(&mut self.terrain_probe, enable.then(Window::default))?;
-        let [draws, vertices, _, cold_bytes, _, bridged, ..] = self.solid_workload();
         Some(format!(
-            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} sample_draws={draws} sample_vertices={vertices} sample_cold={cold_bytes} sample_bridged={bridged} resets={}",
-            w.frames, w.hidden, w.cpu_frames, w.cpu.as_nanos(), w.encode.as_nanos(),
-            w.present.as_nanos(), w.upload.as_nanos(), w.sections, w.draws, w.binds,
-            w.mesh, w.indices, w.solid_indices, w.solid, w.hits, w.cold, w.direct,
-            w.faces, w.edge_tests, w.edge_cut, w.detail_tests, w.detail_cut, w.gap_tests,
-            w.gap_cut, w.alpha[0], w.alpha[1], w.alpha[2], w.alpha[3], self.device.resets,
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}",
+            w.frames,
+            w.hidden,
+            w.cpu_frames,
+            w.cpu.as_nanos(),
+            w.encode.as_nanos(),
+            w.present.as_nanos(),
+            w.upload.as_nanos(),
+            w.staged,
+            w.queue.as_nanos(),
+            w.conversion.as_nanos(),
+            w.synchronous,
+            w.sync_conversion.as_nanos(),
+            w.sections,
+            w.draws,
+            w.binds,
+            w.mesh,
+            w.indices,
+            w.solid_indices,
+            w.solid,
+            w.hits,
+            w.cold,
+            w.direct,
+            w.faces,
+            w.edge_tests,
+            w.edge_cut,
+            w.detail_tests,
+            w.detail_cut,
+            w.gap_tests,
+            w.gap_cut,
+            w.alpha[0],
+            w.alpha[1],
+            w.alpha[2],
+            w.alpha[3],
+            self.device.resets,
         ))
     }
 
@@ -85,7 +118,7 @@ impl Renderer {
         use std::sync::atomic::Ordering;
         let expected = [
             self.convert_scratch.ts_mode.load(Ordering::Relaxed),
-            self.convert_scratch.solid_mode.load(Ordering::Relaxed),
+            dx::SolidMode::load(&self.convert_scratch.solid_mode).mesh_layout() as u8,
         ];
         let mut stale = 0usize;
         let mut pages = 0usize;
@@ -105,9 +138,15 @@ impl Renderer {
         let (clip, timed, order, index) = self.ts_plan_inventory();
         format!(
             "stale={stale} solid={solid} bounds={bounds} pages={pages} spatial={spatial} clip_bytes={clip} timed={timed} order_ns={} clip_ns={} face_bytes={} edge_bytes={} detail_bytes={} mesh_bytes={} gpu_bytes={} plan_bytes={} resets={}",
-            order.as_nanos(), index.as_nanos(), self.solid_face_bytes(), self.solid_edge_bytes(),
-            self.solid_detail_bytes(), self.mesh_bytes, self.gpu_mesh_bytes,
-            self.solid_cache.bytes(), self.device.resets,
+            order.as_nanos(),
+            index.as_nanos(),
+            self.solid_face_bytes(),
+            self.solid_edge_bytes(),
+            self.solid_detail_bytes(),
+            self.mesh_bytes,
+            self.gpu_mesh_bytes,
+            self.solid_cache.bytes(),
+            self.device.resets,
         )
     }
 }

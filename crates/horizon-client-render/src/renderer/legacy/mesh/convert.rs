@@ -139,7 +139,7 @@ impl Scratch {
         vertices.clear();
         vertices.reserve(mesh.solid.len() + mesh.translucent.len());
         let offset = section_offset(key);
-        let solid_mode = dx::SolidMode::load(&self.solid_mode);
+        let solid_mode = dx::SolidMode::load(&self.solid_mode).mesh_layout();
         let clip_clusters = solid_mode.clips_clusters(self.software_vertices);
         let mut solid_bounds =
             (clip_clusters && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
