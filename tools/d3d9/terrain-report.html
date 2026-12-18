@@ -15,19 +15,22 @@ summary{cursor:pointer;color:#99d9f2}b{color:#fff}
 </style>
 <small>HORIZON / DIRECT3D 9</small>
 <h1>Сравнение профилей ландшафта</h1>
-<p>Выберите файлы Solid7, один автоматический тест или пару A и B одного маршрута. Обработка идёт локально. Данные остаются в браузере.</p>
+<p>Выберите файлы Solid7, автоматические тесты ландшафта или пару A и B одного маршрута. Обработка идёт локально. Данные остаются в браузере.</p>
 <input type="file" id="files" multiple accept=".hzperf" aria-label="Профили Horizon">
 <pre id="report" aria-live="polite">Выберите профили .hzperf</pre>
 <details><summary>Как читать результат</summary>
 <p>В сводке показаны медианы парных разностей в миллисекундах на кадр. Для B−A отрицательное время означает ускорение. В Solid7 вариант C обходит кэш, поэтому положительная разность C−A по планированию означает выигрыш кэша. Сверяйте её с полным временем кадра и разбросом между парами.</p>
 <p><b>frame</b> — среднее время кадра, <b>tail</b> и <b>p99</b> — медианы p95 и p99 коротких окон. Для Solid7 используется p95 из HealthSample. <b>cpu</b> — время потока рендера во время кодирования DX9 по GetThreadTimes. <b>encode</b>, <b>present</b> и <b>upload</b> измерены по настенным часам. Драйвер может ждать GPU. <b>validate</b> и <b>batch</b> входят в <b>plan</b>. Время terrain складывается из terrain cache, plan, solid и ts.</p>
 <p><b>hits</b> и <b>cold</b> в процентах кадров. <b>indices</b> и <b>mesh</b> в байтах на кадр. <b>vertices</b> — выборка вершин резидентных пакетов Solid, <b>alpha</b> — вершины TS. <b>faces</b>, <b>edge</b>, <b>detail</b>, <b>gap</b> — вершины до объединения диапазонов. <b>rss</b> — память процесса в МБ.</p>
+<p><b>Terrain v3 · HWVP.</b> A повторяет main с Entity. B сохраняет Solid из A и меняет порядок TS. C добавляет отсечение TS. D и E проверяют плоскости граней поверх B без кластеров. В D границы зависят от положения камеры, в E охватывают всю ячейку размером 4 блока. F отключает кэш плана B. Кэш индексных буферов сохраняется. <b>ibBuilds</b>, <b>ibHits</b> и <b>plain</b> показывают частоту создания и повторного использования буферов и прямой отрисовки Solid за кадр.</p>
+<p>Дополнительные окна 21–24 теста HWVP ограничивают только дальность ландшафта двумя чанками. Загрузка серверных чанков сохраняется. Положительное Δплан в F−B означает экономию времени благодаря кэшу. Для сравнения дальностей каждое окно F учитывается один раз.</p>
+<p><b>gpu</b>, <b>gpuSolid</b> и <b>gpuTS</b> — средние интервалы между метками GPU в мс на измеренный кадр. Время до Present включает возможные паузы в подаче команд. Выборка зависит от поддержки драйвером. <b>gpuSamples</b> — число принятых измерений, <b>gpuDropped</b> — число пропущенных. Прочерк означает отсутствие данных. <b>ts</b> измеряет длительность прохода на потоке рендера. Времена CPU и GPU могут перекрываться.</p>
 <p>Принудительная перестройка измеряется от сброса секций до первого кадра с пустыми очередями. <b>worker</b> — суммарное время CPU задач построения мешей на x64. <b>convert</b> — время конвертации в DX9 на фоновом потоке, <b>sync</b> — на основном. Синхронная конвертация входит в <b>upload</b>. Потоки работают параллельно, поэтому времена не складываются. В обычных окнах и на прогулке учтены все естественные обновления.</p>
 </details>
 <script>
 'use strict'
 // Offline reader for the v1 Capture fields in horizon-perf-format. No network access.
-const ORDERS = {1:'ABBACDEFGHBIJJIBHGFEDCABBA', 2:'ABBACDEFGHKIBJJBIKHGFEDCABBA'}
+const ORDERS = {1:'ABBACDEFGHBIJJIBHGFEDCABBA', 2:'ABBACDEFGHKIBJJBIKHGFEDCABBA', 3:'ABBACBFBDEEDBFBCABBA'}
 const S7 = 'BACCABACBBCA'
 const decoder = new TextDecoder()
 const fmt = (n, p=3) => Number.isFinite(n) ? n.toFixed(p) : '—'
@@ -175,13 +178,30 @@ function oldSlot(c, slot, arm) {
     mesh:total('mesh_upload_bytes')/frames, gap:total('gap_removed_sum')/frames}
 }
 
+function hwMeasurements(work, total, per) {
+  const gpuSamples = total('gpu_samples')
+  const gpuMode = [...new Set(work.map(w=>w.gpu_mode || 'unknown'))].join('/')
+  // Weight by accepted timestamp sets. A missing GPU sample is never a zero-cost frame.
+  const usable = gpuSamples>0 && gpuMode==='ready' && work.every(w=>
+    ['gpu_samples','gpu_ns','gpu_solid_ns','gpu_ts_ns'].every(k=>Number.isSafeInteger(Number(w[k])) && Number(w[k])>=0)
+    && Number(w.gpu_solid_ns)+Number(w.gpu_ts_ns)<=Number(w.gpu_ns)
+    && (Number(w.gpu_samples)>0)===(Number(w.gpu_ns)>0))
+  const gpuMean = key => usable ? total(key)/gpuSamples/1e6 : NaN
+  return {ibBuilds:per('ib_builds'),ibHits:per('ib_hits'),plain:per('plain'),
+    gpuMode,gpuSamples,gpuDropped:total('gpu_dropped'),gpu:gpuMean('gpu_ns'),
+    gpuSolid:gpuMean('gpu_solid_ns'),gpuTS:gpuMean('gpu_ts_ns')}
+}
+
 function newSlot(c, slot, arm, limit=Infinity) {
-  const version = c.marks.find(m=>m.name.startsWith('DX9 terrain suite ')).v
+  const suite = c.marks.find(m=>m.name.startsWith('DX9 terrain suite '))
+  const version = suite.v
   const v2 = version==='2'
+  const v3 = version==='3'
   const at = m => Number(m.slot) === slot && m.arm === arm
   const find = name => c.marks.find(m => at(m) && m.name.startsWith(name))
   const start = find('DX9 terrain measure '), inv = find('DX9 terrain inventory ')
-  const g = graphics(find('DX9 graphics phase=terrain '))
+  const gfx = find('DX9 graphics phase=terrain ')
+  const g = graphics(gfx)
   check(start && inv && g, 'нет полного прогрева')
   const auto = start.kind==='auto'
   if (v2) {
@@ -192,8 +212,21 @@ function newSlot(c, slot, arm, limit=Infinity) {
     check(warmup && warmup.solid===modes[arm] && Number(warmup.ts)===(arm==='A'?2:arm==='C'?1:0)
       && warmup.keep_mesh===String(keep), 'не совпали режимы или перестройка мешей')
   }
-  const hw = g.includes('software_vp=false')
-  const needsBoxes = !hw || !'ACD'.includes(arm)
+  const hw = gfx.software_vp==='false'
+  if (v3) {
+    const warmup = find('DX9 terrain warmup ')
+    const expected = {A:'Fine',B:'Fine',C:'Fine',D:'HwFaces',E:'HwCells',F:'HwDirect'}
+    const keep = auto && [7,8,10,12,14,15,22,23,24].includes(slot)
+    check(hw, 'для Terrain v3 требуется HWVP')
+    if (slot>20) check(gfx.terrain_chunks==='2' && suite.short_chunks==='2', 'дальность ландшафта отличается от 2 чанков')
+    check(start.kind===(suite.auto==='true'?'auto':'walk') && (auto || arm==='A' || arm==='B'), 'неверный сценарий HWVP')
+    check(warmup && warmup.solid===expected[arm] && Number(warmup.ts)===(arm==='A'?2:arm==='C'?0:1)
+      && warmup.keep_mesh===String(keep), 'не совпали режимы HWVP или перестройка мешей')
+    check(Number(inv.bounds)===0 && Number(inv.edge_bytes)===0 && Number(inv.detail_bytes)===0
+      && ('DE'.includes(arm) || Number(inv.face_bytes)===0) && (arm==='C' || Number(inv.clip_bytes)===0),
+      'лишние индексы отсечения HWVP')
+  }
+  const needsBoxes = !v3 && (!hw || !'ACD'.includes(arm))
   if (inv.solid !== undefined) {
     check(Number(inv.bounds)===(needsBoxes ? Number(inv.solid) : 0), 'не совпал индекс границ секций')
   }
@@ -201,13 +234,20 @@ function newSlot(c, slot, arm, limit=Infinity) {
   const work = c.marks.filter(m => at(m) && m.name.startsWith('DX9 terrain block ')).slice(0,limit)
   check(work.length && (!auto || (work.length===6 && from===(slot-1)*50+20)), 'неполное окно')
   check(work.every((b,i)=>Number(b.end)===from+5*(i+1) && Number(b.late)<1), 'разрыв окна')
-  check(!Number(inv.stale) && !(arm==='A' ? Number(inv.spatial) : Number(inv.pages)), 'смешаны меши разных вариантов')
+  check(Number(inv.stale)===0 && Number(arm==='A'?inv.spatial:inv.pages)===0, 'смешаны меши разных вариантов')
   check(within(work,'hidden',0) && within(work,'resets',Number(inv.resets)), 'потеря устройства или скрытые кадры')
   const total = k=>sum(work,k)
   const n = total('frames')
   check(n && total('cpu_frames')===n && Math.abs(total('n')-n)<=Math.max(2,.01*n), 'неполный счётчик CPU')
   if (auto) check(Math.min(total('shifted'),total('turned')) >= .9*Math.max(n,total('steps')), 'камера не двигалась')
-  const direct = arm==='I' || (v2 && arm==='B')
+  if (v3) {
+    check(work.every(b=>b.kind===start.kind && ['ib_builds','ib_hits','plain','hits','direct','cold']
+      .every(k=>Number.isSafeInteger(Number(b[k])) && Number(b[k])>=0)), 'неполные счётчики HWVP')
+    check(!total('edge_tests') && !total('detail_tests') && !total('edge_cut') && !total('detail_cut')
+      && ('DE'.includes(arm) || !total('faces')),
+      'постороннее отсечение Solid')
+  }
+  const direct = arm==='I' || (v2 && arm==='B') || (v3 && arm==='F')
   check(direct ? total('direct')>0 && !total('hits') && total('direct')+total('cold')>=n : !total('direct'),
     'не совпал режим кэша')
   if (!(arm==='J' || (v2 && arm==='B'))) check(!total('gap_tests') && !total('gap_cut'), 'лишние проверки разрывов')
@@ -215,12 +255,13 @@ function newSlot(c, slot, arm, limit=Infinity) {
   check(x.n>0 && x.seconds===work.length*5, 'нет полных интервалов Render thread')
   const per = k=>total(k)/n
   const resident = work.filter(w=>Number(w.sample_cold)===0)
-  return {...x,slot,arm,g,auto,version,blocks:work.length,frame:total('wall_ms')/total('n'),
+  return {...x,...(v3 ? hwMeasurements(work,total,per) : {}),slot,arm,g,gfx,auto,version,main:suite.main,
+    blocks:work.length,frame:total('wall_ms')/total('n'),
     cpu:per('cpu_ns')/1e6,encode:per('encode_ns')/1e6,present:per('present_ns')/1e6,
     upload:per('upload_ns')/1e6,tail:median(work.map(b=>Number(b.p95))),
     p99:median(work.map(b=>Number(b.p99))),slow:100*per('over50'),
     hits:100*per('hits'),cold:100*per('cold'),sections:per('sections'),draws:per('solid_draws'),
-    vertices:v2 ? total('vertex_sum')/total('samples') : sum(resident,'sample_vertices')/resident.length,
+    vertices:v2 || v3 ? total('vertex_sum')/total('samples') : sum(resident,'sample_vertices')/resident.length,
     mesh:per('mesh_bytes'),meshTotal:total('mesh_bytes'),
     indices:per('solid_ib'),alpha:per('ts_vertices'),alphaDraws:per('ts_draws'),
     faces:per('faces'),edge:per('edge_cut'),detail:per('detail_cut'),gap:per('gap_cut'),
@@ -232,12 +273,12 @@ function newSlot(c, slot, arm, limit=Infinity) {
 }
 
 // Reload duration and worker costs are per reset. Never fold them into frame averages.
-function rebuilds(c, order, primary, print) {
+function rebuilds(c, order, primary, print, validSlots) {
   const records = new Map()
   for (const m of c.marks.filter(m=>m.name.startsWith('DX9 terrain rebuild '))) {
     const slot = Number(m.slot)
     const g = graphics(c.marks.find(v=>v.name.startsWith('DX9 graphics phase=terrain ') && v.slot===m.slot))
-    if (order[slot-1]!==m.arm || !g || Number(m.dirty)!==0 || !(Number(m.requested)>0) ||
+    if ((validSlots && !validSlots.has(slot)) || order[slot-1]!==m.arm || !g || Number(m.dirty)!==0 || !(Number(m.requested)>0) ||
         !Number(m.frames) || Number(m.hidden) || !(Number(m.elapsed_ms)>0)) continue
     records.set(slot,{g, requested:Number(m.requested),jobs:Number(m.mesh_jobs),
       elapsed:Number(m.elapsed_ms), worker:Number(m.worker_ns)/1e6,
@@ -247,6 +288,7 @@ function rebuilds(c, order, primary, print) {
   }
   const ps = primary.map(([a,b])=>[records.get(a),records.get(b)])
     .filter(([a,b])=>a && b && a.g===b.g && a.requested===b.requested)
+  if (new Set(ps.map(([a])=>a.g)).size>1) return print('Перестройки при разных настройках не объединены.')
   print('Перестройка загруженных секций · A и B · '+ps.length+'/4 сопоставимых пар')
   if (ps.length<primary.length) {
     const state = slot=>{
@@ -277,6 +319,10 @@ function streamTotals(r,print) {
 function pairs(rows, ids, label, print, cache=false) {
   const ps = ids.map(([i,j])=>[rows.get(i),rows.get(j)]).filter(([l,r])=>l && r && l.g===r.g)
   if (!ps.length) return print(label+'   нет сопоставимых пар')
+  if (new Set(ps.map(([l])=>l.g)).size>1) {
+    for (const id of ids) pairs(rows,[id],label+' · окна '+id.join(' / '),print,cache)
+    return
+  }
   const deltas = key=>ps.map(([l,r])=>r[key]-l[key])
   const d = key=>median(deltas(key))
   const pct = key=>median(ps.map(([l,r])=>100*(r[key]/l[key]-1)))
@@ -289,6 +335,27 @@ function pairs(rows, ids, label, print, cache=false) {
   print('   Δплан+Solid '+diff(d('combined'))+'   быстрее в '+wins+'/'+ps.length+'   Δвершины '+fmt(d('vertices'),0)+'   Δвызовы '+fmt(d('draws'),1))
   print('   Δterrain '+diff(d('terrain'))+'   Δплан '+diff(d('plan'))+'   ΔSolid '+diff(d('solid'))+
     '   ΔTS '+diff(d('ts'))+'   ΔEntity '+diff(d('entities')))
+  if (ps[0][0].version==='3') {
+    if (ps[0][0].arm==='B' && ps[0][1].arm==='F') {
+      for (const [b,f] of ps) {
+        const g = b.gfx
+        print('   B'+b.slot+' / F'+f.slot+'   дальность в чанках · выбрано '+g.render_chunks+
+          '   фактически '+g.effective_chunks+'   ландшафт '+g.terrain_chunks)
+        print('   Попадания плана B · '+sum(b.work,'hits')+' из '+sum(b.work,'frames')+' ('+fmt(b.hits,1)+
+          '%)   план B '+fmt(b.plan)+' мс   F '+fmt(f.plan)+' мс   Δплан '+diff(f.plan-b.plan)+' мс')
+        print('   B / F · путь камеры в блоках '+fmt(b.distance,1)+' / '+fmt(f.distance,1)+
+          '   секций/кадр '+fmt(b.sections,1)+' / '+fmt(f.sections,1)+'   чанков '+fmt(b.chunks,1)+' / '+fmt(f.chunks,1))
+      }
+    }
+    print('   Δпопадания плана '+diff(d('hits'))+' п.п.   Δсоздания IB '+diff(d('ibBuilds'))+
+      '   Δповторы IB '+diff(d('ibHits'))+'   Δпрямые отрисовки '+diff(d('plain')))
+    print('   Δвершины TS '+fmt(d('alpha'),0)+'   Δвызовы TS '+fmt(d('alphaDraws'),1)+
+      '   Δзагрузка мешей '+diff(d('upload'))+' мс   Δp99 '+diff(d('p99')))
+    const timed = ps.filter(p=>p.every(r=>Number.isFinite(r.gpu)))
+    const gpu = k=>diff(median(timed.map(([l,r])=>r[k]-l[k])))
+    if (timed.length) print('   GPU '+timed.length+'/'+ps.length+' пар   Δдо Present '+gpu('gpu')+
+      ' мс   ΔSolid '+gpu('gpuSolid')+'   ΔTS '+gpu('gpuTS'))
+  }
   for (const k of cache ? ['plan','frame'] : ['cpu','frame']) {
     const ds = deltas(k)
     if (ds.length && ds.every(Number.isFinite)) print('   '+k+'   '+ds.map(diff).join('   '))
@@ -305,36 +372,76 @@ function pairs(rows, ids, label, print, cache=false) {
   if (ps.some(([l,r])=>l.auto===false && Math.abs(r.distance-l.distance)>Math.max(5,.1*l.distance)))
     print('   Длина маршрутов различается. Вывод об изменении скорости ненадёжен.')
 }
+function distanceCheck(rows, print) {
+  const short = [[21,22],[24,23]]
+  print('Кэш плана HWVP · радиус ландшафта 2 чанка · дальность загрузки серверных чанков сохраняется.')
+  pairs(rows,short,'F−B · два чанка',print)
+  // Outer B windows keep the same B F F B ordering at both distances.
+  const compare = ids=>ids.map(([b,f])=>[rows.get(b),rows.get(f)])
+  const original = compare([[6,7],[15,14]]), limited = compare(short)
+  const all = [...original,...limited].flat()
+  if (all.some(r=>!r)) return print('Недостаточно полных пар для сравнения дальностей.')
+  if (new Set(all.map(r=>graphics({...r.gfx,terrain_chunks:'-'}))).size!==1
+      || new Set(original.flat().map(r=>r.g)).size!==1)
+    return print('Кроме радиуса ландшафта менялись настройки. Сравнение дальностей пропущено.')
+  if (!(Number(original[0][0].gfx.terrain_chunks)>2))
+    return print('Исходная дальность ландшафта не превышает 2 чанков. Влияние дальности не измерено.')
+  print('Две пары на радиус · положительное Δплан означает выигрыш кэша. Для исходного радиуса взяты окна B №6 и №15.')
+  for (const ps of [original,limited]) {
+    print('   Радиус '+ps[0][0].gfx.terrain_chunks+'   попадания B '+fmt(median(ps.map(([b])=>b.hits)),1)+
+      '%   медиана Δплан F−B '+diff(median(ps.map(([b,f])=>f.plan-b.plan)))+' мс')
+  }
+}
+
 function report(c, print) {
   print(c.host)
   const suite = c.marks.find(m=>m.name.startsWith('DX9 terrain suite '))
   const old = !suite
+  const short = suite?.short_chunks!==undefined
+  check(!short || (suite.v==='3' && suite.auto==='true' && suite.short_chunks==='2'), 'Неверный тест дальности')
   if (old) {
     check(c.marks.some(m=>m.trial==='solid7_abc'), 'Ожидается Solid7 или terrain_auto / terrain_walk')
     check(c.marks.some(m=>m.name.startsWith('DX9 detail probe ') && m.status==='ok'), 'Solid7 не прошёл прогрев')
   } else {
-    check(suite.v==='1' || suite.v==='2','Неподдерживаемая версия теста')
-    print('main '+suite.main+'   Terrain v'+suite.v+(suite.v==='2'?' · B без кэша с разрывами':' · B с кэшем без разрывов'))
+    check(['1','2','3'].includes(suite.v),'Неподдерживаемая версия теста')
+    if (suite.v==='3') {
+      check(suite.main && suite.slot_s==='50' && suite.warm_s==='20' && suite.block_s==='5'
+        && ['true','false'].includes(suite.auto), 'Неверный график теста HWVP')
+    }
+    const labels = {1:'B с кэшем без разрывов',2:'B без кэша с разрывами',3:'HWVP · B с кэшем main и пространственным порядком TS'}
+    print('main '+suite.main+'   Terrain v'+suite.v+' · '+labels[suite.v])
   }
   if (c.reason!==1) print('Внимание, запись прервана. Учитываются только полные окна.')
   const walk = !old && suite.auto==='false'
   const order = old ? S7 : walk ? c.marks.find(m=>m.name.startsWith('DX9 terrain warmup '))?.arm : ORDERS[suite.v]
   check(order,'Нет начала замера')
+  const schedule = short ? order+'BFFB' : order
   const rows = new Map()
-  for (let i=0;i<order.length;i++) {
+  for (let i=0;i<schedule.length;i++) {
     try {
-      const r = (old ? oldSlot : newSlot)(c,i+1,order[i])
+      const r = (old ? oldSlot : newSlot)(c,i+1,schedule[i])
       rows.set(i+1,r)
-    } catch (e) { print('Пропуск '+(i+1)+order[i]+' · '+e.message) }
+    } catch (e) { print('Пропуск '+(i+1)+schedule[i]+' · '+e.message) }
   }
   const end = order.length
   const primary = [[1,2],[4,3],[end-3,end-2],[end,end-1]]
-  if (!walk && suite?.v==='2') rebuilds(c,order,primary,print)
+  const hw = suite?.v==='3'
+  if (!walk && (suite?.v==='2' || hw)) rebuilds(c,order,primary,print,hw ? rows : null)
   check(rows.size,'Нет пригодных окон измерения кадров')
   const values = Array.from(rows.values())
   const settings = new Set(values.map(r=>r.g))
   for (const s of settings) print(s)
-  if (settings.size>1) print('Настройки менялись. Исключены пары с разными параметрами.')
+  if (settings.size>1) print('Сравнения вариантов разделены по настройкам и дальности ландшафта.')
+  if (hw) {
+    const timed = values.filter(r=>Number.isFinite(r.gpu))
+    print('Метки GPU · интервалы до Present · режим '+[...new Set(values.map(r=>r.gpuMode))].join(', ')+
+      ' · окон с данными '+timed.length+'/'+values.length+' · измерений '+sum(timed,'gpuSamples')+
+      ' · пропущено '+sum(values,'gpuDropped'))
+    if (!timed.length) print('Время GPU недоступно. Сравнение CPU и кадров сохраняется.')
+    if (values.some(r=>r.gfx.max_fps>0 && r.gfx.max_fps<260 && 1000/r.frame>=.97*r.gfx.max_fps))
+      print('Частота кадров близка к заданному пределу. Сверьте время CPU DX9 и планирования.')
+  }
+  if (!walk && values.some(r=>r.g.includes('vsync=true'))) print('Включена вертикальная синхронизация. Проверьте потолок FPS.')
   if (old) {
     const group = arm=>Array.from({length:4},(_,i)=>3*i+1+order.slice(3*i,3*i+3).indexOf(arm))
     const compare = arm=>group('A').map((a,i)=>[a,group(arm)[i]])
@@ -342,7 +449,13 @@ function report(c, print) {
     pairs(rows,compare('B'),'Проверка внутренних разрывов · B минус A',print)
   } else if (!walk) {
     pairs(rows,primary,'Основное сравнение · B минус A',print)
-    const steps = [
+    const steps = hw ? [
+      [6,5,'C−B отсечение TS'],[4,5,'C−A оба изменения TS'],
+      [6,7,'F−B без кэша плана · окна B №6 и №15'],
+      [8,7,'F−B без кэша плана · окна B №8 и №13'],
+      [8,9,'D−B плоскости без кластеров'],[9,10,'E−D ячейка камеры вместо точной позиции'],
+      [8,10,'E−B плоскости по ячейкам без кластеров']
+    ] : [
       [4,5,'C−A пространственный порядок TS'],[5,6,'D−C отсечение TS'],
       [6,7,'E−D кластеры HWVP или контроль SWVP'],[7,8,'F−E плоскости граней'],
       [8,9,'G−F порог 128'],[9,10,'H−G края']
@@ -351,29 +464,31 @@ function report(c, print) {
       steps.push([10,11,'K−H детализация'], [11,12,'I−K отключение кэша без разрывов'],
         [14,13,'B−J отключение кэша при разрывах'], [11,14,'J−K разрывы с кэшем'],
         [12,13,'B−I разрывы без кэша'], [11,13,'B−K оба изменения Solid7 вместе'])
-    } else {
+    } else if (!hw) {
       steps.push([10,11,'B−H детализация'],[11,12,'I−B без кэша'],[11,13,'J−B внутренние разрывы'])
     }
+    if (hw) print('Диагностика · две зеркальные пары на шаг. Оба сравнения F−B используют одни и те же два окна F.')
     for (const [l,r,title] of steps) pairs(rows,[[l,r],[end+1-l,end+1-r]],title,print)
-    if (values.some(r=>r.g.includes('sides=false'))) print('Отключено отсечение граней. Проверки плоскостей и краёв не показательны.')
-    if (values.some(r=>r.g.includes('vsync=true'))) print('Включена вертикальная синхронизация. Проверьте потолок FPS.')
+    if (short) distanceCheck(rows,print)
+    if (values.some(r=>r.g.includes('sides=false'))) print('Отключено отсечение граней. Проверки плоскостей не показательны.')
     if (!values.some(r=>r.faces)) print('По плоскостям не удалено ни одной вершины.')
-    if (!values.some(r=>r.edge)) print('На краях не удалено ни одной вершины.')
+    if (!hw && !values.some(r=>r.edge)) print('На краях не удалено ни одной вершины.')
     if (!values.some(r=>r.clip)) print('Нет индекса отсечения TS. Эффект этого шага не измерен.')
-    if (!values.some(r=>r.tests)) print('Нет проверок детализации.')
-    if (!values.some(r=>r.probes)) print('Нет проверок внутренних разрывов.')
+    if (!hw && !values.some(r=>r.tests)) print('Нет проверок детализации.')
+    if (!hw && !values.some(r=>r.probes)) print('Нет проверок внутренних разрывов.')
   } else {
     const r = values[0]
     print('Ходьба '+r.arm+' · '+r.seconds+' с · '+fmt(r.distance,1)+' блока · границ секций '+r.crossings+
       ' · секций/кадр '+fmt(r.sections,1)+' · чанков '+fmt(r.chunks,1)+' · очередь '+fmt(r.busy,1))
-    if (suite.v==='2') streamTotals(r,print)
+    if (suite.v!=='1') streamTotals(r,print)
     if (!r.distance) print('Движение не зарегистрировано.')
     if (r.seconds<120) print('Короткая ходьба. Проверьте старт и окончание записи.')
   }
   print('')
   const cols = old ? ['frame','tail','plan','validate','batch','solid','ts','entities','present','hits','cold','draws','vertices','mesh','gap','rss']
     : ['frame','tail','p99','cpu','encode','present','upload','plan','solid','ts','entities','hits','cold','draws','vertices','indices','mesh','alpha','alphaDraws','faces','edge','detail','gap','rss']
-  if (suite?.v==='2') cols.push('jobs','worker','convert','sync')
+  if (suite?.v==='2' || hw) cols.push('jobs','worker','convert','sync')
+  if (hw) cols.push('ibBuilds','ibHits','plain','gpu','gpuSolid','gpuTS','gpuSamples','gpuDropped')
   print('слот\t'+cols.join('\t'))
   for (const r of values) print(r.slot+r.arm+'\t'+cols.map(k=>fmt(r[k],Math.abs(r[k])>=1000 ? 0 : 3)).join('\t'))
   if (walk) return {c,r:values[0]}
@@ -382,12 +497,12 @@ function report(c, print) {
 function walkPair(walks, print) {
   if (walks.length!==2) return
   const a = walks.find(w=>w.r.arm==='A'), b = walks.find(w=>w.r.arm==='B')
-  if (!a || !b || a.r.version!==b.r.version || a.c.host!==b.c.host || a.r.g!==b.r.g) return print('Для ходьбы нужны A и B из одной сборки на одной машине с одинаковыми настройками.')
+  if (!a || !b || a.r.version!==b.r.version || a.r.main!==b.r.main || a.c.host!==b.c.host || a.r.g!==b.r.g) return print('Для ходьбы нужны A и B из одной сборки на одной машине с одинаковыми настройками.')
   const count = Math.min(a.r.blocks,b.r.blocks)
   const rows = new Map([[1,newSlot(a.c,1,'A',count)],[2,newSlot(b.c,1,'B',count)]])
   print('\nХодьба · первые '+(count*5)+' с обоих маршрутов. Одно наблюдение, возможны различия нагрузки.')
   pairs(rows,[[1,2]],'B минус A',print)
-  if (a.r.version==='2') for (const r of rows.values()) {
+  if (a.r.version!=='1') for (const r of rows.values()) {
     print('   '+r.arm+' · '+fmt(r.distance,1)+' блока · границ секций '+r.crossings+' · загрузки за маршрут '+fmt(r.meshTotal/1048576,2)+' МиБ')
     streamTotals(r,print)
   }

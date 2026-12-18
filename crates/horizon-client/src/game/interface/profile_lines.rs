@@ -278,6 +278,10 @@ pub(super) fn dx9_sweep_stopped(status: &str) -> Notice {
 pub(super) fn terrain_auto() -> Notice {
     say(tr("horizon.perf.terrain_auto", &[]))
 }
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_hw_auto() -> Notice {
+    say(tr("horizon.perf.terrain_hw_auto", &[]))
+}
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn terrain_wait() -> Notice {

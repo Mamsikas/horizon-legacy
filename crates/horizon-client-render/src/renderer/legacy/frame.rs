@@ -263,7 +263,10 @@ impl Renderer {
         if let Some(error) = self.pending_error.take() {
             return Err(error.into());
         }
-        let cpu_start = self.terrain_probe.as_ref().and_then(|_| dx::thread_cpu_time());
+        let cpu_start = self
+            .terrain_probe
+            .as_ref()
+            .and_then(|_| dx::thread_cpu_time());
         let started = Instant::now();
         self.device.profile_begin_frame();
         self.profile_laps = crate::spans::laps();
@@ -676,8 +679,10 @@ impl Renderer {
                     0
                 };
             let software = self.device.caps.software_vertices;
-            let clip = solid_mode
-                .clips_clusters(software)
+            let hw_planes = solid_mode.hw_planes();
+            let clip = (solid_mode.clips_clusters(software)
+                || hw_planes
+                || solid_mode == dx::SolidMode::HwDirect)
                 .then_some(solid_cache::Clip {
                     frustum: &frustum,
                     camera: frame.camera,
@@ -709,7 +714,7 @@ impl Renderer {
                 let mut trim_cursor = 0;
                 let min_gap =
                     solid_mode.terrain_gap(software, self.device.solid_gap_min_vertices());
-                let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
+                let has_cluster_trims = !hw_planes && self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
                 for batch in self.solid_batches.values_mut() {
@@ -783,7 +788,17 @@ impl Renderer {
                                 &decoded,
                             )?;
                         } else {
-                            let range = packet.first..packet.first + packet.count;
+                            // Face-only plans never create an interior hole. Trim
+                            // before intersecting immutable arena slices and
+                            // retain the ordinary HWVP range canonicalization.
+                            let range = if hw_planes && let Some(trim) = trim {
+                                if trim.window.kept.is_empty() {
+                                    continue;
+                                }
+                                trim.window.kept.clone()
+                            } else {
+                                packet.first..packet.first + packet.count
+                            };
                             for slice in section.candidate_slices(range.clone()) {
                                 let first = range.start.max(slice.source.start);
                                 let end = range.end.min(slice.source.end);
@@ -922,6 +937,7 @@ impl Renderer {
                     batch.profile_gaps(&mut self.device);
                     continue;
                 }
+                let ib_before = self.device.index_uploads;
                 batch.draw(
                     &mut self.device,
                     &arena.mesh,
@@ -929,6 +945,14 @@ impl Renderer {
                     self.solid_reused,
                     dense.then(|| index_budget.saturating_sub(cached_bytes)),
                 )?;
+                if !software && let Some(w) = &mut self.terrain_probe {
+                    match batch.next.len() {
+                        0 => (),
+                        1 => w.plain += 1,
+                        _ if self.device.index_uploads != ib_before => w.ib_builds += 1,
+                        _ => w.ib_hits += 1,
+                    }
+                }
                 if dense {
                     cached_bytes += batch.cached_bytes();
                 }

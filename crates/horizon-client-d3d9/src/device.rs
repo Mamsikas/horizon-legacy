@@ -57,6 +57,7 @@ macro_rules! profile_count {
 }
 #[path = "terrain_device.rs"]
 mod terrain_device;
+mod terrain_gpu;
 use terrain_device::TerrainPipeline;
 #[path = "gui_device.rs"]
 mod gui_device;
@@ -375,6 +376,7 @@ pub struct Device {
     benchmark_slot: Option<crate::benchmark::Slot>,
     #[cfg(feature = "dev-diagnostics")]
     gpu_probe: Option<crate::gpu_profile::Probe>,
+    terrain_gpu: Option<Box<terrain_gpu::Probe>>,
     #[cfg(feature = "dev-diagnostics")]
     sampler_history_valid: bool,
     cached_state: Option<(DrawState, usize, usize)>,
@@ -400,6 +402,15 @@ pub struct Device {
     pub index_uploads: u64,
 }
 impl Device {
+    /// Drain a terrain window and optionally arm the next one. The legacy
+    /// diagnostics probe already owns the disjoint interval in dev packages.
+    pub fn take_terrain_gpu(&mut self, enable: bool) -> String {
+        let enable = enable && !self.caps.software_vertices;
+        #[cfg(feature = "dev-diagnostics")]
+        let enable = enable && self.gpu_probe.is_none();
+        terrain_gpu::take(&mut self.terrain_gpu, enable, &self.inner.device)
+    }
+
     #[inline(always)]
     pub fn profile_begin_frame(&self) {
         #[cfg(feature = "dev-diagnostics")]
@@ -412,6 +423,9 @@ impl Device {
     }
     #[inline(always)]
     pub fn profile_pass(&mut self, _pass: crate::SubmitPass) {
+        if let Some(p) = &mut self.terrain_gpu {
+            p.pass(_pass);
+        }
         #[cfg(feature = "submit-profile")]
         self.inner.profile.pass(_pass);
         #[cfg(feature = "dev-diagnostics")]
@@ -421,6 +435,9 @@ impl Device {
     }
     #[inline(always)]
     pub fn profile_end_frame(&mut self, _presented: bool) {
+        if !_presented {
+            self.terrain_gpu = None;
+        }
         #[cfg(feature = "submit-profile")]
         self.inner.profile.end(_presented);
         #[cfg(feature = "dev-diagnostics")]
@@ -768,6 +785,7 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: crate::log_stats_enabled().then(crate::gpu_profile::Probe::default),
+            terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
             cached_state: None,
@@ -941,6 +959,7 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: self.gpu_probe.as_ref().map(|_| Default::default()),
+            terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
             cached_state: None,
@@ -1191,6 +1210,7 @@ impl Device {
         #[cfg(feature = "dev-diagnostics")]
         let sampler_history_valid = sampler_history_valid && !self.lost && !self.reset_pending;
         if self.reset_pending {
+            self.terrain_gpu = None;
             #[cfg(feature = "dev-diagnostics")]
             if let Some(probe) = &mut self.gpu_probe {
                 *probe = Default::default();
@@ -1308,6 +1328,9 @@ impl Device {
         if let Some(probe) = &mut self.gpu_probe {
             probe.begin(&self.inner.device);
         }
+        if let Some(p) = &mut self.terrain_gpu {
+            p.begin();
+        }
         // Select the world target before Clear, so scaling does not also clear a full-size window.
         self.select_world_target(scale)?;
         // SAFETY: state values are D3D9 constants; begin/finish pair on this thread.
@@ -1424,6 +1447,9 @@ impl Device {
         if let Some(probe) = &mut self.gpu_probe {
             probe.end(self.benchmark_slot);
         }
+        if let Some(p) = &mut self.terrain_gpu {
+            p.end();
+        }
         // SAFETY: null rectangles present the complete windowed swapchain.
         match unsafe {
             self.inner
@@ -1452,6 +1478,7 @@ impl Device {
         }
     }
     pub fn cancel_frame(&mut self) {
+        self.terrain_gpu = None;
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;
@@ -1467,6 +1494,7 @@ impl Device {
         }
     }
     pub fn mark_lost(&mut self) {
+        self.terrain_gpu = None;
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;

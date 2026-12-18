@@ -488,7 +488,7 @@ Interior probes reduced plan plus draw time in 11 of 12 pairs. The two
 changes were tested separately. Terrain v2 combines them in the normal
 client and B. The combination and its HWVP cost need hardware results.
 
-## Terrain regression suite on SWVP and HWVP
+## Terrain v2 (current SWVP suite and historical HWVP runs)
 
 The reference is the terrain policy on main at
 `ae1211cb0b95ed4ac32db5074ef6f349a6430620`, including Entity. A and B run
@@ -597,3 +597,79 @@ waits can contribute to those elapsed times. Neither driver worker CPU
 nor GPU execution is isolated by these measurements. The cache-validation
 and batch spans nest inside planning. The aggregate terrain time adds
 cache maintenance, planning, Solid drawing and translucency once each.
+
+## Terrain v3 on HWVP
+
+### Why separate the device policies
+
+With v2, B improved frame time in all 12 automatic GMA3150 pairs
+(+12.90% to +15.62% FPS across scenes). Both HWVP devices regressed in
+all 16 automatic pairs. The Radeon 4570 lost 26.51% to 27.05% FPS. On
+the GeForce 310M, fewer submitted vertices came with more CPU time
+and frequent changes to the Solid index buffers.
+
+| 310M v2 B minus A | FPS | DX9 CPU ms/frame | Solid IB KiB/frame |
+| --- | ---: | ---: | ---: |
+| Warehouse | −24.81% | +4.104 | +505.7 |
+| Mall | −28.74% | +2.207 | +268.7 |
+| Walk, one pair | −4.22% | +1.478 | +121.9 |
+
+The 310M used nine chunks, FOV 90, 1366×768, 32-bit colour and fog.
+The GMA used two chunks, FOV 70, 1024×600, 16-bit colour and no fog.
+Cross-machine comparisons cannot isolate the effect of distance.
+The full-plan hit rate of 57.5% during the 310M reference walk measures
+frequency. F−B below tests the cost of obtaining those hits.
+
+### Running the HWVP suite
+
+Use the same 310M settings, block face culling enabled and VSync off.
+Run `/profiler start client terrain_auto` once in the warehouse and once
+in the mall. Allow 1.5 blocks of clear space to each side. Each recording
+takes 20 minutes. The first 20 slots use `ABBA CBFB DEED BFBC ABBA`.
+The four adjacent pairs at the ends of this sequence compare against
+the same main revision with Entity as v2. The two mirrored middle groups
+test individual changes on a moving camera. All slots retain the 20 s
+warmup, 30 s measurement and separate reload counters described above.
+
+| Arm | Translucency | Solid | Question |
+| --- | --- | --- | --- |
+| A | Main page order | Main HWVP | Baseline |
+| B | Spatial order | Main HWVP | Cost of the new TS order and batching, default during play |
+| C | Spatial with view clipping | Main HWVP | Does further TS clipping pay for itself? |
+| D | Spatial order | B with face planes | Can shorter packet ends offset extra index updates? |
+| E | Spatial order | D with a conservative four-block camera cell | Does stabilising the surviving ranges help? |
+| F | Spatial order | B with direct planning | Are validation and reuse cheaper than rebuilding? |
+
+Each HWVP arm skips cluster, edge and detail indices. Only D and E need
+face bands. E keeps any face that could be visible from anywhere in the
+camera cell. Neither D nor E opens interior gaps. The usual HWVP range
+coalescing and hardware index buffer cache apply to every arm, including F.
+The two B neighbours of each F check for drift. They share that F sample.
+
+Slots 21–24 repeat `BFFB` with a two-chunk terrain radius. The cap covers
+terrain visibility, occlusion and the terrain fog distance. The saved
+option, server view distance, resident chunks and entity distance remain
+unchanged. This isolates terrain range on the same machine. It does not
+model the cost of changing the server subscription or traversing new chunks.
+The first slot loads B meshes. The next three keep the same layout.
+Stopping the profile removes the cap and returns to normal camera control.
+The offline report compares F−B separately at each radius, using each F
+once in its distance summary. A positive planning delta favours the cache.
+
+Run the two manual walks as described above, at normal distance. Send the
+four profiles and client log together. The report checks the effective VP,
+applied terrain radius, mesh layouts and reuse policy before comparing.
+
+### GPU and buffer evidence
+
+The HWVP probe counts index buffer creation, reuse and single-range draws
+separately. It requests a D3D9 timestamp sample every 31 frames while
+profiling, with at most one outstanding set. Reads use no flush and never
+wait. Late, incomplete, disjoint or invalid intervals are discarded.
+Missing driver support leaves CPU and wall-clock measurements usable.
+The command-stream intervals for Solid, TS and the frame before Present
+can include gaps in CPU submission and overlap CPU work. They cannot
+establish GPU utilisation by themselves. Compare them with CPU, Present,
+buffer uploads, world changes and frame tails before choosing a policy.
+See Microsoft's [D3D9 performance guidance](https://learn.microsoft.com/en-us/windows/win32/direct3d9/performance-optimizations)
+on batching, static buffers and vertex processing.

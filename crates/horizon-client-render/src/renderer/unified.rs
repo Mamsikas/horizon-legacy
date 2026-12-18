@@ -243,6 +243,16 @@ impl Renderer {
             .into_iter()
             .flat_map(|r| r.lod_detail_columns())
     }
+    pub fn dx9_hardware_vp(&self) -> bool {
+        self.as_d3d9().is_some_and(legacy::Renderer::hardware_vp)
+    }
+    pub fn restore_terrain_modes(&mut self) -> bool {
+        if let Self::D3d9(r) = self {
+            r.restore_terrain_modes()
+        } else {
+            false
+        }
+    }
     pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
         match self {
             Self::D3d9(r) => r.take_terrain_window(enable),

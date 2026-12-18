@@ -9,6 +9,13 @@ use ts_trial::Pose;
 // K I B J sweep all four combinations of direct planning and screen gaps.
 // Only the outer ABBA groups contribute to the primary comparison.
 const ORDER: &[u8] = b"ABBACDEFGHKIBJJBIKHGFEDCABBA";
+// On HWVP compare the plan cache on identical buffers (B F B) and compare
+// exact face bands against a conservative cell with the same layout (D E).
+// The last four slots repeat B/F at a short terrain radius. They do not
+// participate in the mirrored full-distance comparisons.
+const HW_ORDER: &[u8] = b"ABBACBFBDEEDBFBCABBABFFB";
+const SHORT_START: usize = HW_ORDER.len() - 4;
+const SHORT_CHUNKS: i32 = 2;
 const SLOT: u32 = 50;
 const WARM: u32 = 20;
 const BLOCK: u32 = 5;
@@ -30,17 +37,40 @@ impl Test {
         })
     }
 
-    fn arm(self, slot: usize) -> Option<char> {
+    fn automatic(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    fn order(self, hw: bool) -> &'static [u8] {
         match self {
-            Self::Auto => ORDER.get(slot).copied().map(char::from),
+            Self::Auto if hw => HW_ORDER,
+            Self::Auto => ORDER,
+            _ => &[],
+        }
+    }
+
+    fn arm(self, slot: usize, hw: bool) -> Option<char> {
+        match self {
+            Self::Auto => self.order(hw).get(slot).copied().map(char::from),
             Self::WalkA => Some('A'),
             Self::WalkB => Some('B'),
         }
     }
 }
 
-fn modes(arm: char) -> (TsMode, SolidMode) {
+fn modes(arm: char, hw: bool) -> (TsMode, SolidMode) {
     use SolidMode::*;
+    if hw {
+        return match arm {
+            'A' => (TsMode::Pages, Fine),
+            'B' => (TsMode::Spatial, Fine),
+            'C' => (TsMode::ViewTrim, Fine),
+            'D' => (TsMode::Spatial, HwFaces),
+            'E' => (TsMode::Spatial, HwCells),
+            'F' => (TsMode::Spatial, HwDirect),
+            _ => unreachable!(),
+        };
+    }
     match arm {
         'A' => (TsMode::Pages, Fine),
         'B' => (TsMode::ViewTrim, DirectScreenGap),
@@ -57,13 +87,13 @@ fn modes(arm: char) -> (TsMode, SolidMode) {
     }
 }
 
-fn keep_mesh(previous: char, next: char) -> bool {
-    // Rebuild between passes (J to J), and in every primary A/B slot.
+fn keep_mesh(previous: char, next: char, hw: bool) -> bool {
+    // Rebuild between passes, and in every primary A/B slot.
     if previous == '-' || previous == next {
         return false;
     }
-    let (old_ts, old) = modes(previous);
-    let (ts, mode) = modes(next);
+    let (old_ts, old) = modes(previous, hw);
+    let (ts, mode) = modes(next, hw);
     old_ts == ts && old != mode && old.mesh_layout() == mode.mesh_layout()
 }
 
@@ -106,6 +136,7 @@ struct Block {
 
 pub(super) struct Trial {
     test: Test,
+    hw: bool,
     started: f64,
     slot: usize,
     arm: char,
@@ -120,7 +151,7 @@ pub(super) struct Trial {
 
 impl Trial {
     pub(super) fn view(&mut self, now: f64, base: Pose) -> Pose {
-        let pose = if self.test == Test::Auto {
+        let pose = if self.test.automatic() {
             ts_trial::sweep(now - self.started, base)
         } else {
             base
@@ -157,7 +188,7 @@ impl Trial {
     }
 
     fn tag(&self) -> String {
-        let kind = if self.test == Test::Auto {
+        let kind = if self.test.automatic() {
             "auto"
         } else {
             "walk"
@@ -210,6 +241,22 @@ impl Trial {
 }
 
 impl Game<'_> {
+    // Constrain only the DX9 terrain view. Saving settings, reconnecting and
+    // streaming all keep the original view distance. Dropping the trial
+    // restores the view even if interrupted in the middle of a short slot.
+    pub(in crate::game) fn dx9_trial_distance(&self, normal: i32) -> i32 {
+        if let Some(t) = &self.profile.terrain
+            && t.hw
+            && t.test == Test::Auto
+            && (SHORT_START..HW_ORDER.len()).contains(&t.slot)
+            && self.renderer.as_ref().is_some_and(|r| r.dx9_hardware_vp())
+        {
+            normal.min(SHORT_CHUNKS)
+        } else {
+            normal
+        }
+    }
+
     fn terrain_mark(&mut self, now: f64, line: String) {
         log::info!("{line}");
         self.profile.perf.mark(now, &line);
@@ -220,13 +267,14 @@ impl Game<'_> {
             self.profiler_status();
             return;
         }
-        if !self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
+        let Some(renderer) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
             return;
-        }
-        let auto = test == Test::Auto;
+        };
+        let hw = renderer.dx9_hardware_vp();
+        let auto = test.automatic();
         let options = StartOptions {
             // Flush the last full block before ClientPerf's automatic deadline.
-            seconds: auto.then_some(ORDER.len() as u32 * SLOT + 1),
+            seconds: auto.then_some(test.order(hw).len() as u32 * SLOT + 1),
             samples: false,
             ..Default::default()
         };
@@ -238,6 +286,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.profile.terrain = Some(Trial {
             test,
+            hw,
             started: now,
             slot: usize::MAX,
             arm: '-',
@@ -249,12 +298,20 @@ impl Game<'_> {
             previous: None,
             block: Block::default(),
         });
+        let version = if hw { 3 } else { 2 };
+        let control = if auto && hw {
+            format!(" short_chunks={SHORT_CHUNKS}")
+        } else {
+            String::new()
+        };
         self.terrain_mark(now, format!(
-            "DX9 terrain suite v=2 main=ae1211cb0b95ed4ac32db5074ef6f349a6430620 auto={auto} slot_s={SLOT} warm_s={WARM} block_s={BLOCK}"
+            "DX9 terrain suite v={version} main=ae1211cb0b95ed4ac32db5074ef6f349a6430620 auto={auto} slot_s={SLOT} warm_s={WARM} block_s={BLOCK}{control}"
         ));
         self.advance_terrain_trial(now);
         self.notify(lines::started(Some(ProfileSide::Client)));
-        self.notify(if auto {
+        self.notify(if auto && hw {
+            lines::terrain_hw_auto()
+        } else if auto {
             lines::terrain_auto()
         } else {
             lines::terrain_wait()
@@ -267,9 +324,10 @@ impl Game<'_> {
         };
         let elapsed = now - t.started;
         let second = elapsed as u32;
-        let auto = t.test == Test::Auto;
+        let auto = t.test.automatic();
         let slot = if auto { (second / SLOT) as usize } else { 0 };
         let switched = t.slot != slot;
+        let mut graphics = None;
         // Five-second boundaries always see the middle of the sweep. Sample
         // resident batches at different angles, outside DX9 encode timing.
         if t.measuring && elapsed >= t.next_snapshot && second < t.next {
@@ -293,21 +351,23 @@ impl Game<'_> {
                 self.terrain_mark(now, line);
             }
         }
-        let Some(arm) = t.test.arm(slot) else {
+        let Some(arm) = t.test.arm(slot, t.hw) else {
             self.profile.terrain = Some(t);
             let _ = self.stop_profile(StopReason::Normal);
             return;
         };
         let begin = slot as u32 * SLOT;
         if switched {
-            let reuse = keep_mesh(t.arm, arm);
+            // B and F share Fine geometry. The short test also keeps the
+            // middle F→F boundary free of artificial section reloads.
+            let reuse = (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw);
             t.slot = slot;
             t.arm = arm;
             t.measuring = false;
             t.prepared = false;
             t.previous = None;
             t.block = Block::default();
-            let (ts, solid) = modes(arm);
+            let (ts, solid) = modes(arm, t.hw);
             if let Some(r) = &mut self.renderer {
                 r.take_terrain_window(!reuse);
                 r.take_ts_timing(reuse);
@@ -373,7 +433,7 @@ impl Game<'_> {
                     timing.frames, timing.prepare.as_nanos(), timing.order.as_nanos(),
                     timing.clip.as_nanos(), timing.orders, timing.clips,
                 ));
-                self.record_dx9_graphics(now, &format!("terrain {tag}"));
+                graphics = Some(format!("terrain {tag}"));
             }
             // Align the manual walk with the profiler's five-second span blocks
             // even if the initial uploads take longer than ten seconds.
@@ -409,6 +469,10 @@ impl Game<'_> {
             }
         }
         self.profile.terrain = Some(t);
+        // Read the applied radius with the trial back in place.
+        if let Some(phase) = graphics {
+            self.record_dx9_graphics(now, &phase);
+        }
     }
 
     pub(super) fn end_terrain_trial(&mut self) {
@@ -421,8 +485,7 @@ impl Game<'_> {
             if let Some(r) = &mut self.renderer {
                 r.take_ts_timing(false);
                 r.take_terrain_window(false);
-                let changed = r.set_solid_mode(SolidMode::default());
-                if r.set_ts_mode(TsMode::ViewTrim) || changed {
+                if r.restore_terrain_modes() {
                     self.all_sections_changed();
                 }
             }
@@ -443,18 +506,54 @@ mod tests {
             assert!(matches!(&ORDER[i..i + 2], b"AB" | b"BA"));
         }
         for &arm in ORDER {
-            modes(char::from(arm));
+            modes(char::from(arm), false);
         }
-        assert_eq!(Test::WalkA.arm(100), Some('A'));
-        assert_eq!(Test::WalkB.arm(100), Some('B'));
-        assert_eq!(modes('B').1, SolidMode::default());
+        assert_eq!(Test::WalkA.arm(100, false), Some('A'));
+        assert_eq!(Test::WalkB.arm(100, false), Some('B'));
+        assert_eq!(modes('B', false).1, SolidMode::default());
         let kept: Vec<_> = ORDER
             .windows(2)
-            .filter(|w| keep_mesh(w[0] as char, w[1] as char))
+            .filter(|w| keep_mesh(w[0] as char, w[1] as char, false))
             .map(|w| [w[0], w[1]])
             .collect();
         assert_eq!(kept, [*b"KI", *b"IB", *b"BJ", *b"JB", *b"BI", *b"IK"]);
-        assert!(!keep_mesh('-', 'A'));
-        assert!(!keep_mesh('-', 'B'));
+        assert!(!keep_mesh('-', 'A', false));
+        assert!(!keep_mesh('-', 'B', false));
+    }
+
+    #[test]
+    fn hardware_pairs_share_only_compatible_meshes() {
+        assert_eq!(Test::Auto.order(true).len() as u32 * SLOT, 1200);
+        let full = &HW_ORDER[..SHORT_START];
+        assert!(full.iter().eq(full.iter().rev()));
+        assert_eq!(&HW_ORDER[..4], b"ABBA");
+        let mut retained = Vec::new();
+        for (i, &arm) in full.iter().enumerate() {
+            let (ts, mode) = modes(char::from(arm), true);
+            let layout = mode.mesh_layout();
+            assert!(!layout.clips_clusters(false) && !layout.uses_edge_index());
+            assert_eq!(layout.uses_face_bands(), matches!(arm, b'D' | b'E'));
+            assert_eq!(ts == TsMode::ViewTrim, arm == b'C');
+            assert_eq!(ts == TsMode::Pages, arm == b'A');
+            assert_eq!(mode.direct_plan(), arm == b'F');
+            if i > 0 && keep_mesh(char::from(HW_ORDER[i - 1]), char::from(arm), true) {
+                retained.push(i + 1);
+            }
+        }
+        assert_eq!(retained, [7, 8, 10, 12, 14, 15]);
+        assert_eq!(Test::Auto.arm(24, true), None);
+        assert_eq!(Test::WalkA.arm(100, true), Some('A'));
+        assert_eq!(Test::WalkB.arm(100, true), Some('B'));
+    }
+    #[test]
+    fn cache_test_only_changes_planning_on_one_layout() {
+        let test = Test::Auto;
+        assert_eq!(&test.order(true)[SHORT_START..], b"BFFB");
+        for i in 0..4 {
+            let (ts, mode) = modes(test.arm(SHORT_START + i, true).unwrap(), true);
+            assert!(ts == TsMode::Spatial && mode.mesh_layout() == SolidMode::Fine);
+            assert_eq!(mode.direct_plan(), matches!(i, 1 | 2));
+        }
+        assert_eq!(test.arm(SHORT_START + 4, true), None);
     }
 }

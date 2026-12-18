@@ -1,4 +1,4 @@
-//! Opt-in counters for the DX9 terrain regression suite. No GPU queries.
+//! Opt-in terrain counters. Only HWVP requests non-blocking GPU samples.
 use super::*;
 
 #[derive(Default)]
@@ -21,6 +21,9 @@ pub(super) struct Window {
     mesh: u64,
     indices: u64,
     pub(super) solid_indices: u64,
+    pub(super) ib_builds: u64,
+    pub(super) ib_hits: u64,
+    pub(super) plain: u64,
     solid: u64,
     hits: u64,
     cold: u64,
@@ -73,9 +76,18 @@ impl Renderer {
 
     // Read and reset in one operation. Only allocate the marker once per block.
     pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
+        let gpu = self
+            .hardware_vp()
+            .then(|| self.device.take_terrain_gpu(enable));
         let w = std::mem::replace(&mut self.terrain_probe, enable.then(Window::default))?;
+        let hw = gpu.map_or_else(String::new, |gpu| {
+            format!(
+                " ib_builds={} ib_hits={} plain={} {gpu}",
+                w.ib_builds, w.ib_hits, w.plain
+            )
+        });
         Some(format!(
-            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}",
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw}",
             w.frames,
             w.hidden,
             w.cpu_frames,

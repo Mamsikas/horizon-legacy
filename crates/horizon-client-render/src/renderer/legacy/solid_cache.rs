@@ -127,6 +127,14 @@ impl SolidCache {
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
         self.visible_buckets.clear();
+        // In the untrimmed HWVP control the batch builder already handles
+        // side masks, fog, and cold packets. No second section scan is needed.
+        if clip.is_some_and(|c| c.mode == dx::SolidMode::HwDirect) {
+            self.direct = true;
+            self.generation = None;
+            return false;
+        }
+        let cells = clip.is_some_and(|c| c.mode == dx::SolidMode::HwCells);
         let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
@@ -244,7 +252,11 @@ impl SolidCache {
                     };
                     if by_plane {
                         let count = range.len();
-                        range = packet.face_bands.trim(packet.bucket, eye, range);
+                        range = if cells {
+                            packet.face_bands.trim_cell(packet.bucket, eye, range)
+                        } else {
+                            packet.face_bands.trim(packet.bucket, eye, range)
+                        };
                         self.face_trimmed += (count - range.len()) as u64;
                     }
                     let mut gap = 0..0;

@@ -647,9 +647,7 @@ impl Game<'_> {
                 .get_or_insert_with(|| self.profile.perf.now() - trial.started);
             if let Some(renderer) = &mut self.renderer {
                 renderer.take_ts_timing(false);
-                let reload_solid =
-                    renderer.set_solid_mode(SolidMode::default()) && !trial.experiment.detail();
-                if renderer.set_ts_mode(TsMode::ViewTrim) || reload_solid {
+                if renderer.restore_terrain_modes() {
                     self.all_sections_changed();
                 }
             }

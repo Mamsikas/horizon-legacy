@@ -26,6 +26,10 @@ pub enum SolidMode {
     Clusters,
     #[default]
     DirectScreenGap,
+    // HWVP controls. No frustum-dependent splitting inside resident sections.
+    HwFaces,
+    HwCells,
+    HwDirect,
 }
 
 impl SolidMode {
@@ -44,6 +48,9 @@ impl SolidMode {
             x if x == Self::ScreenGap as u8 => Self::ScreenGap,
             x if x == Self::DirectPlan as u8 => Self::DirectPlan,
             x if x == Self::DirectScreenGap as u8 => Self::DirectScreenGap,
+            x if x == Self::HwFaces as u8 => Self::HwFaces,
+            x if x == Self::HwCells as u8 => Self::HwCells,
+            x if x == Self::HwDirect as u8 => Self::HwDirect,
             _ => Self::default(),
         }
     }
@@ -51,11 +58,19 @@ impl SolidMode {
     /// Fine is the pre-branch reference. Main clipped clusters only on SWVP.
     /// Mesh construction and frame planning must agree on this decision.
     pub fn clips_clusters(self, software: bool) -> bool {
-        software || self != Self::Fine
+        software
+            || !matches!(
+                self,
+                Self::Fine | Self::HwDirect | Self::HwCells | Self::HwFaces
+            )
+    }
+
+    pub fn hw_planes(self) -> bool {
+        matches!(self, Self::HwCells | Self::HwFaces)
     }
 
     pub fn uses_face_bands(self) -> bool {
-        !matches!(self, Self::Fine | Self::Clusters)
+        !matches!(self, Self::Fine | Self::Clusters | Self::HwDirect)
     }
 
     pub fn uses_edge_index(self) -> bool {
@@ -68,11 +83,14 @@ impl SolidMode {
     }
 
     pub fn clips_detail(self) -> bool {
-        self == Self::DetailEdges || self.direct_plan() || self.screen_gaps()
+        matches!(self, Self::DetailEdges | Self::DirectPlan) || self.screen_gaps()
     }
 
     pub fn direct_plan(self) -> bool {
-        matches!(self, Self::DirectPlan | Self::DirectScreenGap)
+        matches!(
+            self,
+            Self::DirectPlan | Self::DirectScreenGap | Self::HwDirect
+        )
     }
 
     pub fn screen_gaps(self) -> bool {
@@ -82,10 +100,11 @@ impl SolidMode {
     /// The four planning policies use exactly the same resident geometry.
     /// A trial can change those two decisions without rebuilding the world.
     pub fn mesh_layout(self) -> Self {
-        if self.clips_detail() {
-            Self::DetailEdges
-        } else {
-            self
+        match self {
+            Self::HwCells => Self::HwFaces,
+            Self::HwDirect => Self::Fine,
+            m if m.clips_detail() => Self::DetailEdges,
+            _ => self,
         }
     }
 
@@ -270,6 +289,18 @@ impl SolidFaceBands {
         }
     }
 
+    /// Use the most permissive eye in a four-block cell. A positive normal
+    /// can see the most planes at the upper edge, a negative one at the lower
+    /// edge. Thus every actual eye in the cell is covered, even on a boundary.
+    /// Cells align across sections (16 is a multiple of 4).
+    pub fn trim_cell(&self, bucket: u8, mut eye: [f32; 3], range: Range<u32>) -> Range<u32> {
+        if let Some((axis, positive)) = direction(bucket) {
+            let lo = (eye[axis] * 0.25).floor() * 4.0;
+            eye[axis] = if positive { lo + 4.0 } else { lo };
+        }
+        self.trim(bucket, eye, range)
+    }
+
     pub fn interior_gap(&self, bucket: u8, eye: [f32; 3], kept: Range<u32>) -> Range<u32> {
         let gaps = &self.entries[usize::from(self.end_count)..];
         if gaps.is_empty() || kept.is_empty() {
@@ -339,7 +370,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vp_changes_submission_but_not_optimized_visibility() {
+    fn legacy_controls_keep_cluster_visibility_on_both_vp_paths() {
         use SolidMode::*;
         assert!(!Fine.clips_clusters(false));
         assert!(Fine.clips_clusters(true));
@@ -399,6 +430,45 @@ mod tests {
                 light: [0.; 2],
             }
         })
+    }
+    #[test]
+    fn hardware_arms_share_only_the_layout_they_need() {
+        use SolidMode::*;
+        for m in [HwFaces, HwCells, HwDirect] {
+            assert_eq!(SolidMode::load(&AtomicU8::new(m as u8)), m);
+            let layout = m.mesh_layout();
+            assert!(!layout.clips_clusters(false) && !m.clips_clusters(false));
+            assert!(!layout.uses_edge_index() && !m.uses_edge_index());
+            assert_eq!(layout.uses_face_bands(), m.hw_planes());
+            assert_eq!(m.terrain_gap(false, None), None);
+        }
+        assert_eq!(HwCells.mesh_layout(), HwFaces);
+        assert_eq!(HwDirect.mesh_layout(), Fine);
+        assert!(HwDirect.direct_plan());
+    }
+
+    #[test]
+    fn hardware_cells_cover_exact_ranges_and_ignore_motion_inside_each_cell() {
+        for bucket in [0, 1, 3, 4, 5, 6] {
+            let (axis, positive) = direction(bucket).unwrap();
+            let vertices: Vec<_> = (0..=64)
+                .flat_map(|i| face(axis, positive, i as f32 / 4.))
+                .collect();
+            let bands = SolidFaceBands::build(bucket, &vertices);
+            let full = 0..vertices.len() as u32;
+            let mut reduced = false;
+            for i in -4..=1028 {
+                let x = i as f32 / 64.0;
+                let exact = bands.trim(bucket, [x; 3], full.clone());
+                let cell = bands.trim_cell(bucket, [x; 3], full.clone());
+                let base = (x * 0.25).floor() * 4.0;
+                assert_eq!(cell, bands.trim_cell(bucket, [base; 3], full.clone()));
+                assert!(exact.is_empty() || (cell.start <= exact.start && cell.end >= exact.end));
+                reduced |= !cell.is_empty() && cell.len() < full.len();
+            }
+            assert!(reduced);
+            assert_eq!(bands.trim_cell(bucket, [f32::NAN; 3], full.clone()), full);
+        }
     }
     #[test]
     fn windows_keep_every_front_facing_quad_in_its_original_order() {

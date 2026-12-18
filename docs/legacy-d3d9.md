@@ -135,12 +135,16 @@ The DX9 performance work is tracked in TZ 3.
   Dev packages enable periodic renderer diagnostics by default and honor
   `HORIZON_D3D9_LOG_STATS=0/1`. Distribution packages use the ordinary chat
   profiler. On software VP they use ordered entity uploads, stream and
-  base-texture state reuse and the Fine solid plan. It refines conservative
+  base-texture state reuse and direct Solid planning. It refines conservative
   coarse bounds with smaller groups within the 128-box section budget and
   clips back-facing packet ends using the measured Solid1 plane index and
   splits draws at culled gaps of at least 128 vertices (Solid2 B). The
   Solid3 edge index trims off-screen runs at the ends of packets. Solid6
-  refines the surviving ends with smaller groups on software VP.
+  refines the surviving ends with smaller groups on software VP. HWVP
+  keeps main's stable Solid ranges and full-plan reuse. Both paths use
+  spatial translucent ordering. Only SWVP enables additional view
+  clipping by default. The [HWVP experiment](legacy-d3d9-solid.md#terrain-v3-on-hwvp)
+  measures these choices separately.
   [Solid trials and results](legacy-d3d9-solid.md) cover moving trials and earlier stationary controls. The
   [performance journal](legacy-d3d9-perf.md) records the GMA measurements.
 
