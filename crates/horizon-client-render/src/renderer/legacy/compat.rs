@@ -126,6 +126,7 @@ impl Renderer {
     ) {
     }
     pub fn release_surface(&mut self) {
+        self.device.release_frame_resources();
         self.suspended = true;
         self.clear_sections(self.layout);
         self.dropped = true;
@@ -133,6 +134,12 @@ impl Renderer {
     pub fn recreate_surface(&mut self) -> Result<()> {
         self.suspended = false;
         Ok(())
+    }
+    pub fn set_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
+        self.device.set_fullscreen(exclusive, preferred);
+    }
+    pub fn exclusive_active(&self) -> bool {
+        self.device.exclusive_active()
     }
     pub fn set_present_mode(&mut self, vsync: bool, mode: crate::graphics::PresentMode) {
         self.device.vsync(vsync);

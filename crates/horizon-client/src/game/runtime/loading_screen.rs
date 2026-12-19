@@ -222,6 +222,17 @@ impl Loading {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.settings.fullscreen && self.renderer.as_ref().is_some_and(Renderer::is_d3d9) {
+            // The boot renderer can draw before the first resize or menu.
+            super::options::apply_window_mode(
+                &mut self.fullscreen,
+                &window,
+                self.renderer.as_mut(),
+                &self.settings,
+                false,
+            );
+        }
         self.window = Some(window);
     }
     pub(super) fn window_event(

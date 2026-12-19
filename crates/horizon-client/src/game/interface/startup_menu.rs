@@ -519,18 +519,18 @@ impl Loading {
             {
                 self.settings.video_modes = modes;
             }
-            let preferred = self
-                .settings
-                .file
-                .fullscreen_resolution
-                .as_deref()
-                .and_then(horizon_client::window::VideoMode::read);
-            self.fullscreen.apply(
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let defer_mode = self.menu.options_open
+                && self.menu.options.video_open()
+                && self.renderer.as_ref().is_some_and(Renderer::is_d3d9);
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+            let defer_mode = false;
+            super::options::apply_window_mode(
+                &mut self.fullscreen,
                 &window,
-                self.settings.fullscreen,
-                self.settings.file.bool("exclusiveFullscreen"),
-                preferred,
-                false,
+                self.renderer.as_mut(),
+                &self.settings,
+                defer_mode,
             );
         }
         self.update_menu_cursor();
@@ -1320,6 +1320,10 @@ impl Loading {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if event.physical_key == PhysicalKey::Code(KeyCode::F11) {
+                    #[cfg(all(windows, feature = "legacy-d3d9"))]
+                    if event.repeat && self.renderer.as_ref().is_some_and(Renderer::is_d3d9) {
+                        return Ok(());
+                    }
                     self.settings.fullscreen = !self.settings.fullscreen;
                     self.apply_menu_settings();
                     self.save_menu_settings();

@@ -20,6 +20,131 @@ pub(super) const CONTROL_HELP: &[&str] = &[
     "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON), apply and save it",
 ];
 
+// On Windows winit's Exclusive calls ChangeDisplaySettingsEx itself. The DX9
+// device must be the only owner of the display mode, including on Alt+Tab and
+// exit. Keep one borderless window across switches so its saved F11 placement
+// survives resolution and refresh changes.
+#[cfg(any(test, all(windows, feature = "legacy-d3d9")))]
+fn dx9_fullscreen_request(
+    state: &mut horizon_client::window::FullscreenState,
+    wanted: bool,
+    exclusive: bool,
+    preferred: Option<horizon_client::window::VideoMode>,
+    in_video_screen: bool,
+    set_display: impl FnOnce(bool, Option<(u32, u32, u32)>),
+) -> Option<bool> {
+    let window_change = state.request(wanted);
+    let switched = state.set_exclusive(exclusive);
+    // Commit slider changes on leaving Video. Replay the request when a
+    // new renderer inherits an already-fullscreen boot or title window.
+    if !wanted || window_change.is_some() || switched || !in_video_screen {
+        let active = wanted && exclusive;
+        let mode = preferred
+            .filter(|m| {
+                active
+                    && m.width > 0
+                    && m.height > 0
+                    && m.refresh_rate.is_finite()
+                    && m.refresh_rate > 0.
+            })
+            .map(|m| {
+                (
+                    m.width as u32,
+                    m.height as u32,
+                    (m.refresh_rate * 1000.).round() as u32,
+                )
+            });
+        set_display(active, mode);
+    }
+    window_change
+}
+
+#[test]
+fn dx9_window_state_and_display_mode_change_independently() {
+    use horizon_client::window::{FullscreenState, VideoMode};
+
+    let mut state = FullscreenState::new(true);
+    let mut apply = |wanted, exclusive, hz: Option<f32>, editing| {
+        let preferred = hz.map(|refresh_rate| VideoMode {
+            width: 1366,
+            height: 768,
+            red_bits: 8,
+            green_bits: 8,
+            blue_bits: 8,
+            refresh_rate,
+        });
+        let mut display = None;
+        let change = dx9_fullscreen_request(
+            &mut state,
+            wanted,
+            exclusive,
+            preferred,
+            editing,
+            |active, mode| display = Some((active, mode)),
+        );
+        (change, display)
+    };
+    let fast = Some((true, Some((1366, 768, 100_000))));
+    let windowed = Some((false, None));
+    // Boot, handoff, slider edit and commit, default mode, then F11 twice.
+    assert_eq!(apply(true, true, Some(100.), false), (None, fast));
+    assert_eq!(apply(true, true, Some(100.), false), (None, fast));
+    assert_eq!(apply(true, true, Some(59.94), true), (None, None));
+    assert_eq!(
+        apply(true, true, Some(59.94), false),
+        (None, Some((true, Some((1366, 768, 59_940)))))
+    );
+    assert_eq!(apply(true, true, None, false), (None, Some((true, None))));
+    assert_eq!(
+        apply(false, true, Some(100.), true),
+        (Some(false), windowed)
+    );
+    assert_eq!(apply(true, true, Some(100.), true), (Some(true), fast));
+    assert_eq!(apply(true, false, Some(100.), true), (None, windowed));
+    assert_eq!(apply(true, true, Some(100.), true), (None, fast));
+}
+
+pub(super) fn apply_window_mode(
+    state: &mut horizon_client::window::FullscreenState,
+    window: &winit::window::Window,
+    _renderer: Option<&mut super::Renderer>,
+    settings: &super::Settings,
+    in_video_screen: bool,
+) {
+    let wanted = settings.fullscreen;
+    let exclusive = settings.file.bool("exclusiveFullscreen");
+    let preferred = settings
+        .file
+        .fullscreen_resolution
+        .as_deref()
+        .and_then(horizon_client::window::VideoMode::read);
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    if let Some(renderer) = _renderer.filter(|r| r.is_d3d9()) {
+        // A saved mode can belong to a previously connected monitor.
+        // As in Horizon, an unavailable preference means the desktop mode.
+        let preferred = preferred
+            .filter(|m| settings.video_modes.is_empty() || settings.video_modes.contains(m));
+        let change = dx9_fullscreen_request(
+            state,
+            wanted,
+            exclusive,
+            preferred,
+            in_video_screen,
+            |active, mode| renderer.set_dx9_fullscreen(active, mode),
+        );
+        match change {
+            Some(true) => horizon_client::window::enter_fullscreen(
+                window,
+                horizon_client::window::borderless_fullscreen(window),
+            ),
+            Some(false) => window.set_fullscreen(None),
+            None => {}
+        }
+        return;
+    }
+    state.apply(window, wanted, exclusive, preferred, in_video_screen);
+}
+
 impl Game<'_> {
     pub(super) fn save_title_options(&mut self) {
         if let Some(title) = &self.title
@@ -556,7 +681,11 @@ impl Game<'_> {
     /// Window.updateFullscreenIfChanged: only a changed option asks the
     /// window to change, so applying settings never undoes a fullscreen
     /// the compositor set up.
-    fn apply_fullscreen(&mut self) {
+    pub(super) fn apply_fullscreen(&mut self) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.dx9_display_active() {
+            return;
+        }
         // A splitscreen guest draws in a window it shares: its option never changes the window.
         if self.options.split_guest {
             return;
@@ -570,17 +699,14 @@ impl Game<'_> {
                 self.settings.video_modes = modes;
             }
             let in_video_screen = self.screen == Screen::Options && self.ui.options.video_open();
-            let wanted = self.settings.fullscreen;
-            let exclusive = self.settings.file.bool("exclusiveFullscreen");
-            let preferred = self
-                .settings
-                .file
-                .fullscreen_resolution
-                .as_deref()
-                .and_then(horizon_client::window::VideoMode::read);
-            let leaving = !wanted && w.fullscreen().is_some();
-            self.fullscreen
-                .apply(&w, wanted, exclusive, preferred, in_video_screen);
+            let leaving = !self.settings.fullscreen && w.fullscreen().is_some();
+            apply_window_mode(
+                &mut self.fullscreen,
+                &w,
+                self.renderer.as_mut(),
+                &self.settings,
+                in_video_screen,
+            );
             if leaving {
                 windowed_again(&w);
             }
@@ -713,6 +839,10 @@ impl Game<'_> {
     /// `Window.updateFullscreenState`: a fullscreen change made by the window
     /// system is adopted by the option (`Minecraft.fullscreenStateChanged`).
     pub(super) fn observe_fullscreen(&mut self) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.dx9_display_active() {
+            return;
+        }
         // HDR calibration's own fullscreen is not the player's option: it
         // goes back to what it was when the calibration ends.
         if self.ui.options.calibration_window.is_some() {
@@ -726,12 +856,18 @@ impl Game<'_> {
             && self.settings.fullscreen != now
         {
             self.settings.fullscreen = now;
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if self.renderer.as_ref().is_some_and(super::Renderer::is_d3d9) {
+                self.apply_fullscreen();
+            }
             self.settings.save(&Self::options_path());
             self.notify_window_resize();
         }
     }
     /// F11 (key.fullscreen): Window.toggleFullScreen, remembered in options.txt.
     pub(super) fn toggle_fullscreen(&mut self) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.cancel_dx9_display();
         // Splitscreen: another player's F11 toggles the window it plays in, kept out of its
         // options (a profile that saved it would turn the next window fullscreen on joining).
         if self.options.split_guest {
@@ -758,6 +894,16 @@ impl Game<'_> {
     /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
     /// throttled when minimised, idle, or in a menu without a world.
     pub(super) fn framerate_limit(&self) -> i32 {
+        let exclusive = self
+            .window
+            .as_ref()
+            .is_some_and(|w| matches!(w.fullscreen(), Some(Fullscreen::Exclusive(_))));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let exclusive = exclusive
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(super::Renderer::dx9_exclusive_active);
         let context = FrameContext {
             inactivity: if self.settings.inactivity_fps_limit == "minimized" {
                 InactivityFpsLimit::Minimized
@@ -770,15 +916,23 @@ impl Game<'_> {
                 .is_some_and(|w| w.is_minimized().unwrap_or(false)),
             focused: self.focused,
             // Window.isExclusiveFullscreen.
-            exclusive_fullscreen: self
-                .window
-                .as_ref()
-                .is_some_and(|w| matches!(w.fullscreen(), Some(Fullscreen::Exclusive(_)))),
+            exclusive_fullscreen: exclusive,
             now_ms: self.started.elapsed().as_millis() as i64,
             latest_input_ms: self.last_input.duration_since(self.started).as_millis() as i64,
             has_level: self.title.is_none(),
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
+        };
+        // The display suite drives the camera beyond the one-minute AFK
+        // threshold. Preserve focus, minimization, battery and native caps.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let context = if self.dx9_display_active() {
+            FrameContext {
+                inactivity: InactivityFpsLimit::Minimized,
+                ..context
+            }
+        } else {
+            context
         };
         let limit = framerate_limit(self.settings.max_fps as i32, context);
         let limit = self
@@ -807,7 +961,13 @@ impl Game<'_> {
             return;
         }
         let limit = self.framerate_limit();
-        match self.settings.horizon.pacing {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let probe = self.dx9_limit_start(limit);
+        let policy = self.settings.horizon.pacing;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let (limit, policy) =
+            probe.map_or((limit, policy), |(cap, algorithm, ..)| (cap, algorithm));
+        match policy {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
             }
@@ -815,6 +975,10 @@ impl Game<'_> {
                 let mut clock = horizon_client::window::SleepingClock(self.frame_clock);
                 horizon_client::window::end_frame_on_grid(&mut self.limiter, limit, &mut clock);
             }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((cap, _, left, start)) = probe {
+            self.dx9_limit_end(cap, left, start);
         }
     }
 }

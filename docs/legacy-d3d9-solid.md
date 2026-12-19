@@ -769,3 +769,76 @@ can have composition disabled. If the counters are unavailable or stale,
 a successful return cannot establish displayed FPS. For unresolved cases
 see the [DX9 presentation notes](legacy-d3d9-perf.md#investigating-dx9-presentation-separately)
 on tracing display events.
+
+### HWVP plane results and presentation follow-up
+
+The GeForce 310M completed all six local B/D/E triples at each location,
+nine chunks, with no weather, hidden frames or changes to the reset counter.
+These are medians of *paired differences*. B already has spatial TS.
+This test contains no main arm.
+
+| Location | Arm vs B | FPS | Faster triples | Solid GPU interval | CPU elapsed planning |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mall | D | +2.26% | 6/6 | −0.180 ms | +0.021 ms |
+| Mall | E | +2.00% | 6/6 | −0.182 ms | +0.020 ms |
+| Warehouse | D | +4.72% | 5/6 | −0.540 ms | +0.077 ms |
+| Warehouse | E | +3.28% | 5/6 | −0.483 ms | +0.078 ms |
+
+D cut about 13% and 14% of submitted vertices respectively. Keep D as
+the candidate. The warehouse slowed down partway through the fourth
+triple. Encode thread CPU time there increased by a paired median of
+0.683 ms for D, with considerable scatter. Check CPU-bound hardware
+and a direct comparison to main before promoting this combination.
+
+The two matched 20 s pans in the mall covered 159.94° and 160.03°.
+The angle changed on every frame. At nine chunks the client returned
+from Present 2,307 times, with 108 intervals over 20 ms. At two chunks
+it returned 2,701 times with zero such intervals. P99 fell from 30.52
+to 8.98 ms even as the mean Present call grew from 1.46 to 2.08 ms.
+The longest Present in those 108 intervals was 1.168 ms. Upload time
+fell from 1.58 to 0.39 ms per frame, but that capture only sampled
+uploads in aggregate. The first two DWM reads were expensive. Exclude
+startup from stable comparisons.
+
+All 60 successful DWM readings reported a 100/1 refresh and 100/4
+composition rate. The initial probe compared QPC periods exactly and
+never got past warmup on this machine. Compare the nominal refresh
+ratio and HWND, keep raw counts, and treat a field marked reset as
+missing. Composition rate alone does not measure visible game frames.
+
+#### DX9 display and limiter commands
+
+Start in the problem view with the HUD on, VSync off and the maximum FPS
+slider at Unlimited. Leave controls alone. A repeating render-only yaw
+sweep does not change player input. Note the action bar slot and elapsed
+second whenever motion quality changes. Both commands stop automatically.
+Use `/profiler stop client` to cancel.
+
+* `/profiler start client dx9_display` runs 13 × 20 s on HWVP. Slots 1–3
+  use D3D9 exclusive, 4–6 borderless and 8–10 a normal window. Each
+  trio goes through uncapped, VSync, then 100 FPS without VSync.
+  Slot 7 repeats 4 at two terrain chunks. Slots 11 and 12 request
+  exclusive 60 Hz at the starting resolution without and with VSync
+  when advertised. Slot 13 repeats 1. Exclude skipped slots and
+  fallbacks. Compare actual backbuffer sizes before comparing costs.
+  The trial suppresses idle throttling while the camera moves. Focus,
+  battery and mod limits remain effective. F11 ends this trial before
+  applying the user toggle.
+* `/profiler start client dx9_limit` runs four 14 s slots on either VP.
+  Slots 1–3 use the selected limiter at unlimited, 100 and 200 FPS.
+  Slot 4 switches Efficient/Precise at 100. Each slot starts with a 4 s
+  settling turn and two 5 s sweeps. Test the two policies in the same
+  display mode. The original limiter state is restored on exit.
+
+Keep all transition seconds. Compare them separately with the steady
+part after five seconds for display and four seconds for limit.
+`limits` records successive limiter-end intervals (µs), work from
+redraw to limiter start (µs), signed time left to the deadline (ns),
+wall time in the limiter (ns), its overshoot estimate (ns) and actual
+cap. A wait follows Present and affects the next return interval.
+HWVP `work` aligns one-to-one with `trace`. Fields are section upload
+µs, encode µs, mesh bytes, VB creation, lock, copy and unlock µs.
+The VB times overlap uploads or encode. After a switch, the first frame
+is in the limiter trace before GPU and presentation probes are primed.
+Inspect the effective chain, interval and display mode in each sample.
+Ignore DWM window counters for exclusive presentation.

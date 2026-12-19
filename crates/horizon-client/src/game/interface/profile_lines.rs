@@ -283,8 +283,52 @@ pub(super) fn terrain_planes() -> Notice {
     say(tr("horizon.perf.terrain_planes", &[]))
 }
 #[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_display() -> Notice {
+    say(tr("horizon.perf.dx9_display", &[]))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_stage(
+    slot: usize,
+    total: usize,
+    second: u32,
+    label: &str,
+    cap: i32,
+    vsync: bool,
+) -> Notice {
+    let mode = match label {
+        "Efficient" | "Precise" => Text::literal(label),
+        _ => tr(&format!("horizon.perf.dx9_{label}"), &[]),
+    };
+    let sync = if vsync {
+        tr("horizon.perf.dx9_sync", &[])
+    } else if cap < 260 {
+        Text::literal(format!("{cap} FPS"))
+    } else {
+        tr("horizon.perf.dx9_free", &[])
+    };
+    bar(
+        "horizon.perf.dx9_stage",
+        &[
+            Text::literal(format!("{slot}/{total}")),
+            mode,
+            sync,
+            Text::literal(second.to_string()),
+        ],
+    )
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn dx9_pacing() -> Notice {
     say(tr("horizon.perf.dx9_pacing", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_limit() -> Notice {
+    say(tr("horizon.perf.dx9_limit", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_limit_setup() -> Notice {
+    say(tr("horizon.perf.dx9_limit_setup", &[]))
 }
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn hardware_required() -> Notice {

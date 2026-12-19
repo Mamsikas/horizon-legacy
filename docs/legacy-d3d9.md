@@ -53,6 +53,13 @@ The DX9 performance work is tracked in TZ 3.
   Graphics. They persist and require restart. A developer environment VP override
   takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
   Graphics API offers Direct3D 9 as an explicit restart choice in the combined build.
+- A window and borderless fullscreen use the additional windowed D3D9
+  chain. With both fullscreen options enabled, DX9 alone owns the display
+  mode through Reset and the implicit chain. Winit retains the covering
+  window and F11 placement. Unsupported modes and monitors on another
+  adapter fall back to borderless with a warning. Check the active chain
+  in the log and the [display and limiter trials](legacy-d3d9-solid.md#dx9-display-and-limiter-commands).
+  Check F11, Alt+Tab and resolution changes on the actual driver.
 - No forced low preset, distance reduction, FPS cap or fixed 128 MiB cap. Advisory
   budgets follow driver/system memory, with bounded paging/fallback under pressure.
   Ordinary tests should remove old HORIZON_D3D9_MESH_MIB/TEXTURE_MIB overrides.

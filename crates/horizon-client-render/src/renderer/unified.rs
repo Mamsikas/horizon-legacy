@@ -243,6 +243,15 @@ impl Renderer {
             .into_iter()
             .flat_map(|r| r.lod_detail_columns())
     }
+    pub fn set_dx9_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
+        if let Self::D3d9(r) = self {
+            r.set_fullscreen(exclusive, preferred);
+        }
+    }
+    pub fn dx9_exclusive_active(&self) -> bool {
+        self.as_d3d9()
+            .is_some_and(legacy::Renderer::exclusive_active)
+    }
     pub fn dx9_hardware_vp(&self) -> bool {
         self.as_d3d9().is_some_and(legacy::Renderer::hardware_vp)
     }

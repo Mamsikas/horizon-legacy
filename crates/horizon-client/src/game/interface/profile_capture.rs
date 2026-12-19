@@ -177,6 +177,8 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "solid6_ab",
             "solid7_abc",
             "dx9_pacing",
+            "dx9_limit",
+            "dx9_display",
             "terrain_planes",
             "terrain_auto",
             "terrain_walk_a",

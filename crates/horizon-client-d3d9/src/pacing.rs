@@ -1,10 +1,14 @@
 //! CPU-side pacing of successful Present calls. Never infer scanout from a return.
-use std::{fmt::Write, time::Instant};
+use std::{
+    fmt::Write,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(crate) struct Cadence {
     last: Option<Instant>,
     last_view: Option<([f64; 3], [f32; 2], [f32; 2])>,
+    pending_vb: [Duration; 4],
     frames: Vec<Sample>,
 }
 
@@ -14,9 +18,31 @@ struct Sample {
     end_scene: u64,
     changes: u8,
     turn: f32,
+    upload_us: u64,
+    encode_us: u64,
+    mesh_bytes: u64,
+    vb_us: [u64; 4],
 }
 
 impl Cadence {
+    // mesh_bytes can run before BeginScene as well as during encoding. Time
+    // create, lock, copy and unlock in order, accumulating before rounding.
+    pub fn vb_timer<'a>(
+        trace: Option<&'a mut Self>,
+        mut clock: impl FnMut() -> Instant + 'a,
+    ) -> impl FnMut() + 'a {
+        let mut timer = trace.map(|t| (clock(), t.pending_vb.iter_mut()));
+        move || {
+            if let Some((start, laps)) = &mut timer
+                && let Some(lap) = laps.next()
+            {
+                let now = clock();
+                *lap += now.duration_since(*start);
+                *start = now;
+            }
+        }
+    }
+
     pub fn present(&mut self, returned: Instant, call: u64, end_scene: u64) {
         let interval = self
             .last
@@ -28,7 +54,19 @@ impl Cadence {
             end_scene,
             changes: 0,
             turn: 0.0,
+            upload_us: 0,
+            encode_us: 0,
+            mesh_bytes: 0,
+            vb_us: std::mem::take(&mut self.pending_vb).map(|t| t.as_micros() as u64),
         });
+    }
+
+    pub fn work(&mut self, upload: Duration, encode: Duration, mesh_bytes: u64) {
+        if let Some(f) = self.frames.last_mut() {
+            f.upload_us = upload.as_micros() as u64;
+            f.encode_us = encode.as_micros() as u64;
+            f.mesh_bytes = mesh_bytes;
+        }
     }
 
     pub fn view(&mut self, eye: [f64; 3], angles: [f32; 2], tick: [f32; 2]) {
@@ -48,7 +86,18 @@ impl Cadence {
     pub fn take(&mut self) -> String {
         // Preserve order to expose alternating long/short frames and repeated
         // camera poses. Only record differences, never absolute coordinates.
-        let mut result = format!("presents={} trace=", self.frames.len());
+        // Both streams have one entry per successful Present. The four VB
+        // laps overlap the upload or encode interval that performed the work.
+        let mut result = String::from("work=");
+        for f in &self.frames {
+            let [create, lock, copy, unlock] = f.vb_us;
+            let _ = write!(
+                result,
+                "{},{},{},{create},{lock},{copy},{unlock};",
+                f.upload_us, f.encode_us, f.mesh_bytes
+            );
+        }
+        let _ = write!(result, " presents={} trace=", self.frames.len());
         for f in self.frames.drain(..) {
             let _ = write!(
                 result,
@@ -67,22 +116,55 @@ impl Cadence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     #[test]
     fn trace_preserves_cross_window_gaps_ticks_and_wrapped_yaw() {
         let mut trace = Cadence::default();
         let t = Instant::now();
         trace.present(t, 550, 21);
         trace.view([0.; 3], [179., 2.], [1., 0.5]);
-        assert_eq!(trace.take(), "presents=1 trace=0,550,21,0,0;");
+        assert_eq!(
+            trace.take(),
+            "work=0,0,0,0,0,0,0; presents=1 trace=0,550,21,0,0;"
+        );
         trace.present(t + Duration::from_micros(8300), 400, 50);
         trace.view([0.; 3], [-179., 2.], [1., 0.75]);
         trace.present(t + Duration::from_micros(49300), 39750, 40);
         trace.view([0.; 3], [-179., 2.], [2., 0.75]);
         assert_eq!(
             trace.take(),
-            "presents=2 trace=8300,400,50,21,20000;41000,39750,40,9,0;"
+            "work=0,0,0,0,0,0,0;0,0,0,0,0,0,0; presents=2 trace=8300,400,50,21,20000;41000,39750,40,9,0;"
         );
-        assert_eq!(trace.take(), "presents=0 trace=");
+        assert_eq!(trace.take(), "work= presents=0 trace=");
+    }
+
+    #[test]
+    fn work_tracks_the_first_pose_and_sums_each_vb_step_until_present() {
+        let mut trace = Cadence::default();
+        let t = Instant::now();
+        for _ in 0..2 {
+            let mut stamps = [0, 500, 2000, 4500, 8000].into_iter();
+            let mut lap = Cadence::vb_timer(Some(&mut trace), || {
+                t + Duration::from_nanos(stamps.next().unwrap())
+            });
+            for _ in 0..4 {
+                lap();
+            }
+        }
+        trace.present(t, 100, 1);
+        trace.work(Duration::from_micros(33), Duration::from_micros(85), 8192);
+        trace.present(t + Duration::from_micros(8000), 200, 2);
+        trace.work(Duration::ZERO, Duration::from_micros(6000), 0);
+        assert_eq!(
+            trace.take(),
+            "work=33,85,8192,1,3,5,7;0,6000,0,0,0,0,0; presents=2 trace=0,100,1,0,0;8000,200,2,0,0;"
+        );
+    }
+
+    #[test]
+    fn disabled_vb_timer_never_reads_the_clock() {
+        let mut lap = Cadence::vb_timer(None, || panic!("unexpected clock read"));
+        for _ in 0..4 {
+            lap();
+        }
     }
 }

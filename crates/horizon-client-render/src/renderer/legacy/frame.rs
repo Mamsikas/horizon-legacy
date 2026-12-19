@@ -324,10 +324,12 @@ impl Renderer {
         if self.terrain_probe.is_some() {
             if shown {
                 let times = frame.weather_time.values;
-                self.device.record_pacing_pose(
+                self.device.record_pacing_frame(
                     frame.camera.to_array(),
                     [frame.yaw, frame.pitch],
                     [times[0], times[2]],
+                    self.upload_cpu,
+                    self.last_encode,
                 );
             }
             self.record_terrain_frame(shown, encode_cpu, frame.weather.len());

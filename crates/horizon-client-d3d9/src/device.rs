@@ -56,6 +56,7 @@ macro_rules! profile_count {
     };
 }
 mod composition;
+mod fullscreen;
 mod pacing_probe;
 #[path = "terrain_device.rs"]
 mod terrain_device;
@@ -149,6 +150,8 @@ struct Inner {
     stream_sequence: Cell<u64>,
     default_meshes: RefCell<Vec<Weak<MeshHandle>>>,
     presentation: RefCell<Option<Presentation>>,
+    primary: Cell<D3DPRESENT_PARAMETERS>,
+    reset_prepared: Cell<bool>,
     world: RefCell<world_target::State>,
     menu_blur: RefCell<menu_blur::State>,
     device: IDirect3DDevice9,
@@ -157,6 +160,7 @@ struct Inner {
 }
 struct Presentation {
     chain: IDirect3DSwapChain9,
+    params: D3DPRESENT_PARAMETERS,
     _depth: IDirect3DSurface9,
     width: u32,
     height: u32,
@@ -358,6 +362,7 @@ pub struct Device {
     inner: Rc<Inner>,
     pub caps: Caps,
     present: D3DPRESENT_PARAMETERS,
+    display: fullscreen::Display,
     indices: Option<IDirect3DIndexBuffer9>,
     user_quad_indices: Option<Rc<Vec<u16>>>,
     transient: Option<IDirect3DVertexBuffer9>,
@@ -408,6 +413,10 @@ impl Device {
     /// Drain a terrain window and optionally arm the next one. The legacy
     /// diagnostics probe already owns the disjoint interval in dev packages.
     pub fn take_terrain_gpu(&mut self, enable: bool) -> String {
+        if self.lost || self.inner.reset_prepared.get() {
+            self.terrain_gpu = None;
+            return " gpu_mode=lost".into();
+        }
         let enable = enable && !self.caps.software_vertices;
         #[cfg(feature = "dev-diagnostics")]
         let enable = enable && self.gpu_probe.is_none();
@@ -696,12 +705,9 @@ impl Device {
             },
             ..Default::default()
         };
-        // The implicit swapchain is only a reset anchor. Window resize replaces
-        // an additional swapchain and depth surface, preserving all terrain VBs.
-        let mut primary = present;
-        primary.BackBufferWidth = 1;
-        primary.BackBufferHeight = 1;
-        primary.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE as u32;
+        // Start windowed. An exclusive request switches the implicit chain
+        // to the selected display mode at the next safe frame boundary.
+        let mut primary = fullscreen::primary(present);
         let vp = if software_vertices {
             D3DCREATE_SOFTWARE_VERTEXPROCESSING
         } else {
@@ -761,6 +767,8 @@ impl Device {
                 stream_sequence: Cell::new(0),
                 default_meshes: RefCell::new(Vec::new()),
                 presentation: RefCell::new(None),
+                primary: Cell::new(fullscreen::primary(present)),
+                reset_prepared: Cell::new(false),
                 world: RefCell::new(world_target::State::default()),
                 menu_blur: RefCell::default(),
                 device,
@@ -769,6 +777,7 @@ impl Device {
             }),
             caps,
             present,
+            display: fullscreen::Display::new(present, mode, options.color_depth),
             indices: None,
             user_quad_indices: None,
             transient: None,
@@ -944,6 +953,7 @@ impl Device {
             inner: self.inner.clone(),
             caps: self.caps.clone(),
             present: self.present,
+            display: self.display,
             indices: self.indices.clone(),
             user_quad_indices: self.user_quad_indices.clone(),
             transient: None,
@@ -955,7 +965,7 @@ impl Device {
             dynamic_indices: None,
             index_ring: Ring::default(),
             using_dynamic_indices: false,
-            reset_pending: false,
+            reset_pending: self.reset_pending,
             surface_pending: true,
             lost: self.lost,
             scene: false,
@@ -1116,7 +1126,12 @@ impl Device {
             * 4) as usize
     }
     pub fn resize(&mut self, width: u32, height: u32) {
-        if self.present.BackBufferWidth == width && self.present.BackBufferHeight == height {
+        self.display.windowed.BackBufferWidth = width;
+        self.display.windowed.BackBufferHeight = height;
+        // WM_SIZE during a mode switch cannot redefine a fullscreen mode.
+        if !self.present.Windowed.as_bool()
+            || (self.present.BackBufferWidth == width && self.present.BackBufferHeight == height)
+        {
             return;
         }
         self.present.BackBufferWidth = width;
@@ -1131,6 +1146,7 @@ impl Device {
         };
         if self.present.PresentationInterval != interval {
             self.present.PresentationInterval = interval;
+            self.display.windowed.PresentationInterval = interval;
             self.surface_pending = true;
         }
     }
@@ -1157,16 +1173,26 @@ impl Device {
         // SAFETY: all surfaces belong to this device, have matching dimensions,
         // formats and sample count, and are released together before a real Reset.
         unsafe {
-            let mut chain = None;
-            self.inner
-                .device
-                .CreateAdditionalSwapChain(&mut params, &mut chain)?;
-            let chain = chain.ok_or("D3D9 additional swapchain missing")?;
+            let chain = if params.Windowed.as_bool() {
+                let mut chain = None;
+                self.inner
+                    .device
+                    .CreateAdditionalSwapChain(&mut params, &mut chain)?;
+                chain.ok_or("D3D9 additional swapchain missing")?
+            } else {
+                self.inner.device.GetSwapChain(0)?
+            };
+            chain.GetPresentParameters(&mut params)?;
+            if params.Windowed.as_bool() != self.present.Windowed.as_bool() {
+                return Err("D3D9 did not apply the requested presentation mode".into());
+            }
             let mut depth = None;
             self.inner.device.CreateDepthStencilSurface(
                 params.BackBufferWidth,
                 params.BackBufferHeight,
-                params.AutoDepthStencilFormat,
+                // Auto depth is disabled. The runtime can ignore the
+                // corresponding field when returning the chain description.
+                self.present.AutoDepthStencilFormat,
                 D3DMULTISAMPLE_NONE,
                 0,
                 true,
@@ -1179,18 +1205,15 @@ impl Device {
             self.inner.device.SetDepthStencilSurface(&depth)?;
             *self.inner.presentation.borrow_mut() = Some(Presentation {
                 chain,
+                params,
                 _depth: depth,
                 width: params.BackBufferWidth,
                 height: params.BackBufferHeight,
-                interval: params.PresentationInterval,
+                interval: self.present.PresentationInterval,
             });
         }
         self.surface_pending = false;
-        log::info!(
-            "D3D9 presentation {}x{} recreated; terrain buffers preserved",
-            params.BackBufferWidth,
-            params.BackBufferHeight
-        );
+        log::info!("D3D9 presentation {}", self.presentation_info());
         Ok(())
     }
     pub fn begin(&mut self, color: [f32; 3]) -> Result<bool> {
@@ -1199,7 +1222,8 @@ impl Device {
     pub fn begin_scaled(&mut self, color: [f32; 3], scale: f32) -> Result<bool> {
         #[cfg(feature = "dev-diagnostics")]
         let sampler_history_valid = std::mem::take(&mut self.sampler_history_valid);
-        if self.present.BackBufferWidth == 0 || self.present.BackBufferHeight == 0 {
+        if self.display.windowed.BackBufferWidth == 0 || self.display.windowed.BackBufferHeight == 0
+        {
             return Ok(false);
         }
         // SAFETY: this device is used only by its creating thread.
@@ -1213,76 +1237,17 @@ impl Device {
             Err(e) => return Err(e.into()),
             Ok(()) => {}
         }
+        self.select_presentation();
         #[cfg(feature = "dev-diagnostics")]
         let sampler_history_valid = sampler_history_valid && !self.lost && !self.reset_pending;
-        if self.reset_pending {
-            self.terrain_gpu = None;
-            self.pacing = None;
-            #[cfg(feature = "dev-diagnostics")]
-            if let Some(probe) = &mut self.gpu_probe {
-                *probe = Default::default();
-            }
-            self.state_cache.stream.invalidate();
-            self.detach_presentation();
-            // Textures/indices are MANAGED. Terrain buffers have a CPU cache in the
-            // caller; invalidate all DEFAULT handles, including reused-device owners.
-            for handle in self.inner.default_meshes.borrow_mut().drain(..) {
-                if let Some(buffer) = handle.upgrade() {
-                    buffer.borrow_mut().take();
-                }
-            }
-            self.transient = None;
-            self.transient_capacity = 0;
-            self.transient_ring.reset();
-            self.transient_serial = 0;
-            self.screen = gui_device::Stream::default();
-            self.dynamic_indices = None;
-            self.index_ring.reset();
-            // SAFETY: no outstanding lock, scene, stateblock or backbuffer reference exists.
-            unsafe {
-                profile_call!(
-                    self.inner,
-                    SetStreamSource,
-                    self.inner.device.SetStreamSource(0, None, 0, 0)
-                )?;
-                profile_call!(self.inner, SetIndices, self.inner.device.SetIndices(None))?;
-                profile_call!(
-                    self.inner,
-                    SetTexture,
-                    self.inner.device.SetTexture(0, None)
-                )?;
-                profile_call!(
-                    self.inner,
-                    SetTexture,
-                    self.inner.device.SetTexture(1, None)
-                )?;
-                let mut primary = self.present;
-                primary.BackBufferWidth = 1;
-                primary.BackBufferHeight = 1;
-                primary.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE as u32;
-                match self.inner.device.Reset(&mut primary) {
-                    Err(e) if e.code() == D3DERR_DEVICELOST => {
-                        self.lost = true;
-                        return Ok(false);
-                    }
-                    Err(e) => return Err(e.into()),
-                    Ok(()) => {}
-                }
-            }
-            log::info!(
-                "D3D9 Reset {}x{} completed",
-                self.present.BackBufferWidth,
-                self.present.BackBufferHeight
-            );
-            self.reset_pending = false;
-            self.lost = false;
-            self.resets += 1;
-            self.surface_pending = true;
+        if self.reset_pending && !self.reset_presentation()? {
+            return Ok(false);
         }
         let matches = self.inner.presentation.borrow().as_ref().is_some_and(|p| {
             p.width == self.present.BackBufferWidth
                 && p.height == self.present.BackBufferHeight
                 && p.interval == self.present.PresentationInterval
+                && p.params.Windowed.as_bool() == self.present.Windowed.as_bool()
         });
         let recreate_presentation = self.surface_pending || !matches;
         if recreate_presentation && let Err(error) = self.create_presentation() {
@@ -1290,7 +1255,13 @@ impl Device {
                 self.lost = true;
                 return Ok(false);
             }
-            return Err(error);
+            if self.present.Windowed.as_bool() {
+                return Err(error);
+            }
+            self.reject_exclusive(&error);
+            // Drop references to the failed target before the next Reset.
+            self.reset_pending = true;
+            return Ok(false);
         }
         self.using_dynamic_indices = false;
         self.mesh_uploads = 0;
@@ -1463,7 +1434,7 @@ impl Device {
             p.before_present();
             std::time::Instant::now()
         });
-        // SAFETY: null rectangles present the complete windowed swapchain.
+        // SAFETY: null rectangles present the complete active swapchain.
         match unsafe {
             self.inner
                 .presentation
@@ -1801,6 +1772,7 @@ impl Device {
             return Err("D3D9 mesh must contain complete quads within the caps/index limit".into());
         }
         let mut raw = None;
+        let mut vb_lap = pacing_probe::Probe::vb_timer(self.pacing.as_deref_mut());
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
         unsafe {
             profile_call!(
@@ -1828,6 +1800,7 @@ impl Device {
                     ptr::null_mut(),
                 )
             )?;
+            vb_lap();
             let raw = raw.ok_or("D3D9 vertex buffer missing")?;
             let mut memory = ptr::null_mut();
             profile_call!(
@@ -1835,8 +1808,11 @@ impl Device {
                 LockVertex,
                 raw.Lock(0, bytes.len() as u32, &mut memory, 0)
             )?;
+            vb_lap();
             ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
+            vb_lap();
             profile_call!(self.inner, UnlockVertex, raw.Unlock())?;
+            vb_lap();
             self.uploads += bytes.len() as u64;
             self.mesh_uploads += bytes.len() as u64;
             profile_count!(self.inner, |c| c.upload_bytes[0] += bytes.len() as u64);

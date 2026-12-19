@@ -2,12 +2,12 @@
 //! to the swap chain. An event covers GPU work submitted *before* Present.
 use super::{Device, composition::Composition, terrain_gpu};
 use crate::pacing::Cadence;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D9::*;
 
 pub(super) struct Probe {
     composition: Composition,
-    hz: u32,
+    display: String,
     pub(super) trace: Cadence,
     event: Option<IDirect3DQuery9>,
     issued: Option<(u64, Instant)>,
@@ -17,19 +17,18 @@ pub(super) struct Probe {
 }
 
 impl Probe {
+    #[inline]
+    pub(super) fn vb_timer(probe: Option<&mut Self>) -> impl FnMut() + '_ {
+        Cadence::vb_timer(probe.map(|p| &mut p.trace), Instant::now)
+    }
+
     fn new(device: &Device) -> Self {
-        let mut display = D3DDISPLAYMODE::default();
-        let chain = device.inner.presentation.borrow();
-        // SAFETY: the additional (visible) chain and device are live on this thread.
-        let hz = chain
-            .as_ref()
-            .and_then(|p| unsafe { p.chain.GetDisplayMode(&mut display) }.ok())
-            .map_or(0, |_| display.RefreshRate);
+        let display = device.presentation_info();
         // SAFETY: optional query on this device. Unsupported drivers keep CPU tracing.
         let event = unsafe { device.inner.device.CreateQuery(D3DQUERYTYPE_EVENT) }.ok();
         Self {
             composition: Composition::new(),
-            hz,
+            display,
             trace: Cadence::default(),
             event,
             issued: None,
@@ -81,12 +80,24 @@ impl Probe {
 }
 
 impl Device {
-    pub fn record_pacing_pose(&mut self, eye: [f64; 3], angles: [f32; 2], tick: [f32; 2]) {
+    pub fn record_pacing_frame(
+        &mut self,
+        eye: [f64; 3],
+        angles: [f32; 2],
+        tick: [f32; 2],
+        upload: Duration,
+        encode: Duration,
+    ) {
         if let Some(p) = &mut self.pacing {
             p.trace.view(eye, angles, tick);
+            p.trace.work(upload, encode, self.mesh_uploads);
         }
     }
     pub fn take_pacing(&mut self, enable: bool) -> Option<String> {
+        if self.lost || self.inner.reset_prepared.get() {
+            self.pacing = None;
+            return Some("chain=lost event=unavailable".into());
+        }
         let enable = enable && !self.caps.software_vertices;
         if self.pacing.is_none() && enable {
             self.pacing = Some(Box::new(Probe::new(self)));
@@ -103,11 +114,8 @@ impl Device {
             "unsupported"
         };
         let line = format!(
-            "hz={} interval={} buffers={} windowed={} {dwm} dwm_poll_us={dwm_cost} event={status} pending={} done={} seq={} {}",
-            p.hz,
-            self.present.PresentationInterval,
-            self.present.BackBufferCount,
-            self.present.Windowed.as_bool(),
+            "{} {dwm} dwm_poll_us={dwm_cost} event={status} pending={} done={} seq={} {}",
+            p.display,
             p.issued.is_some(),
             p.samples,
             p.frame,

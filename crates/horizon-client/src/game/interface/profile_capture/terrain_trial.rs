@@ -1,9 +1,12 @@
 //! Same executable, settings, Entity path and instrumentation for both VP modes.
 //! The walk never supplies a camera transform or changes arms in flight.
 use super::*;
+use horizon_client::graphics::Pacing;
 use horizon_client::renderer::{SolidMode, TsMode};
 use horizon_client::streaming::job_stats;
 use ts_trial::Pose;
+#[path = "display_trial.rs"]
+mod display_trial;
 
 // Four adjacent A/B pairs plus two mirrored passes through the individual steps.
 // K I B J sweep all four combinations of direct planning and screen gaps.
@@ -23,6 +26,19 @@ const PLANE_LEAD: u32 = 10;
 const PLANE_SLOT: u32 = 15;
 const PLANE_WARM: u32 = 5;
 const PACE_PHASE: u32 = 20;
+// One four-second settling sweep then two identical five-second sweeps
+// per setting. Keep transitions in the trace and finish before the AFK cap.
+const LIMIT: [i32; 4] = [260, 100, 200, 100];
+const LIMIT_WARM: u32 = 4;
+const LIMIT_SLOT: u32 = LIMIT_WARM + 2 * BLOCK;
+
+fn limit_policy(slot: usize, selected: Pacing) -> Pacing {
+    match (slot, selected) {
+        (3, Pacing::Efficient) => Pacing::Precise,
+        (3, Pacing::Precise) => Pacing::Efficient,
+        _ => selected,
+    }
+}
 const SLOT: u32 = 50;
 const WARM: u32 = 20;
 const BLOCK: u32 = 5;
@@ -32,6 +48,8 @@ pub(super) enum Test {
     Auto,
     Planes,
     Pacing,
+    Limit,
+    Display,
     WalkA,
     WalkB,
 }
@@ -42,6 +60,8 @@ impl Test {
             "terrain_auto" => Self::Auto,
             "terrain_planes" => Self::Planes,
             "dx9_pacing" => Self::Pacing,
+            "dx9_limit" => Self::Limit,
+            "dx9_display" => Self::Display,
             "terrain_walk_a" => Self::WalkA,
             "terrain_walk_b" => Self::WalkB,
             _ => return None,
@@ -49,7 +69,11 @@ impl Test {
     }
 
     fn automatic(self) -> bool {
-        matches!(self, Self::Auto | Self::Planes | Self::Pacing)
+        matches!(self, Self::Auto | Self::Planes) || self.cadence()
+    }
+
+    fn cadence(self) -> bool {
+        matches!(self, Self::Pacing | Self::Limit | Self::Display)
     }
 
     fn schedule(self) -> (u32, u32, u32) {
@@ -71,7 +95,7 @@ impl Test {
 
     fn arm(self, slot: usize, hw: bool) -> Option<char> {
         match self {
-            Self::Pacing => None,
+            Self::Pacing | Self::Limit | Self::Display => None,
             Self::Auto | Self::Planes => self.order(hw).get(slot).copied().map(char::from),
             Self::WalkA => Some('A'),
             Self::WalkB => Some('B'),
@@ -155,6 +179,37 @@ struct Block {
     bridged: u64,
 }
 
+struct LimitTrace {
+    saved: horizon_client::window::FramerateLimiter,
+    last_end: Option<Instant>,
+    // End-to-end interval, work before limiting, signed time to deadline,
+    // time inside the real limiter, observed overshoot estimate and actual FPS cap.
+    frames: Vec<(u128, u128, i64, u128, i64, i32)>,
+}
+
+impl LimitTrace {
+    fn take(&mut self, slot: usize, second: u32) -> String {
+        let Some(&cap) = LIMIT.get(slot) else {
+            return "limit sample phase=prime".into();
+        };
+        let warm = second % LIMIT_SLOT < LIMIT_WARM;
+        format!(
+            "limit sample slot={} cap={cap} warm={warm} {}",
+            slot + 1,
+            self.drain()
+        )
+    }
+
+    fn drain(&mut self) -> String {
+        use std::fmt::Write;
+        let mut out = format!("count={} limits=", self.frames.len());
+        for (gap, work, left, wait, overshoot, actual) in self.frames.drain(..) {
+            let _ = write!(out, "{gap},{work},{left},{wait},{overshoot},{actual};");
+        }
+        out
+    }
+}
+
 pub(super) struct Trial {
     test: Test,
     hw: bool,
@@ -168,16 +223,31 @@ pub(super) struct Trial {
     next_snapshot: f64,
     previous: Option<Pose>,
     block: Block,
+    limit: Option<LimitTrace>,
+    display: Option<display_trial::Display>,
 }
 
 impl Trial {
     pub(super) fn view(&mut self, now: f64, base: Pose) -> Pose {
         let elapsed = now - self.started;
         let pose = match self.test {
-            Test::Pacing if self.slot > 0 => {
+            Test::Pacing | Test::Limit | Test::Display
+                if self.test != Test::Pacing || self.slot > 0 =>
+            {
                 // No translation or player input injection. Use exactly the
-                // same smooth motion around the player's current aim twice.
-                let phase = std::f64::consts::TAU * elapsed.rem_euclid(5.) / 5.;
+                // same smooth motion around the player's current aim in each slot.
+                let (offset, period) = if self.test == Test::Limit {
+                    let at = elapsed.rem_euclid(f64::from(LIMIT_SLOT));
+                    let warm = f64::from(LIMIT_WARM);
+                    if at < warm {
+                        (at, warm)
+                    } else {
+                        (at - warm, 5.)
+                    }
+                } else {
+                    (elapsed, 5.)
+                };
+                let phase = std::f64::consts::TAU * offset.rem_euclid(period) / period;
                 (base.0, base.1 + 10. * phase.sin() as f32, base.2)
             }
             Test::Planes => {
@@ -278,12 +348,56 @@ impl Game<'_> {
         if let Some(t) = &self.profile.terrain
             && t.hw
             && ((t.test == Test::Auto && (SHORT_START..HW_ORDER.len()).contains(&t.slot))
-                || (t.test == Test::Pacing && t.slot == 2))
+                || (t.test == Test::Pacing && t.slot == 2)
+                || (t.test == Test::Display && t.slot == display_trial::NEAR))
             && self.renderer.as_ref().is_some_and(|r| r.dx9_hardware_vp())
         {
             normal.min(SHORT_CHUNKS)
         } else {
             normal
+        }
+    }
+
+    // Never raise an existing limit imposed by a mod, battery saver or loss
+    // of focus. Clock and deadline are the ones used by both real limiters.
+    pub(in crate::game) fn dx9_limit_start(
+        &mut self,
+        normal: i32,
+    ) -> Option<(i32, Pacing, i64, Instant)> {
+        use horizon_client::window::LimiterClock;
+        let trial = self.profile.terrain.as_ref()?;
+        trial.limit.as_ref()?;
+        let selected = self.settings.horizon.pacing;
+        let (target, policy) = if trial.test == Test::Display {
+            (display_trial::cap(trial.slot)?, selected)
+        } else {
+            (*LIMIT.get(trial.slot)?, limit_policy(trial.slot, selected))
+        };
+        let cap = normal.min(target);
+        let left = if (1..260).contains(&cap) {
+            self.limiter.last_frame_time() + 1_000_000_000 / i64::from(cap)
+                - self.frame_clock.nanos()
+        } else {
+            0
+        };
+        Some((cap, policy, left, Instant::now()))
+    }
+
+    pub(in crate::game) fn dx9_limit_end(&mut self, cap: i32, left: i64, start: Instant) {
+        let end = Instant::now();
+        if let Some(trace) = self.profile.terrain.as_mut().and_then(|t| t.limit.as_mut()) {
+            let interval = trace
+                .last_end
+                .replace(end)
+                .map_or(0, |t| (end - t).as_micros());
+            trace.frames.push((
+                interval,
+                (start - self.previous).as_micros(),
+                left,
+                (end - start).as_nanos(),
+                self.limiter.average_overshoot_ns(),
+                cap,
+            ));
         }
     }
 
@@ -301,13 +415,35 @@ impl Game<'_> {
             return;
         };
         let hw = renderer.dx9_hardware_vp();
-        if !hw && matches!(test, Test::Planes | Test::Pacing) {
+        if !hw && matches!(test, Test::Planes | Test::Pacing | Test::Display) {
             self.notify(lines::hardware_required());
             return;
         }
+        if matches!(test, Test::Limit | Test::Display)
+            && (self.settings.vsync
+                || self.settings.max_fps != 260
+                || self.options.frames.is_some()
+                || self.options.paced_by_split)
+        {
+            self.notify(lines::dx9_limit_setup());
+            return;
+        }
+        let display = if test == Test::Display {
+            let Some(plan) = self.display_setup() else {
+                self.notify(lines::dx9_limit_setup());
+                return;
+            };
+            Some(plan)
+        } else {
+            None
+        };
         let auto = test.automatic();
         let (lead, slot_s, warm_s) = test.schedule();
-        let seconds = if test == Test::Pacing {
+        let seconds = if test == Test::Display {
+            display_trial::DURATION
+        } else if test == Test::Limit {
+            LIMIT.len() as u32 * LIMIT_SLOT
+        } else if test == Test::Pacing {
             3 * PACE_PHASE
         } else {
             lead + test.order(hw).len() as u32 * slot_s
@@ -322,7 +458,7 @@ impl Game<'_> {
             self.notify(lines::error(&e.to_string()));
             return;
         }
-        if test != Test::Pacing {
+        if !test.cadence() {
             job_stats::enable(true);
         }
         let now = self.profile.perf.now();
@@ -339,15 +475,41 @@ impl Game<'_> {
             next_snapshot: 0.0,
             previous: None,
             block: Block::default(),
+            display,
+            limit: matches!(test, Test::Limit | Test::Display).then(|| LimitTrace {
+                saved: self.limiter.clone(),
+                last_end: None,
+                frames: Vec::with_capacity(256),
+            }),
         });
-        if test == Test::Pacing {
-            self.terrain_mark(
-                now,
-                format!("DX9 pacing suite v=1 phase_s={PACE_PHASE} short_chunks={SHORT_CHUNKS}"),
-            );
+        if test.cadence() {
+            let (suite, notice) = if test == Test::Display {
+                (
+                    format!(
+                        "DX9 display suite v=1 duration_s={seconds} slot_s=20 warm_s=5 policy={:?}",
+                        self.settings.horizon.pacing
+                    ),
+                    lines::dx9_display(),
+                )
+            } else if test == Test::Limit {
+                (
+                    format!(
+                        "DX9 limit suite v=1 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
+                    ),
+                    lines::dx9_limit(),
+                )
+            } else {
+                (
+                    format!(
+                        "DX9 pacing suite v=2 phase_s={PACE_PHASE} short_chunks={SHORT_CHUNKS}"
+                    ),
+                    lines::dx9_pacing(),
+                )
+            };
+            self.terrain_mark(now, suite);
             self.advance_terrain_trial(now);
             self.notify(lines::started(Some(ProfileSide::Client)));
-            self.notify(lines::dx9_pacing());
+            self.notify(notice);
             return;
         }
         let version = if test == Test::Planes {
@@ -387,29 +549,52 @@ impl Game<'_> {
             self.profile.terrain = Some(t);
             return;
         }
-        let phase = (second / PACE_PHASE) as usize;
-        let end = phase >= 3;
+        let (phase, end) = if t.limit.is_some() {
+            let index = (second / LIMIT_SLOT) as usize;
+            (index, index >= LIMIT.len())
+        } else {
+            let index = (second / PACE_PHASE) as usize;
+            (index, index >= 3)
+        };
         let name = |i| match i {
             0 => "manual",
             1 => "pan",
             2 => "near",
             _ => "prime",
         };
-        let old = name(t.slot);
+        let sample = if let Some(limit) = &mut t.limit {
+            format!(
+                "{} policy={:?}",
+                limit.take(t.slot, t.next.saturating_sub(1)),
+                limit_policy(t.slot, self.settings.horizon.pacing)
+            )
+        } else {
+            format!("pacing sample phase={}", name(t.slot))
+        };
         let previous = t.slot;
         t.slot = phase;
         t.next = second + 1;
         let capture = self.renderer.as_mut().and_then(|r| {
-            let trace = r.take_pacing(!end)?;
-            let gpu = if end || second.is_multiple_of(BLOCK) || phase != previous {
+            let trace = if t.hw {
+                r.take_pacing(!end)?
+            } else {
+                String::new()
+            };
+            let flush = if t.limit.is_some() {
+                (second % LIMIT_SLOT)
+                    .checked_sub(LIMIT_WARM)
+                    .is_some_and(|s| s.is_multiple_of(BLOCK))
+            } else {
+                second.is_multiple_of(BLOCK)
+            };
+            let gpu = if end || flush || phase != previous {
                 r.take_terrain_window(!end).unwrap_or_default()
             } else {
                 String::new()
             };
-            Some(format!(
-                "DX9 pacing sample phase={old} at={elapsed:.6} {trace} {gpu}"
-            ))
+            Some(format!("DX9 {sample} at={elapsed:.6} {trace} {gpu}"))
         });
+        let limiter = t.limit.is_some();
         self.profile.terrain = Some(t);
         if let Some(line) = capture {
             // The ordered per-frame trace belongs in the profile, not latest.log.
@@ -418,10 +603,31 @@ impl Game<'_> {
             let _ = self.stop_profile(StopReason::Normal);
             return;
         }
+        if limiter && !end {
+            let policy = limit_policy(phase, self.settings.horizon.pacing);
+            self.notify(lines::dx9_stage(
+                phase + 1,
+                LIMIT.len(),
+                second % LIMIT_SLOT,
+                &format!("{policy:?}"),
+                LIMIT[phase],
+                false,
+            ));
+        }
         if end {
             let _ = self.stop_profile(StopReason::Normal);
         } else if phase != previous {
-            self.record_dx9_graphics(now, &format!("pacing mode={}", name(phase)));
+            let settings = if limiter {
+                format!(
+                    "limit slot={} cap={} policy={:?}",
+                    phase + 1,
+                    LIMIT[phase],
+                    limit_policy(phase, self.settings.horizon.pacing)
+                )
+            } else {
+                format!("pacing mode={}", name(phase))
+            };
+            self.record_dx9_graphics(now, &settings);
         }
     }
 
@@ -429,7 +635,10 @@ impl Game<'_> {
         let Some(mut t) = self.profile.terrain.take() else {
             return;
         };
-        if t.test == Test::Pacing {
+        if t.test == Test::Display {
+            return self.advance_display(now, t);
+        }
+        if t.test.cadence() {
             return self.advance_pacing(now, t);
         }
         let (lead, slot_s, warm_s) = t.test.schedule();
@@ -611,9 +820,17 @@ impl Game<'_> {
 
     pub(super) fn end_terrain_trial(&mut self) {
         if let Some(t) = self.profile.terrain.take() {
-            if t.test == Test::Pacing {
+            if t.test.cadence() {
+                if let Some(display) = t.display {
+                    self.restore_display(display);
+                }
+                if let Some(limit) = t.limit {
+                    self.limiter = limit.saved;
+                }
                 if let Some(r) = &mut self.renderer {
-                    r.take_pacing(false);
+                    if t.hw {
+                        r.take_pacing(false);
+                    }
                     r.take_terrain_window(false);
                 }
                 return;
@@ -637,6 +854,19 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limiter_has_two_measured_pans_per_cap_before_idle_throttle() {
+        assert_eq!(LIMIT_SLOT - LIMIT_WARM, 10);
+        assert!(LIMIT_SLOT * (LIMIT.len() as u32) < 60);
+        assert_eq!(LIMIT, [260, 100, 200, 100]);
+        for selected in [Pacing::Efficient, Pacing::Precise] {
+            for slot in 0..3 {
+                assert_eq!(limit_policy(slot, selected), selected);
+            }
+            assert_ne!(limit_policy(3, selected), selected);
+        }
+    }
 
     #[test]
     fn paired_and_mirrored_across_full_camera_cycles() {
