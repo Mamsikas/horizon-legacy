@@ -279,6 +279,18 @@ pub(super) fn terrain_auto() -> Notice {
     say(tr("horizon.perf.terrain_auto", &[]))
 }
 #[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_planes() -> Notice {
+    say(tr("horizon.perf.terrain_planes", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn dx9_pacing() -> Notice {
+    say(tr("horizon.perf.dx9_pacing", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn hardware_required() -> Notice {
+    say(tr("horizon.perf.hwvp_required", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn terrain_hw_auto() -> Notice {
     say(tr("horizon.perf.terrain_hw_auto", &[]))
 }

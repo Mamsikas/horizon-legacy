@@ -55,6 +55,8 @@ macro_rules! profile_count {
         $inner.profile.count($update);
     };
 }
+mod composition;
+mod pacing_probe;
 #[path = "terrain_device.rs"]
 mod terrain_device;
 mod terrain_gpu;
@@ -376,6 +378,7 @@ pub struct Device {
     benchmark_slot: Option<crate::benchmark::Slot>,
     #[cfg(feature = "dev-diagnostics")]
     gpu_probe: Option<crate::gpu_profile::Probe>,
+    pacing: Option<Box<pacing_probe::Probe>>,
     terrain_gpu: Option<Box<terrain_gpu::Probe>>,
     #[cfg(feature = "dev-diagnostics")]
     sampler_history_valid: bool,
@@ -437,6 +440,7 @@ impl Device {
     pub fn profile_end_frame(&mut self, _presented: bool) {
         if !_presented {
             self.terrain_gpu = None;
+            self.pacing = None;
         }
         #[cfg(feature = "submit-profile")]
         self.inner.profile.end(_presented);
@@ -785,6 +789,7 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: crate::log_stats_enabled().then(crate::gpu_profile::Probe::default),
+            pacing: None,
             terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
@@ -959,6 +964,7 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: self.gpu_probe.as_ref().map(|_| Default::default()),
+            pacing: None,
             terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
@@ -1211,6 +1217,7 @@ impl Device {
         let sampler_history_valid = sampler_history_valid && !self.lost && !self.reset_pending;
         if self.reset_pending {
             self.terrain_gpu = None;
+            self.pacing = None;
             #[cfg(feature = "dev-diagnostics")]
             if let Some(probe) = &mut self.gpu_probe {
                 *probe = Default::default();
@@ -1430,6 +1437,7 @@ impl Device {
         #[cfg(feature = "dev-diagnostics")]
         let remember_samplers =
             self.scene && self.trial_enabled(crate::benchmark::Trial::SamplerReuse);
+        let ending = self.pacing.as_ref().map(|_| std::time::Instant::now());
         if self.scene {
             // SAFETY: closes the matching BeginScene, including after a drawing error.
             let ended = unsafe { self.inner.device.EndScene() };
@@ -1443,6 +1451,7 @@ impl Device {
                 Ok(()) => {}
             }
         }
+        let end_scene_us = ending.map_or(0, |t| t.elapsed().as_micros() as u64);
         #[cfg(feature = "dev-diagnostics")]
         if let Some(probe) = &mut self.gpu_probe {
             probe.end(self.benchmark_slot);
@@ -1450,6 +1459,10 @@ impl Device {
         if let Some(p) = &mut self.terrain_gpu {
             p.end();
         }
+        let present_start = self.pacing.as_mut().map(|p| {
+            p.before_present();
+            std::time::Instant::now()
+        });
         // SAFETY: null rectangles present the complete windowed swapchain.
         match unsafe {
             self.inner
@@ -1466,6 +1479,9 @@ impl Device {
             }
             Err(e) => Err(e.into()),
             Ok(()) => {
+                if let (Some(p), Some(start)) = (&mut self.pacing, present_start) {
+                    p.after_present(start, end_scene_us);
+                }
                 #[cfg(feature = "dev-diagnostics")]
                 {
                     self.sampler_history_valid = remember_samplers;
@@ -1479,6 +1495,7 @@ impl Device {
     }
     pub fn cancel_frame(&mut self) {
         self.terrain_gpu = None;
+        self.pacing = None;
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;
@@ -1495,6 +1512,7 @@ impl Device {
     }
     pub fn mark_lost(&mut self) {
         self.terrain_gpu = None;
+        self.pacing = None;
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;

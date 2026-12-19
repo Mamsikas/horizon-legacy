@@ -322,7 +322,15 @@ impl Renderer {
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
         if self.terrain_probe.is_some() {
-            self.record_terrain_frame(shown, encode_cpu);
+            if shown {
+                let times = frame.weather_time.values;
+                self.device.record_pacing_pose(
+                    frame.camera.to_array(),
+                    [frame.yaw, frame.pitch],
+                    [times[0], times[2]],
+                );
+            }
+            self.record_terrain_frame(shown, encode_cpu, frame.weather.len());
         }
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;
@@ -698,13 +706,6 @@ impl Renderer {
                 fog,
                 clip,
             );
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if self.diagnostics && clip.is_some() {
-                self.device.profile_solid_clipping(
-                    self.solid_cache.culled_buckets(),
-                    self.solid_cache.trimmed_vertices(),
-                );
-            }
             self.drawn_sections = visible.len();
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
@@ -712,6 +713,7 @@ impl Renderer {
             if !self.solid_reused {
                 let _batch = crate::spans::guard("d3d9_solid_batch");
                 let mut trim_cursor = 0;
+                let mut removed_by_plane = 0;
                 let min_gap =
                     solid_mode.terrain_gap(software, self.device.solid_gap_min_vertices());
                 let has_cluster_trims = !hw_planes && self.solid_cache.trimmed_vertices() != 0;
@@ -753,6 +755,7 @@ impl Renderer {
                         runs.push(0..u32::MAX);
                     }
                     let buckets = self.solid_cache.buckets(visible_index);
+                    let limits = hw_planes.then(|| self.solid_cache.plane_limits(visible_index));
                     let mut trims = self
                         .solid_cache
                         .packet_trims(v.slot, &mut trim_cursor)
@@ -791,11 +794,14 @@ impl Renderer {
                             // Face-only plans never create an interior hole. Trim
                             // before intersecting immutable arena slices and
                             // retain the ordinary HWVP range canonicalization.
-                            let range = if hw_planes && let Some(trim) = trim {
-                                if trim.window.kept.is_empty() {
+                            let range = if let Some(limits) = limits {
+                                let limit = limits[usize::from(packet.bucket)];
+                                let kept = packet.face_bands.trim_limit(limit, packet.count);
+                                removed_by_plane += u64::from(packet.count) - kept.len() as u64;
+                                if kept.is_empty() {
                                     continue;
                                 }
-                                trim.window.kept.clone()
+                                packet.first + kept.start..packet.first + kept.end
                             } else {
                                 packet.first..packet.first + packet.count
                             };
@@ -840,12 +846,22 @@ impl Renderer {
                         }
                     }
                 }
+                if hw_planes {
+                    self.solid_cache.record_plane_trims(removed_by_plane);
+                }
                 for batch in self.solid_batches.values_mut() {
                     batch.finish_plan(min_gap);
                     if let Some(fog) = &mut batch.fog_bounds {
                         fog.finish(&batch.next);
                     }
                 }
+            }
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if self.diagnostics && clip.is_some() {
+                self.device.profile_solid_clipping(
+                    self.solid_cache.culled_buckets(),
+                    self.solid_cache.trimmed_vertices(),
+                );
             }
             self.decode_scratch = decoded;
             #[cfg(feature = "legacy-d3d9-dev")]

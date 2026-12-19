@@ -538,7 +538,7 @@ Solid index uploads when assessing HWVP.
 ### Mesh construction and streaming
 
 Every primary A/B slot triggers a full reload of loaded, lit sections.
-The report separately compares the four paired resets with matching
+Separately compare the four paired resets with matching
 graphics and requested section counts. Time to readiness ends on the first
 frame where dirty sections, streaming, pending uploads and DX9 staging have
 drained. A residual dirty set disqualifies that reset. This is frame-granular
@@ -570,17 +570,15 @@ completion restores the default policy and drops diagnostic counters.
 
 ### Reading evidence
 
-Open [the offline report](../tools/d3d9/terrain-report.html) as a local
-HTML file in a browser with DecompressionStream. Select one or several
-finished profiles, or exactly the two walks for a paired report. It
-also reads Solid7 and Terrain v1 (B used plan reuse without interior probes).
-Walks from different suite versions cannot be paired. No network or game assets are
-needed. The Rust `dx9_ts` example remains available for Solid7.
+Use the client `.hzperf` file. Match the `DX9 terrain` marks by suite,
+slot and arm with the render-thread spans for the same measured interval.
+Compare complete five-second blocks, including slow frames and uploads
+after warmup. Use equal numbers of blocks for both walks in a suite.
+Calculate frame time from total wall time and frame count. For p95 and
+p99 report the median of short-window percentiles. Each primary delta is
+the median of four paired differences. The Rust `dx9_ts` example handles
+the older Solid7 controls.
 
-The report compares complete five-second blocks, including slow frames
-and uploads after warmup. The walk uses equal numbers of blocks. The
-slot table reports mean frame times and the median of short-window p95
-and p99 values. Each primary delta is the median of four paired differences.
 Preserve individual differences, Entity, Present and upload figures when
 judging a result. Watch for stale layouts, inactive stages, altered graphics,
 missing motion, hidden frames or resets. The detailed TS order/clip clocks
@@ -653,12 +651,12 @@ unchanged. This isolates terrain range on the same machine. It does not
 model the cost of changing the server subscription or traversing new chunks.
 The first slot loads B meshes. The next three keep the same layout.
 Stopping the profile removes the cap and returns to normal camera control.
-The offline report compares F−B separately at each radius, using each F
-once in its distance summary. A positive planning delta favours the cache.
+Compare F−B separately at each radius. Use B6/F7, B15/F14, B21/F22
+and B24/F23 to count each F once. A positive planning delta favours the cache.
 
 Run the two manual walks as described above, at normal distance. Send the
-four profiles and client log together. The report checks the effective VP,
-applied terrain radius, mesh layouts and reuse policy before comparing.
+four profiles and client log together. Check the effective VP, applied
+terrain radius, mesh layouts and reuse policy before comparing.
 
 ### GPU and buffer evidence
 
@@ -673,3 +671,101 @@ establish GPU utilisation by themselves. Compare them with CPU, Present,
 buffer uploads, world changes and frame tails before choosing a policy.
 See Microsoft's [D3D9 performance guidance](https://learn.microsoft.com/en-us/windows/win32/direct3d9/performance-optimizations)
 on batching, static buffers and vertex processing.
+
+### GeForce 310M results with ad286e4428
+
+In both automatic captures all 24 slots completed. The two server walks
+shared 145 seconds of complete blocks. Main here means the A policy in
+the same build. DX9 CPU covers the render thread through encode, before
+Present. Percentiles are medians of five-second window percentiles.
+
+| B minus A | FPS | Frame ms | DX9 CPU ms | p95 ms | GPU interval before Present ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warehouse | +2.13% | −0.245 | +0.143 | −0.123 | −0.268 |
+| Mall | +1.58% | −0.130 | +0.187 | +0.186 | −0.228 |
+| Walk | −0.45% | +0.047 | +0.329 | +0.515 | −0.086 |
+
+B had lower mean frame time in all eight automatic pairs, although its
+measured DX9 CPU time rose in six. On the warehouse server the slow A17
+window inflated one difference to 1.743 ms. The other three differences
+still favoured B by 0.166–0.289 ms. On the walk B had 422 additional
+section conversions and 98 MiB more mesh traffic. Treat it as one
+uncontrolled comparison. B submitted about 385, 304 and 269 more TS
+draws per frame respectively while sending fewer vertices. The data do
+not isolate the cause of the CPU increase. Keep B as the HWVP candidate
+while testing further changes. No corresponding change to SWVP.
+
+| Terrain radius | Warehouse hits | Warehouse F−B plan ms | Mall hits | Mall F−B plan ms |
+| --- | ---: | ---: | ---: | ---: |
+| 9 | 28.5% | +0.054 | 46.9% | +0.033 |
+| 2 | 92.1% | +0.054 | 81.8% | +0.041 |
+
+All eight independent planning differences favoured reuse. There was
+little consistent change in total frame time. Keep the HWVP plan cache
+at both radii. The two-chunk control preserved the server subscription.
+
+## HWVP follow-up
+
+### Short plane comparison
+
+Run `/profiler start client terrain_planes` in the two usual locations
+on the 310M. It lasts 280 s. Each of the six permutations of B, D and E
+runs once. Time zero starts the only forced reload before measurement.
+Each arm gets 5 s to settle and 10 s of measured motion. The first arm
+receives an additional 10 s before this sequence. The camera repeats
+the same ten-second cycle for every measured arm. All three modes use
+the same spatial TS and meshes containing face bands. B ignores those
+bands. Swapping modes invalidates the plan. Compare D−B and E−B locally
+within each triple, then report the six signs and median differences.
+Require two complete five-second blocks, matching settings, camera motion
+and valid layouts. Check recorded entity counts, weather vertices,
+rain and thunder, section uploads, device resets and hidden frames.
+Report contaminated triples explicitly. A local disturbance need not
+invalidate the other triples.
+
+The earlier warehouse D and E results used only two controls. D saved
+1.633 and 0.373 ms, E saved 1.555 and 0.521 ms. Both comparisons shared
+the same abnormally slow B8. Neither gave a clear frame win in the mall.
+The new implementation stores the six direction thresholds in each
+section stamp, looks up face bands only when emitting packets on a miss,
+and reuses the previous trim count on a hit. A threshold change can force
+a conservative miss even when that section has no face at the threshold.
+
+### Presentation and camera cadence
+
+A 14.727 s ordinary mall capture contained 1,812 frame samples. The
+combined EndScene and Present span averaged 0.612 ms. In the automatic
+two-chunk mall windows, all 18,751 measured pose transitions changed
+angle and position. These recordings contain no display timestamps.
+
+Run `/profiler start client dx9_pacing` in the problem view. For the
+first 20 s pan slowly by hand, returning to the original aim. Leave
+the controls alone for two 20 s automatic ±10° yaw sweeps, first at the
+normal terrain distance and then at two chunks. This test leaves meshes,
+server distance, camera position, VSync and swap chain settings alone.
+The renderer removes the temporary yaw offset and radius limit on stop.
+
+In `DX9 pacing sample` each marker covers the preceding interval. The
+initial `prime` marker has no frames. Preserve the order of the records
+in `trace`. Each comma-separated tuple contains the following fields.
+
+1. Microseconds since the last successful Present return, zero on startup.
+2. Microseconds inside the Present call.
+3. Microseconds closing the scene before the queries and Present.
+4. A bit mask. Bit 0 means a previous view exists. Bits 1–4 flag a
+   changed camera position, view angles, world tick and tick fraction.
+5. Angular step in ten-thousandths of a degree.
+
+The `done` tuples contain the sampled pre-Present GPU event's frame index,
+age in frames at the first observed completion and elapsed microseconds
+at that poll. There is at most one outstanding event. No poll flushes the
+driver. Keep the existing five-second GPU intervals separate. A pending
+event alone cannot demonstrate a missed display refresh.
+
+Record the DWM sample cost and state. Only interpret per-window deltas
+after the two initial calls, with active composition and supported
+counters. A global reading describes the desktop. Older Windows setups
+can have composition disabled. If the counters are unavailable or stale,
+a successful return cannot establish displayed FPS. For unresolved cases
+see the [DX9 presentation notes](legacy-d3d9-perf.md#investigating-dx9-presentation-separately)
+on tracing display events.

@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Window {
     frames: u64,
     hidden: u64,
+    weather: u64,
     cpu_frames: u64,
     cpu: Duration,
     encode: Duration,
@@ -39,11 +40,17 @@ pub(super) struct Window {
 }
 
 impl Renderer {
-    pub(super) fn record_terrain_frame(&mut self, shown: bool, cpu: Option<Duration>) {
+    pub(super) fn record_terrain_frame(
+        &mut self,
+        shown: bool,
+        cpu: Option<Duration>,
+        weather: usize,
+    ) {
         let Some(w) = &mut self.terrain_probe else {
             return;
         };
         w.frames += 1;
+        w.weather += weather as u64;
         w.hidden += u64::from(!shown);
         if let Some(cpu) = cpu {
             w.cpu_frames += 1;
@@ -75,6 +82,10 @@ impl Renderer {
     }
 
     // Read and reset in one operation. Only allocate the marker once per block.
+    pub fn take_pacing(&mut self, enable: bool) -> Option<String> {
+        self.device.take_pacing(enable)
+    }
+
     pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
         let gpu = self
             .hardware_vp()
@@ -87,7 +98,7 @@ impl Renderer {
             )
         });
         Some(format!(
-            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw}",
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw} weather_vertices={}",
             w.frames,
             w.hidden,
             w.cpu_frames,
@@ -122,6 +133,7 @@ impl Renderer {
             w.alpha[2],
             w.alpha[3],
             self.device.resets,
+            w.weather,
         ))
     }
 

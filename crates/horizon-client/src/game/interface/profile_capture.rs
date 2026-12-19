@@ -1,11 +1,11 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
 use super::Game;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-#[path = "profile_capture/ts_trial.rs"]
-mod ts_trial;
-#[cfg(all(windows, feature = "legacy-d3d9"))]
 #[path = "profile_capture/terrain_trial.rs"]
 mod terrain_trial;
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[path = "profile_capture/ts_trial.rs"]
+mod ts_trial;
 use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
@@ -176,6 +176,8 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "solid5_fog_ab",
             "solid6_ab",
             "solid7_abc",
+            "dx9_pacing",
+            "terrain_planes",
             "terrain_auto",
             "terrain_walk_a",
             "terrain_walk_b",

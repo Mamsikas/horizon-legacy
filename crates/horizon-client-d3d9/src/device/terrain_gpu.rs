@@ -52,9 +52,9 @@ impl Queries {
     }
 }
 
-fn read<T: Default>(query: &IDirect3DQuery9) -> Result<Option<T>> {
+pub(super) fn read<T: Default>(query: &IDirect3DQuery9) -> Result<Option<T>> {
     let mut value = T::default();
-    // SAFETY: only BOOL (disjoint) and UINT64 (timestamps/frequency). The
+    // SAFETY: only BOOL (disjoint/event) and UINT64 (timestamps/frequency). The
     // generated wrapper erases S_FALSE. Flags zero means poll, never FLUSH.
     let result = unsafe {
         (Interface::vtable(query).GetData)(

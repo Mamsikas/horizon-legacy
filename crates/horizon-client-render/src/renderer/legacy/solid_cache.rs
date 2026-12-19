@@ -3,6 +3,7 @@
 use super::*;
 
 const ALL_BUCKETS: u8 = (1 << 7) - 1;
+const NO_PLANES: [u8; 7] = [dx::SolidFaceBands::UNRESTRICTED; 7];
 
 #[derive(Clone, Copy)]
 pub(super) struct Clip<'a> {
@@ -25,7 +26,10 @@ struct Stamp {
     slot: u32,
     revision: u64,
     ranges: [[u32; 2]; 14],
-    count: usize,
+    // At most 14 ranges. Keeping the count small lets all six signed plane
+    // limits fit in the existing stamp footprint on both Windows targets.
+    count: u8,
+    planes: [u8; 7],
     fog: dx::FogProgram,
     buckets: u8,
 }
@@ -34,6 +38,8 @@ pub(super) struct SolidCache {
     saved: Vec<Stamp>,
     probe: Vec<Stamp>,
     visible_buckets: Vec<u8>,
+    // Only allocated by the hardware face modes, indexed in visible order.
+    visible_planes: Vec<[u8; 7]>,
     saved_trims: Vec<Trim>,
     probe_trims: Vec<Trim>,
     trimmed_vertices: u64,
@@ -59,6 +65,17 @@ impl SolidCache {
         (self.saved.capacity() + self.probe.capacity()) * size_of::<Stamp>()
             + (self.saved_trims.capacity() + self.probe_trims.capacity()) * size_of::<Trim>()
             + self.visible_buckets.capacity()
+            + self.visible_planes.capacity() * size_of::<[u8; 7]>()
+    }
+    pub fn plane_limits(&self, visible_index: usize) -> [u8; 7] {
+        self.visible_planes
+            .get(visible_index)
+            .copied()
+            .unwrap_or(NO_PLANES)
+    }
+    pub fn record_plane_trims(&mut self, vertices: u64) {
+        self.face_trimmed = vertices;
+        self.trimmed_vertices = vertices;
     }
     pub fn buckets(&self, visible_index: usize) -> u8 {
         self.visible_buckets
@@ -106,6 +123,11 @@ impl SolidCache {
         fog: Option<dx::Fog>,
         clip: Option<Clip<'_>>,
     ) -> bool {
+        // The HWVP face-only variants have no cluster, edge or internal gap
+        // tests. A per-section threshold determines all packet windows, so
+        // validate thresholds without traversing packets or sorting trims.
+        let planes = clip.filter(|c| sides && c.mode.hw_planes());
+        let clip = clip.filter(|c| !c.mode.hw_planes());
         let detail = clip.is_some_and(|c| c.mode.clips_detail());
         let screen_gap = clip.is_some_and(|c| c.mode.screen_gaps());
         let direct = clip.is_some_and(|c| c.mode.direct_plan());
@@ -114,6 +136,7 @@ impl SolidCache {
         let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());
         let hierarchy = edges && clip.is_some_and(|c| c.mode == dx::SolidMode::Contained);
         let interior = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Interior);
+        let previous_faces = self.face_trimmed;
         self.face_trimmed = 0;
         self.interior_trimmed = 0;
         self.edge_trimmed = 0;
@@ -127,6 +150,7 @@ impl SolidCache {
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
         self.visible_buckets.clear();
+        self.visible_planes.clear();
         // In the untrimmed HWVP control the batch builder already handles
         // side masks, fog, and cold packets. No second section scan is needed.
         if clip.is_some_and(|c| c.mode == dx::SolidMode::HwDirect) {
@@ -134,7 +158,6 @@ impl SolidCache {
             self.generation = None;
             return false;
         }
-        let cells = clip.is_some_and(|c| c.mode == dx::SolidMode::HwCells);
         let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
@@ -142,12 +165,16 @@ impl SolidCache {
                 if clip.is_some() {
                     self.visible_buckets.push(ALL_BUCKETS);
                 }
+                if planes.is_some() {
+                    self.visible_planes.push(NO_PLANES);
+                }
                 continue;
             }
             if section.gpu.is_empty() {
                 // Cold frames keep their original draws. The plan next frame
                 // must include all sections before any saved mask can be used.
                 self.visible_buckets.clear();
+                self.visible_planes.clear();
                 self.trimmed_vertices = 0;
                 self.face_trimmed = 0;
                 self.interior_trimmed = 0;
@@ -181,6 +208,7 @@ impl SolidCache {
                 revision: section.revision,
                 ranges: [[0; 2]; 14],
                 count: 0,
+                planes: NO_PLANES,
                 // Direct mode resolves the fog program only when building the batch.
                 fog: if direct {
                     dx::FogProgram::Dual
@@ -193,7 +221,7 @@ impl SolidCache {
                 section
                     .sides
                     .visible((-Vec3::from_array(v.origin)).to_array(), |first, count| {
-                        stamp.ranges[stamp.count] = [first, count];
+                        stamp.ranges[usize::from(stamp.count)] = [first, count];
                         stamp.count += 1;
                     });
             } else {
@@ -201,6 +229,13 @@ impl SolidCache {
                 stamp.count = 1;
             }
             let eye = v.origin.map(|p| -p);
+            if let Some(plane) = planes {
+                stamp.planes =
+                    dx::SolidFaceBands::plane_limits(eye, plane.mode == dx::SolidMode::HwCells);
+                self.visible_planes.push(stamp.planes);
+                self.probe.push(stamp);
+                continue;
+            }
             let partial = if face_bands {
                 dx::SolidFaceBands::partial_buckets(eye)
             } else {
@@ -225,9 +260,11 @@ impl SolidCache {
                         && edge.is_none()
                         && (clipper.is_none() || packet.clusters.is_empty()))
                         || buckets & (1 << packet.bucket) == 0
-                        || !stamp.ranges[..stamp.count].iter().any(|&[first, count]| {
-                            first < packet.source.end && packet.source.start < first + count
-                        })
+                        || !stamp.ranges[..usize::from(stamp.count)].iter().any(
+                            |&[first, count]| {
+                                first < packet.source.end && packet.source.start < first + count
+                            },
+                        )
                     {
                         continue;
                     }
@@ -252,11 +289,7 @@ impl SolidCache {
                     };
                     if by_plane {
                         let count = range.len();
-                        range = if cells {
-                            packet.face_bands.trim_cell(packet.bucket, eye, range)
-                        } else {
-                            packet.face_bands.trim(packet.bucket, eye, range)
-                        };
+                        range = packet.face_bands.trim(packet.bucket, eye, range);
                         self.face_trimmed += (count - range.len()) as u64;
                     }
                     let mut gap = 0..0;
@@ -334,6 +367,9 @@ impl SolidCache {
             && self.saved == self.probe
             && self.saved_trims == self.probe_trims
         {
+            if planes.is_some() {
+                self.record_plane_trims(previous_faces);
+            }
             true
         } else {
             std::mem::swap(&mut self.saved, &mut self.probe);

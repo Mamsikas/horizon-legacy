@@ -16,6 +16,13 @@ const ORDER: &[u8] = b"ABBACDEFGHKIBJJBIKHGFEDCABBA";
 const HW_ORDER: &[u8] = b"ABBACBFBDEEDBFBCABBABFFB";
 const SHORT_START: usize = HW_ORDER.len() - 4;
 const SHORT_CHUNKS: i32 = 2;
+// One copy of every permutation. Pair each triple locally, with each
+// variant first, second and third twice. The first reload gets 10 s extra.
+const PLANES: &[u8] = b"BDEEDBDEBBEDEBDDBE";
+const PLANE_LEAD: u32 = 10;
+const PLANE_SLOT: u32 = 15;
+const PLANE_WARM: u32 = 5;
+const PACE_PHASE: u32 = 20;
 const SLOT: u32 = 50;
 const WARM: u32 = 20;
 const BLOCK: u32 = 5;
@@ -23,6 +30,8 @@ const BLOCK: u32 = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Test {
     Auto,
+    Planes,
+    Pacing,
     WalkA,
     WalkB,
 }
@@ -31,6 +40,8 @@ impl Test {
     pub(super) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "terrain_auto" => Self::Auto,
+            "terrain_planes" => Self::Planes,
+            "dx9_pacing" => Self::Pacing,
             "terrain_walk_a" => Self::WalkA,
             "terrain_walk_b" => Self::WalkB,
             _ => return None,
@@ -38,11 +49,20 @@ impl Test {
     }
 
     fn automatic(self) -> bool {
-        matches!(self, Self::Auto)
+        matches!(self, Self::Auto | Self::Planes | Self::Pacing)
+    }
+
+    fn schedule(self) -> (u32, u32, u32) {
+        if self == Self::Planes {
+            (PLANE_LEAD, PLANE_SLOT, PLANE_WARM)
+        } else {
+            (0, SLOT, WARM)
+        }
     }
 
     fn order(self, hw: bool) -> &'static [u8] {
         match self {
+            Self::Planes => PLANES,
             Self::Auto if hw => HW_ORDER,
             Self::Auto => ORDER,
             _ => &[],
@@ -51,7 +71,8 @@ impl Test {
 
     fn arm(self, slot: usize, hw: bool) -> Option<char> {
         match self {
-            Self::Auto => self.order(hw).get(slot).copied().map(char::from),
+            Self::Pacing => None,
+            Self::Auto | Self::Planes => self.order(hw).get(slot).copied().map(char::from),
             Self::WalkA => Some('A'),
             Self::WalkB => Some('B'),
         }
@@ -151,10 +172,19 @@ pub(super) struct Trial {
 
 impl Trial {
     pub(super) fn view(&mut self, now: f64, base: Pose) -> Pose {
-        let pose = if self.test.automatic() {
-            ts_trial::sweep(now - self.started, base)
-        } else {
-            base
+        let elapsed = now - self.started;
+        let pose = match self.test {
+            Test::Pacing if self.slot > 0 => {
+                // No translation or player input injection. Use exactly the
+                // same smooth motion around the player's current aim twice.
+                let phase = std::f64::consts::TAU * elapsed.rem_euclid(5.) / 5.;
+                (base.0, base.1 + 10. * phase.sin() as f32, base.2)
+            }
+            Test::Planes => {
+                ts_trial::sweep(elapsed - (self.slot as f64) * f64::from(PLANE_SLOT), base)
+            }
+            Test::Auto => ts_trial::sweep(elapsed, base),
+            _ => base,
         };
         if self.measuring
             && let Some(prev) = self.previous.replace(pose)
@@ -247,8 +277,8 @@ impl Game<'_> {
     pub(in crate::game) fn dx9_trial_distance(&self, normal: i32) -> i32 {
         if let Some(t) = &self.profile.terrain
             && t.hw
-            && t.test == Test::Auto
-            && (SHORT_START..HW_ORDER.len()).contains(&t.slot)
+            && ((t.test == Test::Auto && (SHORT_START..HW_ORDER.len()).contains(&t.slot))
+                || (t.test == Test::Pacing && t.slot == 2))
             && self.renderer.as_ref().is_some_and(|r| r.dx9_hardware_vp())
         {
             normal.min(SHORT_CHUNKS)
@@ -271,10 +301,20 @@ impl Game<'_> {
             return;
         };
         let hw = renderer.dx9_hardware_vp();
+        if !hw && matches!(test, Test::Planes | Test::Pacing) {
+            self.notify(lines::hardware_required());
+            return;
+        }
         let auto = test.automatic();
+        let (lead, slot_s, warm_s) = test.schedule();
+        let seconds = if test == Test::Pacing {
+            3 * PACE_PHASE
+        } else {
+            lead + test.order(hw).len() as u32 * slot_s
+        };
         let options = StartOptions {
             // Flush the last full block before ClientPerf's automatic deadline.
-            seconds: auto.then_some(test.order(hw).len() as u32 * SLOT + 1),
+            seconds: auto.then_some(seconds + 1),
             samples: false,
             ..Default::default()
         };
@@ -282,7 +322,9 @@ impl Game<'_> {
             self.notify(lines::error(&e.to_string()));
             return;
         }
-        job_stats::enable(true);
+        if test != Test::Pacing {
+            job_stats::enable(true);
+        }
         let now = self.profile.perf.now();
         self.profile.terrain = Some(Trial {
             test,
@@ -298,18 +340,38 @@ impl Game<'_> {
             previous: None,
             block: Block::default(),
         });
-        let version = if hw { 3 } else { 2 };
-        let control = if auto && hw {
+        if test == Test::Pacing {
+            self.terrain_mark(
+                now,
+                format!("DX9 pacing suite v=1 phase_s={PACE_PHASE} short_chunks={SHORT_CHUNKS}"),
+            );
+            self.advance_terrain_trial(now);
+            self.notify(lines::started(Some(ProfileSide::Client)));
+            self.notify(lines::dx9_pacing());
+            return;
+        }
+        let version = if test == Test::Planes {
+            4
+        } else if hw {
+            3
+        } else {
+            2
+        };
+        let control = if test == Test::Planes {
+            format!(" lead_s={lead} order={}", String::from_utf8_lossy(PLANES))
+        } else if auto && hw {
             format!(" short_chunks={SHORT_CHUNKS}")
         } else {
             String::new()
         };
         self.terrain_mark(now, format!(
-            "DX9 terrain suite v={version} main=ae1211cb0b95ed4ac32db5074ef6f349a6430620 auto={auto} slot_s={SLOT} warm_s={WARM} block_s={BLOCK}{control}"
+            "DX9 terrain suite v={version} main=ae1211cb0b95ed4ac32db5074ef6f349a6430620 auto={auto} slot_s={slot_s} warm_s={warm_s} block_s={BLOCK}{control}"
         ));
         self.advance_terrain_trial(now);
         self.notify(lines::started(Some(ProfileSide::Client)));
-        self.notify(if auto && hw {
+        self.notify(if test == Test::Planes {
+            lines::terrain_planes()
+        } else if auto && hw {
             lines::terrain_hw_auto()
         } else if auto {
             lines::terrain_auto()
@@ -318,14 +380,67 @@ impl Game<'_> {
         });
     }
 
+    fn advance_pacing(&mut self, now: f64, mut t: Trial) {
+        let elapsed = now - t.started;
+        let second = elapsed as u32;
+        if second < t.next {
+            self.profile.terrain = Some(t);
+            return;
+        }
+        let phase = (second / PACE_PHASE) as usize;
+        let end = phase >= 3;
+        let name = |i| match i {
+            0 => "manual",
+            1 => "pan",
+            2 => "near",
+            _ => "prime",
+        };
+        let old = name(t.slot);
+        let previous = t.slot;
+        t.slot = phase;
+        t.next = second + 1;
+        let capture = self.renderer.as_mut().and_then(|r| {
+            let trace = r.take_pacing(!end)?;
+            let gpu = if end || second.is_multiple_of(BLOCK) || phase != previous {
+                r.take_terrain_window(!end).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "DX9 pacing sample phase={old} at={elapsed:.6} {trace} {gpu}"
+            ))
+        });
+        self.profile.terrain = Some(t);
+        if let Some(line) = capture {
+            // The ordered per-frame trace belongs in the profile, not latest.log.
+            self.profile.perf.mark(now, &line);
+        } else {
+            let _ = self.stop_profile(StopReason::Normal);
+            return;
+        }
+        if end {
+            let _ = self.stop_profile(StopReason::Normal);
+        } else if phase != previous {
+            self.record_dx9_graphics(now, &format!("pacing mode={}", name(phase)));
+        }
+    }
+
     pub(super) fn advance_terrain_trial(&mut self, now: f64) {
         let Some(mut t) = self.profile.terrain.take() else {
             return;
         };
+        if t.test == Test::Pacing {
+            return self.advance_pacing(now, t);
+        }
+        let (lead, slot_s, warm_s) = t.test.schedule();
         let elapsed = now - t.started;
         let second = elapsed as u32;
         let auto = t.test.automatic();
-        let slot = if auto { (second / SLOT) as usize } else { 0 };
+        let slot = if auto {
+            (second.saturating_sub(lead) / slot_s) as usize
+        } else {
+            0
+        };
         let switched = t.slot != slot;
         let mut graphics = None;
         // Five-second boundaries always see the middle of the sweep. Sample
@@ -347,7 +462,11 @@ impl Game<'_> {
                 .as_mut()
                 .and_then(|r| r.take_terrain_window(!switched))
             {
-                let line = t.sample(elapsed, window);
+                let (rain, thunder) = self.world.weather.levels(1.0);
+                let line = t.sample(
+                    elapsed,
+                    format!("{window} rain={rain:.3} thunder={thunder:.3}"),
+                );
                 self.terrain_mark(now, line);
             }
         }
@@ -356,18 +475,27 @@ impl Game<'_> {
             let _ = self.stop_profile(StopReason::Normal);
             return;
         };
-        let begin = slot as u32 * SLOT;
+        let begin = lead + slot as u32 * slot_s;
         if switched {
             // B and F share Fine geometry. The short test also keeps the
             // middle F→F boundary free of artificial section reloads.
-            let reuse = (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw);
+            let reuse = if t.test == Test::Planes {
+                slot != 0
+            } else {
+                (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw)
+            };
             t.slot = slot;
             t.arm = arm;
             t.measuring = false;
             t.prepared = false;
             t.previous = None;
             t.block = Block::default();
-            let (ts, solid) = modes(arm, t.hw);
+            let (ts, solid) = if t.test == Test::Planes && arm == 'B' {
+                // Keep the face metadata but skip every plane check.
+                (TsMode::Spatial, SolidMode::HwBaseline)
+            } else {
+                modes(arm, t.hw)
+            };
             if let Some(r) = &mut self.renderer {
                 r.take_terrain_window(!reuse);
                 r.take_ts_timing(reuse);
@@ -392,7 +520,13 @@ impl Game<'_> {
                 ),
             );
         } else if !t.measuring {
-            let ready_at = if auto { 15 } else { 10 };
+            let ready_at = if t.test == Test::Planes {
+                2
+            } else if auto {
+                15
+            } else {
+                10
+            };
             let probe = second >= begin + ready_at;
             let drained = !t.prepared
                 && (probe || t.rebuild.is_some())
@@ -438,7 +572,7 @@ impl Game<'_> {
             // Align the manual walk with the profiler's five-second span blocks
             // even if the initial uploads take longer than ten seconds.
             let start = if auto {
-                second >= begin + WARM
+                second >= begin + warm_s
             } else {
                 second.is_multiple_of(BLOCK)
             };
@@ -446,7 +580,7 @@ impl Game<'_> {
                 let _ = job_stats::take();
                 t.measuring = true;
                 t.next = if auto {
-                    begin + WARM + BLOCK
+                    begin + warm_s + BLOCK
                 } else {
                     second + BLOCK
                 };
@@ -477,6 +611,13 @@ impl Game<'_> {
 
     pub(super) fn end_terrain_trial(&mut self) {
         if let Some(t) = self.profile.terrain.take() {
+            if t.test == Test::Pacing {
+                if let Some(r) = &mut self.renderer {
+                    r.take_pacing(false);
+                    r.take_terrain_window(false);
+                }
+                return;
+            }
             job_stats::enable(false);
             let _ = job_stats::take();
             self.profile
@@ -521,6 +662,22 @@ mod tests {
         assert!(!keep_mesh('-', 'B', false));
     }
 
+    #[test]
+    fn short_control_balances_positions_and_does_not_change_layout() {
+        let (lead, slot, warm) = Test::Planes.schedule();
+        assert_eq!(lead + slot * PLANES.len() as u32, 280);
+        assert_eq!(slot - warm, 10);
+        let mut order = PLANES.chunks_exact(3).collect::<Vec<_>>();
+        order.sort_unstable();
+        assert_eq!(order, [b"BDE", b"BED", b"DBE", b"DEB", b"EBD", b"EDB"]);
+        for mode in [
+            SolidMode::HwBaseline,
+            SolidMode::HwFaces,
+            SolidMode::HwCells,
+        ] {
+            assert_eq!(mode.mesh_layout(), SolidMode::HwFaces);
+        }
+    }
     #[test]
     fn hardware_pairs_share_only_compatible_meshes() {
         assert_eq!(Test::Auto.order(true).len() as u32 * SLOT, 1200);

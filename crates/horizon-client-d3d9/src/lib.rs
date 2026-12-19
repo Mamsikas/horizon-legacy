@@ -20,6 +20,8 @@ pub use submit_profile::SubmitPass;
 mod device;
 #[cfg(all(windows, feature = "dev-diagnostics"))]
 mod gpu_profile;
+#[cfg(any(windows, test))]
+mod pacing;
 #[cfg(windows)]
 pub use device::*;
 #[cfg(windows)]

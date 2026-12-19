@@ -253,6 +253,12 @@ impl Renderer {
             false
         }
     }
+    pub fn take_pacing(&mut self, enable: bool) -> Option<String> {
+        match self {
+            Self::D3d9(r) => r.take_pacing(enable),
+            _ => None,
+        }
+    }
     pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
         match self {
             Self::D3d9(r) => r.take_terrain_window(enable),

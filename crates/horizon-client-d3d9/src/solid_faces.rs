@@ -30,6 +30,8 @@ pub enum SolidMode {
     HwFaces,
     HwCells,
     HwDirect,
+    // Use the HwFaces layout without applying its plane limits.
+    HwBaseline,
 }
 
 impl SolidMode {
@@ -51,6 +53,7 @@ impl SolidMode {
             x if x == Self::HwFaces as u8 => Self::HwFaces,
             x if x == Self::HwCells as u8 => Self::HwCells,
             x if x == Self::HwDirect as u8 => Self::HwDirect,
+            x if x == Self::HwBaseline as u8 => Self::HwBaseline,
             _ => Self::default(),
         }
     }
@@ -61,7 +64,7 @@ impl SolidMode {
         software
             || !matches!(
                 self,
-                Self::Fine | Self::HwDirect | Self::HwCells | Self::HwFaces
+                Self::Fine | Self::HwDirect | Self::HwCells | Self::HwFaces | Self::HwBaseline
             )
     }
 
@@ -70,7 +73,10 @@ impl SolidMode {
     }
 
     pub fn uses_face_bands(self) -> bool {
-        !matches!(self, Self::Fine | Self::Clusters | Self::HwDirect)
+        !matches!(
+            self,
+            Self::Fine | Self::Clusters | Self::HwDirect | Self::HwBaseline
+        )
     }
 
     pub fn uses_edge_index(self) -> bool {
@@ -101,7 +107,7 @@ impl SolidMode {
     /// A trial can change those two decisions without rebuilding the world.
     pub fn mesh_layout(self) -> Self {
         match self {
-            Self::HwCells => Self::HwFaces,
+            Self::HwCells | Self::HwBaseline => Self::HwFaces,
             Self::HwDirect => Self::Fine,
             m if m.clips_detail() => Self::DetailEdges,
             _ => self,
@@ -154,6 +160,41 @@ fn direction(bucket: u8) -> Option<(usize, bool)> {
 }
 
 impl SolidFaceBands {
+    /// No lookup for a direction that lies outside the camera slab.
+    pub const UNRESTRICTED: u8 = u8::MAX;
+
+    /// The exact thresholds tested by trim/trim_cell, once per section.
+    /// Each band has an integer plane in 0..=16. Both signed thresholds
+    /// below are nonnegative inside the padded slab, so truncation preserves
+    /// every comparison, including those just either side of an integer.
+    pub fn plane_limits(eye: [f32; 3], cells: bool) -> [u8; 7] {
+        let mut limits = [Self::UNRESTRICTED; 7];
+        for (p, (positive, negative)) in eye.into_iter().zip([(0, 5), (3, 6), (1, 4)]) {
+            if !(-0.0625..=16.0625).contains(&p) {
+                continue;
+            }
+            let (lo, hi) = if cells {
+                let lo = (p * 0.25).floor() * 4.0;
+                (lo, lo + 4.0)
+            } else {
+                (p, p)
+            };
+            limits[positive] = (hi + 1.0 / 16.0) as u8;
+            limits[negative] = (16.0 - lo + 1.0 / 16.0) as u8;
+        }
+        limits
+    }
+
+    /// Resolve a packet only while emitting an uncached hardware batch.
+    pub fn trim_limit(&self, limit: u8, count: u32) -> Range<u32> {
+        if limit >= 16 || self.entries.is_empty() {
+            return 0..count;
+        }
+        let ends = &self.entries[..usize::from(self.end_count)];
+        let n = ends.partition_point(|b| b.plane <= limit);
+        ends[..n].last().map_or(0..0, |b| b.first..b.end)
+    }
+
     // Outside the section slab the ordinary side mask already handles that
     // axis. Leave overhanging model packets on their existing path there.
     pub fn partial_buckets(eye: [f32; 3]) -> u8 {
@@ -443,10 +484,52 @@ mod tests {
             assert_eq!(m.terrain_gap(false, None), None);
         }
         assert_eq!(HwCells.mesh_layout(), HwFaces);
+        assert_eq!(
+            SolidMode::load(&AtomicU8::new(HwBaseline as u8)),
+            HwBaseline
+        );
+        assert_eq!(HwBaseline.mesh_layout(), HwFaces);
+        assert!(!HwBaseline.clips_clusters(false));
+        assert!(!HwBaseline.hw_planes() && !HwBaseline.uses_face_bands());
+        assert!(!HwBaseline.direct_plan() && !HwBaseline.uses_edge_index());
+        assert_eq!(HwBaseline.terrain_gap(false, None), None);
         assert_eq!(HwDirect.mesh_layout(), Fine);
         assert!(HwDirect.direct_plan());
     }
 
+    #[test]
+    fn plane_limits_match_both_signed_lookups_at_slab_and_rounding_boundaries() {
+        for bucket in [0, 1, 3, 4, 5, 6] {
+            let (axis, positive) = direction(bucket).unwrap();
+            let vertices: Vec<_> = (0..=16)
+                .flat_map(|i| face(axis, positive, i as f32))
+                .collect();
+            let bands = SolidFaceBands::build(bucket, &vertices);
+            let count = vertices.len() as u32;
+            let boundaries = (-1..=257).flat_map(|i| {
+                let p = i as f32 / 16.0;
+                [p.next_down(), p, p.next_up()]
+            });
+            for p in boundaries.chain([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]) {
+                let mut eye = [17.; 3];
+                eye[axis] = p;
+                for cells in [false, true] {
+                    let limits = SolidFaceBands::plane_limits(eye, cells);
+                    let limit = limits[usize::from(bucket)];
+                    let expected = if SolidFaceBands::partial_buckets(eye) & (1 << bucket) == 0 {
+                        0..count
+                    } else if cells {
+                        bands.trim_cell(bucket, eye, 0..count)
+                    } else {
+                        bands.trim(bucket, eye, 0..count)
+                    };
+                    assert_eq!(bands.trim_limit(limit, count), expected);
+                    assert_eq!(limits[2], SolidFaceBands::UNRESTRICTED);
+                    assert_eq!(SolidFaceBands::default().trim_limit(limit, count), 0..count);
+                }
+            }
+        }
+    }
     #[test]
     fn hardware_cells_cover_exact_ranges_and_ignore_motion_inside_each_cell() {
         for bucket in [0, 1, 3, 4, 5, 6] {
