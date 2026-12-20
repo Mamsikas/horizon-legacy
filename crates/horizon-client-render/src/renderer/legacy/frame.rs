@@ -263,10 +263,11 @@ impl Renderer {
         if let Some(error) = self.pending_error.take() {
             return Err(error.into());
         }
-        let cpu_start = self
-            .terrain_probe
-            .as_ref()
-            .and_then(|_| dx::thread_cpu_time());
+        let (cpu_start, cycle_start) = if self.terrain_probe.is_some() {
+            (dx::thread_cpu_time(), dx::thread_cycles())
+        } else {
+            (None, None)
+        };
         let started = Instant::now();
         self.device.profile_begin_frame();
         self.profile_laps = crate::spans::laps();
@@ -313,6 +314,7 @@ impl Renderer {
             return Err(error);
         }
         self.last_encode = started.elapsed();
+        let encode_cycles = cycle_start.and_then(|start| dx::thread_cycles()?.checked_sub(start));
         let encode_cpu = cpu_start.and_then(|start| dx::thread_cpu_time()?.checked_sub(start));
         let wait = Instant::now();
         self.device.profile_pass(dx::SubmitPass::Present);
@@ -332,7 +334,7 @@ impl Renderer {
                     self.last_encode,
                 );
             }
-            self.record_terrain_frame(shown, encode_cpu, frame.weather.len());
+            self.record_terrain_frame(shown, encode_cpu, encode_cycles, frame.weather.len());
         }
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;

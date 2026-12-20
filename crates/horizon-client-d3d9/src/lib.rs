@@ -31,7 +31,7 @@ pub use frame_timer::FrameTimer;
 #[cfg(windows)]
 mod thread_time;
 #[cfg(windows)]
-pub use thread_time::{system_cpu_ticks, thread_cpu_time};
+pub use thread_time::{system_cpu_ticks, thread_cpu_time, thread_cycles};
 
 mod atlas;
 pub use atlas::{AtlasLayout, AtlasSet, AtlasUv};

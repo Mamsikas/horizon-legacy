@@ -2,7 +2,7 @@
 //! The walk never supplies a camera transform or changes arms in flight.
 use super::*;
 use horizon_client::graphics::Pacing;
-use horizon_client::renderer::{SolidMode, TsMode};
+use horizon_client::renderer::{SolidMode, TsMode, thread_cycles};
 use horizon_client::streaming::job_stats;
 use ts_trial::Pose;
 #[path = "display_trial.rs"]
@@ -17,6 +17,10 @@ const ORDER: &[u8] = b"ABBACDEFGHKIBJJBIKHGFEDCABBA";
 // The last four slots repeat B/F at a short terrain radius. They do not
 // participate in the mirrored full-distance comparisons.
 const HW_ORDER: &[u8] = b"ABBACBFBDEEDBFBCABBABFFB";
+// Six local comparisons, one of each A/B/D permutation. All three use
+// their real layouts, with fresh meshes even at repeated arm boundaries.
+const HWVP: &[u8] = b"ABDDBABDAADBDABBAD";
+const HWVP_SLOT: u32 = 30;
 const SHORT_START: usize = HW_ORDER.len() - 4;
 const SHORT_CHUNKS: i32 = 2;
 // One copy of every permutation. Pair each triple locally, with each
@@ -70,6 +74,7 @@ const BLOCK: u32 = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Test {
     Auto,
+    Hwvp,
     Planes,
     Pacing,
     Limit,
@@ -82,6 +87,7 @@ impl Test {
     pub(super) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "terrain_auto" => Self::Auto,
+            "terrain_hwvp" => Self::Hwvp,
             "terrain_planes" => Self::Planes,
             "dx9_pacing" => Self::Pacing,
             "dx9_limit" => Self::Limit,
@@ -93,7 +99,7 @@ impl Test {
     }
 
     fn automatic(self) -> bool {
-        matches!(self, Self::Auto | Self::Planes) || self.cadence()
+        matches!(self, Self::Auto | Self::Hwvp | Self::Planes) || self.cadence()
     }
 
     fn cadence(self) -> bool {
@@ -101,16 +107,17 @@ impl Test {
     }
 
     fn schedule(self) -> (u32, u32, u32) {
-        if self == Self::Planes {
-            (PLANE_LEAD, PLANE_SLOT, PLANE_WARM)
-        } else {
-            (0, SLOT, WARM)
+        match self {
+            Self::Planes => (PLANE_LEAD, PLANE_SLOT, PLANE_WARM),
+            Self::Hwvp => (0, HWVP_SLOT, WARM),
+            _ => (0, SLOT, WARM),
         }
     }
 
     fn order(self, hw: bool) -> &'static [u8] {
         match self {
             Self::Planes => PLANES,
+            Self::Hwvp if hw => HWVP,
             Self::Auto if hw => HW_ORDER,
             Self::Auto => ORDER,
             _ => &[],
@@ -120,7 +127,9 @@ impl Test {
     fn arm(self, slot: usize, hw: bool) -> Option<char> {
         match self {
             Self::Pacing | Self::Limit | Self::Display => None,
-            Self::Auto | Self::Planes => self.order(hw).get(slot).copied().map(char::from),
+            Self::Auto | Self::Hwvp | Self::Planes => {
+                self.order(hw).get(slot).copied().map(char::from)
+            }
             Self::WalkA => Some('A'),
             Self::WalkB => Some('B'),
         }
@@ -188,6 +197,7 @@ struct Rebuild {
 
 #[derive(Default)]
 struct Block {
+    start_cycles: Option<u64>,
     wall: Vec<f32>,
     cpu: f64,
     entities: u64,
@@ -203,10 +213,49 @@ struct Block {
     bridged: u64,
 }
 
+// QueryThreadCycleTime measures scheduled cycles. Keep the raw counts:
+// converting them to ms via a nominal CPU clock is unreliable on laptops.
+fn cycle_delta(start: Option<u64>, end: Option<u64>) -> Option<u64> {
+    end?.checked_sub(start?)
+}
+
+#[derive(Default)]
+struct LimitCosts {
+    last_sample: Option<u64>,
+    before_wait: Option<u64>,
+    wait_cycles: u64,
+    valid: u32,
+    spin_ns: u128,
+    spins: u32,
+}
+
+impl LimitCosts {
+    fn end_wait(&mut self, now: Option<u64>) {
+        if let Some(delta) = cycle_delta(self.before_wait.take(), now) {
+            self.wait_cycles += delta;
+            self.valid += 1;
+        }
+    }
+
+    fn sample(&mut self, now: Option<u64>) -> String {
+        let cycles = cycle_delta(self.last_sample, now).map_or(-1, i128::from);
+        let row = format!(
+            "thread_cycles={cycles} limit_cycles={} limit_cycle_frames={} spin_ns={} spin_frames={}",
+            self.wait_cycles, self.valid, self.spin_ns, self.spins,
+        );
+        *self = Self {
+            last_sample: now,
+            ..Default::default()
+        };
+        row
+    }
+}
+
 struct LimitTrace {
     saved: horizon_client::window::FramerateLimiter,
     last_end: Option<Instant>,
     last_cpu: Option<std::time::Duration>,
+    costs: LimitCosts,
     // End-to-end interval, work before limiting, signed time to deadline,
     // time inside the real limiter, observed overshoot estimate and actual FPS cap.
     frames: Vec<(u128, u128, i64, u128, i64, i32)>,
@@ -214,8 +263,9 @@ struct LimitTrace {
 
 impl LimitTrace {
     fn take(&mut self, slot: usize, second: u32) -> String {
-        // Aggregate over complete seconds, not per-frame GetThreadTimes
-        // differences. This includes any busy wait on the render thread.
+        // Keep the old Windows tick counter for comparison. Its sampling
+        // can still alias a periodic sleep even over complete seconds.
+        let costs = self.costs.sample(thread_cycles());
         let cpu = horizon_client::renderer::thread_cpu_time();
         let delta = self.last_cpu.and_then(|start| cpu?.checked_sub(start));
         self.last_cpu = cpu;
@@ -224,7 +274,7 @@ impl LimitTrace {
         };
         let warm = second % LIMIT_SLOT < LIMIT_WARM;
         format!(
-            "limit sample slot={} cap={cap} policy={:?} mode={mode:?} warm={warm} thread_cpu_ns={} {}",
+            "limit sample slot={} cap={cap} policy={:?} mode={mode:?} warm={warm} thread_cpu_ns={} {costs} {}",
             slot + 1,
             mode.policy(),
             delta.map_or(-1, |t| t.as_nanos() as i128),
@@ -242,6 +292,51 @@ impl LimitTrace {
     }
 }
 
+/// The standard wall_ms is start-to-start and belongs to the preceding
+/// render. Pair this frame's uploads with end-to-end time instead. Only
+/// relative distance is recorded, never world coordinates. A step may
+/// contain zero or multiple renders, so preserve the actual device counts.
+#[derive(Default)]
+struct WalkTrace {
+    last: f64,
+    previous: [u64; 14],
+    rows: Vec<[u64; 17]>,
+    entities: u32,
+}
+
+impl WalkTrace {
+    fn record(&mut self, now: f64, distance: f64, totals: [u64; 14]) {
+        let mut row = [0; 17];
+        row[0] = ((now - self.last) * 1e6).round() as u64;
+        row[1] = (distance * 1000.).round() as u64;
+        row[2] = u64::from(self.entities);
+        for ((out, new), old) in row[3..].iter_mut().zip(totals).zip(self.previous) {
+            *out = new.saturating_sub(old);
+        }
+        self.rows.push(row);
+        self.last = now;
+        self.previous = totals;
+    }
+
+    fn flush(&mut self, arm: char, end: u32, mut mark: impl FnMut(&str)) {
+        use std::fmt::Write;
+        // Bound each marker, and keep the per-frame data out of latest.log.
+        for (part, rows) in self.rows.chunks(160).enumerate() {
+            let mut line = format!("DX9 walk frames v=1 arm={arm} end={end} part={part} samples=");
+            for row in rows {
+                for value in row {
+                    let _ = write!(line, "{value},");
+                }
+                line.pop();
+                line.push(';');
+            }
+            mark(&line);
+        }
+        self.rows.clear();
+        self.previous = [0; 14];
+    }
+}
+
 pub(super) struct Trial {
     test: Test,
     hw: bool,
@@ -255,6 +350,7 @@ pub(super) struct Trial {
     next_snapshot: f64,
     previous: Option<Pose>,
     block: Block,
+    walk: Option<WalkTrace>,
     limit: Option<LimitTrace>,
     display: Option<display_trial::Display>,
 }
@@ -285,7 +381,7 @@ impl Trial {
             Test::Planes => {
                 ts_trial::sweep(elapsed - (self.slot as f64) * f64::from(PLANE_SLOT), base)
             }
-            Test::Auto => ts_trial::sweep(elapsed, base),
+            Test::Auto | Test::Hwvp => ts_trial::sweep(elapsed, base),
             _ => base,
         };
         if self.measuring
@@ -312,6 +408,9 @@ impl Trial {
         if self.measuring {
             let b = &mut self.block;
             b.wall.push(wall);
+            if let Some(walk) = &mut self.walk {
+                walk.entities = entities;
+            }
             b.cpu += f64::from(cpu);
             b.entities += u64::from(entities);
             b.chunks += chunks as u64;
@@ -330,8 +429,10 @@ impl Trial {
 
     fn sample(&mut self, elapsed: f64, window: String) -> String {
         let tag = self.tag();
+        let end_cycles = thread_cycles();
         let jobs = mesh_jobs();
         let b = &mut self.block;
+        let cycles = cycle_delta(b.start_cycles, end_cycles).map_or(-1, i128::from);
         b.wall.sort_unstable_by(f32::total_cmp);
         let n = b.wall.len();
         let pct = |p: usize| {
@@ -340,7 +441,7 @@ impl Trial {
         };
         let wall = b.wall.iter().map(|&v| f64::from(v)).sum::<f64>();
         let line = format!(
-            "DX9 terrain block {tag} end={} late={:.3} n={n} wall_ms={wall:.3} frame_cpu_ms={:.3} p95={:.3} p99={:.3} worst={:.3} over50={} over100={} entities={} chunks={} backlog={} steps={} shifted={} turned={} distance={:.3} crossings={} samples={} vertex_sum={} bridged_sum={} {jobs} {window}",
+            "DX9 terrain block {tag} end={} late={:.3} n={n} wall_ms={wall:.3} frame_cpu_ms={:.3} p95={:.3} p99={:.3} worst={:.3} over50={} over100={} entities={} chunks={} backlog={} steps={} shifted={} turned={} distance={:.3} crossings={} samples={} vertex_sum={} bridged_sum={} thread_cycles={cycles} {jobs} {window}",
             self.next,
             elapsed - f64::from(self.next),
             b.cpu,
@@ -364,6 +465,7 @@ impl Trial {
         b.wall.clear();
         let wall = std::mem::take(&mut b.wall);
         *b = Block {
+            start_cycles: end_cycles,
             wall,
             ..Default::default()
         };
@@ -394,7 +496,7 @@ impl Game<'_> {
         self.profile
             .terrain
             .as_ref()
-            .is_some_and(|t| matches!(t.test, Test::Display | Test::Limit))
+            .is_some_and(|t| matches!(t.test, Test::Display | Test::Limit | Test::Hwvp))
     }
 
     pub(in crate::game) fn dx9_original_limiter(&self) -> bool {
@@ -410,8 +512,8 @@ impl Game<'_> {
         normal: i32,
     ) -> Option<(i32, Pacing, i64, Instant)> {
         use horizon_client::window::LimiterClock;
-        let trial = self.profile.terrain.as_ref()?;
-        trial.limit.as_ref()?;
+        let trial = self.profile.terrain.as_mut()?;
+        let trace = trial.limit.as_mut()?;
         let selected = self.settings.horizon.pacing;
         let (target, policy) = if trial.test == Test::Display {
             (display_trial::cap(trial.slot)?, selected)
@@ -420,6 +522,9 @@ impl Game<'_> {
             (cap, mode.policy())
         };
         let cap = normal.min(target);
+        if trial.test == Test::Limit {
+            trace.costs.before_wait = thread_cycles();
+        }
         let left = if (1..260).contains(&cap) {
             self.limiter.last_frame_time() + 1_000_000_000 / i64::from(cap)
                 - self.frame_clock.nanos()
@@ -432,6 +537,9 @@ impl Game<'_> {
     pub(in crate::game) fn dx9_limit_end(&mut self, cap: i32, left: i64, start: Instant) {
         let end = Instant::now();
         if let Some(trace) = self.profile.terrain.as_mut().and_then(|t| t.limit.as_mut()) {
+            if trace.costs.before_wait.is_some() {
+                trace.costs.end_wait(thread_cycles());
+            }
             let interval = trace
                 .last_end
                 .replace(end)
@@ -444,6 +552,40 @@ impl Game<'_> {
                 self.limiter.average_overshoot_ns(),
                 cap,
             ));
+        }
+    }
+
+    // Use the real Precise algorithm. Once it enters the spin tail its
+    // remaining budget only decreases. Read the clock once at each edge,
+    // never once per spin. Elapsed time may include preemption.
+    pub(in crate::game) fn dx9_trace_precise(&mut self, limit: i32) {
+        use horizon_client::window::{LimiterClock, SystemClock, end_frame};
+        struct Clock {
+            inner: SystemClock,
+            started: Option<Instant>,
+        }
+        impl LimiterClock for Clock {
+            fn nanos(&mut self) -> i64 {
+                self.inner.nanos()
+            }
+            fn park(&mut self, nanos: i64) {
+                self.inner.park(nanos);
+            }
+            fn spin(&mut self) {
+                self.started.get_or_insert_with(Instant::now);
+                self.inner.spin();
+            }
+        }
+        let mut clock = Clock {
+            inner: self.frame_clock,
+            started: None,
+        };
+        end_frame(&mut self.limiter, limit, &mut clock);
+        if let Some(start) = clock.started
+            && let Some(trace) = self.profile.terrain.as_mut().and_then(|t| t.limit.as_mut())
+        {
+            trace.costs.spin_ns += start.elapsed().as_nanos();
+            trace.costs.spins += 1;
         }
     }
 
@@ -461,11 +603,16 @@ impl Game<'_> {
             return;
         };
         let hw = renderer.dx9_hardware_vp();
-        if !hw && matches!(test, Test::Planes | Test::Pacing | Test::Display) {
+        if !hw
+            && matches!(
+                test,
+                Test::Planes | Test::Pacing | Test::Display | Test::Hwvp
+            )
+        {
             self.notify(lines::hardware_required());
             return;
         }
-        if matches!(test, Test::Limit | Test::Display)
+        if matches!(test, Test::Limit | Test::Display | Test::Hwvp)
             && (self.settings.vsync
                 || self.settings.max_fps != 260
                 || self.options.frames.is_some()
@@ -521,11 +668,13 @@ impl Game<'_> {
             next_snapshot: 0.0,
             previous: None,
             block: Block::default(),
+            walk: None,
             display,
             limit: matches!(test, Test::Limit | Test::Display).then(|| LimitTrace {
                 saved: self.limiter.clone(),
                 last_end: None,
                 last_cpu: None,
+                costs: LimitCosts::default(),
                 frames: Vec::with_capacity(256),
             }),
         });
@@ -541,7 +690,7 @@ impl Game<'_> {
             } else if test == Test::Limit {
                 (
                     format!(
-                        "DX9 limit suite v=2 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
+                        "DX9 limit suite v=3 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
                     ),
                     lines::dx9_limit(),
                 )
@@ -559,15 +708,17 @@ impl Game<'_> {
             self.notify(notice);
             return;
         }
-        let version = if test == Test::Planes {
-            4
-        } else if hw {
-            3
-        } else {
-            2
+        let version = match test {
+            Test::Hwvp => 5,
+            Test::Planes => 4,
+            _ if hw => 3,
+            _ => 2,
         };
-        let control = if test == Test::Planes {
-            format!(" lead_s={lead} order={}", String::from_utf8_lossy(PLANES))
+        let control = if matches!(test, Test::Hwvp | Test::Planes) {
+            format!(
+                " lead_s={lead} order={}",
+                String::from_utf8_lossy(test.order(hw))
+            )
         } else if auto && hw {
             format!(" short_chunks={SHORT_CHUNKS}")
         } else {
@@ -578,7 +729,9 @@ impl Game<'_> {
         ));
         self.advance_terrain_trial(now);
         self.notify(lines::started(Some(ProfileSide::Client)));
-        self.notify(if test == Test::Planes {
+        self.notify(if test == Test::Hwvp {
+            lines::terrain_hwvp()
+        } else if test == Test::Planes {
             lines::terrain_planes()
         } else if auto && hw {
             lines::terrain_hw_auto()
@@ -712,6 +865,16 @@ impl Game<'_> {
                 }
             }
         }
+        if let Some(walk) = &mut t.walk {
+            if let Some(totals) = self.renderer.as_ref().and_then(|r| r.walk_totals()) {
+                walk.record(now, t.block.distance, totals);
+            }
+            if second >= t.next {
+                walk.flush(t.arm, t.next, |line| {
+                    self.profile.perf.mark(now, line);
+                });
+            }
+        }
         if t.measuring && second >= t.next {
             if let Some(window) = self
                 .renderer
@@ -735,10 +898,10 @@ impl Game<'_> {
         if switched {
             // B and F share Fine geometry. The short test also keeps the
             // middle F→F boundary free of artificial section reloads.
-            let reuse = if t.test == Test::Planes {
-                slot != 0
-            } else {
-                (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw)
+            let reuse = match t.test {
+                Test::Hwvp => false,
+                Test::Planes => slot != 0,
+                _ => (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw),
             };
             t.slot = slot;
             t.arm = arm;
@@ -835,6 +998,14 @@ impl Game<'_> {
             if t.prepared && start {
                 let _ = job_stats::take();
                 t.measuring = true;
+                t.block.start_cycles = thread_cycles();
+                if t.hw && !auto {
+                    t.walk = Some(WalkTrace {
+                        last: now,
+                        rows: Vec::with_capacity(640),
+                        ..Default::default()
+                    });
+                }
                 t.next = if auto {
                     begin + warm_s + BLOCK
                 } else {
@@ -904,6 +1075,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn walk_deltas_match_current_work_and_survive_window_and_marker_boundaries() {
+        let mut walk = WalkTrace {
+            last: 10.,
+            entities: 42,
+            ..Default::default()
+        };
+        for i in 1..=161 {
+            walk.record(10. + (i as f64) * 0.01, 1., [i * 5; 14]);
+        }
+        let mut lines = Vec::new();
+        walk.flush('A', 15, |s| lines.push(s.to_owned()));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].matches(';').count(), 160);
+        assert!(lines[1].contains("end=15 part=1 samples=10000,1000,42,5,5,5,"));
+        walk.record(11.64, 0.25, [9; 14]);
+        assert_eq!(&walk.rows[0][..6], &[30000, 250, 42, 9, 9, 9]);
+    }
+
+    #[test]
+    fn cycle_samples_keep_missing_data_and_reset_on_every_boundary() {
+        let mut costs = LimitCosts::default();
+        assert!(costs.sample(Some(50)).contains("thread_cycles=-1 "));
+        costs.before_wait = Some(60);
+        costs.end_wait(Some(64));
+        costs.before_wait = Some(80);
+        costs.end_wait(Some(70));
+        costs.before_wait = Some(85);
+        costs.end_wait(None);
+        let row = costs.sample(Some(100));
+        assert!(row.contains("thread_cycles=50 limit_cycles=4 limit_cycle_frames=1 "));
+        let row = costs.sample(None);
+        assert!(row.contains("thread_cycles=-1 limit_cycles=0 limit_cycle_frames=0 "));
+        assert!(costs.sample(Some(150)).contains("thread_cycles=-1 "));
+        assert!(costs.sample(Some(0)).contains("thread_cycles=-1 "));
+    }
+
+    #[test]
     fn limiter_compares_sleep_and_spin_on_identical_pans() {
         use LimitMode::*;
         assert_eq!(LIMIT_SLOT - LIMIT_WARM, 10);
@@ -943,6 +1151,23 @@ mod tests {
         assert_eq!(kept, [*b"KI", *b"IB", *b"BJ", *b"JB", *b"BI", *b"IK"]);
         assert!(!keep_mesh('-', 'A', false));
         assert!(!keep_mesh('-', 'B', false));
+    }
+
+    #[test]
+    fn hwvp_compares_real_layouts_in_every_order_at_full_distance() {
+        let test = Test::parse("terrain_hwvp").unwrap();
+        let (lead, slot, warm) = test.schedule();
+        assert!(test.automatic() && !test.cadence());
+        assert_eq!(test.arm(0, false), None);
+        assert_eq!(test.arm(18, true), None);
+        assert_eq!(lead + slot * test.order(true).len() as u32, 540);
+        assert_eq!((warm, slot - warm), (20, 10));
+        let mut triples = test.order(true).chunks_exact(3).collect::<Vec<_>>();
+        triples.sort_unstable();
+        assert_eq!(triples, [b"ABD", b"ADB", b"BAD", b"BDA", b"DAB", b"DBA"]);
+        assert!(modes('A', true) == (TsMode::Pages, SolidMode::Fine));
+        assert!(modes('B', true) == (TsMode::Spatial, SolidMode::Fine));
+        assert!(modes('D', true) == (TsMode::Spatial, SolidMode::HwFaces));
     }
 
     #[test]

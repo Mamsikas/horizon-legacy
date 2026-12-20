@@ -989,6 +989,12 @@ impl Game<'_> {
             None
         };
         match policy {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            horizon_client::graphics::Pacing::Precise
+                if probe.is_some() && !self.dx9_display_active() =>
+            {
+                self.dx9_trace_precise(limit);
+            }
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
             }

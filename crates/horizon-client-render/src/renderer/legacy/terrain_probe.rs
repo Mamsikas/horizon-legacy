@@ -8,6 +8,8 @@ pub(super) struct Window {
     weather: u64,
     cpu_frames: u64,
     cpu: Duration,
+    encode_cycle_frames: u64,
+    encode_cycles: u64,
     encode: Duration,
     present: Duration,
     upload: Duration,
@@ -44,6 +46,7 @@ impl Renderer {
         &mut self,
         shown: bool,
         cpu: Option<Duration>,
+        encode_cycles: Option<u64>,
         weather: usize,
     ) {
         let Some(w) = &mut self.terrain_probe else {
@@ -55,6 +58,10 @@ impl Renderer {
         if let Some(cpu) = cpu {
             w.cpu_frames += 1;
             w.cpu += cpu;
+        }
+        if let Some(cycles) = encode_cycles {
+            w.encode_cycle_frames += 1;
+            w.encode_cycles += cycles;
         }
         w.encode += self.last_encode;
         w.present += self.last_wait;
@@ -81,6 +88,28 @@ impl Renderer {
         }
     }
 
+    /// Monotone totals since the start of the current terrain block. Read only
+    /// during a manual HWVP walk, after the frame and before the window reset.
+    pub fn walk_totals(&self) -> Option<[u64; 14]> {
+        let w = self.terrain_probe.as_ref()?;
+        Some([
+            w.frames,
+            w.hidden,
+            w.upload.as_micros() as u64,
+            w.mesh,
+            w.staged,
+            w.synchronous,
+            w.sync_conversion.as_micros() as u64,
+            w.encode.as_micros() as u64,
+            w.present.as_micros() as u64,
+            w.draws,
+            w.alpha[0],
+            w.alpha[3],
+            w.encode_cycle_frames,
+            w.encode_cycles,
+        ])
+    }
+
     // Read and reset in one operation. Only allocate the marker once per block.
     pub fn take_pacing(&mut self, enable: bool) -> Option<String> {
         self.device.take_pacing(enable)
@@ -98,11 +127,13 @@ impl Renderer {
             )
         });
         Some(format!(
-            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw} weather_vertices={}",
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_cycle_frames={} encode_cycles={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw} weather_vertices={}",
             w.frames,
             w.hidden,
             w.cpu_frames,
             w.cpu.as_nanos(),
+            w.encode_cycle_frames,
+            w.encode_cycles,
             w.encode.as_nanos(),
             w.present.as_nanos(),
             w.upload.as_nanos(),

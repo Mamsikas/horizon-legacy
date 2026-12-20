@@ -279,6 +279,10 @@ pub(super) fn terrain_auto() -> Notice {
     say(tr("horizon.perf.terrain_auto", &[]))
 }
 #[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_hwvp() -> Notice {
+    say(tr("horizon.perf.terrain_hwvp", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn terrain_planes() -> Notice {
     say(tr("horizon.perf.terrain_planes", &[]))
 }

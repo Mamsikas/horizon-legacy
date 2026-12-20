@@ -180,6 +180,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "dx9_limit",
             "dx9_display",
             "terrain_planes",
+            "terrain_hwvp",
             "terrain_auto",
             "terrain_walk_a",
             "terrain_walk_b",

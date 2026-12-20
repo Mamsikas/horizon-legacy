@@ -589,7 +589,8 @@ range coalescing.
 
 The DX9 CPU counter sums render-thread kernel plus user time from
 GetThreadTimes around begin and draw submission, ending before Present.
-Windows accounting is coarse, so only interpret it over many frames.
+Windows samples this counter in coarse ticks. It can alias periodic
+sleeps even in long captures. Cross-check CPU claims against raw cycles.
 Encode, Present and section-upload intervals are elapsed times. Driver
 waits can contribute to those elapsed times. Neither driver worker CPU
 nor GPU execution is isolated by these measurements. The cache-validation
@@ -824,7 +825,7 @@ Use `/profiler stop client` to cancel.
   The trial suppresses idle throttling while the camera moves. Focus,
   battery and mod limits remain effective. F11 ends this trial before
   applying the user toggle.
-* `/profiler start client dx9_limit` v2 runs ten 12 s slots on either VP.
+* `/profiler start client dx9_limit` v2 and v3 run ten 12 s slots on either VP.
   Leave the display mode fixed. The test drives the camera through a 2 s
   settling turn and two identical 5 s sweeps per slot. It suppresses AFK
   throttling during the pans, respects lower external limits and restores
@@ -843,13 +844,14 @@ A (`mode=Original`) uses the original sleeping clock. B (`mode=Efficient`)
 uses the same clock and deadlines with the conditional timer request described
 below. Precise sleeps and spins at the end. The sample reports whether this
 client held a successful 1 ms request at the end of that second
-(`timer_requested`). Other applications may also hold requests. Sum
-`thread_cpu_ns` across both sweeps for game-thread CPU, including the
-limiter, and divide by elapsed time or frame count. Skip unavailable values
-(-1). Windows thread accounting is coarse. The thread also runs the renderer and game logic. Compare actual caps, GPU samples and workload too.
+(`timer_requested`). Other applications may also hold requests.
+`thread_cpu_ns` covers the entire game thread, including render and
+limiter work. Keep this tick-based counter for historical comparisons
+only. Use the v3 cycle counters below for comparisons between pacing
+modes. Compare actual caps, GPU samples and workload too.
 
 Keep all transition seconds. Compare them separately with the steady
-part after five seconds for display and two seconds for limit v2.
+part after five seconds for display and two seconds for limit v2 and v3.
 `limits` records successive limiter-end intervals (µs), work from
 redraw to limiter start (µs), signed time left to the deadline (ns),
 wall time in the limiter (ns), its overshoot estimate (ns) and actual
@@ -895,3 +897,89 @@ setting across processes, which may increase power use. Release it on focus
 loss, leaving the capped gameplay path, ending the trial or one second of
 frames already over budget. A denied request leaves normal sleeping intact.
 Check B on hardware before drawing conclusions about savings or wake jitter.
+
+#### Efficient v2 decision and v3 measurement
+
+310M, exclusive 100 Hz, VSync off, i7-640M, 10 steady seconds per slot.
+The configured radius was 16, effective server distance 9 and terrain
+radius 10. Compare within this capture. Rows use limiter-end intervals.
+
+| Policy | Cap | FPS | p95 ms | p99 ms | Intervals >15 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 100 | 74.49 | 20.02 | 20.06 | 253/745 |
+| Efficient | 100 | 99.24 | 10.74 | 11.29 | 0/992 |
+| Precise | 100 | 98.42 | 10.28 | 17.52 | 14/984 |
+| Efficient repeat | 100 | 99.21 | 10.78 | 11.36 | 0/992 |
+| Original | 60 | 56.10 | 20.07 | 25.76 | — |
+| Efficient | 60 | 59.95 | 17.04 | 17.12 | — |
+| Precise | 60 | 50.00 | 20.06 | 20.08 | — |
+
+The two Efficient 100 runs and Efficient 60 held the 1 ms request.
+Precise 60 woke over 1.5 ms late on 497 of 500 frames. The 200 cap
+remained above the render rate (139.59 original, 144.30 adaptive,
+142.58 uncapped). The 310M produced 305 valid GPU intervals across
+the steady windows and dropped five. On GMA3150 the adaptive limiter
+never needed to wait or request the timer. At 60 the three runs gave
+49.33, 49.23 and 49.42 FPS. Keep Efficient as the default and retain
+the player's choice of Precise.
+
+There is no reliable CPU saving estimate in v2. GetThreadTimes advanced
+in 15.6001 ms steps. At 100 it suggested 59.9% and 58.4% of a single
+logical processor for Efficient and 22.9% for Precise. Even the separate
+encode counter in one five-second block at 200 FPS recorded 2059 ms
+of CPU inside only 1877 ms elapsed. Periodic waits and tick accounting
+can bias comparisons. The general frame CPU gauge also ends before
+the limiter. Neither reading measures the cost of spinning in isolation.
+
+V3 preserves the schedule and adds QueryThreadCycleTime. Per second,
+`thread_cycles` covers the whole game thread, `limit_cycles` sums
+the limiter calls and `limit_cycle_frames` counts valid pairs. Check
+coverage against `count`. The uncapped stage includes probe overhead.
+`spin_ns` is wall time from the first spin until Precise finishes and
+`spin_frames` counts frames with a spin. Preemption can extend that time.
+For terrain blocks, `thread_cycles` spans the measured block while
+`encode_cycles` and `encode_cycle_frames` cover submission before Present.
+A missing block counter is −1. Compare cycles per second and per valid
+frame on the same device under matching load and power settings. Clock
+rates may vary. Avoid converting cycles to milliseconds or watts.
+
+#### HWVP walk regression check
+
+The first 310M v3 walk covered 29 matched five-second blocks. B was
+faster in 15, slower in 14. Both crossed 46 section boundaries.
+A covered 745.25 blocks and B 739.35. The first 140 s gave 95.62 and
+95.49 FPS. The full 145 s gave 94.77 and 94.35 FPS. Keep that final
+block in the result. It had 58 vs 100 synchronous section conversions
+and 22.49 MiB of extra uploads in B. Over the whole route both staged
+7281 conversions, while the synchronous counts were 1692 and 2114.
+Frames over 50 ms numbered five and two. One pair cannot establish
+a repeatable slowdown or exclude one under streaming load.
+
+Repeat the two manual walk commands above on the 310M, in true exclusive
+with VSync off and unlimited FPS. Use the same starting position, radius,
+route, direction and speed. Match by both elapsed time and distance.
+Keep normal streaming active and examine totals before stratifying
+frames by upload size, synchronous conversions and changes in population.
+
+Measured HWVP walks now write `DX9 walk frames` marks in the profile only.
+Join by arm and five-second block end, concatenate parts in order. Compare
+the row count to the block's n. Each semicolon-separated row contains
+the following comma-separated fields in order.
+
+1. Interval in µs between successive frame completions at the game
+   profiler, accumulated distance in this block in mm (one block = 1 m)
+   and current entity count.
+2. Render count and hidden count. Flag rows without exactly one visible
+   render. The interval ends on the current frame, whereas the original
+   frame graph uses the previous start-to-start interval.
+3. Upload µs, mesh bytes, staged conversion count, synchronous conversion
+   count and synchronous conversion µs. The last value overlaps uploads.
+4. Encode µs, Present µs, total draws, TS draws, TS vertices, valid encode
+   cycle pairs and raw encode cycles.
+
+The optional `/profiler start client terrain_hwvp` comparison runs on HWVP
+only, for nine minutes. Each permutation of A (main terrain), B (current)
+and D (face planes with spatial TS) runs once. Every 30 s slot gets a full
+reload, 20 s warmup and 10 s sweep at the selected terrain distance.
+Inspect rebuilds and reject unsettled windows before comparing each triple.
+This comparison does not replace the manual streaming route.

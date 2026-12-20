@@ -333,6 +333,9 @@ impl Renderer {
         self.as_d3d9()
             .map_or([0; 5], legacy::Renderer::solid_fog_workload)
     }
+    pub fn walk_totals(&self) -> Option<[u64; 14]> {
+        self.as_d3d9().and_then(legacy::Renderer::walk_totals)
+    }
     pub fn solid_workload(&self) -> [u64; 10] {
         self.as_d3d9()
             .map_or([0; 10], legacy::Renderer::solid_workload)
