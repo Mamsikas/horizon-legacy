@@ -297,7 +297,9 @@ pub(super) fn dx9_stage(
     vsync: bool,
 ) -> Notice {
     let mode = match label {
-        "Efficient" | "Precise" => Text::literal(label),
+        "Original" => Text::literal("Efficient A"),
+        "Efficient" => Text::literal("Efficient B"),
+        "Precise" => Text::literal(label),
         _ => tr(&format!("horizon.perf.dx9_{label}"), &[]),
     };
     let sync = if vsync {

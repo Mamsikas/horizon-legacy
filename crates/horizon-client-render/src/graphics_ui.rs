@@ -1763,9 +1763,7 @@ impl Screen for GraphicsScreen {
         // Presets set it beside the options above.
         s.graphics_preset = b.graphics_preset.clone();
         for key in FILE_KEYS {
-            if let Some(value) = b.file.get(key) {
-                s.file.set(key, value.clone());
-            }
+            s.file.restore(key, &b.file);
         }
         s.file.fullscreen_resolution = b.file.fullscreen_resolution.clone();
         Vec::new()

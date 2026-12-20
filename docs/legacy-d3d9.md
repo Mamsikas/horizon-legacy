@@ -53,7 +53,10 @@ The DX9 performance work is tracked in TZ 3.
   Graphics. They persist and require restart. A developer environment VP override
   takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
   Graphics API offers Direct3D 9 as an explicit restart choice in the combined build.
-- A window and borderless fullscreen use the additional windowed D3D9
+- DX9 defaults the Exclusive Fullscreen checkbox to on when the key is
+  missing, including automatic fallback to DX9. The initial window stays
+  windowed. Existing `exclusiveFullscreen:false` in `options.txt` is respected.
+  A window and borderless fullscreen use the additional windowed D3D9
   chain. With both fullscreen options enabled, DX9 alone owns the display
   mode through Reset and the implicit chain. Winit retains the covering
   window and F11 placement. Unsupported modes and monitors on another

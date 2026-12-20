@@ -824,14 +824,32 @@ Use `/profiler stop client` to cancel.
   The trial suppresses idle throttling while the camera moves. Focus,
   battery and mod limits remain effective. F11 ends this trial before
   applying the user toggle.
-* `/profiler start client dx9_limit` runs four 14 s slots on either VP.
-  Slots 1–3 use the selected limiter at unlimited, 100 and 200 FPS.
-  Slot 4 switches Efficient/Precise at 100. Each slot starts with a 4 s
-  settling turn and two 5 s sweeps. Test the two policies in the same
-  display mode. The original limiter state is restored on exit.
+* `/profiler start client dx9_limit` v2 runs ten 12 s slots on either VP.
+  Leave the display mode fixed. The test drives the camera through a 2 s
+  settling turn and two identical 5 s sweeps per slot. It suppresses AFK
+  throttling during the pans, respects lower external limits and restores
+  the limiter on completion or cancellation. No change to saved settings.
+  The order is fixed regardless of the player's pacing preference.
+
+| Slot | FPS setting | Action bar |
+| --- | --- | --- |
+| 1 | Unlimited | Efficient A |
+| 2–4 | 100 | Efficient A, Efficient B, Precise |
+| 5–7 | 60 | Efficient A, Efficient B, Precise |
+| 8–9 | 200 | Efficient A, Efficient B |
+| 10 | 100 | Efficient B repeat |
+
+A (`mode=Original`) uses the original sleeping clock. B (`mode=Efficient`)
+uses the same clock and deadlines with the conditional timer request described
+below. Precise sleeps and spins at the end. The sample reports whether this
+client held a successful 1 ms request at the end of that second
+(`timer_requested`). Other applications may also hold requests. Sum
+`thread_cpu_ns` across both sweeps for game-thread CPU, including the
+limiter, and divide by elapsed time or frame count. Skip unavailable values
+(-1). Windows thread accounting is coarse. The thread also runs the renderer and game logic. Compare actual caps, GPU samples and workload too.
 
 Keep all transition seconds. Compare them separately with the steady
-part after five seconds for display and four seconds for limit.
+part after five seconds for display and two seconds for limit v2.
 `limits` records successive limiter-end intervals (µs), work from
 redraw to limiter start (µs), signed time left to the deadline (ns),
 wall time in the limiter (ns), its overshoot estimate (ns) and actual
@@ -842,3 +860,38 @@ The VB times overlap uploads or encode. After a switch, the first frame
 is in the limiter trace before GPU and presentation probes are primed.
 Inspect the effective chain, interval and display mode in each sample.
 Ignore DWM window counters for exclusive presentation.
+
+#### DX9 display and limiter observations on HW3
+
+The i7-640M / 310M at 1366×768 and 100 Hz reported 140.3 and 144.6 FPS in
+the two exclusive controls and 99.9 FPS with exclusive VSync. The implicit
+chain had `windowed=false`. Borderless without VSync rendered 130.7 FPS
+at nine chunks and 156.1 at two. DWM reported 25 window frames displayed
+in each steady second of both runs. With borderless VSync that counter
+rose from 25 to about 97 over roughly 14 seconds. These counters describe
+the compositor and cannot measure physical scanout in exclusive mode.
+
+Limiter v1, 10 steady seconds per row, exclusive with VSync off. Intervals
+run from the end of one limiter call to the next. GPU times are sampled.
+
+| 310M | FPS | p95 interval (ms) | Intervals >15 ms | Mean GPU (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Unlimited | 147.1 | 9.72 | 0 / 1470 | 6.54 |
+| Efficient 100 | 74.6 | 20.01 | 254 / 745 | 6.79 |
+| Efficient 200 | 141.4 | 10.60 | 0 / 1413 | 6.64 |
+| Precise 100 | 98.9 | 10.05 | 11 / 989 | 6.76 |
+
+With Efficient 100 the 681 positive budgets averaged 2.71 ms and the
+limiter took 6.39 ms on those frames. At 200 all 113 positive budgets were
+under 0.5 ms and still averaged 5.40 ms in the limiter. That isolates the
+final short sleep. On Win7 even a requested 50 µs goes through the standard
+library's millisecond Sleep fallback. The exact system tick was not measured.
+On N455/GMA3150 no frame needed a wait at 100 or 200. V1 did not test a
+60 FPS cap on either GPU.
+
+DX9 Efficient now requests a 1 ms timer period only after a positive wait
+finishes at least 1.5 ms late in foreground gameplay. Windows 7 shares this
+setting across processes, which may increase power use. Release it on focus
+loss, leaving the capped gameplay path, ending the trial or one second of
+frames already over budget. A denied request leaves normal sleeping intact.
+Check B on hardware before drawing conclusions about savings or wake jitter.

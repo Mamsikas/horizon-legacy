@@ -487,6 +487,10 @@ fn read_list(text: &str) -> Result<Vec<String>, java_text::SyntaxError> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptionsFile {
     values: Vec<V>,
+    // The startup safety save runs before we know whether Auto chose DX9.
+    // Keep a missing key distinct from the player's explicit borderless choice.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    inherit_exclusive: bool,
     /// `fullscreenResolution`, kept verbatim.
     pub fullscreen_resolution: Option<String>,
     /// Startup-only wasm compile setting, preserved verbatim, validated by the mod host.
@@ -497,6 +501,8 @@ impl Default for OptionsFile {
     fn default() -> Self {
         Self {
             values: TABLE.iter().map(|d| d.default.clone()).collect(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            inherit_exclusive: true,
             fullscreen_resolution: None,
             wasm_compile_timeout_secs: None,
         }
@@ -504,6 +510,28 @@ impl Default for OptionsFile {
 }
 
 impl OptionsFile {
+    /// Resolve the default after renderer selection. Keep inherited values out
+    /// of options.txt so switching APIs in either direction uses their defaults.
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    pub fn apply_fullscreen_default(&mut self, d3d9: bool) {
+        if self.inherit_exclusive
+            && let Some(i) = Self::index("exclusiveFullscreen")
+        {
+            self.values[i] = V::Bool(d3d9);
+        }
+    }
+
+    /// Undo restores both the value and whether the player chose it.
+    pub(crate) fn restore(&mut self, key: &str, from: &Self) {
+        if let Some(value) = from.get(key) {
+            self.set(key, value.clone());
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if key == "exclusiveFullscreen" {
+            self.inherit_exclusive = from.inherit_exclusive;
+        }
+    }
+
     fn index(key: &str) -> Option<usize> {
         TABLE.iter().position(|d| d.key == key)
     }
@@ -563,6 +591,10 @@ impl OptionsFile {
         self.values[i] = spec
             .validate(&value)
             .unwrap_or_else(|| TABLE[i].default.clone());
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if key == "exclusiveFullscreen" {
+            self.inherit_exclusive = false;
+        }
     }
     /// Select an enum option by serialized name.
     pub fn set_name(&mut self, key: &str, name: &str) {
@@ -600,6 +632,10 @@ impl OptionsFile {
             }
         }
         file.wasm_compile_timeout_secs = raw.get("wasm.compile_timeout_secs").cloned();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        {
+            file.inherit_exclusive = !raw.contains_key("exclusiveFullscreen");
+        }
         let version = raw
             .get("version")
             .and_then(|v| crate::options_fixes::java_parse_int(v))
@@ -671,6 +707,10 @@ impl OptionsFile {
             out.push('\n');
         }
         for (d, v) in TABLE.iter().zip(&self.values) {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if self.inherit_exclusive && d.key == "exclusiveFullscreen" {
+                continue;
+            }
             let rendered = match (d.kind, v) {
                 (Kind::Option(spec), v) => match spec.encode(v) {
                     Some(s) => s,
@@ -835,6 +875,10 @@ impl OptionsFile {
             Kind::Option(spec) => spec.validate(&candidate).ok_or_else(refused)?,
             _ => candidate,
         };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if key == "exclusiveFullscreen" {
+            self.inherit_exclusive = false;
+        }
         Ok(())
     }
 }
@@ -842,6 +886,38 @@ impl OptionsFile {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn exclusive_default_follows_the_active_backend_until_the_player_chooses() {
+        let mut startup = OptionsFile::default();
+        startup.set("startedCleanly", V::Bool(false));
+        let mut dx9 = OptionsFile::parse(&startup.serialize());
+        dx9.apply_fullscreen_default(true);
+        assert!(dx9.bool("exclusiveFullscreen"));
+        assert!(!dx9.bool("fullscreen"));
+
+        let mut other = OptionsFile::parse(&dx9.serialize());
+        other.apply_fullscreen_default(false);
+        assert!(!other.bool("exclusiveFullscreen"));
+        let mut back = OptionsFile::parse(&other.serialize());
+        back.apply_fullscreen_default(true);
+        assert!(back.bool("exclusiveFullscreen"));
+
+        let before = dx9.clone();
+        dx9.set("exclusiveFullscreen", V::Bool(false));
+        let mut saved = OptionsFile::parse(&dx9.serialize());
+        saved.apply_fullscreen_default(true);
+        assert!(!saved.bool("exclusiveFullscreen"));
+        dx9.restore("exclusiveFullscreen", &before);
+        assert_eq!(dx9, before);
+
+        let mut command = OptionsFile::default();
+        command.set_text("exclusiveFullscreen", "true").unwrap();
+        let mut saved = OptionsFile::parse(&command.serialize());
+        saved.apply_fullscreen_default(false);
+        assert!(saved.bool("exclusiveFullscreen"));
+    }
 
     #[test]
     fn describes_values_with_what_they_accept() {

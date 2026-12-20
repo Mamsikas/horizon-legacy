@@ -1182,7 +1182,7 @@
   "horizon.perf.dx9_skip": "60 Hz unavailable",
   "horizon.perf.dx9_sync": "VSync on",
   "horizon.perf.dx9_free": "VSync off",
-  "horizon.perf.dx9_limit": "DX9 limiter, 56 s. Leave the controls alone. The camera pans with no cap, then at 100, 200 and 100 FPS. The last pass uses the other pacing algorithm.",
+  "horizon.perf.dx9_limit": "DX9 limiter, 120 s. Leave the controls alone during automatic pans. Efficient A is the original, Efficient B is the new version. The test also checks Precise.",
   "horizon.perf.dx9_limit_setup": "Turn off VSync and set Max Framerate to Unlimited. Run this test in a single game window.",
   "horizon.perf.dx9_pacing": "DX9 frame pacing, 60 s. Pan slowly for 20 s. The camera will then pan automatically at normal and two-chunk terrain distances.",
   "horizon.perf.terrain_planes": "DX9 face planes, 4 min 40 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",

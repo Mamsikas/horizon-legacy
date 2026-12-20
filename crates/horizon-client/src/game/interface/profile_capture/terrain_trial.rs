@@ -26,19 +26,43 @@ const PLANE_LEAD: u32 = 10;
 const PLANE_SLOT: u32 = 15;
 const PLANE_WARM: u32 = 5;
 const PACE_PHASE: u32 = 20;
-// One four-second settling sweep then two identical five-second sweeps
-// per setting. Keep transitions in the trace and finish before the AFK cap.
-const LIMIT: [i32; 4] = [260, 100, 200, 100];
-const LIMIT_WARM: u32 = 4;
-const LIMIT_SLOT: u32 = LIMIT_WARM + 2 * BLOCK;
+// Run the same two complete pans per setting on both VP paths. "Original"
+// is the unmodified sleeping clock, without the adaptive WinMM request.
+// Repeat the candidate at the end to expose drift in a live server scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LimitMode {
+    Original,
+    Efficient,
+    Precise,
+}
 
-fn limit_policy(slot: usize, selected: Pacing) -> Pacing {
-    match (slot, selected) {
-        (3, Pacing::Efficient) => Pacing::Precise,
-        (3, Pacing::Precise) => Pacing::Efficient,
-        _ => selected,
+impl LimitMode {
+    fn policy(self) -> Pacing {
+        match self {
+            Self::Original | Self::Efficient => Pacing::Efficient,
+            Self::Precise => Pacing::Precise,
+        }
     }
 }
+
+const LIMIT: [(i32, LimitMode); 10] = {
+    use LimitMode::*;
+    [
+        (260, Original),
+        (100, Original),
+        (100, Efficient),
+        (100, Precise),
+        (60, Original),
+        (60, Efficient),
+        (60, Precise),
+        (200, Original),
+        (200, Efficient),
+        (100, Efficient),
+    ]
+};
+const LIMIT_WARM: u32 = 2;
+const LIMIT_SLOT: u32 = LIMIT_WARM + 2 * BLOCK;
+
 const SLOT: u32 = 50;
 const WARM: u32 = 20;
 const BLOCK: u32 = 5;
@@ -182,6 +206,7 @@ struct Block {
 struct LimitTrace {
     saved: horizon_client::window::FramerateLimiter,
     last_end: Option<Instant>,
+    last_cpu: Option<std::time::Duration>,
     // End-to-end interval, work before limiting, signed time to deadline,
     // time inside the real limiter, observed overshoot estimate and actual FPS cap.
     frames: Vec<(u128, u128, i64, u128, i64, i32)>,
@@ -189,13 +214,20 @@ struct LimitTrace {
 
 impl LimitTrace {
     fn take(&mut self, slot: usize, second: u32) -> String {
-        let Some(&cap) = LIMIT.get(slot) else {
+        // Aggregate over complete seconds, not per-frame GetThreadTimes
+        // differences. This includes any busy wait on the render thread.
+        let cpu = horizon_client::renderer::thread_cpu_time();
+        let delta = self.last_cpu.and_then(|start| cpu?.checked_sub(start));
+        self.last_cpu = cpu;
+        let Some(&(cap, mode)) = LIMIT.get(slot) else {
             return "limit sample phase=prime".into();
         };
         let warm = second % LIMIT_SLOT < LIMIT_WARM;
         format!(
-            "limit sample slot={} cap={cap} warm={warm} {}",
+            "limit sample slot={} cap={cap} policy={:?} mode={mode:?} warm={warm} thread_cpu_ns={} {}",
             slot + 1,
+            mode.policy(),
+            delta.map_or(-1, |t| t.as_nanos() as i128),
             self.drain()
         )
     }
@@ -358,6 +390,19 @@ impl Game<'_> {
         }
     }
 
+    pub(in crate::game) fn dx9_automatic_pan(&self) -> bool {
+        self.profile
+            .terrain
+            .as_ref()
+            .is_some_and(|t| matches!(t.test, Test::Display | Test::Limit))
+    }
+
+    pub(in crate::game) fn dx9_original_limiter(&self) -> bool {
+        self.profile.terrain.as_ref().is_some_and(|t| {
+            t.test == Test::Limit && matches!(LIMIT.get(t.slot), Some((_, LimitMode::Original)))
+        })
+    }
+
     // Never raise an existing limit imposed by a mod, battery saver or loss
     // of focus. Clock and deadline are the ones used by both real limiters.
     pub(in crate::game) fn dx9_limit_start(
@@ -371,7 +416,8 @@ impl Game<'_> {
         let (target, policy) = if trial.test == Test::Display {
             (display_trial::cap(trial.slot)?, selected)
         } else {
-            (*LIMIT.get(trial.slot)?, limit_policy(trial.slot, selected))
+            let &(cap, mode) = LIMIT.get(trial.slot)?;
+            (cap, mode.policy())
         };
         let cap = normal.min(target);
         let left = if (1..260).contains(&cap) {
@@ -479,6 +525,7 @@ impl Game<'_> {
             limit: matches!(test, Test::Limit | Test::Display).then(|| LimitTrace {
                 saved: self.limiter.clone(),
                 last_end: None,
+                last_cpu: None,
                 frames: Vec::with_capacity(256),
             }),
         });
@@ -486,7 +533,7 @@ impl Game<'_> {
             let (suite, notice) = if test == Test::Display {
                 (
                     format!(
-                        "DX9 display suite v=1 duration_s={seconds} slot_s=20 warm_s=5 policy={:?}",
+                        "DX9 display suite v=2 duration_s={seconds} slot_s=20 warm_s=5 policy={:?}",
                         self.settings.horizon.pacing
                     ),
                     lines::dx9_display(),
@@ -494,7 +541,7 @@ impl Game<'_> {
             } else if test == Test::Limit {
                 (
                     format!(
-                        "DX9 limit suite v=1 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
+                        "DX9 limit suite v=2 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
                     ),
                     lines::dx9_limit(),
                 )
@@ -564,9 +611,9 @@ impl Game<'_> {
         };
         let sample = if let Some(limit) = &mut t.limit {
             format!(
-                "{} policy={:?}",
+                "{} timer_requested={}",
                 limit.take(t.slot, t.next.saturating_sub(1)),
-                limit_policy(t.slot, self.settings.horizon.pacing)
+                self.dx9_timer.requested()
             )
         } else {
             format!("pacing sample phase={}", name(t.slot))
@@ -604,13 +651,13 @@ impl Game<'_> {
             return;
         }
         if limiter && !end {
-            let policy = limit_policy(phase, self.settings.horizon.pacing);
+            let (cap, mode) = LIMIT[phase];
             self.notify(lines::dx9_stage(
                 phase + 1,
                 LIMIT.len(),
                 second % LIMIT_SLOT,
-                &format!("{policy:?}"),
-                LIMIT[phase],
+                &format!("{mode:?}"),
+                cap,
                 false,
             ));
         }
@@ -618,11 +665,11 @@ impl Game<'_> {
             let _ = self.stop_profile(StopReason::Normal);
         } else if phase != previous {
             let settings = if limiter {
+                let (cap, mode) = LIMIT[phase];
                 format!(
-                    "limit slot={} cap={} policy={:?}",
+                    "limit slot={} cap={cap} policy={:?} mode={mode:?}",
                     phase + 1,
-                    LIMIT[phase],
-                    limit_policy(phase, self.settings.horizon.pacing)
+                    mode.policy()
                 )
             } else {
                 format!("pacing mode={}", name(phase))
@@ -825,6 +872,7 @@ impl Game<'_> {
                     self.restore_display(display);
                 }
                 if let Some(limit) = t.limit {
+                    self.dx9_timer.release();
                     self.limiter = limit.saved;
                 }
                 if let Some(r) = &mut self.renderer {
@@ -856,16 +904,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limiter_has_two_measured_pans_per_cap_before_idle_throttle() {
+    fn limiter_compares_sleep_and_spin_on_identical_pans() {
+        use LimitMode::*;
         assert_eq!(LIMIT_SLOT - LIMIT_WARM, 10);
-        assert!(LIMIT_SLOT * (LIMIT.len() as u32) < 60);
-        assert_eq!(LIMIT, [260, 100, 200, 100]);
-        for selected in [Pacing::Efficient, Pacing::Precise] {
-            for slot in 0..3 {
-                assert_eq!(limit_policy(slot, selected), selected);
-            }
-            assert_ne!(limit_policy(3, selected), selected);
+        assert_eq!(LIMIT_SLOT * LIMIT.len() as u32, 120);
+        assert_eq!(LIMIT[0].0, 260);
+        for cap in [100, 60, 200] {
+            assert!(LIMIT.contains(&(cap, Original)));
+            assert!(LIMIT.contains(&(cap, Efficient)));
         }
+        assert_eq!(Original.policy(), Efficient.policy());
+        assert_ne!(Precise.policy(), Efficient.policy());
+        for cap in [60, 100] {
+            assert!(LIMIT.contains(&(cap, Precise)));
+        }
+        assert_eq!(LIMIT.last(), Some(&(100, Efficient)));
     }
 
     #[test]

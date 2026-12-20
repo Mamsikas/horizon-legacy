@@ -141,8 +141,9 @@ impl Game<'_> {
             } else {
                 Default::default()
             };
+            let timer_requested = self.dx9_timer.requested();
             let line = format!(
-                "DX9 display sample slot={slot} target={output:?} vsync_target={vsync} cap={cap} skip={skip} at={elapsed:.6} prime={prime} warm={warm} {limits} {trace} {gpu}"
+                "DX9 display sample slot={slot} target={output:?} vsync_target={vsync} cap={cap} skip={skip} at={elapsed:.6} prime={prime} warm={warm} timer_requested={timer_requested} {limits} {trace} {gpu}"
             );
             self.profile.perf.mark(now, &line);
             t.prepared = true;

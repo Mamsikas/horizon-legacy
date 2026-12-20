@@ -923,10 +923,10 @@ impl Game<'_> {
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
         };
-        // The display suite drives the camera beyond the one-minute AFK
+        // The display and limiter suites drive the camera beyond the one-minute AFK
         // threshold. Preserve focus, minimization, battery and native caps.
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let context = if self.dx9_display_active() {
+        let context = if self.dx9_automatic_pan() {
             FrameContext {
                 inactivity: InactivityFpsLimit::Minimized,
                 ..context
@@ -958,6 +958,8 @@ impl Game<'_> {
     /// frame's slot ends (not in scripted frame-count runs).
     pub(super) fn limit_frame(&mut self) {
         if self.options.frames.is_some() || self.options.paced_by_split {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            self.dx9_timer.release();
             return;
         }
         let limit = self.framerate_limit();
@@ -967,6 +969,25 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let (limit, policy) =
             probe.map_or((limit, policy), |(cap, algorithm, ..)| (cap, algorithm));
+        // Win7 timer resolution is system-wide. Only a foreground DX9 game
+        // with an actual user/test cap may request it, after a late sleep.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let timer = if (1..260).contains(&limit)
+            && policy == horizon_client::graphics::Pacing::Efficient
+            && self.focused
+            && self.title.is_none()
+            && self.screen == Screen::Playing
+            && (probe.is_some() || limit == self.settings.max_fps as i32)
+            && self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
+            && !self.dx9_original_limiter()
+        {
+            use horizon_client::window::LimiterClock;
+            let deadline = self.limiter.last_frame_time() + 1_000_000_000 / i64::from(limit);
+            Some((self.frame_clock.nanos(), deadline))
+        } else {
+            self.dx9_timer.release();
+            None
+        };
         match policy {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
@@ -977,8 +998,15 @@ impl Game<'_> {
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if let Some((cap, _, left, start)) = probe {
-            self.dx9_limit_end(cap, left, start);
+        {
+            if let Some((before, deadline)) = timer {
+                use horizon_client::window::LimiterClock;
+                self.dx9_timer
+                    .observe(before, deadline, self.frame_clock.nanos());
+            }
+            if let Some((cap, _, left, start)) = probe {
+                self.dx9_limit_end(cap, left, start);
+            }
         }
     }
 }

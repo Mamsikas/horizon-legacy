@@ -8,7 +8,9 @@ pub use crate::gfx::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 pub use horizon_client_d3d9::benchmark as dx9_benchmark;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use horizon_client_d3d9::{SolidMode, TsMode, TsTiming, system_cpu_ticks};
+pub use horizon_client_d3d9::{
+    FrameTimer, SolidMode, TsMode, TsTiming, system_cpu_ticks, thread_cpu_time,
+};
 #[cfg(all(
     windows,
     feature = "legacy-d3d9",

@@ -18,12 +18,16 @@ mod submit_profile;
 pub use submit_profile::SubmitPass;
 #[cfg(windows)]
 mod device;
+#[cfg(any(windows, test))]
+mod frame_timer;
 #[cfg(all(windows, feature = "dev-diagnostics"))]
 mod gpu_profile;
 #[cfg(any(windows, test))]
 mod pacing;
 #[cfg(windows)]
 pub use device::*;
+#[cfg(windows)]
+pub use frame_timer::FrameTimer;
 #[cfg(windows)]
 mod thread_time;
 #[cfg(windows)]

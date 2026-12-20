@@ -202,6 +202,8 @@ impl Loading {
                     }
                     r
                 };
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                self.settings.file.apply_fullscreen_default(r.is_d3d9());
                 self.renderer = Some(r);
             }
             Err(e) => {
