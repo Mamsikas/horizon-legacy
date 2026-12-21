@@ -170,7 +170,14 @@ impl Renderer {
             self.sides,
             self.device.fog_variant_mask()
         );
-        write!(msg, " {}", self.device.presentation_info()).unwrap();
+        write!(
+            msg,
+            " gpu_vendor={:#06x} gpu_device={:#06x} {}",
+            self.device.caps.vendor,
+            self.device.caps.device,
+            self.device.presentation_info()
+        )
+        .unwrap();
         if let Some(fog) = self.last_terrain_fog {
             write!(msg, " fog_distance_start={} fog_distance_end={} fog_env_start={} fog_env_end={} fog_alpha={}",
                 fog.distance[0], fog.distance[1], fog.environment[0], fog.environment[1], fog.color[3]).unwrap();

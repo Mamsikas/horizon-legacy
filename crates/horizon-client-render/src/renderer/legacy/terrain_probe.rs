@@ -88,10 +88,16 @@ impl Renderer {
         }
     }
 
+    pub fn set_walk_trace(&mut self, enabled: bool) {
+        self.device.set_walk_trace(enabled);
+    }
+
     /// Monotone totals since the start of the current terrain block. Read only
-    /// during a manual HWVP walk, after the frame and before the window reset.
-    pub fn walk_totals(&self) -> Option<[u64; 14]> {
+    /// during a manual walk, after the frame and before the window reset.
+    /// The four VB times overlap uploads and encoding.
+    pub fn walk_totals(&self) -> Option<[u64; 18]> {
         let w = self.terrain_probe.as_ref()?;
+        let [create, lock, copy, unlock] = self.device.walk_vb_totals()?;
         Some([
             w.frames,
             w.hidden,
@@ -107,6 +113,10 @@ impl Renderer {
             w.alpha[3],
             w.encode_cycle_frames,
             w.encode_cycles,
+            create,
+            lock,
+            copy,
+            unlock,
         ])
     }
 
@@ -116,10 +126,16 @@ impl Renderer {
     }
 
     pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
+        let vb = self.device.take_walk_vb();
         let gpu = self
             .hardware_vp()
             .then(|| self.device.take_terrain_gpu(enable));
         let w = std::mem::replace(&mut self.terrain_probe, enable.then(Window::default))?;
+        let walk = vb.map_or_else(String::new, |[create, lock, copy, unlock]| {
+            format!(
+                " vb_create_us={create} vb_lock_us={lock} vb_copy_us={copy} vb_unlock_us={unlock}"
+            )
+        });
         let hw = gpu.map_or_else(String::new, |gpu| {
             format!(
                 " ib_builds={} ib_hits={} plain={} {gpu}",
@@ -127,7 +143,7 @@ impl Renderer {
             )
         });
         Some(format!(
-            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_cycle_frames={} encode_cycles={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw} weather_vertices={}",
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_cycle_frames={} encode_cycles={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw}{walk} weather_vertices={}",
             w.frames,
             w.hidden,
             w.cpu_frames,

@@ -384,6 +384,7 @@ pub struct Device {
     #[cfg(feature = "dev-diagnostics")]
     gpu_probe: Option<crate::gpu_profile::Probe>,
     pacing: Option<Box<pacing_probe::Probe>>,
+    walk_vb: Option<crate::pacing::MeshTimes>,
     terrain_gpu: Option<Box<terrain_gpu::Probe>>,
     #[cfg(feature = "dev-diagnostics")]
     sampler_history_valid: bool,
@@ -799,6 +800,7 @@ impl Device {
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: crate::log_stats_enabled().then(crate::gpu_profile::Probe::default),
             pacing: None,
+            walk_vb: None,
             terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
@@ -975,6 +977,7 @@ impl Device {
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: self.gpu_probe.as_ref().map(|_| Default::default()),
             pacing: None,
+            walk_vb: None,
             terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
@@ -1772,7 +1775,8 @@ impl Device {
             return Err("D3D9 mesh must contain complete quads within the caps/index limit".into());
         }
         let mut raw = None;
-        let mut vb_lap = pacing_probe::Probe::vb_timer(self.pacing.as_deref_mut());
+        let mut vb_lap =
+            pacing_probe::Probe::vb_timer(self.pacing.as_deref_mut(), self.walk_vb.as_mut());
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
         unsafe {
             profile_call!(

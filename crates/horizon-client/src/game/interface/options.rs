@@ -923,7 +923,7 @@ impl Game<'_> {
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
         };
-        // The display and limiter suites drive the camera beyond the one-minute AFK
+        // Automatic DX9 trials drive the camera beyond the one-minute AFK
         // threshold. Preserve focus, minimization, battery and native caps.
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let context = if self.dx9_automatic_pan() {

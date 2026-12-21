@@ -275,6 +275,14 @@ pub(super) fn dx9_sweep_stopped(status: &str) -> Notice {
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_final() -> Notice {
+    say(tr("horizon.perf.terrain_final", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn terrain_sides() -> Notice {
+    fail(tr("horizon.perf.terrain_sides", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn terrain_auto() -> Notice {
     say(tr("horizon.perf.terrain_auto", &[]))
 }

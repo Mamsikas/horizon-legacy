@@ -77,6 +77,32 @@ pub use world_size::world_buffer_size;
 mod glint;
 pub use glint::{ArmorGlint, glint_color, glint_pixels};
 
+/// One policy for initial conversion, restoration after profiling, and arm B.
+/// Use the VP mode of the actual device, including hardware fallback.
+pub fn terrain_modes(software: bool) -> (TsMode, SolidMode) {
+    if software {
+        (TsMode::ViewTrim, SolidMode::default())
+    } else {
+        // Keep main's canonical index ranges and plan cache on the hardware path.
+        (TsMode::Spatial, SolidMode::Fine)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn default_terrain_policy_tracks_the_device() {
+    let (ts, hw) = terrain_modes(false);
+    assert!(ts == TsMode::Spatial);
+    assert_eq!(hw, SolidMode::Fine);
+    assert!(!hw.clips_clusters(false) && !hw.uses_face_bands() && !hw.uses_edge_index());
+    assert!(!hw.direct_plan());
+    let (ts, sw) = terrain_modes(true);
+    assert!(ts == TsMode::ViewTrim);
+    assert_eq!(sw, SolidMode::DirectScreenGap);
+    assert!(sw.clips_clusters(true) && sw.uses_face_bands() && sw.uses_edge_index());
+    assert!(sw.direct_plan() && sw.screen_gaps() && sw.clips_detail());
+}
+
 /// Statistics require an instrumented build.
 pub fn log_stats_enabled() -> bool {
     #[cfg(feature = "submit-profile")]

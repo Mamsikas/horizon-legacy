@@ -333,7 +333,12 @@ impl Renderer {
         self.as_d3d9()
             .map_or([0; 5], legacy::Renderer::solid_fog_workload)
     }
-    pub fn walk_totals(&self) -> Option<[u64; 14]> {
+    pub fn set_walk_trace(&mut self, enabled: bool) {
+        if let Self::D3d9(r) = self {
+            r.set_walk_trace(enabled);
+        }
+    }
+    pub fn walk_totals(&self) -> Option<[u64; 18]> {
         self.as_d3d9().and_then(legacy::Renderer::walk_totals)
     }
     pub fn solid_workload(&self) -> [u64; 10] {

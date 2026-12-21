@@ -221,7 +221,7 @@ impl Game<'_> {
         let fog = s.horizon.fog;
         let forced = !fog && self.dx9_trial_fog();
         let msg = format!(
-            "DX9 graphics phase={phase} fog_setting={fog} fog_override={forced} fog_effective={} render_chunks={} effective_chunks={} terrain_chunks={} fov={} vsync={} max_fps={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} {device}",
+            "DX9 graphics phase={phase} fog_setting={fog} fog_override={forced} fog_effective={} render_chunks={} effective_chunks={} terrain_chunks={} fov={} vsync={} max_fps={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} battery={} pacing={:?} dx9_build={} {device}",
             fog || forced,
             s.render_distance,
             self.effective_render_distance(),
@@ -236,6 +236,9 @@ impl Game<'_> {
             s.horizon.entity_culling.name(),
             s.horizon.d3d9_async_motion_culling,
             s.horizon.d3d9_async_mob_culling,
+            s.horizon.battery,
+            s.horizon.pacing,
+            option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
         );
         log::info!("{msg}");
         self.profile.perf.mark(now, &msg);

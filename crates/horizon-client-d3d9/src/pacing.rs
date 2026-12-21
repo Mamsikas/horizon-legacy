@@ -8,7 +8,7 @@ use std::{
 pub(crate) struct Cadence {
     last: Option<Instant>,
     last_view: Option<([f64; 3], [f32; 2], [f32; 2])>,
-    pending_vb: [Duration; 4],
+    pub(crate) pending_vb: MeshTimes,
     frames: Vec<Sample>,
 }
 
@@ -24,14 +24,26 @@ struct Sample {
     vb_us: [u64; 4],
 }
 
-impl Cadence {
-    // mesh_bytes can run before BeginScene as well as during encoding. Time
-    // create, lock, copy and unlock in order, accumulating before rounding.
-    pub fn vb_timer<'a>(
+/// Time all immutable mesh VBs before BeginScene and inside draw submission.
+/// Pacing drains this at Present. Walk reads running totals until a block ends.
+#[derive(Default)]
+pub(crate) struct MeshTimes([Duration; 4]);
+
+impl MeshTimes {
+    pub fn micros(&self) -> [u64; 4] {
+        self.0.map(|t| t.as_micros() as u64)
+    }
+
+    pub fn take(&mut self) -> [u64; 4] {
+        std::mem::take(self).micros()
+    }
+
+    // Time create, lock, copy and unlock in order, accumulating before rounding.
+    pub fn timer<'a>(
         trace: Option<&'a mut Self>,
         mut clock: impl FnMut() -> Instant + 'a,
     ) -> impl FnMut() + 'a {
-        let mut timer = trace.map(|t| (clock(), t.pending_vb.iter_mut()));
+        let mut timer = trace.map(|t| (clock(), t.0.iter_mut()));
         move || {
             if let Some((start, laps)) = &mut timer
                 && let Some(lap) = laps.next()
@@ -42,7 +54,9 @@ impl Cadence {
             }
         }
     }
+}
 
+impl Cadence {
     pub fn present(&mut self, returned: Instant, call: u64, end_scene: u64) {
         let interval = self
             .last
@@ -57,7 +71,7 @@ impl Cadence {
             upload_us: 0,
             encode_us: 0,
             mesh_bytes: 0,
-            vb_us: std::mem::take(&mut self.pending_vb).map(|t| t.as_micros() as u64),
+            vb_us: self.pending_vb.take(),
         });
     }
 
@@ -137,19 +151,23 @@ mod tests {
         assert_eq!(trace.take(), "work= presents=0 trace=");
     }
 
+    fn simulate_mesh_upload(times: &mut MeshTimes) {
+        let t = Instant::now();
+        let mut stamps = [0, 500, 2000, 4500, 8000].into_iter();
+        let mut lap = MeshTimes::timer(Some(times), || {
+            t + Duration::from_nanos(stamps.next().unwrap())
+        });
+        for _ in 0..4 {
+            lap();
+        }
+    }
+
     #[test]
     fn work_tracks_the_first_pose_and_sums_each_vb_step_until_present() {
         let mut trace = Cadence::default();
         let t = Instant::now();
-        for _ in 0..2 {
-            let mut stamps = [0, 500, 2000, 4500, 8000].into_iter();
-            let mut lap = Cadence::vb_timer(Some(&mut trace), || {
-                t + Duration::from_nanos(stamps.next().unwrap())
-            });
-            for _ in 0..4 {
-                lap();
-            }
-        }
+        simulate_mesh_upload(&mut trace.pending_vb);
+        simulate_mesh_upload(&mut trace.pending_vb);
         trace.present(t, 100, 1);
         trace.work(Duration::from_micros(33), Duration::from_micros(85), 8192);
         trace.present(t + Duration::from_micros(8000), 200, 2);
@@ -161,8 +179,19 @@ mod tests {
     }
 
     #[test]
+    fn walk_totals_are_monotone_until_the_block_is_drained() {
+        let mut totals = MeshTimes::default();
+        simulate_mesh_upload(&mut totals);
+        assert_eq!(totals.micros(), [0, 1, 2, 3]);
+        simulate_mesh_upload(&mut totals);
+        assert_eq!(totals.micros(), [1, 3, 5, 7]);
+        assert_eq!(totals.take(), [1, 3, 5, 7]);
+        assert_eq!(totals.micros(), [0; 4]);
+    }
+
+    #[test]
     fn disabled_vb_timer_never_reads_the_clock() {
-        let mut lap = Cadence::vb_timer(None, || panic!("unexpected clock read"));
+        let mut lap = MeshTimes::timer(None, || panic!("unexpected clock read"));
         for _ in 0..4 {
             lap();
         }

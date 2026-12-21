@@ -182,6 +182,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "terrain_planes",
             "terrain_hwvp",
             "terrain_auto",
+            "terrain_final",
             "terrain_walk_a",
             "terrain_walk_b",
         ] {
@@ -823,6 +824,8 @@ impl Game<'_> {
         if self.profile.stopped_after.is_none() {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
         }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.flush_walk_tail(t);
         let gpu = self.gpu_readout();
         let server = self.profile.server_live();
         if !self.profile.perf.stop_with(t, reason, gpu, bench) {

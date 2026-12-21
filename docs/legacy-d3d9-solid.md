@@ -7,6 +7,122 @@ measured 25.44 ms, 0.89 ms and 15.44 ms in the Solid draw, Solid preparation
 and entities intervals respectively. These are render-thread wall times on
 the GMA3150. Both Solid arms use the accepted TS2 translucent path.
 
+## Final DX9 regression check
+
+Use the same graphics preset, direction and power settings within each
+location on each laptop. Select DX9, disable VSync and Battery Mode, keep
+block face culling enabled and set Max Framerate to Unlimited. Keep the
+same display mode for both walks. For exclusive fullscreen, check
+`exclusive_requested=true`, `chain=implicit`, `windowed=false` and the
+refresh rate in the graphics marker. Check the actual VP, GPU vendor and
+device IDs, build SHA, terrain radius, color depth, fog and backbuffer.
+Keep the client in focus and prevent idle sleep while testing.
+
+| Machine | `terrain_final` locations | Walk | `dx9_limit` location |
+| --- | --- | --- | --- |
+| N455 / GMA3150 | Solid world, warehouse, mall | A and B | Solid world |
+| i7-640M / 310M | Warehouse, mall | A and B | Mall |
+| M320 / 4570 | Warehouse, mall | A and B | Mall |
+
+Run each command as `/profiler start client <name>`. Each command makes
+one client profile. This gives 16 profiles plus one log per session.
+Record which machine and location each file belongs to.
+
+### Terrain v6
+
+`terrain_final` runs for 5 min 20 s. Leave 1.5 blocks of clearance on each
+side. The camera completes the same turn and lateral movement every 10 s.
+The trial leaves player input, server position and view distance alone.
+The schedule is `AB BA AB BA`. Each 40 s slot requests a full reload,
+allows 20 s for warmup and measures two complete sweeps. The automatic pan
+suppresses the AFK cap. Focus, native caps and the actual VSync setting
+are recorded.
+
+A reproduces the terrain policy of `main` at
+`ae1211cb0b95ed4ac32db5074ef6f349a6430620`. B uses the same policy function
+as startup and restoration. The same executable runs both arms with Entity,
+display handling, profiler and settings in common. Measure pacing separately.
+This comparison cannot detect a cost shared by both arms, such as presentation
+code in the new client. Use the display trial on HWVP for mode-specific
+issues and check F11, focus recovery and the active chain on each driver.
+
+| VP | A | B |
+| --- | --- | --- |
+| Software | Page TS, Fine Solid with original clusters and plan cache | Spatial TS with conservative view clipping, direct Solid planning, face bands, 128-vertex gaps, edge and interior tests |
+| Hardware | Page TS, Fine Solid with stable index buffers and plan cache | Spatial TS, same Fine Solid policy and cache, no extra clip indices |
+
+Compare the four adjacent B minus A results per location. Keep each
+difference, the median, FPS from total frames and duration, frame p95/p99,
+thread cycles per frame and second, encode cycles, Solid and TS spans,
+Present, mesh jobs, transfers and GPU sample coverage. Retain slow frames.
+Separate reload work from steady rendering. Report residual dirty sections
+and avoid claiming a complete rebuild time when they remain.
+
+A complete slot has a new inventory with `stale=0` and four five-second
+blocks. A slow reload can emit `DX9 terrain missed` and resume at the next
+ten-second boundary. Exclude incomplete pairs from the primary estimate.
+Check the number of shifted and turned frames, actual pages or spatial
+plans, clipping indices, direct frames, cache hits, draw counts,
+GPU counter validity, hidden frames, resets, changes in weather, entities
+and uploads. Check `cap_frames=n`, `min_cap=260`, `capped=0`, `unfocused=0`
+and `vsync_frames=0`. Flag any contamination before comparing. GPU timings
+remain sampled command-stream intervals on supported HWVP devices.
+
+### Walk v2
+
+Run `terrain_walk_a` and `terrain_walk_b` from the same point and direction.
+Start moving at GO, take the usual server route for about 150 s and run
+`/profiler stop client` at the same destination. Keep natural streaming
+and server effects. Match the route by elapsed time and cumulative
+distance. Speed changes can shift a loading spike into an adjacent window.
+
+Both VP paths now record the first 17 fields documented under HWVP walk
+regression check, then four times in microseconds for immutable mesh
+vertex buffer creation, Lock, copy and Unlock, a validity flag and game
+thread cycles since the previous completed frame. The four timing totals
+overlap uploads or submission. Compare their sums to `vb_create_us`,
+`vb_lock_us`, `vb_copy_us` and `vb_unlock_us` in the corresponding block.
+Rows are split into parts of at most 160 frames. The distance column
+resets at each block. A manual stop saves remaining completed frames as
+`partial=true` with a `DX9 walk tail` summary. Its `end` is the next
+scheduled boundary. Include these rows when matching distance and keep
+them separate from full time blocks. No absolute coordinates are saved.
+
+### Limiter v4
+
+Run `dx9_limit` once per laptop in a scene that exceeds 30 FPS uncapped.
+The 4 min 48 s trial uses 24 slots of 12 s with 2 s warmup and two
+5 s pans each. The second half repeats the first in reverse order.
+
+| Slots in first half | Target | Sequence |
+| --- | --- | --- |
+| 1 | Unlimited | Original |
+| 2–4 | 100 | Original, Efficient, Precise |
+| 5–7 | 60 | Precise, Original, Efficient |
+| 8–10 | 30 | Efficient, Precise, Original |
+| 11–12 | 200 | Original, Efficient |
+
+Original is the sleeping limiter in main. Efficient adds the conditional
+Win7 timer request. Precise uses the original spin tail. Check actual caps,
+positive waits, late wakes, `timer_requested`, spin frames, cycle coverage,
+limiter and total thread cycles per frame and second, and interval p95/p99
+in both halves. A cap above throughput only tests the path without
+waiting. CPU cycles omit power costs of a system-wide timer request.
+
+### Prior 310M repeat on a9131456be
+
+For the first 145 s of both walks A covered 731.32 blocks and B 744.01.
+B used 2.22% more game thread cycles per frame and 1.38% more per second.
+Matching 744.01 blocks gave 102.42 and 102.15 FPS, respectively, with
+10.46 and 10.61 million DX9 encode cycles per frame. Both staged 7,281
+sections. A had 1,743 synchronous conversions and B 1,682. Near 520 blocks
+both uploaded about 14.2 MiB in one frame lasting over 120 ms.
+
+At 100 FPS Efficient used 46,674 cycles per limiter call compared with
+2,127,935 for Precise. Whole-thread cycles per second were 7.5% lower.
+At 60 FPS Efficient held 59.99 FPS and Precise reached 50.10. Keep the
+player's choice until results from the other machines are available.
+
 ## Acceptance criteria
 
 Optimize frame time during gameplay. A fixed camera is useful for repeatability
@@ -488,7 +604,7 @@ Interior probes reduced plan plus draw time in 11 of 12 pairs. The two
 changes were tested separately. Terrain v2 combines them in the normal
 client and B. The combination and its HWVP cost need hardware results.
 
-## Terrain v2 (current SWVP suite and historical HWVP runs)
+## Terrain v2 (SWVP diagnostics and historical HWVP runs)
 
 The reference is the terrain policy on main at
 `ae1211cb0b95ed4ac32db5074ef6f349a6430620`, including Entity. A and B run
@@ -825,7 +941,7 @@ Use `/profiler stop client` to cancel.
   The trial suppresses idle throttling while the camera moves. Focus,
   battery and mod limits remain effective. F11 ends this trial before
   applying the user toggle.
-* `/profiler start client dx9_limit` v2 and v3 run ten 12 s slots on either VP.
+* `/profiler start client dx9_limit` v2 and v3 ran ten 12 s slots on either VP.
   Leave the display mode fixed. The test drives the camera through a 2 s
   settling turn and two identical 5 s sweeps per slot. It suppresses AFK
   throttling during the pans, respects lower external limits and restores

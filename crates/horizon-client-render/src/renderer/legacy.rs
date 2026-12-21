@@ -33,22 +33,13 @@ use atlas::{Pixels, Sprites};
 use entity_timing::EntityTiming;
 use mesh::{Arena, Section};
 
-fn terrain_modes(software: bool) -> (dx::TsMode, dx::SolidMode) {
-    if software {
-        (dx::TsMode::ViewTrim, dx::SolidMode::default())
-    } else {
-        // Keep main's canonical index ranges and plan cache on the hardware path.
-        (dx::TsMode::Spatial, dx::SolidMode::Fine)
-    }
-}
-
 impl Renderer {
     pub fn hardware_vp(&self) -> bool {
         !self.device.caps.software_vertices
     }
 
     pub fn restore_terrain_modes(&mut self) -> bool {
-        let (ts, solid) = terrain_modes(self.device.caps.software_vertices);
+        let (ts, solid) = dx::terrain_modes(self.device.caps.software_vertices);
         let previous = dx::SolidMode::load(&self.convert_scratch.solid_mode);
         self.set_solid_mode(solid);
         self.set_ts_mode(ts) || previous.mesh_layout() != solid.mesh_layout()
@@ -324,7 +315,7 @@ impl Renderer {
         let honey_layers = sprite_layers.and_then(|layers| sprites.honey_layers(layers));
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
-        let (ts, solid) = terrain_modes(cull_solid);
+        let (ts, solid) = dx::terrain_modes(cull_solid);
         let ts_mode = Arc::new(std::sync::atomic::AtomicU8::new(ts as u8));
         let solid_mode = Arc::new(std::sync::atomic::AtomicU8::new(solid as u8));
         let compactor = mesh::Compactor::new(

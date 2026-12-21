@@ -1,7 +1,7 @@
 //! Optional probes for dx9_pacing. No waits, flushes, screen copies or changes
 //! to the swap chain. An event covers GPU work submitted *before* Present.
 use super::{Device, composition::Composition, terrain_gpu};
-use crate::pacing::Cadence;
+use crate::pacing::{Cadence, MeshTimes};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D9::*;
 
@@ -18,8 +18,15 @@ pub(super) struct Probe {
 
 impl Probe {
     #[inline]
-    pub(super) fn vb_timer(probe: Option<&mut Self>) -> impl FnMut() + '_ {
-        Cadence::vb_timer(probe.map(|p| &mut p.trace), Instant::now)
+    pub(super) fn vb_timer<'a>(
+        probe: Option<&'a mut Self>,
+        walk: Option<&'a mut MeshTimes>,
+    ) -> impl FnMut() + 'a {
+        // The two capture commands are mutually exclusive.
+        MeshTimes::timer(
+            walk.or_else(|| probe.map(|p| &mut p.trace.pending_vb)),
+            Instant::now,
+        )
     }
 
     fn new(device: &Device) -> Self {
@@ -80,6 +87,18 @@ impl Probe {
 }
 
 impl Device {
+    /// CPU only on both VP paths. There are no query objects to recreate
+    /// after Reset, and already measured work still belongs to this block.
+    pub fn set_walk_trace(&mut self, enabled: bool) {
+        self.walk_vb = enabled.then(MeshTimes::default);
+    }
+    pub fn walk_vb_totals(&self) -> Option<[u64; 4]> {
+        self.walk_vb.as_ref().map(MeshTimes::micros)
+    }
+    pub fn take_walk_vb(&mut self) -> Option<[u64; 4]> {
+        self.walk_vb.as_mut().map(MeshTimes::take)
+    }
+
     pub fn record_pacing_frame(
         &mut self,
         eye: [f64; 3],

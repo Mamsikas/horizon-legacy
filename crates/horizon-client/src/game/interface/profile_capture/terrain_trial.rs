@@ -2,7 +2,7 @@
 //! The walk never supplies a camera transform or changes arms in flight.
 use super::*;
 use horizon_client::graphics::Pacing;
-use horizon_client::renderer::{SolidMode, TsMode, thread_cycles};
+use horizon_client::renderer::{SolidMode, TsMode, terrain_modes, thread_cycles};
 use horizon_client::streaming::job_stats;
 use ts_trial::Pose;
 #[path = "display_trial.rs"]
@@ -21,6 +21,10 @@ const HW_ORDER: &[u8] = b"ABBACBFBDEEDBFBCABBABFFB";
 // their real layouts, with fresh meshes even at repeated arm boundaries.
 const HWVP: &[u8] = b"ABDDBABDAADBDABBAD";
 const HWVP_SLOT: u32 = 30;
+// Four adjacent pairs, in both orders in each half. Every slot has a
+// complete mesh reload, 20 s to settle and two identical 10 s sweeps.
+const FINAL: &[u8] = b"ABBAABBA";
+const FINAL_SLOT: u32 = 40;
 const SHORT_START: usize = HW_ORDER.len() - 4;
 const SHORT_CHUNKS: i32 = 2;
 // One copy of every permutation. Pair each triple locally, with each
@@ -32,7 +36,8 @@ const PLANE_WARM: u32 = 5;
 const PACE_PHASE: u32 = 20;
 // Run the same two complete pans per setting on both VP paths. "Original"
 // is the unmodified sleeping clock, without the adaptive WinMM request.
-// Repeat the candidate at the end to expose drift in a live server scene.
+// Reverse the order in the second half to expose drift. Include a cap
+// reachable on the N455 and above-throughput controls on faster hardware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LimitMode {
     Original,
@@ -49,20 +54,30 @@ impl LimitMode {
     }
 }
 
-const LIMIT: [(i32, LimitMode); 10] = {
+const LIMIT: [(i32, LimitMode); 24] = {
     use LimitMode::*;
-    [
+    let outward = [
         (260, Original),
         (100, Original),
         (100, Efficient),
         (100, Precise),
+        (60, Precise),
         (60, Original),
         (60, Efficient),
-        (60, Precise),
+        (30, Efficient),
+        (30, Precise),
+        (30, Original),
         (200, Original),
         (200, Efficient),
-        (100, Efficient),
-    ]
+    ];
+    let mut schedule = [(260, Original); 24];
+    let mut i = 0;
+    while i < outward.len() {
+        schedule[i] = outward[i];
+        schedule[schedule.len() - 1 - i] = outward[i];
+        i += 1;
+    }
+    schedule
 };
 const LIMIT_WARM: u32 = 2;
 const LIMIT_SLOT: u32 = LIMIT_WARM + 2 * BLOCK;
@@ -74,6 +89,7 @@ const BLOCK: u32 = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Test {
     Auto,
+    Final,
     Hwvp,
     Planes,
     Pacing,
@@ -87,6 +103,7 @@ impl Test {
     pub(super) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "terrain_auto" => Self::Auto,
+            "terrain_final" => Self::Final,
             "terrain_hwvp" => Self::Hwvp,
             "terrain_planes" => Self::Planes,
             "dx9_pacing" => Self::Pacing,
@@ -99,7 +116,7 @@ impl Test {
     }
 
     fn automatic(self) -> bool {
-        matches!(self, Self::Auto | Self::Hwvp | Self::Planes) || self.cadence()
+        matches!(self, Self::Auto | Self::Final | Self::Hwvp | Self::Planes) || self.cadence()
     }
 
     fn cadence(self) -> bool {
@@ -109,6 +126,7 @@ impl Test {
     fn schedule(self) -> (u32, u32, u32) {
         match self {
             Self::Planes => (PLANE_LEAD, PLANE_SLOT, PLANE_WARM),
+            Self::Final => (0, FINAL_SLOT, WARM),
             Self::Hwvp => (0, HWVP_SLOT, WARM),
             _ => (0, SLOT, WARM),
         }
@@ -116,6 +134,7 @@ impl Test {
 
     fn order(self, hw: bool) -> &'static [u8] {
         match self {
+            Self::Final => FINAL,
             Self::Planes => PLANES,
             Self::Hwvp if hw => HWVP,
             Self::Auto if hw => HW_ORDER,
@@ -127,7 +146,7 @@ impl Test {
     fn arm(self, slot: usize, hw: bool) -> Option<char> {
         match self {
             Self::Pacing | Self::Limit | Self::Display => None,
-            Self::Auto | Self::Hwvp | Self::Planes => {
+            Self::Auto | Self::Final | Self::Hwvp | Self::Planes => {
                 self.order(hw).get(slot).copied().map(char::from)
             }
             Self::WalkA => Some('A'),
@@ -138,10 +157,12 @@ impl Test {
 
 fn modes(arm: char, hw: bool) -> (TsMode, SolidMode) {
     use SolidMode::*;
+    if arm == 'B' {
+        return terrain_modes(!hw);
+    }
     if hw {
         return match arm {
             'A' => (TsMode::Pages, Fine),
-            'B' => (TsMode::Spatial, Fine),
             'C' => (TsMode::ViewTrim, Fine),
             'D' => (TsMode::Spatial, HwFaces),
             'E' => (TsMode::Spatial, HwCells),
@@ -151,7 +172,6 @@ fn modes(arm: char, hw: bool) -> (TsMode, SolidMode) {
     }
     match arm {
         'A' => (TsMode::Pages, Fine),
-        'B' => (TsMode::ViewTrim, DirectScreenGap),
         'C' => (TsMode::Spatial, Fine),
         'D' => (TsMode::ViewTrim, Fine),
         'E' => (TsMode::ViewTrim, Clusters),
@@ -195,8 +215,44 @@ struct Rebuild {
     requested: usize,
 }
 
+// Count the limit after battery, AFK, focus and native hooks, before
+// applying a limiter-test cap. The settings snapshot alone can't see it.
+#[derive(Default)]
+struct Conditions {
+    frames: u32,
+    capped: u32,
+    unfocused: u32,
+    synced: u32,
+    minimum: Option<i32>,
+}
+
+impl Conditions {
+    fn record(&mut self, cap: i32, focused: bool, vsync: bool) {
+        self.frames += 1;
+        self.capped += u32::from(cap < 260);
+        self.unfocused += u32::from(!focused);
+        self.synced += u32::from(vsync);
+        self.minimum = Some(self.minimum.map_or(cap, |x| x.min(cap)));
+    }
+}
+
+impl std::fmt::Display for Conditions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cap_frames={} capped={} min_cap={} unfocused={} vsync_frames={}",
+            self.frames,
+            self.capped,
+            self.minimum.unwrap_or(-1),
+            self.unfocused,
+            self.synced
+        )
+    }
+}
+
 #[derive(Default)]
 struct Block {
+    conditions: Conditions,
     start_cycles: Option<u64>,
     wall: Vec<f32>,
     cpu: f64,
@@ -221,6 +277,7 @@ fn cycle_delta(start: Option<u64>, end: Option<u64>) -> Option<u64> {
 
 #[derive(Default)]
 struct LimitCosts {
+    conditions: Conditions,
     last_sample: Option<u64>,
     before_wait: Option<u64>,
     wait_cycles: u64,
@@ -240,8 +297,8 @@ impl LimitCosts {
     fn sample(&mut self, now: Option<u64>) -> String {
         let cycles = cycle_delta(self.last_sample, now).map_or(-1, i128::from);
         let row = format!(
-            "thread_cycles={cycles} limit_cycles={} limit_cycle_frames={} spin_ns={} spin_frames={}",
-            self.wait_cycles, self.valid, self.spin_ns, self.spins,
+            "thread_cycles={cycles} limit_cycles={} limit_cycle_frames={} spin_ns={} spin_frames={} {}",
+            self.wait_cycles, self.valid, self.spin_ns, self.spins, self.conditions,
         );
         *self = Self {
             last_sample: now,
@@ -299,30 +356,40 @@ impl LimitTrace {
 #[derive(Default)]
 struct WalkTrace {
     last: f64,
-    previous: [u64; 14],
-    rows: Vec<[u64; 17]>,
+    previous: [u64; 18],
+    last_cycles: Option<u64>,
+    rows: Vec<[u64; 23]>,
     entities: u32,
 }
 
 impl WalkTrace {
-    fn record(&mut self, now: f64, distance: f64, totals: [u64; 14]) {
-        let mut row = [0; 17];
+    fn record(&mut self, now: f64, distance: f64, totals: [u64; 18], cycles: Option<u64>) {
+        let mut row = [0; 23];
         row[0] = ((now - self.last) * 1e6).round() as u64;
         row[1] = (distance * 1000.).round() as u64;
         row[2] = u64::from(self.entities);
         for ((out, new), old) in row[3..].iter_mut().zip(totals).zip(self.previous) {
             *out = new.saturating_sub(old);
         }
+        // Keep v1's first 17 columns, followed by four VB times and
+        // the whole thread delta between consecutive completed frames.
+        if let Some(delta) = cycle_delta(self.last_cycles, cycles) {
+            row[21] = 1;
+            row[22] = delta;
+        }
+        self.last_cycles = cycles;
         self.rows.push(row);
         self.last = now;
         self.previous = totals;
     }
 
-    fn flush(&mut self, arm: char, end: u32, mut mark: impl FnMut(&str)) {
+    fn flush(&mut self, arm: char, end: u32, partial: bool, mut mark: impl FnMut(&str)) {
         use std::fmt::Write;
         // Bound each marker, and keep the per-frame data out of latest.log.
         for (part, rows) in self.rows.chunks(160).enumerate() {
-            let mut line = format!("DX9 walk frames v=1 arm={arm} end={end} part={part} samples=");
+            let mut line = format!(
+                "DX9 walk frames v=2 arm={arm} end={end} part={part} partial={partial} samples="
+            );
             for row in rows {
                 for value in row {
                     let _ = write!(line, "{value},");
@@ -333,7 +400,7 @@ impl WalkTrace {
             mark(&line);
         }
         self.rows.clear();
-        self.previous = [0; 14];
+        self.previous = [0; 18];
     }
 }
 
@@ -381,7 +448,7 @@ impl Trial {
             Test::Planes => {
                 ts_trial::sweep(elapsed - (self.slot as f64) * f64::from(PLANE_SLOT), base)
             }
-            Test::Auto | Test::Hwvp => ts_trial::sweep(elapsed, base),
+            Test::Auto | Test::Final | Test::Hwvp => ts_trial::sweep(elapsed, base),
             _ => base,
         };
         if self.measuring
@@ -441,7 +508,7 @@ impl Trial {
         };
         let wall = b.wall.iter().map(|&v| f64::from(v)).sum::<f64>();
         let line = format!(
-            "DX9 terrain block {tag} end={} late={:.3} n={n} wall_ms={wall:.3} frame_cpu_ms={:.3} p95={:.3} p99={:.3} worst={:.3} over50={} over100={} entities={} chunks={} backlog={} steps={} shifted={} turned={} distance={:.3} crossings={} samples={} vertex_sum={} bridged_sum={} thread_cycles={cycles} {jobs} {window}",
+            "DX9 terrain block {tag} end={} late={:.3} n={n} wall_ms={wall:.3} frame_cpu_ms={:.3} p95={:.3} p99={:.3} worst={:.3} over50={} over100={} entities={} chunks={} backlog={} steps={} shifted={} turned={} distance={:.3} crossings={} samples={} vertex_sum={} bridged_sum={} thread_cycles={cycles} {} {jobs} {window}",
             self.next,
             elapsed - f64::from(self.next),
             b.cpu,
@@ -461,6 +528,7 @@ impl Trial {
             b.samples,
             b.vertices,
             b.bridged,
+            b.conditions,
         );
         b.wall.clear();
         let wall = std::mem::take(&mut b.wall);
@@ -496,7 +564,7 @@ impl Game<'_> {
         self.profile
             .terrain
             .as_ref()
-            .is_some_and(|t| matches!(t.test, Test::Display | Test::Limit | Test::Hwvp))
+            .is_some_and(|t| t.test.automatic() && (t.test != Test::Pacing || t.slot > 0))
     }
 
     pub(in crate::game) fn dx9_original_limiter(&self) -> bool {
@@ -513,6 +581,12 @@ impl Game<'_> {
     ) -> Option<(i32, Pacing, i64, Instant)> {
         use horizon_client::window::LimiterClock;
         let trial = self.profile.terrain.as_mut()?;
+        if trial.measuring {
+            trial
+                .block
+                .conditions
+                .record(normal, self.focused, self.settings.vsync);
+        }
         let trace = trial.limit.as_mut()?;
         let selected = self.settings.horizon.pacing;
         let (target, policy) = if trial.test == Test::Display {
@@ -523,6 +597,10 @@ impl Game<'_> {
         };
         let cap = normal.min(target);
         if trial.test == Test::Limit {
+            trace
+                .costs
+                .conditions
+                .record(normal, self.focused, self.settings.vsync);
             trace.costs.before_wait = thread_cycles();
         }
         let left = if (1..260).contains(&cap) {
@@ -612,11 +690,21 @@ impl Game<'_> {
             self.notify(lines::hardware_required());
             return;
         }
-        if matches!(test, Test::Limit | Test::Display | Test::Hwvp)
-            && (self.settings.vsync
-                || self.settings.max_fps != 260
-                || self.options.frames.is_some()
-                || self.options.paced_by_split)
+        if !hw
+            && matches!(test, Test::Final | Test::WalkA | Test::WalkB)
+            && !renderer.supports_solid_faces()
+        {
+            self.notify(lines::terrain_sides());
+            return;
+        }
+        if matches!(
+            test,
+            Test::Limit | Test::Display | Test::Hwvp | Test::Final | Test::WalkA | Test::WalkB
+        ) && (self.settings.vsync
+            || self.settings.horizon.battery
+            || self.settings.max_fps != 260
+            || self.options.frames.is_some()
+            || self.options.paced_by_split)
         {
             self.notify(lines::dx9_limit_setup());
             return;
@@ -690,7 +778,7 @@ impl Game<'_> {
             } else if test == Test::Limit {
                 (
                     format!(
-                        "DX9 limit suite v=3 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
+                        "DX9 limit suite v=4 duration_s={seconds} slot_s={LIMIT_SLOT} warm_s={LIMIT_WARM} fields=gap_us,work_us,left_ns,wait_ns,avg_overshoot_ns,actual_cap"
                     ),
                     lines::dx9_limit(),
                 )
@@ -709,12 +797,15 @@ impl Game<'_> {
             return;
         }
         let version = match test {
+            Test::Final | Test::WalkA | Test::WalkB => 6,
             Test::Hwvp => 5,
             Test::Planes => 4,
             _ if hw => 3,
             _ => 2,
         };
-        let control = if matches!(test, Test::Hwvp | Test::Planes) {
+        let control = if !auto {
+            " walk_v=2".to_owned()
+        } else if matches!(test, Test::Hwvp | Test::Planes | Test::Final) {
             format!(
                 " lead_s={lead} order={}",
                 String::from_utf8_lossy(test.order(hw))
@@ -729,7 +820,9 @@ impl Game<'_> {
         ));
         self.advance_terrain_trial(now);
         self.notify(lines::started(Some(ProfileSide::Client)));
-        self.notify(if test == Test::Hwvp {
+        self.notify(if test == Test::Final {
+            lines::terrain_final()
+        } else if test == Test::Hwvp {
             lines::terrain_hwvp()
         } else if test == Test::Planes {
             lines::terrain_planes()
@@ -867,10 +960,10 @@ impl Game<'_> {
         }
         if let Some(walk) = &mut t.walk {
             if let Some(totals) = self.renderer.as_ref().and_then(|r| r.walk_totals()) {
-                walk.record(now, t.block.distance, totals);
+                walk.record(now, t.block.distance, totals, thread_cycles());
             }
             if second >= t.next {
-                walk.flush(t.arm, t.next, |line| {
+                walk.flush(t.arm, t.next, false, |line| {
                     self.profile.perf.mark(now, line);
                 });
             }
@@ -899,7 +992,7 @@ impl Game<'_> {
             // B and F share Fine geometry. The short test also keeps the
             // middle F→F boundary free of artificial section reloads.
             let reuse = match t.test {
-                Test::Hwvp => false,
+                Test::Hwvp | Test::Final => false,
                 Test::Planes => slot != 0,
                 _ => (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw),
             };
@@ -907,6 +1000,7 @@ impl Game<'_> {
             t.arm = arm;
             t.measuring = false;
             t.prepared = false;
+            t.next = 0;
             t.previous = None;
             t.block = Block::default();
             let (ts, solid) = if t.test == Test::Planes && arm == 'B' {
@@ -988,9 +1082,27 @@ impl Game<'_> {
                 ));
                 graphics = Some(format!("terrain {tag}"));
             }
-            // Align the manual walk with the profiler's five-second span blocks
-            // even if the initial uploads take longer than ten seconds.
-            let start = if auto {
+            // Use full sweeps after a slow reload. Report missed sweeps and
+            // keep the manual walk aligned with five-second profiler blocks.
+            let start = if t.test == Test::Final {
+                let due = second >= begin + warm_s
+                    && (second - begin - warm_s).is_multiple_of(10)
+                    && second != t.next;
+                if due && !t.prepared {
+                    t.next = second;
+                    self.terrain_mark(
+                        now,
+                        format!(
+                            "DX9 terrain missed {} from={second} dirty={} pending={} streaming={}",
+                            t.tag(),
+                            self.world.dirty_sections.len(),
+                            self.pending_uploads.len(),
+                            self.streaming.busy()
+                        ),
+                    );
+                }
+                due
+            } else if auto {
                 second >= begin + warm_s
             } else {
                 second.is_multiple_of(BLOCK)
@@ -999,20 +1111,24 @@ impl Game<'_> {
                 let _ = job_stats::take();
                 t.measuring = true;
                 t.block.start_cycles = thread_cycles();
-                if t.hw && !auto {
+                if !auto {
                     t.walk = Some(WalkTrace {
+                        last_cycles: t.block.start_cycles,
                         last: now,
                         rows: Vec::with_capacity(640),
                         ..Default::default()
                     });
                 }
-                t.next = if auto {
+                t.next = if auto && t.test != Test::Final {
                     begin + warm_s + BLOCK
                 } else {
                     second + BLOCK
                 };
                 t.next_snapshot = f64::from(second) + 0.5;
                 if let Some(r) = &mut self.renderer {
+                    if t.walk.is_some() {
+                        r.set_walk_trace(true);
+                    }
                     r.take_terrain_window(true);
                 }
                 self.terrain_mark(
@@ -1034,6 +1150,30 @@ impl Game<'_> {
         if let Some(phase) = graphics {
             self.record_dx9_graphics(now, &phase);
         }
+    }
+
+    // A manual stop usually falls between five-second boundaries. Save
+    // completed frames before ClientPerf closes. Keep the tail separate
+    // from complete pairs and do not charge chat/stop handling to it.
+    pub(super) fn flush_walk_tail(&mut self, now: f64) {
+        let Some(t) = &mut self.profile.terrain else {
+            return;
+        };
+        let Some(walk) = &mut t.walk else { return };
+        let Some(last) = walk.rows.last() else { return };
+        let summary = format!(
+            "DX9 walk tail arm={} end={} n={} distance_mm={} {}",
+            t.arm,
+            t.next,
+            walk.rows.len(),
+            last[1],
+            t.block.conditions,
+        );
+        let perf = &mut self.profile.perf;
+        walk.flush(t.arm, t.next, true, |line| {
+            perf.mark(now, line);
+        });
+        perf.mark(now, &summary);
     }
 
     pub(super) fn end_terrain_trial(&mut self) {
@@ -1062,6 +1202,9 @@ impl Game<'_> {
             if let Some(r) = &mut self.renderer {
                 r.take_ts_timing(false);
                 r.take_terrain_window(false);
+                if t.walk.is_some() {
+                    r.set_walk_trace(false);
+                }
                 if r.restore_terrain_modes() {
                     self.all_sections_changed();
                 }
@@ -1082,15 +1225,31 @@ mod tests {
             ..Default::default()
         };
         for i in 1..=161 {
-            walk.record(10. + (i as f64) * 0.01, 1., [i * 5; 14]);
+            walk.record(10. + (i as f64) * 0.01, 1., [i * 5; 18], Some(i * 19));
         }
         let mut lines = Vec::new();
-        walk.flush('A', 15, |s| lines.push(s.to_owned()));
+        walk.flush('A', 15, false, |s| lines.push(s.to_owned()));
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].matches(';').count(), 160);
-        assert!(lines[1].contains("end=15 part=1 samples=10000,1000,42,5,5,5,"));
-        walk.record(11.64, 0.25, [9; 14]);
-        assert_eq!(&walk.rows[0][..6], &[30000, 250, 42, 9, 9, 9]);
+        assert!(lines[1].contains("end=15 part=1 partial=false samples=10000,1000,42,5,5,5,"));
+        assert!(lines[1].ends_with(",5,5,5,5,1,19;"));
+        walk.record(11.64, 0.25, [9; 18], None);
+        assert_eq!(&walk.rows[0][17..], &[9, 9, 9, 9, 0, 0]);
+        walk.flush('A', 20, true, |s| lines.push(s.to_owned()));
+        assert!(lines[2].contains("partial=true samples=30000,250,42,9,9,9,"));
+        assert!(walk.rows.is_empty());
+    }
+
+    #[test]
+    fn conditions_report_effective_caps_and_focus() {
+        let mut conditions = Conditions::default();
+        conditions.record(260, true, false);
+        conditions.record(60, true, false);
+        conditions.record(10, false, true);
+        assert_eq!(
+            conditions.to_string(),
+            "cap_frames=3 capped=2 min_cap=10 unfocused=1 vsync_frames=1"
+        );
     }
 
     #[test]
@@ -1115,18 +1274,34 @@ mod tests {
     fn limiter_compares_sleep_and_spin_on_identical_pans() {
         use LimitMode::*;
         assert_eq!(LIMIT_SLOT - LIMIT_WARM, 10);
-        assert_eq!(LIMIT_SLOT * LIMIT.len() as u32, 120);
+        assert_eq!(LIMIT_SLOT * LIMIT.len() as u32, 288);
+        assert!(LIMIT.iter().eq(LIMIT.iter().rev()));
         assert_eq!(LIMIT[0].0, 260);
-        for cap in [100, 60, 200] {
+        for cap in [100, 60, 30, 200] {
             assert!(LIMIT.contains(&(cap, Original)));
             assert!(LIMIT.contains(&(cap, Efficient)));
         }
         assert_eq!(Original.policy(), Efficient.policy());
         assert_ne!(Precise.policy(), Efficient.policy());
-        for cap in [60, 100] {
-            assert!(LIMIT.contains(&(cap, Precise)));
+        for cap in [30, 60, 100] {
+            for mode in [Original, Efficient, Precise] {
+                assert_eq!(LIMIT.iter().filter(|&&x| x == (cap, mode)).count(), 2);
+            }
         }
-        assert_eq!(LIMIT.last(), Some(&(100, Efficient)));
+    }
+
+    #[test]
+    fn final_uses_main_and_the_active_device_policy_at_full_distance() {
+        let test = Test::parse("terrain_final").unwrap();
+        let (lead, slot, warm) = test.schedule();
+        assert!(test.automatic() && !test.cadence());
+        assert_eq!((slot - warm, lead + slot * FINAL.len() as u32), (20, 320));
+        for hw in [false, true] {
+            assert_eq!(test.order(hw), b"ABBAABBA");
+            assert!(modes('A', hw) == (TsMode::Pages, SolidMode::Fine));
+            assert!(modes('B', hw) == terrain_modes(!hw));
+            assert_eq!(test.arm(FINAL.len(), hw), None);
+        }
     }
 
     #[test]
