@@ -183,6 +183,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
             "terrain_hwvp",
             "terrain_auto",
             "terrain_final",
+            "ts_hwvp",
             "terrain_walk_a",
             "terrain_walk_b",
         ] {

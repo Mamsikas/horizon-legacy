@@ -64,6 +64,7 @@ pub(super) fn prepare(
                 job.input.mesh.as_ref().unwrap(),
                 hardware,
                 false,
+                None,
             )
         } else {
             Err("discarded section from the preceding world".into())

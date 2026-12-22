@@ -279,6 +279,10 @@ pub(super) fn terrain_final() -> Notice {
     say(tr("horizon.perf.terrain_final", &[]))
 }
 #[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn ts_hwvp() -> Notice {
+    say(tr("horizon.perf.ts_hwvp", &[]))
+}
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn terrain_sides() -> Notice {
     fail(tr("horizon.perf.terrain_sides", &[]))
 }

@@ -9,6 +9,8 @@ use std::{
 };
 
 mod clip;
+mod reuse;
+pub use reuse::AlphaBuilder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -16,6 +18,9 @@ pub enum TsMode {
     ViewTrim = 0,
     Spatial,
     Pages,
+    // HWVP trials only. Both use Spatial's exact cuts and eye traversal.
+    Reuse,
+    Batch,
 }
 
 /// Order counts plane crossings that rebuild ranges. Clip counts all sampled
@@ -270,6 +275,7 @@ impl std::ops::Deref for AlphaDraws<'_> {
 
 #[derive(Default)]
 pub struct AlphaPlan {
+    replay: Option<Box<reuse::Replay>>,
     view_clip: Option<Box<clip::ViewClip>>,
     pub build_times: Option<[Duration; 2]>,
     nodes: Vec<Node>,
@@ -302,6 +308,15 @@ impl DrawCache {
 }
 impl AlphaPlan {
     pub fn build(pages: &[Vec<Vertex>], vertices: &mut Vec<Vertex>) -> Result<Self, String> {
+        Self::build_in(pages, vertices, &mut Vec::new())
+    }
+
+    fn build_in(
+        pages: &[Vec<Vertex>],
+        vertices: &mut Vec<Vertex>,
+        quads: &mut Vec<Quad>,
+    ) -> Result<Self, String> {
+        quads.clear();
         let mut used = pages.iter().enumerate().filter(|(_, v)| !v.is_empty());
         if let Some((page, input)) = used.next()
             && used.next().is_none()
@@ -309,7 +324,6 @@ impl AlphaPlan {
         {
             return Ok(plan);
         }
-        let mut quads = Vec::new();
         let mut end = vertices.len();
         for (page, input) in pages.iter().enumerate() {
             let (parts, tail) = input.as_chunks::<4>();
@@ -328,7 +342,7 @@ impl AlphaPlan {
         }
         let mut plan = Self::default();
         if !quads.is_empty() {
-            plan.build_node(&mut quads, MAX_DEPTH, pages, vertices);
+            plan.build_node(quads, MAX_DEPTH, pages, vertices);
         }
         Ok(plan)
     }
@@ -593,6 +607,7 @@ impl AlphaPlan {
 
     pub fn bytes(&self) -> usize {
         self.clip_bytes()
+            + self.replay_bytes()
             + self.nodes.capacity() * size_of::<Node>()
             + self.runs.capacity() * size_of::<Run>()
             + self.levels.capacity() * size_of::<Level>()

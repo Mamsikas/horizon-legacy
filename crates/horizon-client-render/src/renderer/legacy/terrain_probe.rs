@@ -39,6 +39,21 @@ pub(super) struct Window {
     gap_tests: u64,
     gap_cut: u64,
     alpha: [u64; 4],
+    pub(super) ts_plans: u64,
+    pub(super) ts_plan_ns: u128,
+    pub(super) ts_sync_plans: u64,
+    pub(super) ts_sync_ns: u128,
+    pub(super) ts_quads: u64,
+    pub(super) ts_checked: u64,
+    pub(super) ts_reused: u64,
+    pub(super) ts_reused_ns: u128,
+    pub(super) ts_reused_quads: u64,
+    pub(super) ts_batch_builds: u64,
+    pub(super) ts_batch_build_ns: u128,
+    pub(super) ts_batch_hits: u64,
+    pub(super) ts_batch_bytes: u64,
+    pub(super) ts_batch_saved: u64,
+    pub(super) ts_batch_fallback: u64,
 }
 
 impl Renderer {
@@ -142,8 +157,26 @@ impl Renderer {
                 w.ib_builds, w.ib_hits, w.plain
             )
         });
+        let alpha = format!(
+            "ts_plans={} ts_plan_ns={} ts_sync_plans={} ts_sync_ns={} ts_quads={} ts_checked={} ts_reused={} ts_reused_ns={} ts_reused_quads={} ts_batch_builds={} ts_batch_build_ns={} ts_batch_hits={} ts_batch_bytes={} ts_batch_saved={} ts_batch_fallback={}",
+            w.ts_plans,
+            w.ts_plan_ns,
+            w.ts_sync_plans,
+            w.ts_sync_ns,
+            w.ts_quads,
+            w.ts_checked,
+            w.ts_reused,
+            w.ts_reused_ns,
+            w.ts_reused_quads,
+            w.ts_batch_builds,
+            w.ts_batch_build_ns,
+            w.ts_batch_hits,
+            w.ts_batch_bytes,
+            w.ts_batch_saved,
+            w.ts_batch_fallback,
+        );
         Some(format!(
-            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_cycle_frames={} encode_cycles={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw}{walk} weather_vertices={}",
+            "frames={} hidden={} cpu_frames={} cpu_ns={} encode_cycle_frames={} encode_cycles={} encode_ns={} present_ns={} upload_ns={} staged={} queue_ns={} convert_ns={} sync={} sync_ns={} sections={} draws={} binds={} mesh_bytes={} index_bytes={} solid_ib={} solid_draws={} hits={} cold={} direct={} faces={} edge_tests={} edge_cut={} detail_tests={} detail_cut={} gap_tests={} gap_cut={} ts_draws={} ts_binds={} ts_ranges={} ts_vertices={} resets={}{hw}{walk} weather_vertices={} {alpha}",
             w.frames,
             w.hidden,
             w.cpu_frames,
@@ -196,19 +229,27 @@ impl Renderer {
         let mut spatial = 0usize;
         let mut bounds = 0usize;
         let mut solid = 0usize;
+        let (mut replay, mut batch_cpu, mut batch_ib) = (0usize, 0usize, 0u64);
         for section in self.sections.values() {
             stale += usize::from(section.modes != expected);
             solid += usize::from(!section.solid.is_empty());
             bounds += usize::from(section.solid_bounds.is_some());
+            let (cpu, ib) = section.ts_batch_bytes();
+            batch_cpu += cpu;
+            batch_ib += ib;
             match &section.translucent {
                 mesh::Alpha::Pages(_) => pages += 1,
-                mesh::Alpha::Spatial(_) => spatial += 1,
+                mesh::Alpha::Spatial(plan) => {
+                    spatial += 1;
+                    replay += plan.replay_bytes();
+                }
                 mesh::Alpha::Empty => {}
             }
         }
         let (clip, timed, order, index) = self.ts_plan_inventory();
         format!(
-            "stale={stale} solid={solid} bounds={bounds} pages={pages} spatial={spatial} clip_bytes={clip} timed={timed} order_ns={} clip_ns={} face_bytes={} edge_bytes={} detail_bytes={} mesh_bytes={} gpu_bytes={} plan_bytes={} resets={}",
+            "stale={stale} ts_mode={} ts_replay_bytes={replay} ts_batch_cpu={batch_cpu} ts_batch_ib={batch_ib} solid={solid} bounds={bounds} pages={pages} spatial={spatial} clip_bytes={clip} timed={timed} order_ns={} clip_ns={} face_bytes={} edge_bytes={} detail_bytes={} mesh_bytes={} gpu_bytes={} plan_bytes={} resets={}",
+            expected[0],
             order.as_nanos(),
             index.as_nanos(),
             self.solid_face_bytes(),

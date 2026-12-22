@@ -30,12 +30,21 @@ pub(in super::super) struct Scratch {
     vertices: Vec<dx::Vertex>,
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
+    alpha_builder: Option<dx::AlphaBuilder>,
     pub(in super::super) solid_mode: Arc<std::sync::atomic::AtomicU8>,
     pub(in super::super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
     honey: Option<honey::Layers>,
     software_vertices: bool,
 }
+pub(in super::super) struct AlphaCost {
+    pub elapsed: Duration,
+    pub checked: bool,
+    pub reused: bool,
+    pub quads: u64,
+}
+
 pub(in super::super) struct Converted {
+    pub alpha_cost: Option<AlphaCost>,
     pub modes: [u8; 2],
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
@@ -71,6 +80,10 @@ impl Scratch {
             .sum::<usize>()
             + self.vertices.capacity() * size_of::<dx::Vertex>()
             + self.shadow.capacity()
+            + self
+                .alpha_builder
+                .as_ref()
+                .map_or(0, dx::AlphaBuilder::scratch_bytes)
             + self.transforms.capacity() * size_of::<dx::AtlasUv>()
     }
     pub fn prepare(
@@ -80,6 +93,7 @@ impl Scratch {
         mesh: &SectionMesh,
         hardware: bool,
         defer_shadow: bool,
+        previous: Option<&mut dx::AlphaPlan>,
     ) -> std::result::Result<Converted, String> {
         let mut phases = crate::spans::laps();
         if self.transforms.is_empty() {
@@ -269,13 +283,38 @@ impl Scratch {
                 append_translucent(input)?;
             }
         }
-        let translucent = if quads.is_empty() {
+        // Same outer timer in A/B/C/D. Include validation and copying the new
+        // vertex payload on hits, exclude the common texture mapping above.
+        let timed = !self.software_vertices && !quads.is_empty() && crate::spans::recording_here();
+        let checked = previous
+            .as_ref()
+            .is_some_and(|plan| plan.replay_bytes() != 0);
+        let mut reused = false;
+        let packed_from = vertices.len();
+        let start = timed.then(Instant::now);
+        let mut translucent = if quads.is_empty() {
             Alpha::Empty
         } else if pages_only {
             Alpha::Pages(Box::new((
                 dx::append_texture_pages(&self.groups[..pages], vertices)?,
                 Default::default(),
             )))
+        } else if !self.software_vertices
+            && (ts_mode == dx::TsMode::Reuse as u8 || ts_mode == dx::TsMode::Batch as u8)
+        {
+            let (plan, hit) = self
+                .alpha_builder
+                .get_or_insert_with(Default::default)
+                .prepare(&self.groups[..pages], vertices, previous)?;
+            reused = hit;
+            Alpha::Spatial(Box::new(plan))
+        } else if timed && ts_mode == dx::TsMode::Spatial as u8 {
+            // One clock pair in every HWVP arm. The inventory below can
+            // use the same measurement instead of nesting another timer.
+            Alpha::Spatial(Box::new(dx::AlphaPlan::build(
+                &self.groups[..pages],
+                vertices,
+            )?))
         } else {
             let plan = dx::AlphaPlan::build_measured(
                 &self.groups[..pages],
@@ -285,6 +324,16 @@ impl Scratch {
             )?;
             Alpha::Spatial(Box::new(plan))
         };
+        let alpha_cost = start.map(|start| AlphaCost {
+            elapsed: start.elapsed(),
+            checked,
+            reused,
+            quads: ((vertices.len() - packed_from) / 4) as u64,
+        });
+        if let (Some(cost), Alpha::Spatial(plan)) = (&alpha_cost, &mut translucent) {
+            plan.build_times
+                .get_or_insert([cost.elapsed, Duration::ZERO]);
+        }
         for v in vertices.iter_mut() {
             for axis in 0..3 {
                 v.pos[axis] += offset[axis];
@@ -300,6 +349,7 @@ impl Scratch {
         });
         phases.lap("d3d9_mesh_shadow");
         Ok(Converted {
+            alpha_cost,
             modes: [ts_mode, solid_mode as u8],
             solid,
             solid_bounds,

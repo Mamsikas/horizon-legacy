@@ -478,3 +478,160 @@ fn timing_counts_order_misses_and_every_trim_and_keeps_the_draw_sequence() {
         }
     }
 }
+
+fn compare_rebuilds() -> impl FnMut(&Pages, usize, bool) {
+    let mut builder = AlphaBuilder::default();
+    let mut previous = AlphaPlan::default();
+    move |pages, prefix, expect_hit| {
+        let mut packed = vec![pages[0][0]; prefix];
+        let mut reference = packed.clone();
+        let baseline = AlphaPlan::build(pages, &mut reference).unwrap();
+        let (plan, hit) = builder
+            .prepare(pages, &mut packed, Some(&mut previous))
+            .unwrap();
+        assert_eq!(hit, expect_hit);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&packed),
+            bytemuck::cast_slice::<_, u8>(&reference)
+        );
+        // End at the next update's first eye to catch stale absolute offsets on a hit.
+        for eye in [
+            [4., 3., -2.],
+            [-4., -2., 2.],
+            [0., 0., 0.],
+            [1. - MARGIN, 0.5, 0.5],
+            [1. - MARGIN * 2., 0.5, 0.5],
+            [1., 1., 1.],
+            [4., 3., -2.],
+        ] {
+            let ranges = |p: &AlphaPlan| {
+                p.draws(eye)
+                    .iter()
+                    .map(|r| (r.page, r.first, r.count))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ranges(&plan),
+                ranges(&baseline),
+                "eye={eye:?}, prefix={prefix}"
+            );
+        }
+        previous = plan;
+    }
+}
+
+#[test]
+fn reused_plan_matches_fresh_build_across_section_edits_and_rebases() {
+    let mut pages = vec![vec![], vec![], vec![]];
+    for x in 0..5 {
+        let lo = x as f32;
+        cube(&mut pages, 0, [lo, 0., 0.], [lo + 1., 1., 1.], 1);
+        cube(
+            &mut pages,
+            2,
+            [lo + 0.125, 0.125, 0.125],
+            [lo + 0.875, 0.875, 0.875],
+            2,
+        );
+    }
+    let mut check = compare_rebuilds();
+    check(&pages, 12, false);
+    for (i, v) in pages.iter_mut().flatten().enumerate() {
+        v.color = i as u32;
+        v.light = [i as f32 / 256., 0.75];
+        v.uv.swap(0, 1);
+    }
+    check(&pages, 12, true);
+    check(&pages, 96, true);
+    check(&pages, 0, true);
+
+    // Change the winding without changing bounds, then make a sloped face.
+    pages[0][..4].reverse();
+    check(&pages, 0, false);
+    pages[2].last_mut().unwrap().pos[2] += 0.0625;
+    check(&pages, 0, false);
+    check(&pages, 4, true);
+    // Identical flattened input with a different page partition.
+    pages.swap(1, 2);
+    check(&pages, 4, false);
+    check(&pages, 4, true);
+    pages[1].truncate(4);
+    check(&pages, 4, false);
+    check(&pages, 4, true);
+}
+
+#[test]
+fn sheet_fallback_drops_the_previous_volume_order() {
+    let mut pages = vec![vec![]];
+    for x in 0..12 {
+        let x = x as f32;
+        quad(
+            &mut pages,
+            0,
+            [[x, 0., 0.], [x, 0., 1.], [x + 1., 0., 1.], [x + 1., 0., 0.]],
+            3,
+        );
+    }
+    let mut check = compare_rebuilds();
+    for (y, hit) in [
+        (0.25, false),
+        (0.25, true),
+        (0., false),
+        (0., false),
+        (0.25, false),
+    ] {
+        pages[0][0].pos[1] = y;
+        check(&pages, 8, hit);
+    }
+}
+
+#[test]
+fn replay_budget_only_limits_metadata_and_is_returned_on_drop() {
+    let mut pages = vec![vec![], vec![]];
+    for x in 0..16 {
+        for z in 0..16 {
+            let (x, z) = (x as f32, z as f32);
+            cube(
+                &mut pages,
+                (x as usize) % 2,
+                [x, 0., z],
+                [x + 1., 1., z + 1.],
+                1,
+            );
+        }
+    }
+    let mut builder = AlphaBuilder::default();
+    let mut expected = vec![];
+    AlphaPlan::build(&pages, &mut expected).unwrap();
+    let mut held = Vec::new();
+    let mut total = 0;
+    loop {
+        let mut v = vec![];
+        let (plan, hit) = builder
+            .prepare(&pages, &mut v, Some(&mut AlphaPlan::default()))
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&v),
+            bytemuck::cast_slice::<_, u8>(&expected)
+        );
+        if plan.replay_bytes() == 0 {
+            break;
+        }
+        total += plan.replay_bytes();
+        assert!(total <= 4 << 20);
+        held.push(plan);
+    }
+    assert!(!held.is_empty());
+    drop(held);
+    let (mut plan, _) = builder
+        .prepare(&pages, &mut vec![], Some(&mut AlphaPlan::default()))
+        .unwrap();
+    let mut v = vec![];
+    let (_, hit) = builder.prepare(&pages, &mut v, Some(&mut plan)).unwrap();
+    assert!(hit);
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&v),
+        bytemuck::cast_slice::<_, u8>(&expected)
+    );
+}

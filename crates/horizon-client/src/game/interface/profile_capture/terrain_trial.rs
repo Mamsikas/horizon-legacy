@@ -25,6 +25,10 @@ const HWVP_SLOT: u32 = 30;
 // complete mesh reload, 20 s to settle and two identical 10 s sweeps.
 const FINAL: &[u8] = b"ABBAABBA";
 const FINAL_SLOT: u32 = 40;
+// Four local comparisons with the same warmup and motion as terrain_final.
+// Each arm occupies every position once. Within the four groups, each
+// ordered pair of different arms occurs exactly once as neighbours.
+const TS_HWVP: &[u8] = b"ABDCBCADCDBADACB";
 const SHORT_START: usize = HW_ORDER.len() - 4;
 const SHORT_CHUNKS: i32 = 2;
 // One copy of every permutation. Pair each triple locally, with each
@@ -90,6 +94,7 @@ const BLOCK: u32 = 5;
 pub(super) enum Test {
     Auto,
     Final,
+    TsHwvp,
     Hwvp,
     Planes,
     Pacing,
@@ -104,6 +109,7 @@ impl Test {
         Some(match s {
             "terrain_auto" => Self::Auto,
             "terrain_final" => Self::Final,
+            "ts_hwvp" => Self::TsHwvp,
             "terrain_hwvp" => Self::Hwvp,
             "terrain_planes" => Self::Planes,
             "dx9_pacing" => Self::Pacing,
@@ -116,7 +122,11 @@ impl Test {
     }
 
     fn automatic(self) -> bool {
-        matches!(self, Self::Auto | Self::Final | Self::Hwvp | Self::Planes) || self.cadence()
+        !matches!(self, Self::WalkA | Self::WalkB)
+    }
+
+    fn full_sweeps(self) -> bool {
+        matches!(self, Self::Final | Self::TsHwvp)
     }
 
     fn cadence(self) -> bool {
@@ -126,7 +136,7 @@ impl Test {
     fn schedule(self) -> (u32, u32, u32) {
         match self {
             Self::Planes => (PLANE_LEAD, PLANE_SLOT, PLANE_WARM),
-            Self::Final => (0, FINAL_SLOT, WARM),
+            Self::Final | Self::TsHwvp => (0, FINAL_SLOT, WARM),
             Self::Hwvp => (0, HWVP_SLOT, WARM),
             _ => (0, SLOT, WARM),
         }
@@ -135,6 +145,7 @@ impl Test {
     fn order(self, hw: bool) -> &'static [u8] {
         match self {
             Self::Final => FINAL,
+            Self::TsHwvp if hw => TS_HWVP,
             Self::Planes => PLANES,
             Self::Hwvp if hw => HWVP,
             Self::Auto if hw => HW_ORDER,
@@ -146,11 +157,21 @@ impl Test {
     fn arm(self, slot: usize, hw: bool) -> Option<char> {
         match self {
             Self::Pacing | Self::Limit | Self::Display => None,
-            Self::Auto | Self::Final | Self::Hwvp | Self::Planes => {
+            Self::Auto | Self::Final | Self::TsHwvp | Self::Hwvp | Self::Planes => {
                 self.order(hw).get(slot).copied().map(char::from)
             }
             Self::WalkA => Some('A'),
             Self::WalkB => Some('B'),
+        }
+    }
+
+    fn arm_modes(self, arm: char, hw: bool) -> (TsMode, SolidMode) {
+        match (self, arm) {
+            (Self::TsHwvp, 'C') => (TsMode::Reuse, SolidMode::Fine),
+            (Self::TsHwvp, 'D') => (TsMode::Batch, SolidMode::Fine),
+            // Keep the face metadata but skip every plane check.
+            (Self::Planes, 'B') => (TsMode::Spatial, SolidMode::HwBaseline),
+            _ => modes(arm, hw),
         }
     }
 }
@@ -448,7 +469,7 @@ impl Trial {
             Test::Planes => {
                 ts_trial::sweep(elapsed - (self.slot as f64) * f64::from(PLANE_SLOT), base)
             }
-            Test::Auto | Test::Final | Test::Hwvp => ts_trial::sweep(elapsed, base),
+            Test::Auto | Test::Final | Test::TsHwvp | Test::Hwvp => ts_trial::sweep(elapsed, base),
             _ => base,
         };
         if self.measuring
@@ -684,7 +705,7 @@ impl Game<'_> {
         if !hw
             && matches!(
                 test,
-                Test::Planes | Test::Pacing | Test::Display | Test::Hwvp
+                Test::Planes | Test::Pacing | Test::Display | Test::Hwvp | Test::TsHwvp
             )
         {
             self.notify(lines::hardware_required());
@@ -699,7 +720,13 @@ impl Game<'_> {
         }
         if matches!(
             test,
-            Test::Limit | Test::Display | Test::Hwvp | Test::Final | Test::WalkA | Test::WalkB
+            Test::Limit
+                | Test::Display
+                | Test::Hwvp
+                | Test::Final
+                | Test::TsHwvp
+                | Test::WalkA
+                | Test::WalkB
         ) && (self.settings.vsync
             || self.settings.horizon.battery
             || self.settings.max_fps != 260
@@ -797,6 +824,7 @@ impl Game<'_> {
             return;
         }
         let version = match test {
+            Test::TsHwvp => 7,
             Test::Final | Test::WalkA | Test::WalkB => 6,
             Test::Hwvp => 5,
             Test::Planes => 4,
@@ -805,7 +833,7 @@ impl Game<'_> {
         };
         let control = if !auto {
             " walk_v=2".to_owned()
-        } else if matches!(test, Test::Hwvp | Test::Planes | Test::Final) {
+        } else if matches!(test, Test::Hwvp | Test::Planes | Test::Final | Test::TsHwvp) {
             format!(
                 " lead_s={lead} order={}",
                 String::from_utf8_lossy(test.order(hw))
@@ -820,7 +848,9 @@ impl Game<'_> {
         ));
         self.advance_terrain_trial(now);
         self.notify(lines::started(Some(ProfileSide::Client)));
-        self.notify(if test == Test::Final {
+        self.notify(if test == Test::TsHwvp {
+            lines::ts_hwvp()
+        } else if test == Test::Final {
             lines::terrain_final()
         } else if test == Test::Hwvp {
             lines::terrain_hwvp()
@@ -992,7 +1022,7 @@ impl Game<'_> {
             // B and F share Fine geometry. The short test also keeps the
             // middle F→F boundary free of artificial section reloads.
             let reuse = match t.test {
-                Test::Hwvp | Test::Final => false,
+                Test::Hwvp | Test::Final | Test::TsHwvp => false,
                 Test::Planes => slot != 0,
                 _ => (t.hw && auto && slot > SHORT_START) || keep_mesh(t.arm, arm, t.hw),
             };
@@ -1003,12 +1033,7 @@ impl Game<'_> {
             t.next = 0;
             t.previous = None;
             t.block = Block::default();
-            let (ts, solid) = if t.test == Test::Planes && arm == 'B' {
-                // Keep the face metadata but skip every plane check.
-                (TsMode::Spatial, SolidMode::HwBaseline)
-            } else {
-                modes(arm, t.hw)
-            };
+            let (ts, solid) = t.test.arm_modes(arm, t.hw);
             if let Some(r) = &mut self.renderer {
                 r.take_terrain_window(!reuse);
                 r.take_ts_timing(reuse);
@@ -1084,7 +1109,7 @@ impl Game<'_> {
             }
             // Use full sweeps after a slow reload. Report missed sweeps and
             // keep the manual walk aligned with five-second profiler blocks.
-            let start = if t.test == Test::Final {
+            let start = if t.test.full_sweeps() {
                 let due = second >= begin + warm_s
                     && (second - begin - warm_s).is_multiple_of(10)
                     && second != t.next;
@@ -1119,7 +1144,7 @@ impl Game<'_> {
                         ..Default::default()
                     });
                 }
-                t.next = if auto && t.test != Test::Final {
+                t.next = if auto && !t.test.full_sweeps() {
                     begin + warm_s + BLOCK
                 } else {
                     second + BLOCK
@@ -1302,6 +1327,37 @@ mod tests {
             assert!(modes('B', hw) == terrain_modes(!hw));
             assert_eq!(test.arm(FINAL.len(), hw), None);
         }
+    }
+
+    #[test]
+    fn ts_hwvp_compares_four_orders_with_fixed_solid_and_full_sweeps() {
+        let test = Test::parse("ts_hwvp").unwrap();
+        assert!(test.automatic() && test.full_sweeps() && !test.cadence());
+        assert_eq!(test.arm(0, false), None);
+        assert_eq!(test.arm(16, true), None);
+        let (lead, slot, warm) = test.schedule();
+        let order = test.order(true);
+        assert_eq!(
+            (lead + slot * order.len() as u32, warm, slot - warm),
+            (640, 20, 20)
+        );
+        let modes = [TsMode::Pages, TsMode::Spatial, TsMode::Reuse, TsMode::Batch];
+        for (&arm, ts) in b"ABCD".iter().zip(modes) {
+            assert!(test.arm_modes(char::from(arm), true) == (ts, SolidMode::Fine));
+        }
+        assert!(order.windows(2).all(|w| w[0] != w[1]));
+        for i in 0..4 {
+            let mut group = order[4 * i..4 * i + 4].to_vec();
+            let mut position: Vec<_> = order[i..].iter().copied().step_by(4).collect();
+            for arms in [&mut group, &mut position] {
+                arms.sort_unstable();
+                assert_eq!(arms.as_slice(), b"ABCD");
+            }
+        }
+        let mut pairs: Vec<_> = order.chunks_exact(4).flat_map(|r| r.windows(2)).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        assert_eq!(pairs.len(), 12);
     }
 
     #[test]

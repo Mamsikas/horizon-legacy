@@ -1,5 +1,82 @@
 # DX9 translucent terrain trial
 
+## HWVP A/B/C/D on the Radeon HD 4570
+
+In the v6 trial on the Athlon II M320, spatial TS reduced the sampled
+GPU interval but cost 2.65% FPS in the mall and 1.43% at the warehouse
+(total throughput). The mall recorded 7,062 vs 7,051 synchronous
+conversions. Across four local pairs the atlas stage, which includes
+building the spatial plan, took 170–184 µs more per synchronous conversion.
+The separate translucent pass took 0.051 ms more per frame in the mall and
+0.088 ms more at the warehouse (paired medians).
+
+Run `/profiler start client ts_hwvp` once in the mall and once at the
+warehouse from the same positions and directions as v6. Use DX9 HWVP,
+nine chunks, FOV 90, fog on, 1366×768, 32-bit colour, exclusive fullscreen
+at 60 Hz, VSync and Battery Mode off, unlimited framerate. Leave at least
+1.5 blocks of clearance on either side, stay in focus and leave the camera
+alone. The test only transforms the rendered camera. It stops automatically
+and restores the regular policy, including on manual cancellation.
+Keep the two client profiles and the session log.
+
+The v7 schedule is `ABDC BCAD CDBA DACB`. Each of four local groups
+contains every arm once. Each arm occupies each position once. Every
+40 s slot starts with a full mesh reload. After 20 s of warmup two complete
+10 s turns with sideways motion are measured, split into four 5 s blocks.
+Each capture takes 10 min 40 s. All arms keep the same Fine HWVP Solid,
+Entity path, presentation and graphics settings.
+
+| Arm | TS mode | What changes |
+| --- | --- | --- |
+| A | Pages (2) | Terrain control from main at ae1211cb0b, including page ordering and honey handling |
+| B | Spatial (1) | Existing HWVP default, spatial partition without extra view clipping |
+| C | Reuse (3) | B with reusable build scratch and exact plan reuse on resident edits |
+| D | Batch (4) | C with an ordered index buffer for compatible ranges |
+
+C reuses a plan only after matching each atlas page length and every
+component of every vertex position bit for bit in input order. It copies
+the new vertices in the recorded permutation, rebases offsets when Solid
+changes length and invalidates the eye-dependent ranges. Geometry edits
+take the ordinary spatial builder. The first replacement can populate
+the metadata. Streaming jobs, single sheets and plans outside 8–4,096
+quads keep no replay data. The 4 MiB budget only limits extra metadata.
+
+D walks the already ordered output of C. It joins consecutive runs with
+the same atlas page inside a single resident slice, preserving even the
+order within a page. It requires at least two source ranges per group
+on average. Reuse requires identical ordered ranges and current buffer
+placement. Unsupported spans or index allocation failure fall back to C
+before submitting any part of a batch. A is a performance baseline.
+Use B as the visual reference for C and D.
+
+### Reading v7 profiles
+
+Compare B−A, C−B, D−C and the candidates against A in each local group.
+Retain all paired differences and their medians. Compute aggregate FPS
+from frame and wall totals. Check for four complete blocks per slot,
+correct modes, stale sections, reload delays, caps, focus, weather,
+population, camera motion, resets and GPU counter coverage as in
+[the v6 protocol](legacy-d3d9-solid.md#terrain-v6). Do not combine
+warmup rebuilds with steady-state uploads.
+
+* `ts_plans`, `ts_quads` and `ts_plan_ns` cover the packing of nonempty
+  transparent inputs after atlas mapping, including building or validating
+  the order and copying vertices. They cover installed worker and synchronous
+  conversions. `ts_sync_plans` and `ts_sync_ns` isolate the synchronous
+  subset. These times overlap conversion and upload counters.
+* `ts_checked` counts comparisons against stored geometry. `ts_reused`,
+  `ts_reused_quads` and `ts_reused_ns` describe the exact hits. Compare
+  total synchronous cost per update and per frame, including misses.
+* `ts_batch_builds`, `ts_batch_hits`, `ts_batch_bytes` and
+  `ts_batch_saved` count new buffers, reuse, uploaded bytes and saved calls.
+  `ts_batch_fallback` counts failed packing or creation attempts.
+  `ts_batch_build_ns` includes those attempts. Check against `ts_ranges`,
+  `ts_draws`, `ts_vertices`, encode cycles, GPU intervals and frame tails.
+  Index creation time is already part of the translucent pass.
+* Inventory records `ts_mode`, `ts_replay_bytes`, `ts_batch_cpu` and
+  `ts_batch_ib` at the warmup snapshot. Compare captures from the same scene.
+  Neither equal vertex totals nor fewer draw calls alone establish accuracy.
+
 ## TS1 results on the GMA3150
 
 TS1 was the reference for the TS2 experiment. All four client captures have six
