@@ -1,5 +1,4 @@
 use super::*;
-mod alpha_batch;
 mod arrival;
 mod compact;
 pub(super) mod convert;
@@ -61,7 +60,6 @@ pub(super) struct Section {
     pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
     pub translucent: Alpha,
-    ts_batch: std::cell::RefCell<Option<Box<alpha_batch::Batch>>>,
     pub vertices: Arc<dx::MeshData>,
     pub gpu: Vec<GpuSlice>,
     pub retry_after: u64,
@@ -251,7 +249,6 @@ impl Section {
     }
 }
 pub(super) type RegionKey = (i32, i32, i32);
-#[derive(Clone, PartialEq, Eq)]
 pub(super) struct GpuSlice {
     pub arena: u64,
     pub first: u32,
@@ -652,7 +649,7 @@ impl Renderer {
         // A replacement can take ownership of the old partition only in
         // the same trial arm. Worker jobs always build independently.
         let previous = if !mesh.translucent.is_empty()
-            && (mode == dx::TsMode::Reuse as u8 || mode == dx::TsMode::Batch as u8)
+            && dx::TsMode::replays(mode)
             && let Some(old) = self.sections.get_mut(&key)
             && old.modes[0] == mode
             && let Alpha::Spatial(plan) = &mut old.translucent
@@ -677,7 +674,13 @@ impl Renderer {
                 w.ts_sync_plans += 1;
             }
         }
+        let transfer = ready.modes[0] == dx::TsMode::Transfer as u8
+            && self.device.compact_vertices()
+            && self.hardware_vp();
         let gpu = self.apply_converted(key, ready);
+        if transfer && self.upload_single(key, &gpu) {
+            return Ok(());
+        }
         let mut batch = dx::UploadBatch::new(self.device.max_vertices())?;
         self.queue_arrival(&mut batch, key, &gpu)?;
         self.commit_arrivals(batch);
@@ -687,7 +690,7 @@ impl Renderer {
         &mut self,
         key: SectionKey,
         mut ready: convert::Converted,
-    ) -> dx::EncodedVertices {
+    ) -> convert::Upload {
         let defer = self.compactor.as_mut().is_some_and(|worker| {
             worker.shadow_queue.cancel(key);
             ready.shadow.compression_pending()
@@ -699,6 +702,7 @@ impl Renderer {
             ready.shadow = Arc::new(self.convert_scratch.compress(&ready.shadow).unwrap());
         }
         let convert::Converted {
+            pack_time,
             alpha_cost,
             modes,
             solid,
@@ -713,6 +717,20 @@ impl Renderer {
             visibility,
             gpu,
         } = ready;
+        if let (Some(w), Some(elapsed)) = (&mut self.terrain_probe, pack_time) {
+            w.pack_ns += elapsed.as_nanos();
+            w.pack_calls += 1;
+            w.pack_fast += u64::from(dx::TsMode::repacks(modes[0]));
+            w.pack_bytes += gpu.bytes().len() as u64;
+            if matches!(&gpu, convert::Upload::Shared(_)) {
+                w.shadow_saved += gpu.bytes().len() as u64;
+            }
+            match gpu.encoding() {
+                dx::VertexEncoding::Compact => w.pack20 += gpu.len() as u64,
+                dx::VertexEncoding::Wide => w.pack28 += gpu.len() as u64,
+                dx::VertexEncoding::Full => w.pack32 += gpu.len() as u64,
+            }
+        }
         if let (Some(w), Some(cost)) = (&mut self.terrain_probe, alpha_cost) {
             w.ts_plans += 1;
             w.ts_plan_ns += cost.elapsed.as_nanos();
@@ -748,7 +766,6 @@ impl Renderer {
                 solid_clusters,
                 edge_boxes,
                 translucent,
-                ts_batch: Default::default(),
                 vertices: shadow,
                 gpu: Vec::new(),
                 retry_after: 0,
@@ -769,7 +786,6 @@ impl Renderer {
         let Some(section) = self.sections.get_mut(&key) else {
             return;
         };
-        section.ts_batch.get_mut().take();
         let slices = std::mem::take(&mut section.gpu);
         let mut empty = Vec::new();
         for slice in slices {
@@ -919,7 +935,6 @@ impl Renderer {
             self.gpu_mesh_bytes = 0;
             for section in self.sections.values_mut() {
                 section.gpu.clear();
-                section.ts_batch.get_mut().take();
                 section.retry_after = 0;
             }
         }
@@ -1302,7 +1317,6 @@ mod tests {
             solid_clusters: Box::default(),
             edge_boxes: Default::default(),
             translucent: Alpha::Empty,
-            ts_batch: Default::default(),
             vertices: Arc::new(dx::MeshData::new(&[])),
             gpu: Vec::new(),
             retry_after: 0,

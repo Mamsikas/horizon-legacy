@@ -77,7 +77,7 @@ pub use world_size::world_buffer_size;
 mod glint;
 pub use glint::{ArmorGlint, glint_color, glint_pixels};
 
-/// One policy for initial conversion, restoration after profiling, and arm B.
+/// One policy for initial conversion, restoration after profiling, and terrain_final arm B.
 /// Use the VP mode of the actual device, including hardware fallback.
 pub fn terrain_modes(software: bool) -> (TsMode, SolidMode) {
     if software {

@@ -47,19 +47,6 @@ impl Renderer {
                     .sum::<u64>(),
             ),
             (
-                "D3D9 ordered translucent indices (managed)",
-                if self
-                    .convert_scratch
-                    .ts_mode
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == dx::TsMode::Batch as u8
-                {
-                    self.sections.values().map(|s| s.ts_batch_bytes().1).sum()
-                } else {
-                    0
-                },
-            ),
-            (
                 "D3D9 sprite pages (managed)",
                 self.sprites.pages.iter().map(|p| p.bytes).sum(),
             ),
@@ -82,7 +69,6 @@ impl Renderer {
                                 + 2 * size_of::<usize>()
                                 + s.solid.capacity() * size_of::<mesh::Packet>()
                                 + s.translucent.bytes()
-                                + s.ts_batch_bytes().0
                                 + s.gpu.capacity() * size_of::<mesh::GpuSlice>()
                         })
                         .sum::<usize>(),

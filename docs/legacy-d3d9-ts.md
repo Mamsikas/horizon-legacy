@@ -2,6 +2,94 @@
 
 ## HWVP A/B/C/D on the Radeon HD 4570
 
+### Current test (v8)
+
+Run `/profiler start client ts_hwvp` once at the usual mall viewpoint
+and once at the warehouse on the M320 / Radeon HD 4570. The FOV was **70**
+in both the v6 and v7 Radeon recordings. Keep nine chunks, FOV 70, fog on,
+1366×768, 32-bit colour, exclusive fullscreen at 60 Hz, VSync and Battery
+Mode off, unlimited FPS. Start in the usual direction with at least 1.5
+blocks clear on either side and leave the camera alone. Keep focus. Each
+capture takes 10 min 40 s. Save the two location-labelled client profiles
+and the log. The trial restores the regular settings and camera on completion
+or cancellation. Ordinary play and the software VP path retain their policies.
+
+| Arm | `ts_mode` | What changes |
+| --- | --- | --- |
+| A | 2 | Page-order terrain control from main at ae1211cb0b |
+| B | 3 | Exact plan reuse (v7 C) with the existing scalar encoder |
+| C | 4 | B plus bit-exact SSE2 terrain vertex packing |
+| D | 5 | C plus sharing the packed data during synchronous uploads |
+
+All arms keep Fine Solid. B, C and D submit the same spatial order through
+the shared quad index buffer. C and D use the same packing on worker and
+render threads. A failed narrowing check selects the wider format for the
+whole mesh. As in the scalar path, a vertex can require 28 or 32 bytes.
+D shares the immutable packed buffer with the pending CPU shadow when
+compression is deferred. A synchronous replacement fitting one page can
+upload directly from the same buffer. Device loss, residency, revision
+and budget checks still apply. Multi-page sections keep the page splitter.
+The worker still groups new arrivals across sections.
+
+The schedule is unchanged from v7 below. Compare B−A, C−B, D−C and
+C/D against A within each group. Keep reloads separate from the moving
+camera measurements. Check the v8 suite marker, active modes, absence of
+stale sections, equal camera sweeps and graphics settings.
+
+* `pack_calls`, `pack_ns` and `pack_bytes` cover installed HWVP terrain
+  conversions with the hardware pipeline enabled, including worker jobs.
+  `pack_fast` counts calls selecting the new encoder. Non-SSE2 targets keep
+  the scalar fallback. Check the build architecture and actual VS2 support.
+* `pack20`, `pack28` and `pack32` count vertices by stride. The sum of
+  each count times its stride must equal `pack_bytes`. Compare pack time
+  per vertex as well as total frame cost and encode cycles.
+* `shadow_saved` and `page_saved` count bytes of CPU copies avoided at two
+  different steps. The same payload can contribute to both. GPU transfers
+  still happen. Compare `sync_ns`, `upload_ns`, the mesh spans and frame
+  tails. The nested counters overlap.
+
+### Radeon v7 results
+
+Both captures at b69613fa11 had 16 complete slots and 64 measured blocks
+each. No missed blocks, stale sections, weather, cap, focus loss or resets
+during measurement. A is the main terrain policy in this executable.
+FPS uses total frames divided by total measured wall time (about 80 s
+per arm). The p95 column is the median of the five-second block p95s.
+
+| Location | v7 arm | FPS | Frame ms | p95 ms | TS plan µs/update | TS submission ms/frame | TS draws/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warehouse | A | 69.08 | 14.475 | 20.214 | 18.2 | 0.420 | 162 |
+| Warehouse | B | 68.29 | 14.644 | 20.268 | 139.7 | 0.535 | 493 |
+| Warehouse | C | 69.31 | 14.429 | 20.000 | 24.2 | 0.510 | 493 |
+| Warehouse | D | 68.55 | 14.588 | 19.988 | 22.1 | 0.587 | 323 |
+| Mall | A | 82.48 | 12.124 | 16.809 | 39.4 | 0.409 | 122 |
+| Mall | B | 78.91 | 12.673 | 18.360 | 262.3 | 0.522 | 390 |
+| Mall | C | 80.70 | 12.391 | 17.452 | 45.2 | 0.514 | 390 |
+| Mall | D | 79.83 | 12.527 | 17.751 | 46.1 | 0.549 | 183 |
+
+Mall C reused 5,388 of 5,468 plans. Compared with B, synchronous TS plan
+time fell from 0.227 to 0.038 ms/frame. C gained 2.27% FPS over B and
+remained 2.16% behind A. All four local groups agreed on both directions.
+The hardware TS interval fell from 0.890 ms in A to 0.680 ms in C. GPU
+intervals are sparse samples of the command stream and can include stalls.
+Game thread cycles per frame rose 1.36% in C against A. Mesh packing and
+CPU shadow preparation still cost C 0.609 and 0.185 ms/frame in the mall.
+
+Warehouse C reused 927 of 944 plans. C landed 0.32% ahead of A with
+a mixed sign across groups. B had 1,200 synchronous TS plans and A had
+1,242. Variation in server updates makes the small FPS difference inconclusive.
+During mall reloads fresh worker plans still took 218 µs in C vs 39 µs in A.
+These measurements do not establish the effect on a streaming walk.
+
+Ordered index batches in D reduced draw count and sampled GPU TS intervals.
+Submission took longer than C in all eight group comparisons and aggregate
+FPS fell by about 1.1% in both scenes. Creating the index buffers accounted
+for only 0.008 ms/frame in the mall and 0.004 ms/frame at the warehouse.
+The counters cannot isolate driver costs per bind. The v8 trial removes
+this batching path.
+
+### Historical v7 protocol
+
 In the v6 trial on the Athlon II M320, spatial TS reduced the sampled
 GPU interval but cost 2.65% FPS in the mall and 1.43% at the warehouse
 (total throughput). The mall recorded 7,062 vs 7,051 synchronous
@@ -9,15 +97,6 @@ conversions. Across four local pairs the atlas stage, which includes
 building the spatial plan, took 170–184 µs more per synchronous conversion.
 The separate translucent pass took 0.051 ms more per frame in the mall and
 0.088 ms more at the warehouse (paired medians).
-
-Run `/profiler start client ts_hwvp` once in the mall and once at the
-warehouse from the same positions and directions as v6. Use DX9 HWVP,
-nine chunks, FOV 90, fog on, 1366×768, 32-bit colour, exclusive fullscreen
-at 60 Hz, VSync and Battery Mode off, unlimited framerate. Leave at least
-1.5 blocks of clearance on either side, stay in focus and leave the camera
-alone. The test only transforms the rendered camera. It stops automatically
-and restores the regular policy, including on manual cancellation.
-Keep the two client profiles and the session log.
 
 The v7 schedule is `ABDC BCAD CDBA DACB`. Each of four local groups
 contains every arm once. Each arm occupies each position once. Every

@@ -167,8 +167,11 @@ impl Test {
 
     fn arm_modes(self, arm: char, hw: bool) -> (TsMode, SolidMode) {
         match (self, arm) {
-            (Self::TsHwvp, 'C') => (TsMode::Reuse, SolidMode::Fine),
-            (Self::TsHwvp, 'D') => (TsMode::Batch, SolidMode::Fine),
+            // v8 keeps A as the main control. B is v7's C, and C/D keep
+            // its spatial order while testing vertex packing and transfer.
+            (Self::TsHwvp, 'B') if hw => (TsMode::Reuse, SolidMode::Fine),
+            (Self::TsHwvp, 'C') if hw => (TsMode::Pack, SolidMode::Fine),
+            (Self::TsHwvp, 'D') if hw => (TsMode::Transfer, SolidMode::Fine),
             // Keep the face metadata but skip every plane check.
             (Self::Planes, 'B') => (TsMode::Spatial, SolidMode::HwBaseline),
             _ => modes(arm, hw),
@@ -824,7 +827,7 @@ impl Game<'_> {
             return;
         }
         let version = match test {
-            Test::TsHwvp => 7,
+            Test::TsHwvp => 8,
             Test::Final | Test::WalkA | Test::WalkB => 6,
             Test::Hwvp => 5,
             Test::Planes => 4,
@@ -1330,18 +1333,19 @@ mod tests {
     }
 
     #[test]
-    fn ts_hwvp_compares_four_orders_with_fixed_solid_and_full_sweeps() {
+    fn ts_hwvp_compares_mesh_paths_with_fixed_solid_and_full_sweeps() {
         let test = Test::parse("ts_hwvp").unwrap();
         assert!(test.automatic() && test.full_sweeps() && !test.cadence());
         assert_eq!(test.arm(0, false), None);
         assert_eq!(test.arm(16, true), None);
         let (lead, slot, warm) = test.schedule();
         let order = test.order(true);
+        assert_eq!(order, b"ABDCBCADCDBADACB");
         assert_eq!(
             (lead + slot * order.len() as u32, warm, slot - warm),
             (640, 20, 20)
         );
-        let modes = [TsMode::Pages, TsMode::Spatial, TsMode::Reuse, TsMode::Batch];
+        let modes = [TsMode::Pages, TsMode::Reuse, TsMode::Pack, TsMode::Transfer];
         for (&arm, ts) in b"ABCD".iter().zip(modes) {
             assert!(test.arm_modes(char::from(arm), true) == (ts, SolidMode::Fine));
         }

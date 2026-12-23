@@ -43,7 +43,24 @@ pub(in super::super) struct AlphaCost {
     pub quads: u64,
 }
 
+// Sharing is only used for deferred shadow compression in the transfer
+// experiment. No copy-on-write or shared ownership in the other arms.
+pub(super) enum Upload {
+    Owned(dx::EncodedVertices),
+    Shared(Arc<dx::EncodedVertices>),
+}
+impl std::ops::Deref for Upload {
+    type Target = dx::EncodedVertices;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(vertices) => vertices,
+            Self::Shared(vertices) => vertices,
+        }
+    }
+}
+
 pub(in super::super) struct Converted {
+    pub pack_time: Option<Duration>,
     pub alpha_cost: Option<AlphaCost>,
     pub modes: [u8; 2],
     pub solid: Vec<Packet>,
@@ -56,7 +73,7 @@ pub(in super::super) struct Converted {
     pub blocks: Vec<([i32; 3], u32)>,
     pub bounds: Option<[Vec3; 2]>,
     pub visibility: u64,
-    pub gpu: dx::EncodedVertices,
+    pub(super) gpu: Upload,
 }
 impl Scratch {
     pub(in super::super) fn new(
@@ -299,9 +316,7 @@ impl Scratch {
                 dx::append_texture_pages(&self.groups[..pages], vertices)?,
                 Default::default(),
             )))
-        } else if !self.software_vertices
-            && (ts_mode == dx::TsMode::Reuse as u8 || ts_mode == dx::TsMode::Batch as u8)
-        {
+        } else if !self.software_vertices && dx::TsMode::replays(ts_mode) {
             let (plan, hit) = self
                 .alpha_builder
                 .get_or_insert_with(Default::default)
@@ -340,15 +355,31 @@ impl Scratch {
             }
         }
         phases.lap("d3d9_mesh_atlas");
-        let gpu = dx::EncodedVertices::new(vertices, hardware);
-        phases.lap("d3d9_mesh_pack");
-        let shadow = Arc::new(if defer_shadow {
-            dx::MeshData::pending(&gpu)
+        let hw = hardware && !self.software_vertices;
+        let pack_start = (hw && crate::spans::recording_here()).then(Instant::now);
+        let gpu = if hw && dx::TsMode::repacks(ts_mode) {
+            dx::EncodedVertices::pack_terrain(vertices)
         } else {
-            dx::MeshData::from_encoded(&gpu, &mut self.shadow)
-        });
+            dx::EncodedVertices::new(vertices, hardware)
+        };
+        let pack_time = pack_start.map(|t| t.elapsed());
+        phases.lap("d3d9_mesh_pack");
+        let (gpu, shadow) = if defer_shadow && hw && ts_mode == dx::TsMode::Transfer as u8 {
+            let gpu = Arc::new(gpu);
+            let shadow = dx::MeshData::pending_shared(gpu.clone());
+            (Upload::Shared(gpu), shadow)
+        } else {
+            let shadow = if defer_shadow {
+                dx::MeshData::pending(&gpu)
+            } else {
+                dx::MeshData::from_encoded(&gpu, &mut self.shadow)
+            };
+            (Upload::Owned(gpu), shadow)
+        };
+        let shadow = Arc::new(shadow);
         phases.lap("d3d9_mesh_shadow");
         Ok(Converted {
+            pack_time,
             alpha_cost,
             modes: [ts_mode, solid_mode as u8],
             solid,

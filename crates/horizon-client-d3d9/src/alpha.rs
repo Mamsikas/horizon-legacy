@@ -18,9 +18,20 @@ pub enum TsMode {
     ViewTrim = 0,
     Spatial,
     Pages,
-    // HWVP trials only. Both use Spatial's exact cuts and eye traversal.
+    // HWVP trials only. All use Spatial's exact cuts and eye traversal.
     Reuse,
-    Batch,
+    Pack,
+    Transfer,
+}
+
+impl TsMode {
+    pub fn repacks(mode: u8) -> bool {
+        mode == Self::Pack as u8 || mode == Self::Transfer as u8
+    }
+
+    pub fn replays(mode: u8) -> bool {
+        mode == Self::Reuse as u8 || Self::repacks(mode)
+    }
 }
 
 /// Order counts plane crossings that rebuild ranges. Clip counts all sampled

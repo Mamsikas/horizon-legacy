@@ -1190,7 +1190,7 @@
   "horizon.perf.hwvp_required": "This test requires DX9 hardware vertex processing.",
   "horizon.perf.terrain_hw_auto": "DX9 HWVP terrain test runs for 20 min. The last phase limits terrain to 2 chunks and restores the distance afterwards. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
   "horizon.perf.terrain_final": "DX9 terrain A/B, 5 min 20 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
-  "horizon.perf.ts_hwvp": "DX9 HWVP transparency A/B/C/D runs for 10 min 40 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
+  "horizon.perf.ts_hwvp": "DX9 HWVP mesh preparation and upload A/B/C/D runs for 10 min 40 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
   "horizon.perf.terrain_sides": "Enable block face culling for this software VP comparison.",
   "horizon.perf.terrain_auto": "DX9 terrain test runs for 23 min 20 s. Stand still with 1.5 blocks clear on both sides. The camera moves automatically.",
   "horizon.perf.terrain_wait": "Preparing DX9 terrain. Wait here for GO.",

@@ -1131,34 +1131,17 @@ impl Renderer {
                     last_material = None;
                 } else if let Some(draws) = draws {
                     self.translucent_stats[2] += draws.len() as u64;
-                    let mut bind = |device: &mut dx::Device, page: usize| -> Result<()> {
-                        let material = (page, state.fog_program);
-                        if last_material != Some(material) {
-                            device.state(state, &self.sprites.pages[page], Some(&self.lightmap))?;
-                            last_material = Some(material);
-                        }
-                        Ok(())
-                    };
-                    if section.modes[0] == dx::TsMode::Batch as u8
-                        && let Some(batch) = section.ordered_batch(
-                            &mut self.device,
-                            &mut self.index_scratch,
-                            &draws,
-                            self.terrain_probe.as_mut(),
-                        )
-                    {
-                        self.translucent_stats[3] += batch.vertices;
-                        let mesh = &self.arenas[&batch.placement.arena].mesh;
-                        for (group, &page) in batch.pages.iter().enumerate() {
-                            bind(&mut self.device, page)?;
-                            self.device
-                                .draw_cached_group(mesh, &batch.indices, group as u32)?;
-                        }
-                        continue;
-                    }
                     for r in draws.iter() {
                         self.translucent_stats[3] += u64::from(r.count);
-                        bind(&mut self.device, r.page)?;
+                        let material = (r.page, state.fog_program);
+                        if last_material != Some(material) {
+                            self.device.state(
+                                state,
+                                &self.sprites.pages[r.page],
+                                Some(&self.lightmap),
+                            )?;
+                            last_material = Some(material);
+                        }
                         mesh::draw_range(
                             &mut self.device,
                             &self.arenas,

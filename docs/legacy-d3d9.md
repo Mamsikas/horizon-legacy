@@ -172,9 +172,10 @@ DX9 translucent terrain uses the section-local spatial plan described in
 [the TS test notes](legacy-d3d9-ts.md). The reference arm retains the 0.1
 page batches and honey inset handling in the TS1 trial. The TS2 trial compares
 the accepted spatial plan with conservative offscreen range trimming on software VP.
-Ordinary play uses the shared quad index buffer. Only D in the
-[HWVP TS trial](legacy-d3d9-ts.md#hwvp-abcd-on-the-radeon-hd-4570)
-can combine ordered ranges with managed section indices.
+Ordinary play and the [HWVP trial](legacy-d3d9-ts.md#hwvp-abcd-on-the-radeon-hd-4570)
+use the shared quad index buffer. The trial compares reuse of the spatial
+plan, exact hardware vertex packing and sharing the upload buffer with
+the CPU shadow.
 Entity overlays 1 and 8 use the upstream hurt
 texel and its optional PvP override. Their SM2 programs apply it before the
 lightmap and fog and retain the base alpha. A capable three-stage fixed-function
