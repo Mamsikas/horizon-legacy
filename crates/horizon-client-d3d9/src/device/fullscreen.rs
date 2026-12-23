@@ -62,14 +62,10 @@ impl Device {
         self.display.select(exclusive, preferred);
     }
 
+    /// The background limiter needs the last successful device mode even
+    /// when Alt+Tab has temporarily detached the presentation surface.
     pub fn exclusive_active(&self) -> bool {
-        !self.lost
-            && self
-                .inner
-                .presentation
-                .borrow()
-                .as_ref()
-                .is_some_and(|surface| !surface.params.Windowed.as_bool())
+        !self.inner.primary.get().Windowed.as_bool()
     }
 
     fn exclusive_parameters(&mut self) -> Result<D3DPRESENT_PARAMETERS> {
@@ -142,8 +138,6 @@ impl Device {
     // A pack reload can retain the suspended renderer while the new owner
     // starts presenting. Neither owner may hold DEFAULT streams across Reset.
     pub fn release_frame_resources(&mut self) {
-        self.terrain_gpu = None;
-        self.pacing = None;
         #[cfg(feature = "dev-diagnostics")]
         if let Some(probe) = &mut self.gpu_probe {
             *probe = Default::default();
@@ -223,13 +217,7 @@ impl Device {
         if was_exclusive || !self.present.Windowed.as_bool() {
             self.fit_fullscreen_window();
         }
-        log::info!(
-            "D3D9 Reset completed, exclusive={} size={}x{} hz={}",
-            !self.present.Windowed.as_bool(),
-            self.present.BackBufferWidth,
-            self.present.BackBufferHeight,
-            self.present.FullScreen_RefreshRateInHz
-        );
+        log::info!("D3D9 Reset completed");
         Ok(true)
     }
 
@@ -249,40 +237,6 @@ impl Device {
             let size = window.inner_size();
             self.resize(size.width, size.height);
         }
-    }
-
-    pub fn presentation_info(&self) -> String {
-        let window = match self.inner._window.fullscreen() {
-            Some(Fullscreen::Borderless(_)) => "borderless",
-            Some(Fullscreen::Exclusive(_)) => "exclusive",
-            None => "window",
-        };
-        let requested = self.display.request != Request::Windowed;
-        if self.lost || self.inner.reset_prepared.get() {
-            return format!("window={window} exclusive_requested={requested} chain=lost");
-        }
-        let info = self.inner.presentation.borrow();
-        let Some(surface) = info.as_ref() else {
-            return format!("window={window} exclusive_requested={requested} chain=unavailable");
-        };
-        let p = surface.params;
-        let mut mode = D3DDISPLAYMODE::default();
-        // SAFETY: the visible chain owns a reference to this device.
-        let hz = unsafe { surface.chain.GetDisplayMode(&mut mode) }.map_or(0, |_| mode.RefreshRate);
-        let chain = if p.Windowed.as_bool() {
-            "additional"
-        } else {
-            "implicit"
-        };
-        format!(
-            "window={window} exclusive_requested={requested} chain={chain} windowed={} backbuffer={}x{} hz={hz} fullscreen_hz={} interval={} buffers={}",
-            p.Windowed.as_bool(),
-            p.BackBufferWidth,
-            p.BackBufferHeight,
-            p.FullScreen_RefreshRateInHz,
-            p.PresentationInterval,
-            p.BackBufferCount
-        )
     }
 }
 

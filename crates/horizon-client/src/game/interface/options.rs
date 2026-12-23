@@ -681,11 +681,7 @@ impl Game<'_> {
     /// Window.updateFullscreenIfChanged: only a changed option asks the
     /// window to change, so applying settings never undoes a fullscreen
     /// the compositor set up.
-    pub(super) fn apply_fullscreen(&mut self) {
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if self.dx9_display_active() {
-            return;
-        }
+    fn apply_fullscreen(&mut self) {
         // A splitscreen guest draws in a window it shares: its option never changes the window.
         if self.options.split_guest {
             return;
@@ -839,10 +835,6 @@ impl Game<'_> {
     /// `Window.updateFullscreenState`: a fullscreen change made by the window
     /// system is adopted by the option (`Minecraft.fullscreenStateChanged`).
     pub(super) fn observe_fullscreen(&mut self) {
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if self.dx9_display_active() {
-            return;
-        }
         // HDR calibration's own fullscreen is not the player's option: it
         // goes back to what it was when the calibration ends.
         if self.ui.options.calibration_window.is_some() {
@@ -866,8 +858,6 @@ impl Game<'_> {
     }
     /// F11 (key.fullscreen): Window.toggleFullScreen, remembered in options.txt.
     pub(super) fn toggle_fullscreen(&mut self) {
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.cancel_dx9_display();
         // Splitscreen: another player's F11 toggles the window it plays in, kept out of its
         // options (a profile that saved it would turn the next window fullscreen on joining).
         if self.options.split_guest {
@@ -923,17 +913,6 @@ impl Game<'_> {
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
         };
-        // Automatic DX9 trials drive the camera beyond the one-minute AFK
-        // threshold. Preserve focus, minimization, battery and native caps.
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let context = if self.dx9_automatic_pan() {
-            FrameContext {
-                inactivity: InactivityFpsLimit::Minimized,
-                ..context
-            }
-        } else {
-            context
-        };
         let limit = framerate_limit(self.settings.max_fps as i32, context);
         let limit = self
             .settings
@@ -963,23 +942,16 @@ impl Game<'_> {
             return;
         }
         let limit = self.framerate_limit();
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let probe = self.dx9_limit_start(limit);
-        let policy = self.settings.horizon.pacing;
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let (limit, policy) =
-            probe.map_or((limit, policy), |(cap, algorithm, ..)| (cap, algorithm));
         // Win7 timer resolution is system-wide. Only a foreground DX9 game
-        // with an actual user/test cap may request it, after a late sleep.
+        // with a user-selected cap may request it, after a late sleep.
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let timer = if (1..260).contains(&limit)
-            && policy == horizon_client::graphics::Pacing::Efficient
+            && self.settings.horizon.pacing == horizon_client::graphics::Pacing::Efficient
             && self.focused
             && self.title.is_none()
             && self.screen == Screen::Playing
-            && (probe.is_some() || limit == self.settings.max_fps as i32)
+            && limit == self.settings.max_fps as i32
             && self.renderer.as_ref().is_some_and(|r| r.is_d3d9())
-            && !self.dx9_original_limiter()
         {
             use horizon_client::window::LimiterClock;
             let deadline = self.limiter.last_frame_time() + 1_000_000_000 / i64::from(limit);
@@ -988,13 +960,7 @@ impl Game<'_> {
             self.dx9_timer.release();
             None
         };
-        match policy {
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            horizon_client::graphics::Pacing::Precise
-                if probe.is_some() && !self.dx9_display_active() =>
-            {
-                self.dx9_trace_precise(limit);
-            }
+        match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
             }
@@ -1004,15 +970,10 @@ impl Game<'_> {
             }
         }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        {
-            if let Some((before, deadline)) = timer {
-                use horizon_client::window::LimiterClock;
-                self.dx9_timer
-                    .observe(before, deadline, self.frame_clock.nanos());
-            }
-            if let Some((cap, _, left, start)) = probe {
-                self.dx9_limit_end(cap, left, start);
-            }
+        if let Some((before, deadline)) = timer {
+            use horizon_client::window::LimiterClock;
+            self.dx9_timer
+                .observe(before, deadline, self.frame_clock.nanos());
         }
     }
 }

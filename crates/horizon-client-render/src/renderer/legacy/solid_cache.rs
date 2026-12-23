@@ -1,9 +1,8 @@
-//! Plan visible solid ranges. The normal path consumes trims in visible order.
-//! The reference modes can also compare immutable plans across frames.
+//! Solid submission plans. HWVP caches canonical ranges across camera changes.
+//! SWVP trims projected packets in visible order and emits them directly.
 use super::*;
 
 const ALL_BUCKETS: u8 = (1 << 7) - 1;
-const NO_PLANES: [u8; 7] = [dx::SolidFaceBands::UNRESTRICTED; 7];
 
 #[derive(Clone, Copy)]
 pub(super) struct Clip<'a> {
@@ -11,7 +10,8 @@ pub(super) struct Clip<'a> {
     pub camera: DVec3,
     pub layout: ColumnLayout,
     pub fine_clusters: bool,
-    pub mode: dx::SolidMode,
+    #[cfg(feature = "legacy-d3d9-dev")]
+    pub benchmark: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -26,10 +26,7 @@ struct Stamp {
     slot: u32,
     revision: u64,
     ranges: [[u32; 2]; 14],
-    // At most 14 ranges. Keeping the count small lets all six signed plane
-    // limits fit in the existing stamp footprint on both Windows targets.
-    count: u8,
-    planes: [u8; 7],
+    count: usize,
     fog: dx::FogProgram,
     buckets: u8,
 }
@@ -38,24 +35,14 @@ pub(super) struct SolidCache {
     saved: Vec<Stamp>,
     probe: Vec<Stamp>,
     visible_buckets: Vec<u8>,
-    // Only allocated by the hardware face modes, indexed in visible order.
-    visible_planes: Vec<[u8; 7]>,
     saved_trims: Vec<Trim>,
     probe_trims: Vec<Trim>,
     trimmed_vertices: u64,
-    pub(super) face_trimmed: u64,
-    pub(super) interior_trimmed: u64,
-    pub(super) edge_trimmed: u64,
-    pub(super) edge_tests: u64,
-    pub(super) detail_trimmed: u64,
-    pub(super) detail_tests: u64,
-    pub(super) gap_tests: u64,
-    pub(super) direct: bool,
-    pub(super) parent_tests: u64,
-    pub(super) contained_packets: u64,
+    direct: bool,
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
+    #[cfg(any(test, feature = "legacy-d3d9-dev"))]
     pub fn invalidate(&mut self) {
         self.generation = None;
         self.direct = false;
@@ -65,17 +52,6 @@ impl SolidCache {
         (self.saved.capacity() + self.probe.capacity()) * size_of::<Stamp>()
             + (self.saved_trims.capacity() + self.probe_trims.capacity()) * size_of::<Trim>()
             + self.visible_buckets.capacity()
-            + self.visible_planes.capacity() * size_of::<[u8; 7]>()
-    }
-    pub fn plane_limits(&self, visible_index: usize) -> [u8; 7] {
-        self.visible_planes
-            .get(visible_index)
-            .copied()
-            .unwrap_or(NO_PLANES)
-    }
-    pub fn record_plane_trims(&mut self, vertices: u64) {
-        self.face_trimmed = vertices;
-        self.trimmed_vertices = vertices;
     }
     pub fn buckets(&self, visible_index: usize) -> u8 {
         self.visible_buckets
@@ -123,41 +99,16 @@ impl SolidCache {
         fog: Option<dx::Fog>,
         clip: Option<Clip<'_>>,
     ) -> bool {
-        // The HWVP face-only variants have no cluster, edge or internal gap
-        // tests. A per-section threshold determines all packet windows, so
-        // validate thresholds without traversing packets or sorting trims.
-        let planes = clip.filter(|c| sides && c.mode.hw_planes());
-        let clip = clip.filter(|c| !c.mode.hw_planes());
-        let detail = clip.is_some_and(|c| c.mode.clips_detail());
-        let screen_gap = clip.is_some_and(|c| c.mode.screen_gaps());
-        let direct = clip.is_some_and(|c| c.mode.direct_plan());
         self.direct = false;
-        let face_bands = sides && clip.is_some_and(|c| c.mode.uses_face_bands());
-        let edges = face_bands && clip.is_some_and(|c| c.mode.uses_edge_index());
-        let hierarchy = edges && clip.is_some_and(|c| c.mode == dx::SolidMode::Contained);
-        let interior = face_bands && clip.is_some_and(|c| c.mode == dx::SolidMode::Interior);
-        let previous_faces = self.face_trimmed;
-        self.face_trimmed = 0;
-        self.interior_trimmed = 0;
-        self.edge_trimmed = 0;
-        self.edge_tests = 0;
-        self.detail_tests = 0;
-        self.gap_tests = 0;
-        self.detail_trimmed = 0;
-        self.parent_tests = 0;
-        self.contained_packets = 0;
+        #[cfg(not(feature = "legacy-d3d9-dev"))]
+        let direct = clip.is_some();
+        #[cfg(feature = "legacy-d3d9-dev")]
+        let direct = clip.is_some_and(|c| !c.benchmark);
+        let face_bands = direct && sides;
         self.probe.clear();
         self.probe_trims.clear();
         self.trimmed_vertices = 0;
         self.visible_buckets.clear();
-        self.visible_planes.clear();
-        // In the untrimmed HWVP control the batch builder already handles
-        // side masks, fog, and cold packets. No second section scan is needed.
-        if clip.is_some_and(|c| c.mode == dx::SolidMode::HwDirect) {
-            self.direct = true;
-            self.generation = None;
-            return false;
-        }
         let fine_clusters = clip.is_some_and(|clip| clip.fine_clusters);
         for v in visible {
             let section = sections.at(v.slot);
@@ -165,26 +116,13 @@ impl SolidCache {
                 if clip.is_some() {
                     self.visible_buckets.push(ALL_BUCKETS);
                 }
-                if planes.is_some() {
-                    self.visible_planes.push(NO_PLANES);
-                }
                 continue;
             }
             if section.gpu.is_empty() {
                 // Cold frames keep their original draws. The plan next frame
                 // must include all sections before any saved mask can be used.
                 self.visible_buckets.clear();
-                self.visible_planes.clear();
                 self.trimmed_vertices = 0;
-                self.face_trimmed = 0;
-                self.interior_trimmed = 0;
-                self.edge_trimmed = 0;
-                self.edge_tests = 0;
-                self.detail_tests = 0;
-                self.gap_tests = 0;
-                self.detail_trimmed = 0;
-                self.parent_tests = 0;
-                self.contained_packets = 0;
                 self.generation = None;
                 return false;
             }
@@ -208,8 +146,7 @@ impl SolidCache {
                 revision: section.revision,
                 ranges: [[0; 2]; 14],
                 count: 0,
-                planes: NO_PLANES,
-                // Direct mode resolves the fog program only when building the batch.
+                // Direct plans resolve fog when building the batch.
                 fog: if direct {
                     dx::FogProgram::Dual
                 } else {
@@ -221,7 +158,7 @@ impl SolidCache {
                 section
                     .sides
                     .visible((-Vec3::from_array(v.origin)).to_array(), |first, count| {
-                        stamp.ranges[usize::from(stamp.count)] = [first, count];
+                        stamp.ranges[stamp.count] = [first, count];
                         stamp.count += 1;
                     });
             } else {
@@ -229,13 +166,6 @@ impl SolidCache {
                 stamp.count = 1;
             }
             let eye = v.origin.map(|p| -p);
-            if let Some(plane) = planes {
-                stamp.planes =
-                    dx::SolidFaceBands::plane_limits(eye, plane.mode == dx::SolidMode::HwCells);
-                self.visible_planes.push(stamp.planes);
-                self.probe.push(stamp);
-                continue;
-            }
             let partial = if face_bands {
                 dx::SolidFaceBands::partial_buckets(eye)
             } else {
@@ -244,14 +174,12 @@ impl SolidCache {
             // Use the same region transform, driver padding and frustum as the coarse pass.
             let edge_clip = clipper
                 .as_ref()
-                .filter(|_| edges && section.edge_boxes.bytes() != 0)
+                .filter(|_| face_bands && section.edge_boxes.bytes() != 0)
                 .map(|(clipper, _)| (clipper, mesh::section_offset(v.key)));
             if partial != 0
                 || edge_clip.is_some()
                 || (clipper.is_some() && !section.solid_clusters.is_empty())
             {
-                let parent_clip = clipper.as_ref().filter(|_| hierarchy);
-                let mut parents = Containment::default();
                 for (i, packet) in section.solid.iter().enumerate() {
                     let by_plane =
                         partial & (1 << packet.bucket) != 0 && !packet.face_bands.is_empty();
@@ -260,78 +188,31 @@ impl SolidCache {
                         && edge.is_none()
                         && (clipper.is_none() || packet.clusters.is_empty()))
                         || buckets & (1 << packet.bucket) == 0
-                        || !stamp.ranges[..usize::from(stamp.count)].iter().any(
-                            |&[first, count]| {
-                                first < packet.source.end && packet.source.start < first + count
-                            },
-                        )
+                        || !stamp.ranges[..stamp.count].iter().any(|&[first, count]| {
+                            first < packet.source.end && packet.source.start < first + count
+                        })
                     {
                         continue;
                     }
-                    // A packet in a fully contained bucket can still have back-facing ends.
-                    let contained = parent_clip.is_some_and(|(clipper, bounds)| {
-                        (!packet.clusters.is_empty() || edge.is_some())
-                            && parents.check(packet.bucket, bounds, clipper)
-                    });
-                    let mut range = if contained {
-                        self.contained_packets += 1;
-                        if !by_plane {
-                            continue;
-                        }
-                        0..packet.count
-                    } else {
-                        clipped_packet(
-                            section,
-                            packet,
-                            clipper.as_ref().map(|c| &c.0),
-                            fine_clusters,
-                        )
-                    };
+                    let mut range = clipped_packet(
+                        section,
+                        packet,
+                        clipper.as_ref().map(|c| &c.0),
+                        fine_clusters,
+                    );
                     if by_plane {
-                        let count = range.len();
                         range = packet.face_bands.trim(packet.bucket, eye, range);
-                        self.face_trimmed += (count - range.len()) as u64;
                     }
                     let mut gap = 0..0;
-                    if !contained && let Some((clipper, offset)) = edge {
-                        let before = range.len();
+                    if let Some((clipper, offset)) = edge {
                         let outside =
                             |bounds: mesh::Bounds| clipper.outside(bounds.map(|p| p + offset));
-                        let (kept, tests) =
-                            section
-                                .edge_boxes
-                                .refine(packet.edge_groups, range, outside);
-                        self.edge_trimmed += (before - kept.len()) as u64;
-                        self.edge_tests += u64::from(tests);
-                        range = kept;
-                        if detail {
-                            let before = range.len();
-                            let (kept, tests) = section.edge_boxes.refine_detail(
-                                packet.edge_groups,
-                                range,
-                                outside,
-                            );
-                            self.detail_trimmed += (before - kept.len()) as u64;
-                            self.detail_tests += u64::from(tests);
-                            range = kept;
-                            if screen_gap {
-                                let (hidden, checks) = section.edge_boxes.screen_gap(
-                                    packet.edge_groups,
-                                    &range,
-                                    outside,
-                                );
-                                self.gap_tests += u64::from(checks);
-                                gap = hidden;
-                            }
-                        }
-                    }
-                    if by_plane && interior {
-                        gap = packet
-                            .face_bands
-                            .interior_gap(packet.bucket, eye, range.clone());
+                        let groups = packet.edge_groups;
+                        range = section.edge_boxes.refine(groups, range, outside);
+                        range = section.edge_boxes.refine_detail(groups, range, outside);
+                        gap = section.edge_boxes.screen_gap(groups, &range, outside);
                     }
                     if range.len() != packet.count as usize || !gap.is_empty() {
-                        self.interior_trimmed += gap.len() as u64;
                         self.trimmed_vertices +=
                             (packet.count as usize - range.len() + gap.len()) as u64;
                         self.probe_trims.push(Trim {
@@ -344,15 +225,11 @@ impl SolidCache {
                         });
                     }
                 }
-                self.parent_tests += u64::from(parents.tested.count_ones());
             }
             if !direct {
                 self.probe.push(stamp);
             }
         }
-        // Nested in terrain indices/cold draws. This measures the final sort
-        // and comparison, not stamp construction or the savings on a hit.
-        let _validate = crate::spans::guard("d3d9_solid_validate");
         if direct {
             self.generation = None;
             self.direct = true;
@@ -367,9 +244,6 @@ impl SolidCache {
             && self.saved == self.probe
             && self.saved_trims == self.probe_trims
         {
-            if planes.is_some() {
-                self.record_plane_trims(previous_faces);
-            }
             true
         } else {
             std::mem::swap(&mut self.saved, &mut self.probe);
@@ -377,32 +251,6 @@ impl SolidCache {
             self.generation = Some(generation);
             false
         }
-    }
-}
-
-// Per section and frame. Only test a parent when a surviving child has a clip index.
-#[derive(Default)]
-struct Containment {
-    tested: u8,
-    inside: u8,
-}
-impl Containment {
-    fn check(&mut self, bucket: u8, bounds: &mesh::SolidBounds, clipper: &Clipper<'_>) -> bool {
-        let bit = 1 << bucket;
-        if self.tested & bit == 0 {
-            self.tested |= bit;
-            let [lo, hi] = bounds[usize::from(bucket)];
-            if lo.is_finite()
-                && hi.is_finite()
-                && lo.cmple(hi).all()
-                && clipper
-                    .frustum
-                    .contains(lo + clipper.min_offset, hi + clipper.max_offset)
-            {
-                self.inside |= bit;
-            }
-        }
-        self.inside & bit != 0
     }
 }
 
@@ -559,24 +407,6 @@ mod tests {
         assert_eq!(cursor, cache.probe_trims.len());
         cache.invalidate();
         assert!(cache.packet_trims(9, &mut 0).is_empty());
-    }
-
-    #[test]
-    fn only_fully_contained_finite_parent_boxes_skip_child_tests() {
-        let frustum = Frustum::boxed(Vec3::splat(-1.0), Vec3::ONE);
-        let clipper = Clipper::new(&frustum, Vec3::new(-4., 0., 0.));
-        let mut bounds = [[Vec3::NAN; 2]; 7];
-        bounds[0] = [Vec3::new(3.5, -0.5, -0.5), Vec3::new(4.5, 0.5, 0.5)];
-        bounds[1] = [bounds[0][0], Vec3::new(4.999, 0.5, 0.5)];
-        bounds[2] = [Vec3::ONE, Vec3::ZERO];
-        bounds[3] = [Vec3::splat(10.), Vec3::splat(11.)];
-        let mut parents = Containment::default();
-        for bucket in [0, 0, 1, 2, 3, 4] {
-            assert_eq!(parents.check(bucket, &bounds, &clipper), bucket == 0);
-        }
-        assert_eq!(parents.tested.count_ones(), 5);
-        let moved = Clipper::new(&frustum, Vec3::ZERO);
-        assert!(!Containment::default().check(0, &bounds, &moved));
     }
 
     #[test]

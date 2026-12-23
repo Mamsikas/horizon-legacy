@@ -1,11 +1,5 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
 use super::Game;
-#[cfg(all(windows, feature = "legacy-d3d9"))]
-#[path = "profile_capture/terrain_trial.rs"]
-mod terrain_trial;
-#[cfg(all(windows, feature = "legacy-d3d9"))]
-#[path = "profile_capture/ts_trial.rs"]
-mod ts_trial;
 use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
@@ -157,40 +151,12 @@ impl Dx9BenchmarkMode {
     }
 }
 
-#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
     if tree.has_horizon_profiler() {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in [
-            "ts_ab",
-            "ts2_ab",
-            "ts2_turn",
-            "ts2_strafe",
-            "solid1_ab",
-            "solid2_abc",
-            "solid3_ab",
-            "solid4_ab",
-            "solid5_ab",
-            "solid5_fog_ab",
-            "solid6_ab",
-            "solid7_abc",
-            "dx9_pacing",
-            "dx9_limit",
-            "dx9_display",
-            "terrain_planes",
-            "terrain_hwvp",
-            "terrain_auto",
-            "terrain_final",
-            "ts_hwvp",
-            "terrain_walk_a",
-            "terrain_walk_b",
-        ] {
-            let node = tree.literal(client, command);
-            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
-        }
-        #[cfg(feature = "legacy-d3d9-dev")]
         for command in RouteArm::ARMS
             .map(RouteArm::command)
             .into_iter()
@@ -229,10 +195,6 @@ pub(super) struct Profile {
     spans_were_on: bool,
     #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
     dx9_benchmark: Option<Dx9Benchmark>,
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
-    ts_trial: Option<ts_trial::Trial>,
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
-    terrain: Option<terrain_trial::Trial>,
     /// The file the running capture was asked to write by `trace` or `HORIZON_TRACE`.
     trace_file: Option<String>,
     hardware_warmed: bool,
@@ -273,10 +235,6 @@ impl Profile {
             spans_were_on: false,
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
             dx9_benchmark: None,
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            ts_trial: None,
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            terrain: None,
             trace_file: None,
             hardware_warmed: false,
             env_tried: false,
@@ -690,8 +648,6 @@ impl Game<'_> {
             self.profile
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.record_dx9_graphics(t, "start");
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if benchmark_options.is_some() {
             self.profile.dx9_benchmark = Some(Dx9Benchmark {
@@ -825,8 +781,6 @@ impl Game<'_> {
         if self.profile.stopped_after.is_none() {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
         }
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.flush_walk_tail(t);
         let gpu = self.gpu_readout();
         let server = self.profile.server_live();
         if !self.profile.perf.stop_with(t, reason, gpu, bench) {
@@ -834,8 +788,6 @@ impl Game<'_> {
         }
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         self.end_dx9_benchmark(t);
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.end_ts_trial();
         if server && let Some(integrated) = &self.integrated {
             integrated.post(move |g| g.stop_server_capture(reason, None));
         }
@@ -928,7 +880,7 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             with_dx9_route_commands(tree)
         } else {
@@ -959,18 +911,6 @@ impl Game<'_> {
             }
             if let Some(arm) = RouteArm::ARMS.into_iter().find(|arm| arm.command() == mode) {
                 return self.start_dx9_trial(Dx9BenchmarkMode::Route(arm));
-            }
-        }
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if let [_, action, side, experiment] = literals.as_slice()
-            && action == "start"
-            && side == "client"
-        {
-            if let Some(test) = terrain_trial::Test::parse(experiment) {
-                return self.start_terrain_trial(test);
-            }
-            if let Some(experiment) = ts_trial::Experiment::parse(experiment) {
-                return self.start_ts_trial(experiment);
             }
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
@@ -1262,16 +1202,6 @@ impl Game<'_> {
         }
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        if let Some(trial) = &mut self.profile.terrain {
-            trial.frame(
-                wall_ms,
-                cpu_ms,
-                entities,
-                self.world.chunks.len(),
-                self.pending_uploads.len(),
-            );
-        }
         self.profile.perf.frame_with_gpu(
             t,
             wall_ms,
@@ -1295,13 +1225,9 @@ impl Game<'_> {
             self.profile.gpu = GpuSwitch::Off;
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
             self.end_dx9_benchmark(t);
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            self.end_ts_trial();
         }
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         self.advance_dx9_benchmark(t);
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.advance_ts_trial(t);
         if matches!(self.profile.link, ServerLink::Pending) {
             self.join_server_capture();
         }

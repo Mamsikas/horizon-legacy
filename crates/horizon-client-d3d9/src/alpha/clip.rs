@@ -1,4 +1,4 @@
-//! Trim the ends of a TS1 draw only when complete groups miss the view.
+//! Trim the ends of an alpha draw only when complete groups miss the view.
 //! The bounds follow the immutable vertex stream, including any bridged back faces.
 use super::*;
 use glam::Vec3;

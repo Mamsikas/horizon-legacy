@@ -1,6 +1,5 @@
 //! Atlas conversion and shadow encoding shared by synchronous edits and the bounded worker.
 use super::*;
-mod honey;
 const EMPTY_BOUNDS: Bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
 
 fn position_bounds(vertices: &[dx::Vertex], offset: Vec3) -> Bounds {
@@ -31,20 +30,11 @@ pub(in super::super) struct Scratch {
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
     alpha_builder: Option<dx::AlphaBuilder>,
-    pub(in super::super) solid_mode: Arc<std::sync::atomic::AtomicU8>,
-    pub(in super::super) ts_mode: Arc<std::sync::atomic::AtomicU8>,
-    honey: Option<honey::Layers>,
     software_vertices: bool,
 }
-pub(in super::super) struct AlphaCost {
-    pub elapsed: Duration,
-    pub checked: bool,
-    pub reused: bool,
-    pub quads: u64,
-}
 
-// Sharing is only used for deferred shadow compression in the transfer
-// path. The other paths keep their original ownership.
+// Only deferred HWVP compression and the GPU upload need simultaneous
+// access to a packed payload. Keep the other paths allocation-free.
 pub(super) enum Upload {
     Owned(dx::EncodedVertices),
     Shared(Arc<dx::EncodedVertices>),
@@ -60,15 +50,11 @@ impl std::ops::Deref for Upload {
 }
 
 pub(in super::super) struct Converted {
-    pub pack_time: Option<Duration>,
-    pub fast_pack: bool,
-    pub alpha_cost: Option<AlphaCost>,
-    pub modes: [u8; 2],
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
     pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
-    pub translucent: Alpha,
+    pub translucent: Option<Box<dx::AlphaPlan>>,
     pub shadow: Arc<dx::MeshData>,
     pub sides: crate::mesher::Sides,
     pub blocks: Vec<([i32; 3], u32)>,
@@ -77,16 +63,8 @@ pub(in super::super) struct Converted {
     pub(super) gpu: Upload,
 }
 impl Scratch {
-    pub(in super::super) fn new(
-        honey: Option<[u16; 3]>,
-        software_vertices: bool,
-        ts_mode: Arc<std::sync::atomic::AtomicU8>,
-        solid_mode: Arc<std::sync::atomic::AtomicU8>,
-    ) -> Self {
+    pub(in super::super) fn new(software_vertices: bool) -> Self {
         Self {
-            ts_mode,
-            solid_mode,
-            honey: honey.map(honey::Layers),
             software_vertices,
             ..Self::default()
         }
@@ -171,13 +149,10 @@ impl Scratch {
         vertices.clear();
         vertices.reserve(mesh.solid.len() + mesh.translucent.len());
         let offset = section_offset(key);
-        let solid_mode = dx::SolidMode::load(&self.solid_mode).mesh_layout();
-        let clip_clusters = solid_mode.clips_clusters(self.software_vertices);
         let mut solid_bounds =
-            (clip_clusters && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
+            (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
-        let build_faces = thresholds.is_some() && solid_mode.uses_face_bands();
         for (i, part) in self
             .groups
             .iter()
@@ -220,29 +195,16 @@ impl Scratch {
             });
             vertices.extend_from_slice(part);
         }
-        if build_faces && !solid.is_empty() {
-            let _span = crate::spans::guard("d3d9_solid_face_index");
-            for packet in &mut solid {
-                let first = packet.first as usize;
-                packet.face_bands = dx::SolidFaceBands::build_with_gaps(
-                    packet.bucket,
-                    &vertices[first..first + packet.count as usize],
-                    solid_mode == dx::SolidMode::Interior,
-                );
-            }
-        }
         let mut edge_boxes = dx::SolidEdges::default();
-        if solid_mode.uses_edge_index() && !solid.is_empty() {
-            let _span = crate::spans::guard("d3d9_solid_edge_index");
+        if self.software_vertices {
             for packet in &mut solid {
                 let first = packet.first as usize;
-                packet.edge_groups = edge_boxes.append_groups(
-                    &vertices[first..first + packet.count as usize],
-                    solid_mode.builds_detail(),
-                );
+                let slice = &vertices[first..first + packet.count as usize];
+                if thresholds.is_some() {
+                    packet.face_bands = dx::SolidFaceBands::build(packet.bucket, slice);
+                }
+                packet.edge_groups = edge_boxes.append(slice);
             }
-        }
-        if clip_clusters {
             // Fine boxes use the remaining section budget and follow vertex order.
             for packet in &mut solid {
                 let width = fine_cluster_vertices(packet.count) as usize;
@@ -266,7 +228,8 @@ impl Scratch {
         for group in &mut self.groups {
             group.clear();
         }
-        let mut append_translucent = |input: &[TerrainVertex; 4]| {
+        let quads = mesh.translucent.as_chunks::<4>().0;
+        for input in quads {
             let layer = u32::from(input[0].layer & !crate::mesher::OPAQUE_LAYER);
             let mut quad = terrain_quad(input);
             if input
@@ -289,69 +252,22 @@ impl Scratch {
                 })
                 .map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>(())
-        };
-        let quads = mesh.translucent.as_chunks::<4>().0;
-        let ts_mode = self.ts_mode.load(std::sync::atomic::Ordering::Relaxed);
-        let pages_only = ts_mode == dx::TsMode::Pages as u8;
-        if pages_only && let Some(honey) = self.honey {
-            honey.in_draw_order(quads, append_translucent)?;
-        } else {
-            for input in quads {
-                append_translucent(input)?;
-            }
         }
-        // Same outer timer in A/B/C/D. Include validation and copying the new
-        // vertex payload on hits, exclude the common texture mapping above.
-        // SWVP keeps its clip index. Include construction in the outer
-        // duration and retain the order/clip split for inventory snapshots.
-        let timed = !quads.is_empty() && crate::spans::recording_here();
-        let checked = previous
-            .as_ref()
-            .is_some_and(|plan| plan.replay_bytes() != 0);
-        let mut reused = false;
-        let packed_from = vertices.len();
-        let start = timed.then(Instant::now);
-        let mut translucent = if quads.is_empty() {
-            Alpha::Empty
-        } else if pages_only {
-            Alpha::Pages(Box::new((
-                dx::append_texture_pages(&self.groups[..pages], vertices)?,
-                Default::default(),
-            )))
-        } else if !self.software_vertices && dx::TsMode::replays(ts_mode) {
-            let (plan, hit) = self
-                .alpha_builder
-                .get_or_insert_with(Default::default)
-                .prepare(&self.groups[..pages], vertices, previous)?;
-            reused = hit;
-            Alpha::Spatial(Box::new(plan))
-        } else if timed && ts_mode == dx::TsMode::Spatial as u8 {
-            // One clock pair in every HWVP arm. The inventory below can
-            // use the same measurement instead of nesting another timer.
-            Alpha::Spatial(Box::new(dx::AlphaPlan::build(
+        let translucent = if quads.is_empty() {
+            None
+        } else if self.software_vertices {
+            Some(Box::new(dx::AlphaPlan::build_for_view(
                 &self.groups[..pages],
                 vertices,
             )?))
         } else {
-            let plan = dx::AlphaPlan::build_measured(
+            let builder = self.alpha_builder.get_or_insert_with(Default::default);
+            Some(Box::new(builder.prepare(
                 &self.groups[..pages],
                 vertices,
-                ts_mode == dx::TsMode::ViewTrim as u8,
-                crate::spans::recording_here(),
-            )?;
-            Alpha::Spatial(Box::new(plan))
+                previous,
+            )?))
         };
-        let alpha_cost = start.map(|start| AlphaCost {
-            elapsed: start.elapsed(),
-            checked,
-            reused,
-            quads: ((vertices.len() - packed_from) / 4) as u64,
-        });
-        if let (Some(cost), Alpha::Spatial(plan)) = (&alpha_cost, &mut translucent) {
-            plan.build_times
-                .get_or_insert([cost.elapsed, Duration::ZERO]);
-        }
         for v in vertices.iter_mut() {
             for axis in 0..3 {
                 v.pos[axis] += offset[axis];
@@ -359,16 +275,13 @@ impl Scratch {
         }
         phases.lap("d3d9_mesh_atlas");
         let hw = hardware && !self.software_vertices;
-        let fast_pack = hw && dx::TsMode::repacks(ts_mode);
-        let pack_start = crate::spans::recording_here().then(Instant::now);
-        let gpu = if fast_pack {
+        let gpu = if hw {
             dx::EncodedVertices::pack_terrain(vertices)
         } else {
             dx::EncodedVertices::new(vertices, hardware)
         };
-        let pack_time = pack_start.map(|t| t.elapsed());
         phases.lap("d3d9_mesh_pack");
-        let (gpu, shadow) = if defer_shadow && hw && ts_mode == dx::TsMode::Transfer as u8 {
+        let (gpu, shadow) = if defer_shadow && hw {
             let gpu = Arc::new(gpu);
             let shadow = dx::MeshData::pending_shared(gpu.clone());
             (Upload::Shared(gpu), shadow)
@@ -383,10 +296,6 @@ impl Scratch {
         let shadow = Arc::new(shadow);
         phases.lap("d3d9_mesh_shadow");
         Ok(Converted {
-            pack_time,
-            fast_pack,
-            alpha_cost,
-            modes: [ts_mode, solid_mode as u8],
             solid,
             solid_bounds,
             solid_clusters: solid_clusters.into_boxed_slice(),

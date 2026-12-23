@@ -8188,8 +8188,6 @@ impl Game<'_> {
                 view
             }
         });
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let view = view.map(|pose| self.ts_trial_view(pose));
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
@@ -8239,17 +8237,13 @@ impl Game<'_> {
                 .facts()
                 .get(self.world.block(block[0], block[1], block[2]))
                 .solid_render;
-        let detail_radius = self.streaming.radius;
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let detail_radius = self.dx9_trial_distance(detail_radius);
-        let detail_distance = (detail_radius * 16) as f32;
         // The cave culling search runs on its worker while the frame is prepared.
         if cave_culling
             && self.title.is_none()
             && let Some(renderer) = self.renderer.as_mut()
         {
             horizon_client::spans::time("occlusion", || {
-                renderer.start_occlusion(camera, detail_distance)
+                renderer.start_occlusion(camera, (self.streaming.radius * 16) as f32)
             });
         }
         pr.lap("pr_occlusion");
@@ -8802,7 +8796,7 @@ impl Game<'_> {
             shadow_scene_revision: (self.world.revision, self.world.chunks.membership_revision()),
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
-            detail_distance,
+            detail_distance: (self.streaming.radius * 16) as f32,
             depth_far,
             underwater,
             water_plane: if title

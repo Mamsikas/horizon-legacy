@@ -61,8 +61,11 @@ The DX9 performance work is tracked in TZ 3.
   mode through Reset and the implicit chain. Winit retains the covering
   window and F11 placement. Unsupported modes and monitors on another
   adapter fall back to borderless with a warning. Check the active chain
-  in the log and the [display and limiter trials](legacy-d3d9-solid.md#dx9-display-and-limiter-commands).
-  Check F11, Alt+Tab and resolution changes on the actual driver.
+  in the log. Check F11, Alt+Tab and resolution changes on the actual driver.
+- Efficient remains the default. With a user cap in foreground DX9 gameplay,
+  a late sleep can trigger a 1 ms WinMM timer request. Release it on loss of
+  focus, leaving the capped mode or a second without a wait. Precise remains
+  selectable. See the [frame pacing measurements](legacy-d3d9-solid.md#frame-pacing).
 - No forced low preset, distance reduction, FPS cap or fixed 128 MiB cap. Advisory
   budgets follow driver/system memory, with bounded paging/fallback under pressure.
   Ordinary tests should remove old HORIZON_D3D9_MESH_MIB/TEXTURE_MIB overrides.
@@ -78,7 +81,9 @@ The DX9 performance work is tracked in TZ 3.
 | World renderer | `renderer/legacy.rs`, `legacy/frame.rs`, `legacy/compat.rs`: Frame consumption, lighting, state, unsupported capabilities. |
 | Shelf and frame items | `game/blocks/shelf_dx9.rs` and `game/entities/frames.rs` share local model templates within each display context. `legacy/frame/shelf_buffers.rs` submits visible shelf ranges in source order with live fallback. See the [shopping centre measurements](legacy-d3d9-perf.md#dx9-shelf-buffers-and-framed-items-in-the-shopping-centre). |
 | Geometry transfer | `legacy/mesh.rs`, `mesh/{convert,upload,arrival,compact,shadows}.rs`, `solid_cache.rs`, `resident.rs`: owned/bounded conversion, immutable arenas, visibility/index plans. |
-| CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `texture_pages.rs`, `shadow_queue.rs`: lossless shadows, original encoded layouts and bounded jobs. |
+| CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `shadow_queue.rs` and `terrain/pack.rs` keep exact vertex layouts, lossless shadows and bounded jobs. |
+| Terrain visibility | D3D9 `alpha.rs`, `alpha/`, `solid_faces.rs` and `solid_edges.rs` build and query section-local geometry. |
+| Display and pacing | `device/fullscreen.rs`, `presentation_formats.rs` and `frame_timer.rs` own native mode changes and WinMM timer lifetime. |
 | Textures / HUD | `legacy/atlas.rs`, `frame/gui_cache.rs`; D3D9 `atlas.rs`, `tiles.rs`, `animation.rs`, `screen.rs`, `gui_device.rs`, `texture_levels.rs`. |
 | Enchantment glint | `legacy/glint.rs`, D3D9 `glint.rs`, entity/HUD routing in frame code. A masked additive depth-read-only pass only for enchanted geometry; supplied animation UVs and strength/tint are used. |
 | Resolution scale | D3D9 `world_size.rs`, `world_target.rs`: persistent native color/depth, hardware StretchRect outside a scene, full-resolution HUD. |
@@ -145,17 +150,11 @@ The DX9 performance work is tracked in TZ 3.
   Dev packages enable periodic renderer diagnostics by default and honor
   `HORIZON_D3D9_LOG_STATS=0/1`. Distribution packages use the ordinary chat
   profiler. On software VP they use ordered entity uploads, stream and
-  base-texture state reuse and direct Solid planning. It refines conservative
-  coarse bounds with smaller groups within the 128-box section budget and
-  clips back-facing packet ends using the measured Solid1 plane index and
-  splits draws at culled gaps of at least 128 vertices (Solid2 B). The
-  Solid3 edge index trims off-screen runs at the ends of packets. Solid6
-  refines the surviving ends with smaller groups on software VP. HWVP
-  keeps main's stable Solid ranges and full-plan reuse. Both paths use
-  spatial translucent ordering. Only SWVP enables additional view
-  clipping by default. The [HWVP experiment](legacy-d3d9-solid.md#terrain-v3-on-hwvp)
-  measures these choices separately.
-  [Solid trials and results](legacy-d3d9-solid.md) cover moving trials and earlier stationary controls. The
+  base-texture state reuse and direct Solid planning. They trim back-facing
+  plane bands and off-screen groups conservatively, with a 128-vertex
+  threshold for splitting culled gaps. Hardware VP keeps stable Solid
+  ranges, the plan cache and reusable index buffers. See the
+  [terrain policies and main comparison](legacy-d3d9-solid.md). The
   [performance journal](legacy-d3d9-perf.md) records the GMA measurements.
 
 ## Supported scope and explicit gaps
@@ -168,14 +167,10 @@ armour, including alpha masks, occlusion, scrolling, strength zero and custom ti
 
 The DX9 terrain converter reads the shared vertex's RGB and takes coverage
 from the sprite. The fourth terrain byte encodes emission and fluid flags.
-DX9 translucent terrain uses the section-local spatial plan described in
-[the TS test notes](legacy-d3d9-ts.md). The reference arm retains the 0.1
-page batches and honey inset handling in the TS1 trial. The TS2 trial compares
-the accepted spatial plan with conservative offscreen range trimming on software VP.
-Ordinary play and the [HWVP trial](legacy-d3d9-ts.md#hwvp-abcd-on-the-radeon-hd-4570)
-use the shared quad index buffer. The trial compares reuse of the spatial
-plan, exact hardware vertex packing and sharing the upload buffer with
-the CPU shadow.
+Translucent terrain uses a section-local spatial plan, including cross-page
+ordering of parallel faces. The shared quad index buffer and blend state stay
+the same. Intersecting surfaces can still show ordering errors. See
+[translucent geometry](legacy-d3d9-solid.md#translucent-geometry).
 Entity overlays 1 and 8 use the upstream hurt
 texel and its optional PvP override. Their SM2 programs apply it before the
 lightmap and fog and retain the base alpha. A capable three-stage fixed-function

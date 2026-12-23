@@ -68,7 +68,9 @@ impl Renderer {
                             size_of::<dx::MeshData>()
                                 + 2 * size_of::<usize>()
                                 + s.solid.capacity() * size_of::<mesh::Packet>()
-                                + s.translucent.bytes()
+                                + s.translucent
+                                    .as_deref()
+                                    .map_or(0, |plan| size_of_val(plan) + plan.bytes())
                                 + s.gpu.capacity() * size_of::<mesh::GpuSlice>()
                         })
                         .sum::<usize>(),
@@ -103,6 +105,7 @@ impl Renderer {
                 "D3D9 index/mesh scratch",
                 self.decode_scratch.capacity() * size_of::<dx::Vertex>()
                     + self.convert_scratch.bytes()
+                    + self.ts_scratch.capacity() * size_of::<dx::AlphaDraw>()
                     + self
                         .solid_batches
                         .values()

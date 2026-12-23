@@ -3,24 +3,13 @@ use std::time::Duration;
 use windows::Win32::{
     Foundation::FILETIME,
     System::Threading::{GetCurrentThread, GetSystemTimes, GetThreadTimes},
-    System::WindowsProgramming::QueryThreadCycleTime,
 };
 fn ticks(t: FILETIME) -> u64 {
     u64::from(t.dwLowDateTime) | (u64::from(t.dwHighDateTime) << 32)
 }
 
-/// Native user + kernel cycles for the current thread. Keep raw deltas:
-/// the counter frequency can vary across CPUs and power states.
-pub fn thread_cycles() -> Option<u64> {
-    let mut cycles = 0;
-    // SAFETY: the current thread pseudo-handle is valid for this synchronous
-    // query and the output points to a local u64. Available since Vista.
-    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles).ok()? };
-    Some(cycles)
-}
-
-/// Current render/game thread's kernel + user time. Win7's coarse accounting
-/// can alias periodic waits even over long runs. Cross-check against cycles.
+/// Current render/game thread's kernel + user time. Five-second deltas tolerate
+/// Win7's coarse accounting without adding GPU synchronization or frame queries.
 pub fn thread_cpu_time() -> Option<Duration> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();

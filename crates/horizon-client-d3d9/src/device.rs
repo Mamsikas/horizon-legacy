@@ -55,12 +55,9 @@ macro_rules! profile_count {
         $inner.profile.count($update);
     };
 }
-mod composition;
 mod fullscreen;
-mod pacing_probe;
 #[path = "terrain_device.rs"]
 mod terrain_device;
-mod terrain_gpu;
 use terrain_device::TerrainPipeline;
 #[path = "gui_device.rs"]
 mod gui_device;
@@ -160,7 +157,7 @@ struct Inner {
 }
 struct Presentation {
     chain: IDirect3DSwapChain9,
-    params: D3DPRESENT_PARAMETERS,
+    windowed: bool,
     _depth: IDirect3DSurface9,
     width: u32,
     height: u32,
@@ -383,9 +380,6 @@ pub struct Device {
     benchmark_slot: Option<crate::benchmark::Slot>,
     #[cfg(feature = "dev-diagnostics")]
     gpu_probe: Option<crate::gpu_profile::Probe>,
-    pacing: Option<Box<pacing_probe::Probe>>,
-    walk_vb: Option<crate::pacing::MeshTimes>,
-    terrain_gpu: Option<Box<terrain_gpu::Probe>>,
     #[cfg(feature = "dev-diagnostics")]
     sampler_history_valid: bool,
     cached_state: Option<(DrawState, usize, usize)>,
@@ -411,19 +405,6 @@ pub struct Device {
     pub index_uploads: u64,
 }
 impl Device {
-    /// Drain a terrain window and optionally arm the next one. The legacy
-    /// diagnostics probe already owns the disjoint interval in dev packages.
-    pub fn take_terrain_gpu(&mut self, enable: bool) -> String {
-        if self.lost || self.inner.reset_prepared.get() {
-            self.terrain_gpu = None;
-            return " gpu_mode=lost".into();
-        }
-        let enable = enable && !self.caps.software_vertices;
-        #[cfg(feature = "dev-diagnostics")]
-        let enable = enable && self.gpu_probe.is_none();
-        terrain_gpu::take(&mut self.terrain_gpu, enable, &self.inner.device)
-    }
-
     #[inline(always)]
     pub fn profile_begin_frame(&self) {
         #[cfg(feature = "dev-diagnostics")]
@@ -436,9 +417,6 @@ impl Device {
     }
     #[inline(always)]
     pub fn profile_pass(&mut self, _pass: crate::SubmitPass) {
-        if let Some(p) = &mut self.terrain_gpu {
-            p.pass(_pass);
-        }
         #[cfg(feature = "submit-profile")]
         self.inner.profile.pass(_pass);
         #[cfg(feature = "dev-diagnostics")]
@@ -448,10 +426,6 @@ impl Device {
     }
     #[inline(always)]
     pub fn profile_end_frame(&mut self, _presented: bool) {
-        if !_presented {
-            self.terrain_gpu = None;
-            self.pacing = None;
-        }
         #[cfg(feature = "submit-profile")]
         self.inner.profile.end(_presented);
         #[cfg(feature = "dev-diagnostics")]
@@ -479,26 +453,15 @@ impl Device {
 
     pub fn solid_gap_min_vertices(&self) -> Option<u32> {
         #[cfg(feature = "dev-diagnostics")]
-        {
-            crate::benchmark::solid_gap_min_vertices(
+        if self.benchmark_slot.is_some() {
+            return crate::benchmark::solid_gap_min_vertices(
                 self.caps.software_vertices,
                 self.benchmark_slot,
-            )
+            );
         }
-        #[cfg(not(feature = "dev-diagnostics"))]
-        {
-            self.caps
-                .software_vertices
-                .then_some(crate::SOLID_GAP_VERTICES)
-        }
-    }
-    pub fn fog_variant_mask(&self) -> u8 {
-        self.fog_variants
-            .iter()
-            .enumerate()
-            .fold(0, |mask, (i, shader)| {
-                mask | (u8::from(shader.is_some()) << (i + 1))
-            })
+        self.caps
+            .software_vertices
+            .then_some(crate::solid_faces::TIGHT_GAP)
     }
 
     pub fn fine_solid_clusters(&self) -> bool {
@@ -799,9 +762,6 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: crate::log_stats_enabled().then(crate::gpu_profile::Probe::default),
-            pacing: None,
-            walk_vb: None,
-            terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
             cached_state: None,
@@ -976,9 +936,6 @@ impl Device {
             benchmark_slot: None,
             #[cfg(feature = "dev-diagnostics")]
             gpu_probe: self.gpu_probe.as_ref().map(|_| Default::default()),
-            pacing: None,
-            walk_vb: None,
-            terrain_gpu: None,
             #[cfg(feature = "dev-diagnostics")]
             sampler_history_valid: false,
             cached_state: None,
@@ -1208,7 +1165,7 @@ impl Device {
             self.inner.device.SetDepthStencilSurface(&depth)?;
             *self.inner.presentation.borrow_mut() = Some(Presentation {
                 chain,
-                params,
+                windowed: params.Windowed.as_bool(),
                 _depth: depth,
                 width: params.BackBufferWidth,
                 height: params.BackBufferHeight,
@@ -1216,7 +1173,13 @@ impl Device {
             });
         }
         self.surface_pending = false;
-        log::info!("D3D9 presentation {}", self.presentation_info());
+        log::info!(
+            "D3D9 presentation {}x{} recreated, exclusive={} hz={}",
+            params.BackBufferWidth,
+            params.BackBufferHeight,
+            !params.Windowed.as_bool(),
+            params.FullScreen_RefreshRateInHz,
+        );
         Ok(())
     }
     pub fn begin(&mut self, color: [f32; 3]) -> Result<bool> {
@@ -1250,7 +1213,7 @@ impl Device {
             p.width == self.present.BackBufferWidth
                 && p.height == self.present.BackBufferHeight
                 && p.interval == self.present.PresentationInterval
-                && p.params.Windowed.as_bool() == self.present.Windowed.as_bool()
+                && p.windowed == self.present.Windowed.as_bool()
         });
         let recreate_presentation = self.surface_pending || !matches;
         if recreate_presentation && let Err(error) = self.create_presentation() {
@@ -1308,9 +1271,6 @@ impl Device {
         #[cfg(feature = "dev-diagnostics")]
         if let Some(probe) = &mut self.gpu_probe {
             probe.begin(&self.inner.device);
-        }
-        if let Some(p) = &mut self.terrain_gpu {
-            p.begin();
         }
         // Select the world target before Clear, so scaling does not also clear a full-size window.
         self.select_world_target(scale)?;
@@ -1411,7 +1371,6 @@ impl Device {
         #[cfg(feature = "dev-diagnostics")]
         let remember_samplers =
             self.scene && self.trial_enabled(crate::benchmark::Trial::SamplerReuse);
-        let ending = self.pacing.as_ref().map(|_| std::time::Instant::now());
         if self.scene {
             // SAFETY: closes the matching BeginScene, including after a drawing error.
             let ended = unsafe { self.inner.device.EndScene() };
@@ -1425,18 +1384,10 @@ impl Device {
                 Ok(()) => {}
             }
         }
-        let end_scene_us = ending.map_or(0, |t| t.elapsed().as_micros() as u64);
         #[cfg(feature = "dev-diagnostics")]
         if let Some(probe) = &mut self.gpu_probe {
             probe.end(self.benchmark_slot);
         }
-        if let Some(p) = &mut self.terrain_gpu {
-            p.end();
-        }
-        let present_start = self.pacing.as_mut().map(|p| {
-            p.before_present();
-            std::time::Instant::now()
-        });
         // SAFETY: null rectangles present the complete active swapchain.
         match unsafe {
             self.inner
@@ -1453,9 +1404,6 @@ impl Device {
             }
             Err(e) => Err(e.into()),
             Ok(()) => {
-                if let (Some(p), Some(start)) = (&mut self.pacing, present_start) {
-                    p.after_present(start, end_scene_us);
-                }
                 #[cfg(feature = "dev-diagnostics")]
                 {
                     self.sampler_history_valid = remember_samplers;
@@ -1468,8 +1416,6 @@ impl Device {
         }
     }
     pub fn cancel_frame(&mut self) {
-        self.terrain_gpu = None;
-        self.pacing = None;
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;
@@ -1485,8 +1431,6 @@ impl Device {
         }
     }
     pub fn mark_lost(&mut self) {
-        self.terrain_gpu = None;
-        self.pacing = None;
         #[cfg(feature = "dev-diagnostics")]
         {
             self.sampler_history_valid = false;
@@ -1775,8 +1719,6 @@ impl Device {
             return Err("D3D9 mesh must contain complete quads within the caps/index limit".into());
         }
         let mut raw = None;
-        let mut vb_lap =
-            pacing_probe::Probe::vb_timer(self.pacing.as_deref_mut(), self.walk_vb.as_mut());
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
         unsafe {
             profile_call!(
@@ -1804,7 +1746,6 @@ impl Device {
                     ptr::null_mut(),
                 )
             )?;
-            vb_lap();
             let raw = raw.ok_or("D3D9 vertex buffer missing")?;
             let mut memory = ptr::null_mut();
             profile_call!(
@@ -1812,11 +1753,8 @@ impl Device {
                 LockVertex,
                 raw.Lock(0, bytes.len() as u32, &mut memory, 0)
             )?;
-            vb_lap();
             ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            vb_lap();
             profile_call!(self.inner, UnlockVertex, raw.Unlock())?;
-            vb_lap();
             self.uploads += bytes.len() as u64;
             self.mesh_uploads += bytes.len() as u64;
             profile_count!(self.inner, |c| c.upload_bytes[0] += bytes.len() as u64);

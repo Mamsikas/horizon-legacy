@@ -35,13 +35,14 @@ impl FrameTimer {
         self.last_wait = None;
     }
 
-    pub fn requested(&self) -> bool {
+    #[cfg(test)]
+    fn requested(&self) -> bool {
         self.period.is_some()
     }
 }
 
 // Never clone this guard. Each successful begin must have exactly one end,
-// including on focus loss, an interrupted test or renderer shutdown.
+// including on focus loss and renderer shutdown.
 struct Period;
 #[cfg(all(windows, not(test)))]
 impl Period {

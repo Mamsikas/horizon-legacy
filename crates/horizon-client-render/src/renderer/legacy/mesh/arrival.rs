@@ -28,9 +28,6 @@ impl Renderer {
         ) else {
             return false;
         };
-        if let Some(w) = &mut self.terrain_probe {
-            w.page_saved += gpu.bytes().len() as u64;
-        }
         self.commit_pages(std::iter::once(page));
         true
     }

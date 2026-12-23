@@ -5,49 +5,11 @@ use std::{
     cell::{Ref, RefCell},
     cmp::Ordering,
     ops::Range,
-    time::{Duration, Instant},
 };
 
 mod clip;
 mod reuse;
 pub use reuse::AlphaBuilder;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TsMode {
-    ViewTrim = 0,
-    Spatial,
-    Pages,
-    // HWVP. All use Spatial's exact cuts and eye traversal.
-    Reuse,
-    Pack,
-    Transfer,
-}
-
-impl TsMode {
-    pub fn repacks(mode: u8) -> bool {
-        mode == Self::Pack as u8 || mode == Self::Transfer as u8
-    }
-
-    pub fn replays(mode: u8) -> bool {
-        mode == Self::Reuse as u8 || Self::repacks(mode)
-    }
-}
-
-/// Order counts plane crossings that rebuild ranges. Clip counts all sampled
-/// view tests. Prepare includes both and cached order lookups.
-#[derive(Default, Clone, Copy)]
-pub struct TsTiming {
-    pub frames: u64,
-    pub pass: Duration,
-    pub prepare: Duration,
-    pub order: Duration,
-    pub clip: Duration,
-    pub orders: u64,
-    pub clips: u64,
-    pub draws: u64,
-    pub vertices: u64,
-}
 
 const OTHER: u8 = 6;
 const MAX_DEPTH: u8 = 3;
@@ -288,7 +250,6 @@ impl std::ops::Deref for AlphaDraws<'_> {
 pub struct AlphaPlan {
     replay: Option<Box<reuse::Replay>>,
     view_clip: Option<Box<clip::ViewClip>>,
-    pub build_times: Option<[Duration; 2]>,
     nodes: Vec<Node>,
     runs: Vec<Run>,
     levels: Vec<Level>,
@@ -318,7 +279,7 @@ impl DrawCache {
     }
 }
 impl AlphaPlan {
-    pub fn build(pages: &[Vec<Vertex>], vertices: &mut Vec<Vertex>) -> Result<Self, String> {
+    fn build(pages: &[Vec<Vertex>], vertices: &mut Vec<Vertex>) -> Result<Self, String> {
         Self::build_in(pages, vertices, &mut Vec::new())
     }
 
@@ -536,37 +497,14 @@ impl AlphaPlan {
         self.build_node(quads, 0, pages, vertices)
     }
 
-    /// Index the exact TS1 output, before translation into the shared region VB.
+    /// Build software VP view bounds before translating the section to its region.
     pub fn build_for_view(
         pages: &[Vec<Vertex>],
         vertices: &mut Vec<Vertex>,
     ) -> Result<Self, String> {
-        Self::build_measured(pages, vertices, true, false)
-    }
-
-    pub fn build_measured(
-        pages: &[Vec<Vertex>],
-        vertices: &mut Vec<Vertex>,
-        trim: bool,
-        profile: bool,
-    ) -> Result<Self, String> {
         let first = vertices.len();
-        let start = profile.then(Instant::now);
         let mut plan = Self::build(pages, vertices)?;
-        let packed = start.map(|_| Instant::now());
-        if trim {
-            plan.view_clip = clip::ViewClip::new(first as u32, &vertices[first..]);
-        }
-        if let (Some(start), Some(packed)) = (start, packed) {
-            plan.build_times = Some([
-                packed - start,
-                if trim {
-                    packed.elapsed()
-                } else {
-                    Duration::ZERO
-                },
-            ]);
-        }
+        plan.view_clip = clip::ViewClip::new(first as u32, &vertices[first..]);
         Ok(plan)
     }
 
@@ -585,35 +523,8 @@ impl AlphaPlan {
         }
     }
 
-    pub fn clip_bytes(&self) -> usize {
+    fn clip_bytes(&self) -> usize {
         self.view_clip.as_ref().map_or(0, |clip| clip.bytes())
-    }
-
-    pub fn sampled_draws<'a>(
-        &'a self,
-        eye: [f32; 3],
-        scratch: &'a mut Vec<AlphaDraw>,
-        outside: impl FnMut([glam::Vec3; 2]) -> bool,
-        timing: &mut TsTiming,
-    ) -> AlphaDraws<'a> {
-        let start = Instant::now();
-        let ordered = self.draws_with(eye, |cache| {
-            let t = Instant::now();
-            self.reorder(eye, cache);
-            timing.order += t.elapsed();
-            timing.orders += 1;
-        });
-        let result = if let Some(clip) = &self.view_clip {
-            let t = Instant::now();
-            clip.trim(&ordered, scratch, outside);
-            timing.clip += t.elapsed();
-            timing.clips += 1;
-            AlphaDraws::Trimmed(scratch)
-        } else {
-            AlphaDraws::Ordered(ordered)
-        };
-        timing.prepare += start.elapsed();
-        result
     }
 
     pub fn bytes(&self) -> usize {
@@ -625,19 +536,11 @@ impl AlphaPlan {
             + self.cache.borrow().draws.capacity() * size_of::<AlphaDraw>()
     }
 
-    pub fn draws(&self, eye: [f32; 3]) -> Ref<'_, [AlphaDraw]> {
-        self.draws_with(eye, |cache| self.reorder(eye, cache))
-    }
-
-    fn draws_with(
-        &self,
-        eye: [f32; 3],
-        rebuild: impl FnOnce(&mut DrawCache),
-    ) -> Ref<'_, [AlphaDraw]> {
+    fn draws(&self, eye: [f32; 3]) -> Ref<'_, [AlphaDraw]> {
         {
             let mut cache = self.cache.borrow_mut();
             if !cache.includes(eye) {
-                rebuild(&mut cache);
+                self.reorder(eye, &mut cache);
             }
         }
         Ref::map(self.cache.borrow(), |cache| cache.draws.as_slice())

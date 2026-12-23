@@ -33,33 +33,12 @@ pub(super) fn fine_cluster_vertices(count: u32) -> u32 {
     cluster_vertices(count) / 8 * 4
 }
 
-#[derive(Default)]
-pub(super) enum Alpha {
-    #[default]
-    Empty,
-    Pages(Box<(Vec<dx::TextureRange>, std::cell::RefCell<dx::PageOrder>)>),
-    Spatial(Box<dx::AlphaPlan>),
-}
-impl Alpha {
-    pub fn bytes(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Pages(p) => {
-                size_of_val(p.as_ref())
-                    + p.0.capacity() * size_of::<dx::TextureRange>()
-                    + p.1.borrow().bytes()
-            }
-            Self::Spatial(plan) => size_of_val(plan.as_ref()) + plan.bytes(),
-        }
-    }
-}
 pub(super) struct Section {
-    pub modes: [u8; 2],
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
     pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
-    pub translucent: Alpha,
+    pub translucent: Option<Box<dx::AlphaPlan>>,
     pub vertices: Arc<dx::MeshData>,
     pub gpu: Vec<GpuSlice>,
     pub retry_after: u64,
@@ -68,168 +47,6 @@ pub(super) struct Section {
     pub revision: u64,
     block_entity_revision: u64,
     pub bytes: u64,
-}
-impl Renderer {
-    pub fn ts_uploads_ready(&self) -> bool {
-        self.pending_sections.is_empty()
-    }
-    /// Snapshot after warmup. Include worker-built plans only after installation.
-    pub fn ts_plan_inventory(&self) -> (usize, usize, Duration, Duration) {
-        let (mut bytes, mut timed, mut order, mut clip) = (0, 0, Duration::ZERO, Duration::ZERO);
-        for (_, section) in self.sections.iter() {
-            if let Alpha::Spatial(plan) = &section.translucent {
-                bytes += plan.clip_bytes();
-                if let Some([a, b]) = plan.build_times {
-                    timed += 1;
-                    order += a;
-                    clip += b;
-                }
-            }
-        }
-        (bytes, timed, order, clip)
-    }
-
-    pub fn take_ts_timing(&mut self, enable: bool) -> dx::TsTiming {
-        std::mem::replace(&mut self.ts_timing, enable.then(dx::TsTiming::default))
-            .unwrap_or_default()
-    }
-
-    pub fn ts_workload(&self) -> [u64; 4] {
-        self.translucent_stats
-    }
-
-    pub fn set_solid_mode(&mut self, mode: dx::SolidMode) -> bool {
-        let previous = self
-            .convert_scratch
-            .solid_mode
-            .swap(mode as u8, std::sync::atomic::Ordering::Relaxed);
-        if previous == mode as u8 {
-            return false;
-        }
-        self.solid_cache.invalidate();
-        if previous == dx::SolidMode::DrawFog as u8 {
-            for batch in self.solid_batches.values_mut() {
-                batch.fog_bounds = None;
-            }
-        }
-        true
-    }
-
-    pub fn solid_face_bytes(&self) -> usize {
-        self.sections
-            .values()
-            .flat_map(|s| &s.solid)
-            .map(|p| p.face_bands.bytes())
-            .sum()
-    }
-    pub fn supports_solid_faces(&self) -> bool {
-        self.device.caps.software_vertices && self.sides
-    }
-
-    pub fn solid_edge_bytes(&self) -> usize {
-        self.sections.values().map(|s| s.edge_boxes.bytes()).sum()
-    }
-
-    pub fn solid_detail_bytes(&self) -> usize {
-        self.sections
-            .values()
-            .map(|s| s.edge_boxes.detail_bytes())
-            .sum()
-    }
-
-    /// Counters from the just rendered frame, without walking any mesh data.
-    pub fn solid_motion_workload(&self) -> [u64; 4] {
-        [
-            u64::from(self.solid_reused),
-            u64::from(self.uncached_mesh_bytes != 0),
-            self.device.mesh_uploads,
-            self.solid_fog_changed[0],
-        ]
-    }
-
-    pub fn solid_detail_workload(&self) -> [u64; 5] {
-        [
-            self.solid_cache.detail_tests,
-            self.solid_cache.detail_trimmed,
-            self.solid_cache.gap_tests,
-            self.solid_cache.interior_trimmed,
-            u64::from(self.solid_cache.direct),
-        ]
-    }
-
-    /// Capture terrain inputs before later passes can replace the device's fog state.
-    pub fn dx9_profile_graphics(&self) -> String {
-        use std::fmt::Write;
-        let mut msg = format!(
-            "size={}x{} world_scale={} color_bits={} software_vp={} sides={} fog_variants={}",
-            self.config.width,
-            self.config.height,
-            self.world_scale,
-            self.device.caps.color_bits,
-            self.device.caps.software_vertices,
-            self.sides,
-            self.device.fog_variant_mask()
-        );
-        write!(
-            msg,
-            " gpu_vendor={:#06x} gpu_device={:#06x} {}",
-            self.device.caps.vendor,
-            self.device.caps.device,
-            self.device.presentation_info()
-        )
-        .unwrap();
-        if let Some(fog) = self.last_terrain_fog {
-            write!(msg, " fog_distance_start={} fog_distance_end={} fog_env_start={} fog_env_end={} fog_alpha={}",
-                fog.distance[0], fog.distance[1], fog.environment[0], fog.environment[1], fog.color[3]).unwrap();
-        }
-        msg
-    }
-
-    pub fn solid_fog_workload(&self) -> [u64; 5] {
-        let mut eligible = [0, 0];
-        let mut bytes = 0;
-        for ((_, _, _, program), batch) in &self.solid_batches {
-            bytes += batch.fog_bounds.as_ref().map_or(0, |f| f.bytes()) as u64;
-            if program.position() {
-                eligible[0] += batch.next.len() as u64;
-                eligible[1] += batch.next.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
-            }
-        }
-        let [draws, vertices] = self.solid_fog_changed;
-        [eligible[0], eligible[1], draws, vertices, bytes]
-    }
-
-    pub fn solid_workload(&self) -> [u64; 10] {
-        // Queried only on trial snapshots. Count final ranges after gap coalescing.
-        let vertices = self
-            .solid_batches
-            .values()
-            .flat_map(|b| &b.next)
-            .map(|&(_, count)| u64::from(count))
-            .sum();
-        [
-            self.solid_draws,
-            vertices,
-            self.solid_cache.face_trimmed,
-            self.uncached_mesh_bytes,
-            self.solid_cache.interior_trimmed,
-            self.solid_batches
-                .values()
-                .map(|b| b.bridged_vertices)
-                .sum(),
-            self.solid_cache.edge_trimmed,
-            self.solid_cache.edge_tests,
-            self.solid_cache.parent_tests,
-            self.solid_cache.contained_packets,
-        ]
-    }
-
-    pub fn set_ts_mode(&mut self, mode: dx::TsMode) -> bool {
-        self.convert_scratch
-            .ts_mode
-            .swap(mode as u8, std::sync::atomic::Ordering::Relaxed)
-            != mode as u8
-    }
 }
 impl Section {
     fn invalidate_block_entity(&mut self, pos: [i32; 3], revision: u64) {
@@ -293,9 +110,7 @@ struct PendingArena {
 #[derive(Default)]
 pub(super) struct DrawBatch {
     pub next: Vec<(u32, u32)>,
-    pub fog_bounds: Option<Box<dx::SolidFogRanges>>,
     clipped: Vec<ClippedRange>,
-    bridged_vertices: u64,
     ranges: Vec<(u32, u32)>,
     indices: Option<dx::Indices>,
     dense_attempted: bool,
@@ -313,46 +128,12 @@ struct ClippedRange {
 impl DrawBatch {
     pub fn start_plan(&mut self) {
         self.next.clear();
-        if let Some(fog) = &mut self.fog_bounds {
-            fog.clear();
-        }
-        self.bridged_vertices = 0;
         self.clipped.clear();
         #[cfg(feature = "legacy-d3d9-dev")]
         {
             self.gap_draws_added = 0;
             self.gap_vertices_removed = 0;
         }
-    }
-
-    pub fn add_fog_bounds(
-        &mut self,
-        section: &Section,
-        packet: &Packet,
-        source: Range<u32>,
-        gpu_first: u32,
-    ) {
-        let fog = self.fog_bounds.get_or_insert_with(Box::default);
-        let (clusters, width) = if packet.fine_clusters.is_empty() {
-            (&packet.clusters, cluster_vertices(packet.count))
-        } else {
-            (&packet.fine_clusters, fine_cluster_vertices(packet.count))
-        };
-        if clusters.is_empty() {
-            if let Some(buckets) = &section.solid_bounds {
-                fog.add(
-                    gpu_first..gpu_first + source.len() as u32,
-                    buckets[packet.bucket as usize],
-                );
-            }
-            return;
-        }
-        fog.add_clusters(
-            source.start - packet.first..source.end - packet.first,
-            gpu_first,
-            width,
-            &section.solid_clusters[usize::from(clusters.start)..usize::from(clusters.end)],
-        );
     }
 
     pub fn append(&mut self, first: u32, count: u32) {
@@ -399,9 +180,6 @@ impl DrawBatch {
                 if !part.kept.is_empty() {
                     if kept.is_empty() {
                         kept.start = part.kept.start;
-                    } else {
-                        self.bridged_vertices +=
-                            u64::from(part.kept.start.saturating_sub(kept.end));
                     }
                     kept.end = part.kept.end;
                 }
@@ -428,7 +206,6 @@ impl DrawBatch {
     pub fn bytes(&self) -> usize {
         (self.next.capacity() + self.ranges.capacity()) * size_of::<(u32, u32)>()
             + self.clipped.capacity() * size_of::<ClippedRange>()
-            + self.fog_bounds.as_ref().map_or(0, |fog| fog.bytes())
             + self.indices.as_ref().map_or(0, dx::Indices::cpu_bytes)
     }
     pub fn gpu_bytes(&self) -> u64 {
@@ -602,11 +379,6 @@ impl Renderer {
                 continue;
             }
             self.pending_sections.remove(&ready.key);
-            if let Some(w) = &mut self.terrain_probe {
-                w.staged += 1;
-                w.queue += ready.queue;
-                w.conversion += ready.conversion;
-            }
             let queue_ms = ready.queue.as_secs_f64() * 1000.0;
             let conversion_ms = ready.conversion.as_secs_f64() * 1000.0;
             self.stage_profile[0] += 1.0;
@@ -641,20 +413,13 @@ impl Renderer {
             self.revision = self.revision.wrapping_add(1);
             return Ok(());
         }
-        let conversion = self.terrain_probe.as_ref().map(|_| Instant::now());
-        let mode = self
-            .convert_scratch
-            .ts_mode
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // A replacement can take ownership of the old partition only in
-        // the same trial arm. Worker jobs always build independently.
-        let previous = if !mesh.translucent.is_empty()
-            && dx::TsMode::replays(mode)
-            && let Some(old) = self.sections.get_mut(&key)
-            && old.modes[0] == mode
-            && let Alpha::Spatial(plan) = &mut old.translucent
-        {
-            Some(plan.as_mut())
+        // Only synchronous HWVP replacements can reuse the previous spatial
+        // partition. Worker jobs own their inputs and always build independently.
+        let hardware_vp = !self.device.caps.software_vertices;
+        let previous = if hardware_vp && !mesh.translucent.is_empty() {
+            self.sections
+                .get_mut(&key)
+                .and_then(|s| s.translucent.as_deref_mut())
         } else {
             None
         };
@@ -666,44 +431,12 @@ impl Renderer {
             self.compactor.is_some(),
             previous,
         )?;
-        if let (Some(w), Some(start)) = (&mut self.terrain_probe, conversion) {
-            w.synchronous += 1;
-            w.sync_conversion += start.elapsed();
-            if let Some(elapsed) = ready.pack_time {
-                w.pack_sync_ns += elapsed.as_nanos();
-                w.pack_sync_calls += 1;
-                w.pack_sync_vertices += ready.gpu.len() as u64;
-                w.pack_sync_bytes += ready.gpu.bytes().len() as u64;
-                // Track only the extra raw copy for pending compression.
-                // Compressed data or shared storage does not take that copy.
-                if ready.shadow.compression_pending()
-                    && matches!(&ready.gpu, convert::Upload::Owned(_))
-                {
-                    w.shadow_copied += ready.gpu.bytes().len() as u64;
-                }
-            }
-            if let Some(cost) = &ready.alpha_cost {
-                w.ts_sync_ns += cost.elapsed.as_nanos();
-                w.ts_sync_plans += 1;
-            }
-        }
-        let transfer = ready.modes[0] == dx::TsMode::Transfer as u8
-            && self.device.compact_vertices()
-            && self.hardware_vp();
         let gpu = self.apply_converted(key, ready);
-        if transfer && self.upload_single(key, &gpu) {
+        if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
             return Ok(());
         }
         let mut batch = dx::UploadBatch::new(self.device.max_vertices())?;
         self.queue_arrival(&mut batch, key, &gpu)?;
-        // This batch holds a single synchronous update. Multi-page data
-        // cannot use the borrowed single-page path, even if the VB is resident.
-        if let Some(w) = &mut self.terrain_probe {
-            w.page_copied += batch.bytes();
-            if gpu.len() <= self.device.max_vertices() {
-                w.page_eligible += batch.bytes();
-            }
-        }
         self.commit_arrivals(batch);
         Ok(())
     }
@@ -723,10 +456,6 @@ impl Renderer {
             ready.shadow = Arc::new(self.convert_scratch.compress(&ready.shadow).unwrap());
         }
         let convert::Converted {
-            pack_time,
-            fast_pack,
-            alpha_cost,
-            modes,
             solid,
             solid_bounds,
             solid_clusters,
@@ -739,31 +468,6 @@ impl Renderer {
             visibility,
             gpu,
         } = ready;
-        if let (Some(w), Some(elapsed)) = (&mut self.terrain_probe, pack_time) {
-            w.pack_ns += elapsed.as_nanos();
-            w.pack_calls += 1;
-            w.pack_fast += u64::from(fast_pack);
-            w.pack_bytes += gpu.bytes().len() as u64;
-            if matches!(&gpu, convert::Upload::Shared(_)) {
-                w.shadow_saved += gpu.bytes().len() as u64;
-            }
-            match gpu.encoding() {
-                dx::VertexEncoding::Compact => w.pack20 += gpu.len() as u64,
-                dx::VertexEncoding::Wide => w.pack28 += gpu.len() as u64,
-                dx::VertexEncoding::Full => w.pack32 += gpu.len() as u64,
-            }
-        }
-        if let (Some(w), Some(cost)) = (&mut self.terrain_probe, alpha_cost) {
-            w.ts_plans += 1;
-            w.ts_plan_ns += cost.elapsed.as_nanos();
-            w.ts_quads += cost.quads;
-            w.ts_checked += u64::from(cost.checked);
-            w.ts_reused += u64::from(cost.reused);
-            if cost.reused {
-                w.ts_reused_quads += cost.quads;
-                w.ts_reused_ns += cost.elapsed.as_nanos();
-            }
-        }
         let bytes = shadow.bytes()
             + solid
                 .iter()
@@ -782,7 +486,6 @@ impl Renderer {
         self.sections.insert(
             key,
             Section {
-                modes,
                 solid,
                 solid_bounds,
                 solid_clusters,
@@ -1320,7 +1023,6 @@ mod tests {
             batch.append_clipped(0..4, 0..4);
             batch.finish_plan(threshold);
             assert_eq!(batch.next, expected);
-            assert_eq!(batch.bridged_vertices, 768 - u64::from(removed));
             assert_eq!(
                 (batch.gap_draws_added, batch.gap_vertices_removed),
                 (splits, removed)
@@ -1333,12 +1035,11 @@ mod tests {
         let moved = [-2, 5, 3];
         let neighbour = ([-1, 5, 3], 20);
         let mut section = Section {
-            modes: [0; 2],
             solid: Vec::new(),
             solid_bounds: None,
             solid_clusters: Box::default(),
             edge_boxes: Default::default(),
-            translucent: Alpha::Empty,
+            translucent: None,
             vertices: Arc::new(dx::MeshData::new(&[])),
             gpu: Vec::new(),
             retry_after: 0,

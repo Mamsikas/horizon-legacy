@@ -65,7 +65,7 @@ impl Renderer {
         settings: &Graphics,
         request: output::FrameRequest,
         display: output::DisplayReading,
-        sprite_layers: Option<&BTreeMap<String, u32>>,
+        _sprite_layers: Option<&BTreeMap<String, u32>>,
         model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let api = if api == GraphicsApi::LegacyD3d9 {
@@ -128,7 +128,6 @@ impl Renderer {
             settings,
             request,
             display,
-            sprite_layers,
             model_atlas,
         )
         .await?;
@@ -251,106 +250,6 @@ impl Renderer {
     pub fn dx9_exclusive_active(&self) -> bool {
         self.as_d3d9()
             .is_some_and(legacy::Renderer::exclusive_active)
-    }
-    pub fn dx9_hardware_vp(&self) -> bool {
-        self.as_d3d9().is_some_and(legacy::Renderer::hardware_vp)
-    }
-    pub fn restore_terrain_modes(&mut self) -> bool {
-        if let Self::D3d9(r) = self {
-            r.restore_terrain_modes()
-        } else {
-            false
-        }
-    }
-    pub fn take_pacing(&mut self, enable: bool) -> Option<String> {
-        match self {
-            Self::D3d9(r) => r.take_pacing(enable),
-            _ => None,
-        }
-    }
-    pub fn take_terrain_window(&mut self, enable: bool) -> Option<String> {
-        match self {
-            Self::D3d9(r) => r.take_terrain_window(enable),
-            _ => None,
-        }
-    }
-    pub fn terrain_inventory(&self) -> String {
-        self.as_d3d9()
-            .map(legacy::Renderer::terrain_inventory)
-            .unwrap_or_default()
-    }
-    pub fn ts_uploads_ready(&self) -> bool {
-        self.as_d3d9()
-            .is_some_and(legacy::Renderer::ts_uploads_ready)
-    }
-    pub fn ts_plan_inventory(&self) -> (usize, usize, std::time::Duration, std::time::Duration) {
-        self.as_d3d9()
-            .map(legacy::Renderer::ts_plan_inventory)
-            .unwrap_or_default()
-    }
-    pub fn take_ts_timing(&mut self, enable: bool) -> super::TsTiming {
-        match self {
-            Self::D3d9(r) => r.take_ts_timing(enable),
-            _ => Default::default(),
-        }
-    }
-    pub fn ts_workload(&self) -> [u64; 4] {
-        self.as_d3d9().map_or([0; 4], legacy::Renderer::ts_workload)
-    }
-    pub fn set_solid_mode(&mut self, mode: super::SolidMode) -> bool {
-        if let Self::D3d9(r) = self {
-            r.set_solid_mode(mode)
-        } else {
-            false
-        }
-    }
-    pub fn solid_face_bytes(&self) -> usize {
-        self.as_d3d9().map_or(0, legacy::Renderer::solid_face_bytes)
-    }
-    pub fn supports_solid_faces(&self) -> bool {
-        self.as_d3d9()
-            .is_some_and(legacy::Renderer::supports_solid_faces)
-    }
-    pub fn solid_edge_bytes(&self) -> usize {
-        self.as_d3d9().map_or(0, legacy::Renderer::solid_edge_bytes)
-    }
-    pub fn solid_detail_bytes(&self) -> usize {
-        self.as_d3d9()
-            .map_or(0, legacy::Renderer::solid_detail_bytes)
-    }
-    pub fn solid_motion_workload(&self) -> [u64; 4] {
-        self.as_d3d9()
-            .map_or([0; 4], legacy::Renderer::solid_motion_workload)
-    }
-    pub fn solid_detail_workload(&self) -> [u64; 5] {
-        self.as_d3d9()
-            .map_or([0; 5], legacy::Renderer::solid_detail_workload)
-    }
-    pub fn dx9_profile_graphics(&self) -> Option<String> {
-        self.as_d3d9().map(legacy::Renderer::dx9_profile_graphics)
-    }
-    pub fn solid_fog_workload(&self) -> [u64; 5] {
-        self.as_d3d9()
-            .map_or([0; 5], legacy::Renderer::solid_fog_workload)
-    }
-    pub fn set_walk_trace(&mut self, enabled: bool) {
-        if let Self::D3d9(r) = self {
-            r.set_walk_trace(enabled);
-        }
-    }
-    pub fn walk_totals(&self) -> Option<[u64; 18]> {
-        self.as_d3d9().and_then(legacy::Renderer::walk_totals)
-    }
-    pub fn solid_workload(&self) -> [u64; 10] {
-        self.as_d3d9()
-            .map_or([0; 10], legacy::Renderer::solid_workload)
-    }
-    pub fn set_ts_mode(&mut self, mode: super::TsMode) -> bool {
-        if let Self::D3d9(r) = self {
-            r.set_ts_mode(mode)
-        } else {
-            false
-        }
     }
     pub fn urgent_upload(&self, key: SectionKey) -> bool {
         self.as_d3d9().is_some_and(|r| r.urgent_upload(key))

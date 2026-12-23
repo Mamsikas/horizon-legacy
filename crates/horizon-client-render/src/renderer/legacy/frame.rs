@@ -263,11 +263,6 @@ impl Renderer {
         if let Some(error) = self.pending_error.take() {
             return Err(error.into());
         }
-        let (cpu_start, cycle_start) = if self.terrain_probe.is_some() {
-            (dx::thread_cpu_time(), dx::thread_cycles())
-        } else {
-            (None, None)
-        };
         let started = Instant::now();
         self.device.profile_begin_frame();
         self.profile_laps = crate::spans::laps();
@@ -314,8 +309,6 @@ impl Renderer {
             return Err(error);
         }
         self.last_encode = started.elapsed();
-        let encode_cycles = cycle_start.and_then(|start| dx::thread_cycles()?.checked_sub(start));
-        let encode_cpu = cpu_start.and_then(|start| dx::thread_cpu_time()?.checked_sub(start));
         let wait = Instant::now();
         self.device.profile_pass(dx::SubmitPass::Present);
         let finished = self.device.finish();
@@ -323,19 +316,6 @@ impl Renderer {
         let shown = finished?;
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
-        if self.terrain_probe.is_some() {
-            if shown {
-                let times = frame.weather_time.values;
-                self.device.record_pacing_frame(
-                    frame.camera.to_array(),
-                    [frame.yaw, frame.pitch],
-                    [times[0], times[2]],
-                    self.upload_cpu,
-                    self.last_encode,
-                );
-            }
-            self.record_terrain_frame(shown, encode_cpu, encode_cycles, frame.weather.len());
-        }
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;
         // F3 sums these disjoint intervals. last_encode already covers the
@@ -554,7 +534,7 @@ impl Renderer {
     }
     fn draw_frame(&mut self, frame: &Frame) -> Result<()> {
         self.device.profile_pass(dx::SubmitPass::Prepare);
-        self.translucent_stats = [0; 4];
+        self.translucent_stats = [0; 3];
         let mut clock = Instant::now();
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
@@ -599,8 +579,7 @@ impl Renderer {
         let views = self.views(frame);
         let view = views.primary();
         let projection = view.projection * frame.bob * frame.spin;
-        let view_projection = projection * view.view;
-        let frustum = Frustum::from_view_projection(view_projection);
+        let frustum = Frustum::from_view_projection(projection * view.view);
         self.device.transform(
             Mat4::IDENTITY.to_cols_array(),
             view.view.to_cols_array(),
@@ -608,14 +587,11 @@ impl Renderer {
         )?;
         self.drawn_sections = 0;
         self.section_draws = 0;
-        self.solid_draws = 0;
-        self.solid_fog_changed = [0; 2];
         self.section_draw_calls = 0;
         self.solid_reused = false;
         self.uncached_mesh_bytes = 0;
         self.device.profile_pass(dx::SubmitPass::Effects);
         if frame.title {
-            self.last_terrain_fog = None;
             self.draw_panorama(frame)?;
         } else {
             self.panorama = None;
@@ -649,7 +625,6 @@ impl Renderer {
                         }
                     }),
             );
-            self.last_terrain_fog = fog;
             self.stamp("sky", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Prepare);
             let mut visible = std::mem::take(&mut self.visible);
@@ -677,30 +652,17 @@ impl Renderer {
                 .filter(|s| s.gpu.is_empty())
                 .map(|s| s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64)
                 .sum();
-            let solid_mode = dx::SolidMode::load(&self.convert_scratch.solid_mode);
-            #[cfg(feature = "legacy-d3d9-dev")]
-            let solid_mode = if self.device.legacy_benchmark_active() {
-                dx::SolidMode::Fine
-            } else {
-                solid_mode
-            };
-            let fog_variants =
-                if solid_mode == dx::SolidMode::DrawFog && self.device.caps.software_vertices {
-                    self.device.fog_variant_mask()
-                } else {
-                    0
-                };
-            let software = self.device.caps.software_vertices;
-            let hw_planes = solid_mode.hw_planes();
-            let clip = (solid_mode.clips_clusters(software)
-                || hw_planes
-                || solid_mode == dx::SolidMode::HwDirect)
+            let clip = self
+                .device
+                .caps
+                .software_vertices
                 .then_some(solid_cache::Clip {
                     frustum: &frustum,
                     camera: frame.camera,
                     layout: self.layout,
-                    fine_clusters: !software || self.device.fine_solid_clusters(),
-                    mode: solid_mode,
+                    fine_clusters: self.device.fine_solid_clusters(),
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    benchmark: self.device.legacy_benchmark_active(),
                 });
             self.solid_reused = self.solid_cache.update(
                 &self.sections,
@@ -710,17 +672,20 @@ impl Renderer {
                 fog,
                 clip,
             );
+            #[cfg(feature = "legacy-d3d9-dev")]
+            if self.diagnostics && clip.is_some() {
+                self.device.profile_solid_clipping(
+                    self.solid_cache.culled_buckets(),
+                    self.solid_cache.trimmed_vertices(),
+                );
+            }
             self.drawn_sections = visible.len();
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
-            let index_start = self.device.index_uploads;
             if !self.solid_reused {
-                let _batch = crate::spans::guard("d3d9_solid_batch");
                 let mut trim_cursor = 0;
-                let mut removed_by_plane = 0;
-                let min_gap =
-                    solid_mode.terrain_gap(software, self.device.solid_gap_min_vertices());
-                let has_cluster_trims = !hw_planes && self.solid_cache.trimmed_vertices() != 0;
+                let min_gap = self.device.solid_gap_min_vertices();
+                let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
                     .retain(|(_, _, id, _), _| self.arenas.contains_key(id));
                 for batch in self.solid_batches.values_mut() {
@@ -759,7 +724,6 @@ impl Renderer {
                         runs.push(0..u32::MAX);
                     }
                     let buckets = self.solid_cache.buckets(visible_index);
-                    let limits = hw_planes.then(|| self.solid_cache.plane_limits(visible_index));
                     let mut trims = self
                         .solid_cache
                         .packet_trims(v.slot, &mut trim_cursor)
@@ -795,20 +759,7 @@ impl Renderer {
                                 &decoded,
                             )?;
                         } else {
-                            // Face-only plans never create an interior hole. Trim
-                            // before intersecting immutable arena slices and
-                            // retain the ordinary HWVP range canonicalization.
-                            let range = if let Some(limits) = limits {
-                                let limit = limits[usize::from(packet.bucket)];
-                                let kept = packet.face_bands.trim_limit(limit, packet.count);
-                                removed_by_plane += u64::from(packet.count) - kept.len() as u64;
-                                if kept.is_empty() {
-                                    continue;
-                                }
-                                packet.first + kept.start..packet.first + kept.end
-                            } else {
-                                packet.first..packet.first + packet.count
-                            };
+                            let range = packet.first..packet.first + packet.count;
                             for slice in section.candidate_slices(range.clone()) {
                                 let first = range.start.max(slice.source.start);
                                 let end = range.end.min(slice.source.end);
@@ -823,14 +774,6 @@ impl Renderer {
                                         ))
                                         .or_default();
                                     let gpu_first = slice.first + first - slice.source.start;
-                                    if fog_variants != 0 && fog_program.position() {
-                                        batch.add_fog_bounds(
-                                            section,
-                                            packet,
-                                            first..end,
-                                            gpu_first,
-                                        );
-                                    }
                                     if has_cluster_trims {
                                         if let Some(trim) = trim {
                                             trim.window.emit_slice(
@@ -850,22 +793,9 @@ impl Renderer {
                         }
                     }
                 }
-                if hw_planes {
-                    self.solid_cache.record_plane_trims(removed_by_plane);
-                }
                 for batch in self.solid_batches.values_mut() {
                     batch.finish_plan(min_gap);
-                    if let Some(fog) = &mut batch.fog_bounds {
-                        fog.finish(&batch.next);
-                    }
                 }
-            }
-            #[cfg(feature = "legacy-d3d9-dev")]
-            if self.diagnostics && clip.is_some() {
-                self.device.profile_solid_clipping(
-                    self.solid_cache.culled_buckets(),
-                    self.solid_cache.trimmed_vertices(),
-                );
             }
             self.decode_scratch = decoded;
             #[cfg(feature = "legacy-d3d9-dev")]
@@ -905,51 +835,28 @@ impl Renderer {
                     continue;
                 }
                 let arena = &self.arenas[&id];
-                let origin = mesh::region_origin(arena.region, self.layout, frame.camera);
                 self.device.transform(
-                    Mat4::from_translation(origin).to_cols_array(),
+                    Mat4::from_translation(mesh::region_origin(
+                        arena.region,
+                        self.layout,
+                        frame.camera,
+                    ))
+                    .to_cols_array(),
                     view.view.to_cols_array(),
                     projection.to_cols_array(),
                 )?;
-                let state = DrawState {
-                    alpha_test: cutout,
-                    fog,
-                    fog_program,
-                    linear: self.linear,
-                    mipmaps: self.mipmaps,
-                    ..Default::default()
-                };
-                if fog_variants != 0
-                    && let Some(fog) = fog
-                    && let Some(bounds) = &mut batch.fog_bounds
-                    && let Some(programs) = bounds.programs(origin, fog, fog_program, fog_variants)
-                    && programs.len() == batch.next.len()
-                {
-                    let mut last = None;
-                    for (&(first, count), &program) in batch.next.iter().zip(programs) {
-                        if last != Some(program) {
-                            self.device.state(
-                                DrawState {
-                                    fog_program: program,
-                                    ..state
-                                },
-                                &self.sprites.pages[page],
-                                Some(&self.lightmap),
-                            )?;
-                            last = Some(program);
-                        }
-                        self.device.draw(&arena.mesh, first, count)?;
-                        if program != fog_program {
-                            self.solid_fog_changed[0] += 1;
-                            self.solid_fog_changed[1] += u64::from(count);
-                        }
-                    }
-                    #[cfg(feature = "legacy-d3d9-dev")]
-                    batch.profile_gaps(&mut self.device);
-                    continue;
-                }
-                self.device
-                    .state(state, &self.sprites.pages[page], Some(&self.lightmap))?;
+                self.device.state(
+                    DrawState {
+                        alpha_test: cutout,
+                        fog,
+                        fog_program,
+                        linear: self.linear,
+                        mipmaps: self.mipmaps,
+                        ..Default::default()
+                    },
+                    &self.sprites.pages[page],
+                    Some(&self.lightmap),
+                )?;
                 #[cfg(feature = "legacy-d3d9-dev")]
                 if let Some(packed) = packed
                     && packed.draw(&mut self.device, (page, cutout, id, fog_program))?
@@ -957,7 +864,6 @@ impl Renderer {
                     batch.profile_gaps(&mut self.device);
                     continue;
                 }
-                let ib_before = self.device.index_uploads;
                 batch.draw(
                     &mut self.device,
                     &arena.mesh,
@@ -965,23 +871,11 @@ impl Renderer {
                     self.solid_reused,
                     dense.then(|| index_budget.saturating_sub(cached_bytes)),
                 )?;
-                if !software && let Some(w) = &mut self.terrain_probe {
-                    match batch.next.len() {
-                        0 => (),
-                        1 => w.plain += 1,
-                        _ if self.device.index_uploads != ib_before => w.ib_builds += 1,
-                        _ => w.ib_hits += 1,
-                    }
-                }
                 if dense {
                     cached_bytes += batch.cached_bytes();
                 }
             }
-            if let Some(window) = &mut self.terrain_probe {
-                window.solid_indices += self.device.index_uploads.saturating_sub(index_start);
-            }
-            self.solid_draws = self.device.draws - before;
-            self.section_draws = self.solid_draws as usize;
+            self.section_draws = (self.device.draws - before) as usize;
             self.device.profile_pass(dx::SubmitPass::DynamicEntities);
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
@@ -1040,42 +934,30 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
-            let mut timing = if self.frames.is_multiple_of(7) {
-                self.ts_timing
-            } else {
-                None
-            };
-            let ts_start = timing.as_ref().map(|_| Instant::now());
             let mut last_region = None;
             let mut last_material = None;
             for v in visible.iter().rev() {
                 let section = self.sections.at(v.slot);
-                let draws = match &section.translucent {
-                    mesh::Alpha::Empty => continue,
-                    mesh::Alpha::Spatial(plan) => {
-                        let mut clipper = None;
-                        let outside = |bounds| {
-                            clipper
-                                .get_or_insert_with(|| {
-                                    solid_cache::Clipper::new(&frustum, Vec3::from_array(v.origin))
-                                })
-                                .outside(bounds)
-                        };
-                        let eye = v.origin.map(|p| -p);
-                        let draws = if let Some(timing) = &mut timing {
-                            plan.sampled_draws(eye, &mut self.ts_scratch, outside, timing)
-                        } else {
-                            plan.draws_for_view(eye, &mut self.ts_scratch, outside)
-                        };
-                        if draws.is_empty() {
-                            continue;
-                        }
-                        Some(draws)
-                    }
-                    mesh::Alpha::Pages(_) => None,
+                let Some(plan) = &section.translucent else {
+                    continue;
                 };
+                // Only software VP has per-group clip bounds. Construct the
+                // clipper lazily so the hardware path only traverses the plan.
+                let mut clipper = None;
+                let outside = |bounds| {
+                    clipper
+                        .get_or_insert_with(|| {
+                            solid_cache::Clipper::new(&frustum, Vec3::from_array(v.origin))
+                        })
+                        .outside(bounds)
+                };
+                let eye = v.origin.map(|p| -p);
+                let draws = plan.draws_for_view(eye, &mut self.ts_scratch, outside);
+                if draws.is_empty() {
+                    continue;
+                }
                 let region = mesh::region_key(v.key);
-                if draws.is_none() || last_region != Some(region) {
+                if last_region != Some(region) {
                     self.device.transform(
                         Mat4::from_translation(mesh::region_origin(
                             region,
@@ -1102,65 +984,28 @@ impl Renderer {
                 if section.gpu.is_empty() {
                     section.vertices.decode(&mut self.decode_scratch)?;
                 }
-                if let mesh::Alpha::Pages(p) = &section.translucent {
-                    // Reference arm: original page order, state requests and submission.
-                    self.translucent_stats[2] += p.0.len() as u64;
-                    let key = v.key;
-                    let mut order = p.1.borrow_mut();
-                    for &i in order.update(
-                        &p.0,
-                        frame.camera.to_array(),
-                        [key.0 * 16, self.layout.min_y() + key.1 * 16, key.2 * 16],
-                    ) {
-                        let r = &p.0[i];
-                        self.translucent_stats[3] += u64::from(r.count);
+                self.translucent_stats[2] += draws.len() as u64;
+                for r in draws.iter() {
+                    let material = (r.page, state.fog_program);
+                    if last_material != Some(material) {
                         self.device.state(
                             state,
                             &self.sprites.pages[r.page],
                             Some(&self.lightmap),
                         )?;
-                        mesh::draw_range(
-                            &mut self.device,
-                            &self.arenas,
-                            section,
-                            r.first,
-                            r.count,
-                            &self.decode_scratch,
-                        )?;
+                        last_material = Some(material);
                     }
-                    last_material = None;
-                } else if let Some(draws) = draws {
-                    self.translucent_stats[2] += draws.len() as u64;
-                    for r in draws.iter() {
-                        self.translucent_stats[3] += u64::from(r.count);
-                        let material = (r.page, state.fog_program);
-                        if last_material != Some(material) {
-                            self.device.state(
-                                state,
-                                &self.sprites.pages[r.page],
-                                Some(&self.lightmap),
-                            )?;
-                            last_material = Some(material);
-                        }
-                        mesh::draw_range(
-                            &mut self.device,
-                            &self.arenas,
-                            section,
-                            r.first,
-                            r.count,
-                            &self.decode_scratch,
-                        )?;
-                    }
+                    mesh::draw_range(
+                        &mut self.device,
+                        &self.arenas,
+                        section,
+                        r.first,
+                        r.count,
+                        &self.decode_scratch,
+                    )?;
                 }
             }
             self.visible = visible;
-            if let (Some(mut sampled), Some(start)) = (timing, ts_start) {
-                sampled.pass += start.elapsed();
-                sampled.frames += 1;
-                sampled.draws += self.device.draws - before_translucent;
-                sampled.vertices += self.translucent_stats[3];
-                self.ts_timing = Some(sampled);
-            }
             self.stamp("terrain translucent", &mut clock);
             self.translucent_stats[0] = self.device.draws - before_translucent;
             self.translucent_stats[1] = self.device.binds - before_translucent_binds;

@@ -28,23 +28,9 @@ mod glint;
 mod mesh;
 mod resident;
 mod solid_cache;
-mod terrain_probe;
 use atlas::{Pixels, Sprites};
 use entity_timing::EntityTiming;
 use mesh::{Arena, Section};
-
-impl Renderer {
-    pub fn hardware_vp(&self) -> bool {
-        !self.device.caps.software_vertices
-    }
-
-    pub fn restore_terrain_modes(&mut self) -> bool {
-        let (ts, solid) = dx::terrain_modes(self.device.caps.software_vertices);
-        let previous = dx::SolidMode::load(&self.convert_scratch.solid_mode);
-        self.set_solid_mode(solid);
-        self.set_ts_mode(ts) || previous.mesh_layout() != solid.mesh_layout()
-    }
-}
 
 pub struct Hud {
     pub sprite_animations: Vec<(Rect, SpriteAnimation, (usize, usize, u32))>,
@@ -123,13 +109,8 @@ pub struct Renderer {
     #[cfg(feature = "legacy-d3d9-dev")]
     visible_pack: mesh::visible_pack::Cache,
     solid_reused: bool,
-    solid_draws: u64,
-    solid_fog_changed: [u64; 2],
-    last_terrain_fog: Option<dx::Fog>,
-    translucent_stats: [u64; 4],
+    translucent_stats: [u64; 3],
     ts_scratch: Vec<dx::AlphaDraw>,
-    ts_timing: Option<dx::TsTiming>,
-    terrain_probe: Option<terrain_probe::Window>,
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
@@ -239,7 +220,6 @@ impl Renderer {
         settings: &crate::graphics::Graphics,
         _request: output::FrameRequest,
         _display: output::DisplayReading,
-        sprite_layers: Option<&BTreeMap<String, u32>>,
         model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let size = window.inner_size();
@@ -312,19 +292,12 @@ impl Renderer {
             ),
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Noop)
         };
-        let honey_layers = sprite_layers.and_then(|layers| sprites.honey_layers(layers));
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
-        let (ts, solid) = dx::terrain_modes(cull_solid);
-        let ts_mode = Arc::new(std::sync::atomic::AtomicU8::new(ts as u8));
-        let solid_mode = Arc::new(std::sync::atomic::AtomicU8::new(solid as u8));
         let compactor = mesh::Compactor::new(
             sprites.layout.clone(),
             device.compact_vertices(),
-            honey_layers,
             cull_solid,
-            Arc::clone(&ts_mode),
-            Arc::clone(&solid_mode),
         );
         let glint = glint::Glint::new(&mut device, glint_pixels, glint_armor)?;
         let mut entity_staging = device.caps.software_vertices;
@@ -441,24 +414,14 @@ impl Renderer {
             pending_mesh_uploads: 0,
             seen_resets: 0,
             decode_scratch: Vec::new(),
-            convert_scratch: mesh::convert::Scratch::new(
-                honey_layers,
-                cull_solid,
-                ts_mode,
-                solid_mode,
-            ),
+            convert_scratch: mesh::convert::Scratch::new(cull_solid),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),
             #[cfg(feature = "legacy-d3d9-dev")]
             visible_pack: mesh::visible_pack::Cache::default(),
             solid_reused: false,
-            solid_draws: 0,
-            solid_fog_changed: [0; 2],
-            last_terrain_fog: None,
-            translucent_stats: [0; 4],
+            translucent_stats: [0; 3],
             ts_scratch: Vec::new(),
-            ts_timing: None,
-            terrain_probe: None,
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,

@@ -55,7 +55,7 @@ impl Drop for Replay {
 }
 
 impl AlphaPlan {
-    pub fn replay_bytes(&self) -> usize {
+    pub(super) fn replay_bytes(&self) -> usize {
         self.replay.as_ref().map_or(0, |r| r.bytes())
     }
 }
@@ -70,7 +70,7 @@ impl AlphaBuilder {
         pages: &[Vec<Vertex>],
         vertices: &mut Vec<Vertex>,
         previous: Option<&mut AlphaPlan>,
-    ) -> Result<(AlphaPlan, bool), String> {
+    ) -> Result<AlphaPlan, String> {
         if let Some(old) = previous {
             if let Some(replay) = &old.replay
                 && replay.matches(pages)
@@ -100,8 +100,7 @@ impl AlphaBuilder {
                     }
                 }
                 old.cache.get_mut().eye = None;
-                old.build_times = None;
-                return Ok((std::mem::take(old), true));
+                return Ok(std::mem::take(old));
             }
 
             let mut plan = AlphaPlan::build_in(pages, vertices, &mut self.quads)?;
@@ -134,9 +133,9 @@ impl AlphaBuilder {
                     plan.replay = Some(replay);
                 }
             }
-            Ok((plan, false))
+            Ok(plan)
         } else {
-            AlphaPlan::build_in(pages, vertices, &mut self.quads).map(|p| (p, false))
+            AlphaPlan::build_in(pages, vertices, &mut self.quads)
         }
     }
 }

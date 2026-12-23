@@ -243,14 +243,11 @@ impl Game<'_> {
 
     /// Only enabled LOD worlds extend the renderer's range, never simulation.
     pub(super) fn terrain_distance(&self) -> i32 {
-        let distance = if self.lod.is_some() {
+        if self.lod.is_some() {
             self.streaming.radius.max(self.lod_distance() as i32)
         } else {
             self.streaming.radius
-        };
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let distance = self.dx9_trial_distance(distance);
-        distance
+        }
     }
 
     /// `Options.getEffectiveRenderDistance`: the render distance option, capped

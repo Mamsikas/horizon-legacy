@@ -216,10 +216,7 @@ impl Game<'_> {
             fluid_fog: self.pack.polytone_colors.fluid_fog,
         };
         let mut fog = horizon_client::fog::setup_fog(tables, &self.fog, &input);
-        let distance_fog = self.settings.horizon.fog;
-        #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let distance_fog = distance_fog || self.dx9_trial_fog();
-        if !distance_fog {
+        if !self.settings.horizon.fog {
             horizon_client::fog::clear_distance_fog(&mut fog, &input);
         }
         if self.title.is_none() {
