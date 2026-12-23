@@ -1,6 +1,5 @@
 //! Atlas conversion and shadow encoding shared by synchronous edits and the bounded worker.
 use super::*;
-mod honey;
 const EMPTY_BOUNDS: Bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
 
 fn position_bounds(vertices: &[dx::Vertex], offset: Vec3) -> Bounds {
@@ -30,26 +29,43 @@ pub(in super::super) struct Scratch {
     vertices: Vec<dx::Vertex>,
     shadow: Vec<u8>,
     transforms: Vec<dx::AtlasUv>,
-    honey: Option<honey::Layers>,
-    cull_solid: bool,
+    alpha_builder: Option<dx::AlphaBuilder>,
+    software_vertices: bool,
 }
+
+// Only deferred HWVP compression and the GPU upload need simultaneous
+// access to a packed payload. Keep the other paths allocation-free.
+pub(super) enum Upload {
+    Owned(dx::EncodedVertices),
+    Shared(Arc<dx::EncodedVertices>),
+}
+impl std::ops::Deref for Upload {
+    type Target = dx::EncodedVertices;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(vertices) => vertices,
+            Self::Shared(vertices) => vertices,
+        }
+    }
+}
+
 pub(in super::super) struct Converted {
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
+    pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
-    pub translucent: Vec<dx::TextureRange>,
+    pub translucent: Option<Box<dx::AlphaPlan>>,
     pub shadow: Arc<dx::MeshData>,
     pub sides: crate::mesher::Sides,
     pub blocks: Vec<([i32; 3], u32)>,
     pub bounds: Option<[Vec3; 2]>,
     pub visibility: u64,
-    pub gpu: dx::EncodedVertices,
+    pub(super) gpu: Upload,
 }
 impl Scratch {
-    pub(in super::super) fn new(honey: Option<[u16; 3]>, cull_solid: bool) -> Self {
+    pub(in super::super) fn new(software_vertices: bool) -> Self {
         Self {
-            honey: honey.map(honey::Layers),
-            cull_solid,
+            software_vertices,
             ..Self::default()
         }
     }
@@ -60,6 +76,10 @@ impl Scratch {
             .sum::<usize>()
             + self.vertices.capacity() * size_of::<dx::Vertex>()
             + self.shadow.capacity()
+            + self
+                .alpha_builder
+                .as_ref()
+                .map_or(0, dx::AlphaBuilder::scratch_bytes)
             + self.transforms.capacity() * size_of::<dx::AtlasUv>()
     }
     pub fn prepare(
@@ -69,6 +89,7 @@ impl Scratch {
         mesh: &SectionMesh,
         hardware: bool,
         defer_shadow: bool,
+        previous: Option<&mut dx::AlphaPlan>,
     ) -> std::result::Result<Converted, String> {
         let mut phases = crate::spans::laps();
         if self.transforms.is_empty() {
@@ -127,13 +148,9 @@ impl Scratch {
         let vertices = &mut self.vertices;
         vertices.clear();
         vertices.reserve(mesh.solid.len() + mesh.translucent.len());
-        let offset = Vec3::new(
-            (key.0.rem_euclid(8) * 16) as f32,
-            (key.1.rem_euclid(8) * 16) as f32,
-            (key.2.rem_euclid(8) * 16) as f32,
-        );
+        let offset = section_offset(key);
         let mut solid_bounds =
-            (self.cull_solid && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
+            (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
         for (i, part) in self
@@ -173,10 +190,21 @@ impl Scratch {
                 bucket: bucket as u8,
                 clusters: start..solid_clusters.len() as u16,
                 fine_clusters: 0..0,
+                edge_groups: Default::default(),
+                face_bands: Default::default(),
             });
             vertices.extend_from_slice(part);
         }
-        if self.cull_solid {
+        let mut edge_boxes = dx::SolidEdges::default();
+        if self.software_vertices {
+            for packet in &mut solid {
+                let first = packet.first as usize;
+                let slice = &vertices[first..first + packet.count as usize];
+                if thresholds.is_some() {
+                    packet.face_bands = dx::SolidFaceBands::build(packet.bucket, slice);
+                }
+                packet.edge_groups = edge_boxes.append(slice);
+            }
             // Fine boxes use the remaining section budget and follow vertex order.
             for packet in &mut solid {
                 let width = fine_cluster_vertices(packet.count) as usize;
@@ -200,7 +228,8 @@ impl Scratch {
         for group in &mut self.groups {
             group.clear();
         }
-        let mut append_translucent = |input: &[TerrainVertex; 4]| {
+        let quads = mesh.translucent.as_chunks::<4>().0;
+        for input in quads {
             let layer = u32::from(input[0].layer & !crate::mesher::OPAQUE_LAYER);
             let mut quad = terrain_quad(input);
             if input
@@ -223,35 +252,54 @@ impl Scratch {
                 })
                 .map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>(())
-        };
-        let quads = mesh.translucent.as_chunks::<4>().0;
-        if let Some(honey) = self.honey {
-            honey.in_draw_order(quads, append_translucent)?;
-        } else {
-            for input in quads {
-                append_translucent(input)?;
-            }
         }
-        let translucent = dx::append_texture_pages(&self.groups[..pages], vertices)?;
+        let translucent = if quads.is_empty() {
+            None
+        } else if self.software_vertices {
+            Some(Box::new(dx::AlphaPlan::build_for_view(
+                &self.groups[..pages],
+                vertices,
+            )?))
+        } else {
+            let builder = self.alpha_builder.get_or_insert_with(Default::default);
+            Some(Box::new(builder.prepare(
+                &self.groups[..pages],
+                vertices,
+                previous,
+            )?))
+        };
         for v in vertices.iter_mut() {
             for axis in 0..3 {
                 v.pos[axis] += offset[axis];
             }
         }
         phases.lap("d3d9_mesh_atlas");
-        let gpu = dx::EncodedVertices::new(vertices, hardware);
-        phases.lap("d3d9_mesh_pack");
-        let shadow = Arc::new(if defer_shadow {
-            dx::MeshData::pending(&gpu)
+        let hw = hardware && !self.software_vertices;
+        let gpu = if hw {
+            dx::EncodedVertices::pack_terrain(vertices)
         } else {
-            dx::MeshData::from_encoded(&gpu, &mut self.shadow)
-        });
+            dx::EncodedVertices::new(vertices, hardware)
+        };
+        phases.lap("d3d9_mesh_pack");
+        let (gpu, shadow) = if defer_shadow && hw {
+            let gpu = Arc::new(gpu);
+            let shadow = dx::MeshData::pending_shared(gpu.clone());
+            (Upload::Shared(gpu), shadow)
+        } else {
+            let shadow = if defer_shadow {
+                dx::MeshData::pending(&gpu)
+            } else {
+                dx::MeshData::from_encoded(&gpu, &mut self.shadow)
+            };
+            (Upload::Owned(gpu), shadow)
+        };
+        let shadow = Arc::new(shadow);
         phases.lap("d3d9_mesh_shadow");
         Ok(Converted {
             solid,
             solid_bounds,
             solid_clusters: solid_clusters.into_boxed_slice(),
+            edge_boxes,
             translucent,
             shadow,
             sides,

@@ -65,7 +65,7 @@ impl Renderer {
         settings: &Graphics,
         request: output::FrameRequest,
         display: output::DisplayReading,
-        sprite_layers: Option<&BTreeMap<String, u32>>,
+        _sprite_layers: Option<&BTreeMap<String, u32>>,
         model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let api = if api == GraphicsApi::LegacyD3d9 {
@@ -128,7 +128,6 @@ impl Renderer {
             settings,
             request,
             display,
-            sprite_layers,
             model_atlas,
         )
         .await?;
@@ -242,6 +241,15 @@ impl Renderer {
         self.as_wgpu()
             .into_iter()
             .flat_map(|r| r.lod_detail_columns())
+    }
+    pub fn set_dx9_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
+        if let Self::D3d9(r) = self {
+            r.set_fullscreen(exclusive, preferred);
+        }
+    }
+    pub fn dx9_exclusive_active(&self) -> bool {
+        self.as_d3d9()
+            .is_some_and(legacy::Renderer::exclusive_active)
     }
     pub fn urgent_upload(&self, key: SectionKey) -> bool {
         self.as_d3d9().is_some_and(|r| r.urgent_upload(key))

@@ -1,6 +1,7 @@
 //! Exact CPU-to-GPU encodings for the optional hardware VS2 path.
 //! FFP/software-vertex devices keep the original 32-byte vertex.
 use crate::Vertex;
+mod pack;
 
 #[cfg(any(windows, test))]
 #[path = "terrain_program.rs"]

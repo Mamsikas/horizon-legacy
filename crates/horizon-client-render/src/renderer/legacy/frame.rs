@@ -661,6 +661,8 @@ impl Renderer {
                     camera: frame.camera,
                     layout: self.layout,
                     fine_clusters: self.device.fine_solid_clusters(),
+                    #[cfg(feature = "legacy-d3d9-dev")]
+                    benchmark: self.device.legacy_benchmark_active(),
                 });
             self.solid_reused = self.solid_cache.update(
                 &self.sections,
@@ -681,6 +683,7 @@ impl Renderer {
             let mut decoded = std::mem::take(&mut self.decode_scratch);
             let before = self.device.draws;
             if !self.solid_reused {
+                let mut trim_cursor = 0;
                 let min_gap = self.device.solid_gap_min_vertices();
                 let has_cluster_trims = self.solid_cache.trimmed_vertices() != 0;
                 self.solid_batches
@@ -721,7 +724,11 @@ impl Renderer {
                         runs.push(0..u32::MAX);
                     }
                     let buckets = self.solid_cache.buckets(visible_index);
-                    let mut trims = self.solid_cache.packet_trims(v.slot).iter().peekable();
+                    let mut trims = self
+                        .solid_cache
+                        .packet_trims(v.slot, &mut trim_cursor)
+                        .iter()
+                        .peekable();
                     for (i, packet) in section.solid.iter().enumerate() {
                         let trim = trims.next_if(|trim| trim.packet == i);
                         if buckets & (1 << packet.bucket) == 0
@@ -768,21 +775,16 @@ impl Renderer {
                                         .or_default();
                                     let gpu_first = slice.first + first - slice.source.start;
                                     if has_cluster_trims {
-                                        let full = gpu_first..gpu_first + end - first;
-                                        let keep = trim.map_or_else(
-                                            || full.clone(),
-                                            |t| {
-                                                let start = first.max(t.vertices.start);
-                                                let end = end.min(t.vertices.end);
-                                                if start < end {
-                                                    gpu_first + start - first
-                                                        ..gpu_first + end - first
-                                                } else {
-                                                    0..0
-                                                }
-                                            },
-                                        );
-                                        batch.append_clipped(full, keep);
+                                        if let Some(trim) = trim {
+                                            trim.window.emit_slice(
+                                                first..end,
+                                                gpu_first,
+                                                |full, kept| batch.append_clipped(full, kept),
+                                            );
+                                        } else {
+                                            let full = gpu_first..gpu_first + end - first;
+                                            batch.append_clipped(full.clone(), full);
+                                        }
                                     } else {
                                         batch.append(gpu_first, end - first);
                                     }
@@ -932,34 +934,44 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
+            let mut last_region = None;
+            let mut last_material = None;
             for v in visible.iter().rev() {
-                let key = &v.key;
-                if self.sections.at(v.slot).translucent.is_empty() {
+                let section = self.sections.at(v.slot);
+                let Some(plan) = &section.translucent else {
+                    continue;
+                };
+                // Only software VP has per-group clip bounds. Construct the
+                // clipper lazily so the hardware path only traverses the plan.
+                let mut clipper = None;
+                let outside = |bounds| {
+                    clipper
+                        .get_or_insert_with(|| {
+                            solid_cache::Clipper::new(&frustum, Vec3::from_array(v.origin))
+                        })
+                        .outside(bounds)
+                };
+                let eye = v.origin.map(|p| -p);
+                let draws = plan.draws_for_view(eye, &mut self.ts_scratch, outside);
+                if draws.is_empty() {
                     continue;
                 }
-                self.device.transform(
-                    Mat4::from_translation(mesh::region_origin(
-                        mesh::region_key(*key),
-                        self.layout,
-                        frame.camera,
-                    ))
-                    .to_cols_array(),
-                    view.view.to_cols_array(),
-                    projection.to_cols_array(),
-                )?;
-                let section = self.sections.at(v.slot);
-                self.translucent_stats[2] += section.translucent.len() as u64;
-                let mut order = section.translucent_order.borrow_mut();
-                let order = order.update(
-                    &section.translucent,
-                    frame.camera.to_array(),
-                    [key.0 * 16, self.layout.min_y() + key.1 * 16, key.2 * 16],
-                );
+                let region = mesh::region_key(v.key);
+                if last_region != Some(region) {
+                    self.device.transform(
+                        Mat4::from_translation(mesh::region_origin(
+                            region,
+                            self.layout,
+                            frame.camera,
+                        ))
+                        .to_cols_array(),
+                        view.view.to_cols_array(),
+                        projection.to_cols_array(),
+                    )?;
+                    last_region = Some(region);
+                }
                 let state = DrawState {
                     blend: Blend::Alpha,
-                    // Basic transparency: far sections/pages first, no depth
-                    // writes between approximate alpha batches. Cull back faces
-                    // to avoid double-blending ice without per-quad draw calls.
                     depth_write: false,
                     cull: true,
                     alpha_test: false,
@@ -972,19 +984,23 @@ impl Renderer {
                 if section.gpu.is_empty() {
                     section.vertices.decode(&mut self.decode_scratch)?;
                 }
-                for &at in order {
-                    let packet = &section.translucent[at];
-                    self.device.state(
-                        state,
-                        &self.sprites.pages[packet.page],
-                        Some(&self.lightmap),
-                    )?;
+                self.translucent_stats[2] += draws.len() as u64;
+                for r in draws.iter() {
+                    let material = (r.page, state.fog_program);
+                    if last_material != Some(material) {
+                        self.device.state(
+                            state,
+                            &self.sprites.pages[r.page],
+                            Some(&self.lightmap),
+                        )?;
+                        last_material = Some(material);
+                    }
                     mesh::draw_range(
                         &mut self.device,
                         &self.arenas,
                         section,
-                        packet.first,
-                        packet.count,
+                        r.first,
+                        r.count,
                         &self.decode_scratch,
                     )?;
                 }

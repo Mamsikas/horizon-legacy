@@ -8,11 +8,36 @@ pub struct UploadPart<K> {
     pub source: Range<u32>,
     pub first: u32,
 }
-pub struct UploadPage<K, R> {
+pub struct UploadPage<K, R, V = EncodedVertices> {
     pub region: R,
-    pub vertices: EncodedVertices,
+    pub vertices: V,
     pub parts: Vec<UploadPart<K>>,
 }
+impl<'a, K, R> UploadPage<K, R, &'a EncodedVertices> {
+    /// Exact one-section equivalent of a fresh UploadBatch. Oversized
+    /// sections still use the regular page splitter and partial-upload cleanup.
+    pub fn single(region: R, key: K, vertices: &'a EncodedVertices, limit: usize) -> Option<Self> {
+        let count = u32::try_from(vertices.len()).ok()?;
+        if count == 0
+            || count % 4 != 0
+            || vertices.len() > limit
+            || limit % 4 != 0
+            || limit > u32::MAX as usize
+        {
+            return None;
+        }
+        Some(Self {
+            region,
+            vertices,
+            parts: vec![UploadPart {
+                key,
+                source: 0..count,
+                first: 0,
+            }],
+        })
+    }
+}
+
 pub struct UploadBatch<K, R> {
     pages: Vec<UploadPage<K, R>>,
     limit: usize,
@@ -135,5 +160,44 @@ mod tests {
         let mut output = EncodedVertices::empty(crate::VertexEncoding::Full);
         assert!(output.append_range(&pages[0].vertices, 0..4).is_err());
         assert!(output.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod borrowed_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_page_has_identical_vertex_bytes_and_placement() {
+        let v = crate::Vertex {
+            pos: [1.; 3],
+            color: 1,
+            uv: [0.; 2],
+            light: [0.; 2],
+        };
+        for hardware in [true, false] {
+            for n in [0, 1, 4, 16, 20] {
+                let encoded = EncodedVertices::new(&vec![v; n], hardware);
+                let page = UploadPage::single(1, 2, &encoded, 16);
+                if n == 0 || n % 4 != 0 || n > 16 {
+                    assert!(page.is_none());
+                    continue;
+                }
+                let page = page.unwrap();
+                let mut batch = UploadBatch::new(16).unwrap();
+                batch.push(1, 2, &encoded).unwrap();
+                let pages = batch.into_pages();
+                assert_eq!(pages.len(), 1);
+                let reference = &pages[0];
+                assert_eq!(page.vertices.bytes().as_ptr(), encoded.bytes().as_ptr());
+                assert_eq!(page.vertices.bytes(), reference.vertices.bytes());
+                assert_eq!(page.vertices.encoding(), reference.vertices.encoding());
+                assert_eq!(page.region, reference.region);
+                assert_eq!(page.parts.len(), reference.parts.len());
+                assert_eq!(page.parts[0].key, reference.parts[0].key);
+                assert_eq!(page.parts[0].source, reference.parts[0].source);
+                assert_eq!(page.parts[0].first, reference.parts[0].first);
+            }
+        }
     }
 }

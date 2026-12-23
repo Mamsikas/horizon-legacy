@@ -3,7 +3,7 @@
 pub const fn development_build() -> bool {
     cfg!(feature = "dev-diagnostics")
 }
-#[cfg(any(windows, feature = "dev-diagnostics"))]
+#[cfg(feature = "dev-diagnostics")]
 const SOLID_GAP_VERTICES: u32 = 512;
 #[cfg(feature = "dev-diagnostics")]
 pub mod benchmark;
@@ -18,10 +18,14 @@ mod submit_profile;
 pub use submit_profile::SubmitPass;
 #[cfg(windows)]
 mod device;
+#[cfg(any(windows, test))]
+mod frame_timer;
 #[cfg(all(windows, feature = "dev-diagnostics"))]
 mod gpu_profile;
 #[cfg(windows)]
 pub use device::*;
+#[cfg(windows)]
+pub use frame_timer::FrameTimer;
 #[cfg(windows)]
 mod thread_time;
 #[cfg(windows)]
@@ -33,6 +37,10 @@ pub use atlas::{AtlasLayout, AtlasSet, AtlasUv};
 #[cfg(windows)]
 pub mod clipboard;
 
+mod solid_edges;
+pub use solid_edges::{EdgeGroups, SolidEdges};
+mod solid_faces;
+pub use solid_faces::{SolidFaceBands, SolidWindow};
 mod geometry;
 pub use geometry::{IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, Vertex, fog_interval};
 mod preferences;
@@ -51,8 +59,8 @@ mod animation;
 pub use animation::AnimationCache;
 mod upload_batch;
 pub use upload_batch::{UploadBatch, UploadPage, UploadPart};
-mod texture_pages;
-pub use texture_pages::{PageOrder, TextureRange, append_texture_pages};
+mod alpha;
+pub use alpha::{AlphaBuilder, AlphaDraw, AlphaDraws, AlphaPlan};
 mod shadow_queue;
 #[cfg(any(windows, test))]
 mod texture_upload;

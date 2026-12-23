@@ -3,26 +3,56 @@
 use super::*;
 type Arrivals = dx::UploadBatch<(SectionKey, u64), RegionKey>;
 
+type Page<V> = dx::UploadPage<(SectionKey, u64), RegionKey, V>;
+
 impl Renderer {
+    fn can_upload(&self, key: SectionKey, gpu: &dx::EncodedVertices, queued: u64) -> bool {
+        !gpu.is_empty()
+            && !self.device.lost()
+            && (self.occlusion.reach().is_none() || self.occlusion.contains(key))
+            && self.gpu_mesh_bytes + queued + gpu.bytes().len() as u64 <= self.mesh_budget
+    }
+
+    // Synchronous replacement creates an otherwise empty batch and commits
+    // immediately. Borrow this one page instead of copying the whole mesh.
+    // Keep the normal split path when more than one page is necessary.
+    pub(super) fn upload_single(&mut self, key: SectionKey, gpu: &dx::EncodedVertices) -> bool {
+        if !self.can_upload(key, gpu, 0) {
+            return true;
+        }
+        let Some(page) = dx::UploadPage::single(
+            region_key(key),
+            (key, self.sections[&key].revision),
+            gpu,
+            self.device.max_vertices(),
+        ) else {
+            return false;
+        };
+        self.commit_pages(std::iter::once(page));
+        true
+    }
+
     pub(super) fn queue_arrival(
         &self,
         batch: &mut Arrivals,
         key: SectionKey,
         gpu: &dx::EncodedVertices,
     ) -> Result<()> {
-        if gpu.is_empty()
-            || self.device.lost()
-            || self.occlusion.reach().is_some() && !self.occlusion.contains(key)
-            || self.gpu_mesh_bytes + batch.bytes() + gpu.bytes().len() as u64 > self.mesh_budget
-        {
+        if !self.can_upload(key, gpu, batch.bytes()) {
             return Ok(());
         }
         batch.push(region_key(key), (key, self.sections[&key].revision), gpu)?;
         Ok(())
     }
     pub(super) fn commit_arrivals(&mut self, batch: Arrivals) {
+        self.commit_pages(batch.into_pages());
+    }
+    fn commit_pages<V: std::borrow::Borrow<dx::EncodedVertices>>(
+        &mut self,
+        pages: impl IntoIterator<Item = Page<V>>,
+    ) {
         let mut uploaded = FxHashSet::default();
-        for page in batch.into_pages() {
+        for page in pages {
             let parts: Vec<_> = page
                 .parts
                 .into_iter()
@@ -37,7 +67,7 @@ impl Renderer {
             if parts.is_empty() {
                 continue;
             }
-            let mesh = match self.device.mesh_encoded(&page.vertices) {
+            let mesh = match self.device.mesh_encoded(page.vertices.borrow()) {
                 Ok(mesh) => mesh,
                 Err(error) => {
                     if dx::is_device_lost(error.as_ref()) {

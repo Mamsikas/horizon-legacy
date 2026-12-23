@@ -55,8 +55,24 @@ pub(crate) fn staged_quad_range(
     Some(((first + range.start) as i32, range.end - range.start))
 }
 
+// When compression is deferred, a synchronous upload and its CPU shadow
+// can read one immutable allocation. Compression always produces owned bytes.
+enum ShadowBytes {
+    Local(Vec<u8>),
+    Shared(std::sync::Arc<crate::EncodedVertices>),
+}
+impl std::ops::Deref for ShadowBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Local(bytes) => bytes,
+            Self::Shared(source) => source.bytes(),
+        }
+    }
+}
+
 pub struct MeshData {
-    bytes: Vec<u8>,
+    bytes: ShadowBytes,
     vertices: usize,
     compressed: bool,
     pending: bool,
@@ -66,11 +82,20 @@ impl MeshData {
     /// Drawable immediately; only the optional lossless storage compression is deferred.
     pub fn pending(vertices: &crate::EncodedVertices) -> Self {
         Self {
-            bytes: vertices.bytes().to_vec(),
+            bytes: ShadowBytes::Local(vertices.bytes().to_vec()),
             vertices: vertices.len(),
             compressed: false,
             pending: true,
             encoding: vertices.encoding(),
+        }
+    }
+    pub fn pending_shared(vertices: std::sync::Arc<crate::EncodedVertices>) -> Self {
+        Self {
+            vertices: vertices.len(),
+            encoding: vertices.encoding(),
+            compressed: false,
+            pending: true,
+            bytes: ShadowBytes::Shared(vertices),
         }
     }
     pub fn compression_pending(&self) -> bool {
@@ -119,11 +144,11 @@ impl MeshData {
         let compressed = lz4_flex::block::compress(shuffled);
         let use_compressed = compressed.len() < raw.len();
         Self {
-            bytes: if use_compressed {
+            bytes: ShadowBytes::Local(if use_compressed {
                 compressed
             } else {
                 raw.to_vec()
-            },
+            }),
             vertices: count,
             compressed: use_compressed,
             pending: false,
@@ -596,6 +621,39 @@ mod tests {
         assert!(dense.dense_solid(&overlap, 128, bytes).unwrap().is_none());
         assert!(dense.indices().is_empty());
         assert!(dense.dense_solid(&ranges, 128, bytes).unwrap().is_some());
+    }
+    #[test]
+    fn pending_upload_survives_either_drop_order_and_preserves_all_encodings() {
+        use std::sync::Arc;
+        for (x, light) in [(1.0, 0.0), (0.12345, 0.0), (1.0, -0.0)] {
+            let v = Vertex {
+                pos: [x, 0., 1.],
+                color: 0xff208080,
+                uv: [0.5, 0.],
+                light: [light, 0.],
+            };
+            let vertices = [v; 68];
+            let source = Arc::new(crate::EncodedVertices::new(&vertices, true));
+            let data = MeshData::pending_shared(source.clone());
+            assert_eq!(source.bytes().as_ptr(), data.bytes.as_ptr());
+            let compressed = data.compress_pending(&mut Vec::new()).unwrap();
+            assert!(!compressed.compression_pending());
+            drop(data);
+            let second = MeshData::pending_shared(source.clone());
+            let expected = source.bytes().to_vec();
+            drop(source);
+            for image in [second, compressed] {
+                let mut out = vec![0u8; expected.len()];
+                image.decode_bytes(&mut out, false).unwrap();
+                assert_eq!(out, expected);
+                let mut decoded = Vec::new();
+                image.decode(&mut decoded).unwrap();
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&decoded),
+                    bytemuck::cast_slice::<_, u8>(&vertices)
+                );
+            }
+        }
     }
     #[test]
     fn shadows_preserve_every_vertex_bit_and_reuse_decode_storage() {

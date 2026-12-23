@@ -1324,6 +1324,8 @@ struct Game<'a> {
     /// `FramerateLimiter` and its clock.
     limiter: horizon_client::window::FramerateLimiter,
     frame_clock: horizon_client::window::SystemClock,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    dx9_timer: horizon_client::renderer::FrameTimer,
     /// Hud.scopeScale (spyglass overlay size).
     scope_scale: f32,
     /// Duration of the last frame in ticks (GUI easing).
@@ -9014,6 +9016,13 @@ impl Game<'_> {
         if pressed && !self.pad.menu.synthetic {
             self.pad_radial_cancel();
         }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if matches!(
+            &event,
+            WindowEvent::Focused(false) | WindowEvent::Occluded(true)
+        ) {
+            self.dx9_timer.release();
+        }
         if let WindowEvent::Focused(false) = &event {
             self.modifiers = winit::keyboard::ModifiersState::empty();
             self.physical_keys.clear();
@@ -10897,6 +10906,8 @@ impl<'a> Game<'a> {
             view: Default::default(),
             limiter: horizon_client::window::FramerateLimiter::new(0),
             frame_clock: Default::default(),
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            dx9_timer: Default::default(),
             scope_scale: 0.5,
             frame_ticks: 0.0,
             title: None,

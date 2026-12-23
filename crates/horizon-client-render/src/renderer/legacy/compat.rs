@@ -68,9 +68,10 @@ impl Renderer {
                             size_of::<dx::MeshData>()
                                 + 2 * size_of::<usize>()
                                 + s.solid.capacity() * size_of::<mesh::Packet>()
-                                + s.translucent.capacity() * size_of::<dx::TextureRange>()
+                                + s.translucent
+                                    .as_deref()
+                                    .map_or(0, |plan| size_of_val(plan) + plan.bytes())
                                 + s.gpu.capacity() * size_of::<mesh::GpuSlice>()
-                                + s.translucent_order.borrow().bytes()
                         })
                         .sum::<usize>(),
             ),
@@ -104,6 +105,7 @@ impl Renderer {
                 "D3D9 index/mesh scratch",
                 self.decode_scratch.capacity() * size_of::<dx::Vertex>()
                     + self.convert_scratch.bytes()
+                    + self.ts_scratch.capacity() * size_of::<dx::AlphaDraw>()
                     + self
                         .solid_batches
                         .values()
@@ -127,6 +129,7 @@ impl Renderer {
     ) {
     }
     pub fn release_surface(&mut self) {
+        self.device.release_frame_resources();
         self.suspended = true;
         self.clear_sections(self.layout);
         self.dropped = true;
@@ -134,6 +137,12 @@ impl Renderer {
     pub fn recreate_surface(&mut self) -> Result<()> {
         self.suspended = false;
         Ok(())
+    }
+    pub fn set_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
+        self.device.set_fullscreen(exclusive, preferred);
+    }
+    pub fn exclusive_active(&self) -> bool {
+        self.device.exclusive_active()
     }
     pub fn set_present_mode(&mut self, vsync: bool, mode: crate::graphics::PresentMode) {
         self.device.vsync(vsync);

@@ -110,6 +110,7 @@ pub struct Renderer {
     visible_pack: mesh::visible_pack::Cache,
     solid_reused: bool,
     translucent_stats: [u64; 3],
+    ts_scratch: Vec<dx::AlphaDraw>,
     index_scratch: dx::IndexBatch,
     entity_staging: bool,
     entity_stage_vertices: Vec<dx::Vertex>,
@@ -219,7 +220,6 @@ impl Renderer {
         settings: &crate::graphics::Graphics,
         _request: output::FrameRequest,
         _display: output::DisplayReading,
-        sprite_layers: Option<&BTreeMap<String, u32>>,
         model_atlas: Option<&crate::hud::HudAtlas>,
     ) -> Result<Self> {
         let size = window.inner_size();
@@ -292,13 +292,11 @@ impl Renderer {
             ),
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Noop)
         };
-        let honey_layers = sprite_layers.and_then(|layers| sprites.honey_layers(layers));
         let diagnostics = dx::log_stats_enabled();
         let cull_solid = device.caps.software_vertices;
         let compactor = mesh::Compactor::new(
             sprites.layout.clone(),
             device.compact_vertices(),
-            honey_layers,
             cull_solid,
         );
         let glint = glint::Glint::new(&mut device, glint_pixels, glint_armor)?;
@@ -416,13 +414,14 @@ impl Renderer {
             pending_mesh_uploads: 0,
             seen_resets: 0,
             decode_scratch: Vec::new(),
-            convert_scratch: mesh::convert::Scratch::new(honey_layers, cull_solid),
+            convert_scratch: mesh::convert::Scratch::new(cull_solid),
             solid_batches: BTreeMap::new(),
             solid_cache: solid_cache::SolidCache::default(),
             #[cfg(feature = "legacy-d3d9-dev")]
             visible_pack: mesh::visible_pack::Cache::default(),
             solid_reused: false,
             translucent_stats: [0; 3],
+            ts_scratch: Vec::new(),
             index_scratch: dx::IndexBatch::default(),
             entity_staging,
             entity_stage_vertices,

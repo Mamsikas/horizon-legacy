@@ -16,6 +16,8 @@ pub(super) struct Packet {
     pub bucket: u8,
     pub clusters: Range<u16>,
     pub fine_clusters: Range<u16>,
+    pub edge_groups: dx::EdgeGroups,
+    pub face_bands: dx::SolidFaceBands,
 }
 pub(super) type Bounds = [Vec3; 2];
 pub(super) type SolidBounds = [Bounds; 7];
@@ -34,9 +36,9 @@ pub(super) fn fine_cluster_vertices(count: u32) -> u32 {
 pub(super) struct Section {
     pub solid: Vec<Packet>,
     pub solid_bounds: Option<Box<SolidBounds>>,
+    pub edge_boxes: dx::SolidEdges,
     pub solid_clusters: Box<[Bounds]>,
-    pub translucent: Vec<dx::TextureRange>,
-    pub translucent_order: std::cell::RefCell<dx::PageOrder>,
+    pub translucent: Option<Box<dx::AlphaPlan>>,
     pub vertices: Arc<dx::MeshData>,
     pub gpu: Vec<GpuSlice>,
     pub retry_after: u64,
@@ -82,6 +84,13 @@ pub(super) fn region_key(key: SectionKey) -> RegionKey {
         key.0.div_euclid(8),
         key.1.div_euclid(8),
         key.2.div_euclid(8),
+    )
+}
+pub(super) fn section_offset(key: SectionKey) -> Vec3 {
+    Vec3::new(
+        (key.0.rem_euclid(8) * 16) as f32,
+        (key.1.rem_euclid(8) * 16) as f32,
+        (key.2.rem_euclid(8) * 16) as f32,
     )
 }
 pub(super) fn region_origin(region: RegionKey, layout: ColumnLayout, camera: DVec3) -> Vec3 {
@@ -404,14 +413,28 @@ impl Renderer {
             self.revision = self.revision.wrapping_add(1);
             return Ok(());
         }
+        // Only synchronous HWVP replacements can reuse the previous spatial
+        // partition. Worker jobs own their inputs and always build independently.
+        let hardware_vp = !self.device.caps.software_vertices;
+        let previous = if hardware_vp && !mesh.translucent.is_empty() {
+            self.sections
+                .get_mut(&key)
+                .and_then(|s| s.translucent.as_deref_mut())
+        } else {
+            None
+        };
         let ready = self.convert_scratch.prepare(
             &self.sprites.layout,
             key,
             mesh,
             self.device.compact_vertices(),
             self.compactor.is_some(),
+            previous,
         )?;
         let gpu = self.apply_converted(key, ready);
+        if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
+            return Ok(());
+        }
         let mut batch = dx::UploadBatch::new(self.device.max_vertices())?;
         self.queue_arrival(&mut batch, key, &gpu)?;
         self.commit_arrivals(batch);
@@ -421,7 +444,7 @@ impl Renderer {
         &mut self,
         key: SectionKey,
         mut ready: convert::Converted,
-    ) -> dx::EncodedVertices {
+    ) -> convert::Upload {
         let defer = self.compactor.as_mut().is_some_and(|worker| {
             worker.shadow_queue.cancel(key);
             ready.shadow.compression_pending()
@@ -436,6 +459,7 @@ impl Renderer {
             solid,
             solid_bounds,
             solid_clusters,
+            edge_boxes,
             translucent,
             shadow,
             sides,
@@ -445,8 +469,13 @@ impl Renderer {
             gpu,
         } = ready;
         let bytes = shadow.bytes()
+            + solid
+                .iter()
+                .map(|p| p.face_bands.bytes() as u64)
+                .sum::<u64>()
             + u64::from(solid_bounds.is_some()) * size_of::<SolidBounds>() as u64
-            + size_of_val(solid_clusters.as_ref()) as u64;
+            + size_of_val(solid_clusters.as_ref()) as u64
+            + edge_boxes.bytes() as u64;
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;
         self.release_gpu_section(key);
         if let Some(old) = self.sections.remove(&key) {
@@ -457,10 +486,10 @@ impl Renderer {
         self.sections.insert(
             key,
             Section {
-                translucent_order: Default::default(),
                 solid,
                 solid_bounds,
                 solid_clusters,
+                edge_boxes,
                 translucent,
                 vertices: shadow,
                 gpu: Vec::new(),
@@ -1009,8 +1038,8 @@ mod tests {
             solid: Vec::new(),
             solid_bounds: None,
             solid_clusters: Box::default(),
-            translucent: Vec::new(),
-            translucent_order: Default::default(),
+            edge_boxes: Default::default(),
+            translucent: None,
             vertices: Arc::new(dx::MeshData::new(&[])),
             gpu: Vec::new(),
             retry_after: 0,
