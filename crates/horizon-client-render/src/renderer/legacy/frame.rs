@@ -4,6 +4,7 @@ pub(super) mod entity_faces;
 pub(super) mod entity_output;
 mod flat_faces;
 pub(super) mod gui_cache;
+pub(super) mod mob_probe;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
 
@@ -311,9 +312,17 @@ impl Renderer {
         self.last_encode = started.elapsed();
         let wait = Instant::now();
         self.device.profile_pass(dx::SubmitPass::Present);
-        let finished = self.device.finish();
+        let finished = if let Some(probe) = &mut self.mob_probe {
+            probe.sample.encode_us = self.last_encode.as_micros() as u64;
+            self.device.finish_timed(Some(&mut probe.sample.times))
+        } else {
+            self.device.finish()
+        };
         self.device.profile_end_frame(matches!(&finished, Ok(true)));
         let shown = finished?;
+        if let Some(probe) = &mut self.mob_probe {
+            probe.sample.shown = shown;
+        }
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
@@ -884,7 +893,24 @@ impl Renderer {
             )?;
             self.stamp("terrain solid", &mut clock);
             self.shelf_buffers.matrices = (view.view, projection);
+            if let Some(probe) = &mut self.mob_probe {
+                probe.prepare(
+                    frame.entities,
+                    projection * view.view,
+                    self.device.active_world_size(),
+                    self.device.mob_filter_supported(self.linear),
+                    |uv| self.hud.atlas.transparent_face(uv),
+                );
+            }
+            let dynamic = self
+                .mob_probe
+                .as_ref()
+                .map(|_| (self.device.draws, Instant::now()));
             self.draw_entities(frame, frame.entities, fog, 0)?;
+            if let (Some(probe), Some((draws, start))) = (&mut self.mob_probe, dynamic) {
+                probe.sample.dynamic_draws = self.device.draws - draws;
+                probe.sample.dynamic_us = start.elapsed().as_micros() as u64;
+            }
             if let Some(timing) = &mut self.entity_timing {
                 timing.finish_dynamic(frame.entities.len() / 4, clock.elapsed());
             }
@@ -1098,7 +1124,13 @@ impl Renderer {
         // A delayed model needs its full live stream only when it has no
         // resident draw. Reuse one expansion buffer across all such misses.
         let mut restored = Vec::new();
-        for (part, range, packet) in self.shelf_buffers.segments(ranges, phase) {
+        let mut segments = self.shelf_buffers.segments(ranges, phase);
+        if phase == 0
+            && let Some(probe) = &self.mob_probe
+        {
+            segments = probe.retained(segments);
+        }
+        for (part, range, packet) in segments {
             if range.is_empty() {
                 continue;
             }
@@ -1516,6 +1548,16 @@ impl Renderer {
                     log::info!("D3D9 dynamic entity page skipped for the current texture budget");
                 }
             }
+        }
+        if phase == 0
+            && let Some(probe) = &mut self.mob_probe
+        {
+            // Count only the final conversion after any atlas upload fallback.
+            probe.sample.batch_vertices = batches
+                .iter()
+                .chain(&sprite_batches)
+                .map(|b| b.vertices.len())
+                .sum();
         }
         let staged = if phase == 0 && self.shelf_buffers.has_packets() {
             self.draw_with_shelves(frame.camera, fog, &batches, &sprite_batches, compact)?;

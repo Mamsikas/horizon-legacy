@@ -295,7 +295,7 @@ impl Packet {
     }
 }
 
-type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
+pub(super) type Segments = SmallVec<[(usize, Range<usize>, Option<usize>); 5]>;
 
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct Cache {

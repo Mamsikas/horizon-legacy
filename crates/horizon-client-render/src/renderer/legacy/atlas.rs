@@ -671,6 +671,10 @@ impl Pixels {
         Ok(())
     }
 
+    pub(super) fn transparent_face(&mut self, uv: [[f32; 2]; 4]) -> Option<bool> {
+        self.image.transparent_face(uv)
+    }
+
     pub fn revision(&self) -> u64 {
         self.image.presence_revision()
     }

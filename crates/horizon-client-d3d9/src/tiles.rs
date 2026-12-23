@@ -1,5 +1,7 @@
 //! Sparse CPU backing for a legacy 2D atlas. GPU placement is independent of
 //! virtual atlas coordinates; immutable tiles compress, patched tiles stay raw.
+mod coverage;
+
 enum Tile {
     Empty,
     Window([u32; 4]),
@@ -17,6 +19,7 @@ pub struct TileImage {
     // Only original tiles touched by a registered sprite have entries.
     windows: std::collections::BTreeMap<usize, Vec<usize>>,
     presence_revision: u64,
+    coverage: coverage::Coverage,
 }
 impl TileImage {
     pub fn new(
@@ -76,6 +79,7 @@ impl TileImage {
             tiles,
             windows: Default::default(),
             presence_revision: 0,
+            coverage: Default::default(),
         })
     }
     /// A differently aligned view of the same native texels. A layered model
@@ -155,6 +159,7 @@ impl TileImage {
             .map(|ids| ids.capacity() * size_of::<usize>() + size_of::<(usize, Vec<usize>)>())
             .sum::<usize>()
             + self.tiles.capacity() * size_of::<Tile>()
+            + self.coverage.bytes(self.tile)
             + self
                 .tiles
                 .iter()
@@ -271,6 +276,7 @@ impl TileImage {
                 ..=((x + w - 1 + self.padding).min(self.width - 1) / self.tile)
             {
                 let id = (py * self.columns + px) as usize;
+                self.coverage.invalidate(id);
                 if matches!(self.tiles[id], Tile::Empty) {
                     self.presence_revision = self.presence_revision.wrapping_add(1);
                 }

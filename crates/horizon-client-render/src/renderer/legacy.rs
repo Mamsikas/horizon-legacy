@@ -23,6 +23,7 @@ mod atlas;
 mod compat;
 mod entity_timing;
 mod frame;
+pub use frame::mob_probe::MobSample;
 pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
@@ -136,6 +137,7 @@ pub struct Renderer {
     entity_timing: Option<EntityTiming>,
     timings: Vec<(&'static str, f32)>,
     profile_laps: crate::spans::Laps,
+    mob_probe: Option<frame::mob_probe::Probe>,
     texture_target_warned: bool,
     cache_warning: bool,
     dropped: bool,
@@ -159,6 +161,34 @@ impl Renderer {
     ) {
         self.shelf_buffers.stage(items, profile);
     }
+    pub fn stage_dx9_mob_probe(&mut self, request: Option<(bool, bool, Range<usize>)>) {
+        self.mob_probe = request.map(frame::mob_probe::Probe::new);
+    }
+
+    pub fn dx9_mob_sample(&self) -> Option<MobSample> {
+        self.mob_probe.as_ref().map(|p| p.sample)
+    }
+
+    pub fn dx9_mob_setup(&self) -> Option<String> {
+        // Reject unsupported filtering up front so B cannot silently act like A.
+        if !self.device.mob_filter_supported(self.linear) {
+            return None;
+        }
+        let c = &self.device.caps;
+        Some(format!(
+            "vendor={:#x} device={:#x} swvp={} color_bits={} size={}x{} world_scale={} exclusive={} linear={}",
+            c.vendor,
+            c.device,
+            c.software_vertices,
+            c.color_bits,
+            self.config.width,
+            self.config.height,
+            self.world_scale,
+            self.device.exclusive_active(),
+            self.linear,
+        ))
+    }
+
     pub fn dx9_item_stats(&self) -> ItemBufferStats {
         self.shelf_buffers.stats
     }
@@ -448,6 +478,7 @@ impl Renderer {
             entity_timing: None,
             timings: Vec::new(),
             profile_laps: crate::spans::laps(),
+            mob_probe: None,
             texture_target_warned: false,
             cache_warning: false,
             dropped: false,

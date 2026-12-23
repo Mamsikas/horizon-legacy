@@ -13,6 +13,16 @@ pub(super) struct State {
     pub(super) active: bool,
 }
 impl Device {
+    pub fn active_world_size(&self) -> [u32; 2] {
+        let world = self.inner.world.borrow();
+        if world.active
+            && let Some(t) = world.target.as_ref()
+        {
+            return t.size;
+        }
+        [self.present.BackBufferWidth, self.present.BackBufferHeight]
+    }
+
     pub fn world_target_bytes(&self) -> u64 {
         self.inner.world.borrow().target.as_ref().map_or(0, |t| {
             u64::from(t.size[0])

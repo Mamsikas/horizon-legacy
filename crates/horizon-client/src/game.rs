@@ -5375,7 +5375,13 @@ impl Game<'_> {
         self.ominous_item_spawner_geometry(camera, alpha, &mut out);
         laps.lap("eg_items_misc");
         // Mobs and their projectiles (a span each).
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mob_start = out.len();
         self.mob_geometry(camera, alpha, &mut out);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.dx9_scene.get_mut().active {
+            self.dx9_scene.get_mut().mob_range = mob_start..out.len();
+        }
         self.mark_motion(out.len(), 0);
         for m in self.drawn_mobs() {
             // Blaze.isOnFire: a charged blaze burns.
@@ -8953,6 +8959,7 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 {
                     let scene = self.dx9_scene.get_mut();
+                    renderer.stage_dx9_mob_probe(scene.mob_request());
                     renderer.stage_dx9_shelves(
                         &mut self.dx9_shelves.get_mut().draws,
                         scene.active.then(|| scene.ranges.clone()),

@@ -8246,8 +8246,13 @@ impl Game<'_> {
             }
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if count_mobs && mob_input != 0 {
-                let w = &mut self.dx9_scene.borrow_mut().current;
+                let mut scene = self.dx9_scene.borrow_mut();
                 let kept = out.len() - entity_start;
+                if kept != 0 && scene.mob_trial_active() {
+                    let pos = mob.previous.lerp(mob.position, alpha);
+                    scene.note_mob(&mob.kind.id, pos.x - camera.x, pos.z - camera.z);
+                }
+                let w = &mut scene.current;
                 w.mob_cpu_models += 1;
                 w.mob_cpu_vertices += mob_input as u64;
                 if !wall_hidden && kept == 0 {

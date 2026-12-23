@@ -552,6 +552,52 @@ For the original comparisons see the
 and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
 The paired hardware measurements used the identified test revisions.
 
+### Manual DX9 mob overdraw trial
+
+This test branch compares two DX9 paths in one client. In the GMA3150
+capture of 23 December, consecutive intervals averaged 58.55, 22.89 and
+59.63 FPS with one submitted mob and 960 source vertices per frame.
+The earlier `d3d9_present` span included the final EndScene. Those data
+alone cannot identify the cause of the stall.
+
+Use one isolated adult villager with a profession. Keep the same equipment,
+world, resolution, FOV, filtering and camera angle for both runs. Use
+Texture Filtering None or RGSS. The client rejects the test when anisotropic
+sampling is active. Run without VSync or a frame cap.
+
+1. Run `/profiler start client mob_a`. Watch from a few blocks away for five
+   seconds, stay close with the mob filling the view for 15–20 seconds, then
+   back away for five seconds. Run `/profiler stop`.
+2. Repeat with `/profiler start client mob_b` and `/profiler stop`. Check
+   the hat, face, sleeves, clothing and badge for visual differences.
+3. Repeat the pair with a cow as a simpler model, or the same villager on
+   another GPU. Both software and hardware VP use the same test.
+
+A runs the usual renderer with measurements. B also skips ordinary two-sided
+mob quads whose full texture footprint, including a filtering margin, has
+zero alpha. Uncertain faces stay in the draw. This affects only the DX9
+submission during B. No camera script, mob AI or saved option changes.
+
+The `.hzperf` file contains `DX9 mob start`, `frames` and `stop` marks.
+The start mark lists the columns. Frame rows are comma-separated with a semicolon terminator.
+Stop maps one-based nearest mob IDs to registry names. Zero means unknown.
+Distance is horizontal from the camera in thousandths of a block. Match
+windows with similar distance, source geometry and projected area. Exclude
+transitions, chat and frames that were not presented.
+
+- `input`, `eligible`, `unknown` and `skipped` count source quads. Check
+  for skipped faces in B before crediting any FPS difference to the filter.
+- Where `projected=1`, `in_px` and `skip_px` sum clipped face areas before
+  depth and alpha tests, including overlaps. Sample every fourth frame
+  up to 2,048 quads. The limit applies only to the area measurement.
+- `dynamic_us` and draw counts cover the shared dynamic pass. The filter
+  and projection timers precede that pass. `encode_us` includes them.
+- `present_us` measures swap-chain Present separately from the final
+  `end_scene_us`. Sum `present_cpu_us` over many frames because thread CPU
+  accounting is coarse. An unavailable reading is encoded as `u64::MAX`.
+  Wall time in Present can include queue pressure or scheduling waits.
+  The trial does not measure GPU execution time directly.
+
 ## Build, CI and validation
 
 `tools/build_win7_client.sh` pins nightly-2026-11-11, uses rust-src/build-std and the

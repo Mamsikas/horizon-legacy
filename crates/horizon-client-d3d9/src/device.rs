@@ -404,6 +404,14 @@ pub struct Device {
     pub stream_locks: u64,
     pub index_uploads: u64,
 }
+/// Timings for the final scene and swap chain only, when a mob capture is active.
+#[derive(Default, Clone, Copy)]
+pub struct FinishTimes {
+    pub end_scene_us: u64,
+    pub present_us: u64,
+    pub present_cpu_us: Option<u64>,
+}
+
 impl Device {
     #[inline(always)]
     pub fn profile_begin_frame(&self) {
@@ -1367,13 +1375,25 @@ impl Device {
         }
         Ok(())
     }
+    pub fn mob_filter_supported(&self, linear: bool) -> bool {
+        !linear || self.anisotropy == 1
+    }
+
     pub fn finish(&mut self) -> Result<bool> {
+        self.finish_timed(None)
+    }
+
+    pub fn finish_timed(&mut self, mut times: Option<&mut FinishTimes>) -> Result<bool> {
         #[cfg(feature = "dev-diagnostics")]
         let remember_samplers =
             self.scene && self.trial_enabled(crate::benchmark::Trial::SamplerReuse);
         if self.scene {
+            let start = times.as_ref().map(|_| std::time::Instant::now());
             // SAFETY: closes the matching BeginScene, including after a drawing error.
             let ended = unsafe { self.inner.device.EndScene() };
+            if let (Some(start), Some(t)) = (start, times.as_deref_mut()) {
+                t.end_scene_us = start.elapsed().as_micros() as u64;
+            }
             self.scene = false;
             match ended {
                 Err(e) if e.code() == D3DERR_DEVICELOST || e.code() == D3DERR_DEVICENOTRESET => {
@@ -1388,8 +1408,11 @@ impl Device {
         if let Some(probe) = &mut self.gpu_probe {
             probe.end(self.benchmark_slot);
         }
+        let clock = times
+            .as_ref()
+            .map(|_| (crate::thread_cpu_time(), std::time::Instant::now()));
         // SAFETY: null rectangles present the complete active swapchain.
-        match unsafe {
+        let result = unsafe {
             self.inner
                 .presentation
                 .borrow()
@@ -1397,7 +1420,15 @@ impl Device {
                 .ok_or("D3D9 presentation surface missing")?
                 .chain
                 .Present(ptr::null(), ptr::null(), HWND::default(), ptr::null(), 0)
-        } {
+        };
+        if let (Some((cpu, start)), Some(t)) = (clock, times) {
+            t.present_us = start.elapsed().as_micros() as u64;
+            // Use the sum over a window. Windows ticks are coarse on these drivers.
+            t.present_cpu_us = cpu.and_then(|before| {
+                Some(crate::thread_cpu_time()?.checked_sub(before)?.as_micros() as u64)
+            });
+        }
+        match result {
             Err(e) if e.code() == D3DERR_DEVICELOST || e.code() == D3DERR_DEVICENOTRESET => {
                 self.lost = true;
                 Ok(false)

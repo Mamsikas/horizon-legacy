@@ -151,12 +151,17 @@ impl Dx9BenchmarkMode {
     }
 }
 
-#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
     if tree.has_horizon_profiler() {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
+        for command in ["mob_a", "mob_b"] {
+            let node = tree.literal(client, command);
+            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
         for command in RouteArm::ARMS
             .map(RouteArm::command)
             .into_iter()
@@ -871,6 +876,52 @@ impl Game<'_> {
         }
     }
 
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    fn start_mob_trial(&mut self, mode: &str) {
+        if self.profile_busy() {
+            self.profiler_status();
+            return;
+        }
+        let Some(device) = self.renderer.as_ref().and_then(|r| r.dx9_mob_setup()) else {
+            self.notify(lines::error(
+                "Use Direct3D 9 with Texture Filtering set to None or RGSS for the mob test",
+            ));
+            return;
+        };
+        let options = StartOptions {
+            samples: false,
+            ..StartOptions::default()
+        };
+        if let Err(error) =
+            self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command)
+        {
+            self.notify(lines::error(&error.to_string()));
+            return;
+        }
+        let s = &self.settings;
+        let settings = format!(
+            "build={} {device} chunks={} fov={} vsync={} max_fps={} fog={} culling={} motion={} mobs={}",
+            option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
+            s.render_distance,
+            s.fov,
+            s.vsync,
+            s.max_fps,
+            s.horizon.fog,
+            s.horizon.entity_culling.name(),
+            s.horizon.d3d9_async_motion_culling,
+            s.horizon.d3d9_async_mob_culling,
+        );
+        let now = self.profile.perf.now();
+        self.dx9_scene.get_mut().start_mob_trial(
+            &mut self.profile.perf,
+            now,
+            mode == "mob_b",
+            &settings,
+        );
+        self.notify(lines::started(Some(ProfileSide::Client)));
+        self.notify(lines::marked(mode));
+    }
+
     /// The pass timings the running capture asked for, as the renderer shows them now.
     fn gpu_readout(&self) -> Option<horizon_client::gfx::pack_timing::GpuReadout> {
         gpu_readout(self.profile.gpu, self.renderer.as_ref())
@@ -880,7 +931,7 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             with_dx9_route_commands(tree)
         } else {
@@ -901,6 +952,14 @@ impl Game<'_> {
             ),
             Err(e) => return self.syntax_failure(&e, &line),
         };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let [_, action, side, mode] = literals.as_slice()
+            && action == "start"
+            && side == "client"
+            && matches!(mode.as_str(), "mob_a" | "mob_b")
+        {
+            return self.start_mob_trial(mode);
+        }
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
@@ -1386,6 +1445,27 @@ mod tests {
         let owned = profiler_words(&context.literals, name);
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
         request::parse(&words).map_err(|e| e.to_string())
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn mob_commands_extend_only_the_dx9_client_alias() {
+        let tree = with_dx9_route_commands(Dispatcher::profiler());
+        let registries = Registries::default();
+        for mode in ["mob_a", "mob_b"] {
+            let text = format!("profiler start client {mode}");
+            let parsed = tree.parse(&text, &registries);
+            let (context, _) = parsed.executable().unwrap_or_else(|_| panic!("{text}"));
+            assert_eq!(context.literals, ["profiler", "start", "client", mode]);
+            assert!(
+                tree.parse(&format!("profiler start server {mode}"), &registries)
+                    .executable()
+                    .is_err()
+            );
+        }
+        for line in ["profiler start client", "profiler stop"] {
+            assert!(tree.parse(line, &registries).executable().is_ok());
+        }
     }
 
     #[test]
