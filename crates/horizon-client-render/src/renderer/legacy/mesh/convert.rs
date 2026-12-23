@@ -44,7 +44,7 @@ pub(in super::super) struct AlphaCost {
 }
 
 // Sharing is only used for deferred shadow compression in the transfer
-// experiment. No copy-on-write or shared ownership in the other arms.
+// path. The other paths keep their original ownership.
 pub(super) enum Upload {
     Owned(dx::EncodedVertices),
     Shared(Arc<dx::EncodedVertices>),
@@ -61,6 +61,7 @@ impl std::ops::Deref for Upload {
 
 pub(in super::super) struct Converted {
     pub pack_time: Option<Duration>,
+    pub fast_pack: bool,
     pub alpha_cost: Option<AlphaCost>,
     pub modes: [u8; 2],
     pub solid: Vec<Packet>,
@@ -302,7 +303,9 @@ impl Scratch {
         }
         // Same outer timer in A/B/C/D. Include validation and copying the new
         // vertex payload on hits, exclude the common texture mapping above.
-        let timed = !self.software_vertices && !quads.is_empty() && crate::spans::recording_here();
+        // SWVP keeps its clip index. Include construction in the outer
+        // duration and retain the order/clip split for inventory snapshots.
+        let timed = !quads.is_empty() && crate::spans::recording_here();
         let checked = previous
             .as_ref()
             .is_some_and(|plan| plan.replay_bytes() != 0);
@@ -356,8 +359,9 @@ impl Scratch {
         }
         phases.lap("d3d9_mesh_atlas");
         let hw = hardware && !self.software_vertices;
-        let pack_start = (hw && crate::spans::recording_here()).then(Instant::now);
-        let gpu = if hw && dx::TsMode::repacks(ts_mode) {
+        let fast_pack = hw && dx::TsMode::repacks(ts_mode);
+        let pack_start = crate::spans::recording_here().then(Instant::now);
+        let gpu = if fast_pack {
             dx::EncodedVertices::pack_terrain(vertices)
         } else {
             dx::EncodedVertices::new(vertices, hardware)
@@ -380,6 +384,7 @@ impl Scratch {
         phases.lap("d3d9_mesh_shadow");
         Ok(Converted {
             pack_time,
+            fast_pack,
             alpha_cost,
             modes: [ts_mode, solid_mode as u8],
             solid,

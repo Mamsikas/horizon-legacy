@@ -52,9 +52,18 @@ pub(super) struct Window {
     pub(super) pack_calls: u64,
     pub(super) pack_fast: u64,
     pub(super) pack_bytes: u64,
+    // Subset of the pack totals above. Worker conversions can overlap
+    // render frames and must be separated when evaluating a streaming walk.
+    pub(super) pack_sync_ns: u128,
+    pub(super) pack_sync_calls: u64,
+    pub(super) pack_sync_vertices: u64,
+    pub(super) pack_sync_bytes: u64,
     pub(super) pack20: u64,
     pub(super) pack28: u64,
     pub(super) pack32: u64,
+    pub(super) shadow_copied: u64,
+    pub(super) page_copied: u64,
+    pub(super) page_eligible: u64,
     pub(super) shadow_saved: u64,
     pub(super) page_saved: u64,
 }
@@ -161,7 +170,7 @@ impl Renderer {
             )
         });
         let alpha = format!(
-            "ts_plans={} ts_plan_ns={} ts_sync_plans={} ts_sync_ns={} ts_quads={} ts_checked={} ts_reused={} ts_reused_ns={} ts_reused_quads={} pack_ns={} pack_calls={} pack_fast={} pack_bytes={} pack20={} pack28={} pack32={} shadow_saved={} page_saved={}",
+            "ts_plans={} ts_plan_ns={} ts_sync_plans={} ts_sync_ns={} ts_quads={} ts_checked={} ts_reused={} ts_reused_ns={} ts_reused_quads={} pack_ns={} pack_calls={} pack_fast={} pack_bytes={} pack_sync_ns={} pack_sync_calls={} pack_sync_vertices={} pack_sync_bytes={} pack20={} pack28={} pack32={} shadow_copied={} page_copied={} page_eligible={} shadow_saved={} page_saved={}",
             w.ts_plans,
             w.ts_plan_ns,
             w.ts_sync_plans,
@@ -175,9 +184,16 @@ impl Renderer {
             w.pack_calls,
             w.pack_fast,
             w.pack_bytes,
+            w.pack_sync_ns,
+            w.pack_sync_calls,
+            w.pack_sync_vertices,
+            w.pack_sync_bytes,
             w.pack20,
             w.pack28,
             w.pack32,
+            w.shadow_copied,
+            w.page_copied,
+            w.page_eligible,
             w.shadow_saved,
             w.page_saved,
         );

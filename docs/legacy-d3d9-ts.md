@@ -2,7 +2,52 @@
 
 ## HWVP A/B/C/D on the Radeon HD 4570
 
-### Current test (v8)
+### Radeon v8 results
+
+The two v8 captures on the Athlon II M320 and Radeon HD 4570
+(8a9e91653d, warehouse first) contained 128 complete measured blocks.
+No stale sections, dropped blocks, focus loss, cap, VSync, rain,
+in-measurement resets or frames over 50 ms. The measured blocks contain
+47,509 frames. Aggregate FPS uses total frames and measured wall time.
+The p95 column is the median of 16 five-second block p95s per arm.
+Packing costs use total packing time divided by all packed vertices.
+
+| Scene | v8 arm | FPS | Frame ms | p95 ms | Game thread Mcycles/frame | Pack ns/vertex | Upload ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warehouse | A | 68.08 | 14.689 | 20.694 | 27.738 | 57.75 | 0.340 |
+| Warehouse | B | 67.43 | 14.830 | 20.695 | 27.962 | 58.44 | 0.388 |
+| Warehouse | C | 67.94 | 14.720 | 20.429 | 27.809 | 21.47 | 0.317 |
+| Warehouse | D | 69.44 | 14.400 | 20.079 | 27.426 | 21.79 | 0.235 |
+| Mall | A | 78.76 | 12.696 | 18.444 | 25.939 | 65.31 | 1.935 |
+| Mall | B | 77.15 | 12.962 | 18.076 | 26.312 | 65.72 | 2.034 |
+| Mall | C | 80.27 | 12.458 | 17.068 | 25.332 | 32.89 | 1.685 |
+| Mall | D | 84.80 | 11.793 | 15.742 | 23.994 | 33.12 | 1.176 |
+
+D beat A in every local group. Warehouse changes were +5.23%, +1.25%,
++0.95% and +0.71% (+2.00% aggregate, +1.10% paired median). The arms
+received between 1,031 and 1,319 synchronous updates. Mall changes were
++6.33%, +9.20%, +8.42% and +6.75% (+7.66% aggregate), with 565 entities
+and 7,213–7,250 synchronous updates per arm. Whole-thread cycles per frame
+fell 1.12% and 7.50% respectively. DX9 encoding cycles per frame stayed
+within 0.3% of A in both scenes.
+
+Mall C gained 4.04% FPS over B. This tests the entire new encoder, including
+the early rejection of incompatible Compact layouts. Both client targets
+already enable SSE3. The vector operations used by the encoder require
+SSE2. D gained another 5.64% over C. The two shared-buffer steps each
+avoided copying 1,510 MiB of CPU data in 80 s. GPU mesh uploads were
+1,670 MiB in A and 1,668 MiB in D. The draw order was unchanged from B.
+
+Relative to A, D still spent about 0.08 ms/frame more on translucent
+submission in both scenes. Sampled GPU TS intervals fell from 0.512 to
+0.436 ms at the warehouse and 0.891 to 0.676 ms in the mall. The GPU
+returned 690 and 811 samples across all arms with 7 and 10 lost.
+Median reload times fell from 8.31 to 8.10 s and 6.49 to 5.49 s.
+The v9 candidate uses D for both ordinary hardware VP play and
+[the final comparison](legacy-d3d9-solid.md#terrain-v9). A real Walk
+is still needed to evaluate streaming and frame tails.
+
+### Encoder comparison (v8)
 
 Run `/profiler start client ts_hwvp` once at the usual mall viewpoint
 and once at the warehouse on the M320 / Radeon HD 4570. The FOV was **70**
@@ -12,7 +57,7 @@ Mode off, unlimited FPS. Start in the usual direction with at least 1.5
 blocks clear on either side and leave the camera alone. Keep focus. Each
 capture takes 10 min 40 s. Save the two location-labelled client profiles
 and the log. The trial restores the regular settings and camera on completion
-or cancellation. Ordinary play and the software VP path retain their policies.
+or cancellation. The v8 build retained the earlier defaults outside the trial.
 
 | Arm | `ts_mode` | What changes |
 | --- | --- | --- |
@@ -135,7 +180,7 @@ Retain all paired differences and their medians. Compute aggregate FPS
 from frame and wall totals. Check for four complete blocks per slot,
 correct modes, stale sections, reload delays, caps, focus, weather,
 population, camera motion, resets and GPU counter coverage as in
-[the v6 protocol](legacy-d3d9-solid.md#terrain-v6). Do not combine
+[the terrain protocol](legacy-d3d9-solid.md#terrain-v9). Do not combine
 warmup rebuilds with steady-state uploads.
 
 * `ts_plans`, `ts_quads` and `ts_plan_ns` cover the packing of nonempty

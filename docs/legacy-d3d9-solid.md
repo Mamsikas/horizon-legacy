@@ -18,17 +18,24 @@ refresh rate in the graphics marker. Check the actual VP, GPU vendor and
 device IDs, build SHA, terrain radius, color depth, fog and backbuffer.
 Keep the client in focus and prevent idle sleep while testing.
 
-| Machine | `terrain_final` locations | Walk | `dx9_limit` location |
-| --- | --- | --- | --- |
-| N455 / GMA3150 | Solid world, warehouse, mall | A and B | Solid world |
-| i7-640M / 310M | Warehouse, mall | A and B | Mall |
-| M320 / 4570 | Warehouse, mall | A and B | Mall |
+### Terrain v9
 
-Run each command as `/profiler start client <name>`. Each command makes
-one client profile. This gives 16 profiles plus one log per session.
-Record which machine and location each file belongs to.
+On the GMA3150 start the client, enter a world and check that terrain
+appears. The software VP policy is unchanged. The new HWVP encoder and
+shared-upload experiment do not run there. The previous software VP Walk B
+spent 0.028 ms/frame on full vertex packing and 0.030 ms/frame on the CPU
+shadow, with an average frame close to 50 ms.
 
-### Terrain v6
+| Machine | Selected chunks | FOV | Exclusive Hz | `terrain_final` | Walk | `dx9_limit` |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| i7-640M / 310M | 16 | 90 | 100 | Warehouse, mall | A and B | Mall |
+| M320 / 4570 | 9 | 70 | 60 | Warehouse, mall | A and B | Mall |
+
+Use the previous 1366×768, 32-bit preset with fog and four mip levels.
+The earlier profiles recorded an effective radius of nine on both devices. Keep the selected distances above for reproducibility.
+Run each test as `/profiler start client <name>`. Save five client profiles
+per HWVP machine and the session logs, labelled by location and machine.
+The walk commands are `terrain_walk_a` and `terrain_walk_b`.
 
 `terrain_final` runs for 5 min 20 s. Leave 1.5 blocks of clearance on each
 side. The camera completes the same turn and lateral movement every 10 s.
@@ -49,7 +56,24 @@ issues and check F11, focus recovery and the active chain on each driver.
 | VP | A | B |
 | --- | --- | --- |
 | Software | Page TS, Fine Solid with original clusters and plan cache | Spatial TS with conservative view clipping, direct Solid planning, face bands, 128-vertex gaps, edge and interior tests |
-| Hardware | Page TS, Fine Solid with stable index buffers and plan cache | Spatial TS, same Fine Solid policy and cache, no extra clip indices |
+| Hardware | Page TS, Fine Solid with stable index buffers and plan cache | v8 D, spatial TS with exact plan reuse, fast packing and shared upload storage on VS2, same Fine Solid policy and cache |
+
+The v9 hardware baseline is `ts_mode=2` and the candidate is `ts_mode=5`.
+The latter is the [winner of the v8 Radeon comparison](legacy-d3d9-ts.md#radeon-v8-results).
+Check for `pack_fast=pack_calls` in B with hardware VS2 and a nonempty
+sample, and zero fast calls in A. Both use the shared quad IB. Software VP
+uses mode 0 for B, the Full layout and no fast calls.
+
+For rebuilds and complete terrain blocks, `pack_sync_ns`, `pack_sync_calls`,
+`pack_sync_vertices` and `pack_sync_bytes` isolate synchronous operations.
+Subtract from the pack totals to obtain the installed worker contribution.
+Total vertices equal `pack20 + pack28 + pack32`. Use ns/vertex when server
+updates differ between arms. Worker durations can overlap frame processing.
+`shadow_copied` counts raw pending-shadow copies on synchronous updates.
+`page_copied` counts bytes copied into temporary synchronous upload pages,
+and `page_eligible` is the subset fitting a single page. Compare against
+`shadow_saved` and `page_saved` for the two steps independently. These are
+CPU byte counts. The driver upload is tracked separately in `mesh_bytes`.
 
 Compare the four adjacent B minus A results per location. Keep each
 difference, the median, FPS from total frames and duration, frame p95/p99,

@@ -167,6 +167,9 @@ impl Test {
 
     fn arm_modes(self, arm: char, hw: bool) -> (TsMode, SolidMode) {
         match (self, arm) {
+            // Exercise the startup policy on the actual device, including
+            // software fallback. The historical probes retain their controls.
+            (Self::Final | Self::WalkB, 'B') => terrain_modes(!hw),
             // v8 keeps A as the main control. B is v7's C, and C/D keep
             // its spatial order while testing vertex packing and transfer.
             (Self::TsHwvp, 'B') if hw => (TsMode::Reuse, SolidMode::Fine),
@@ -181,12 +184,10 @@ impl Test {
 
 fn modes(arm: char, hw: bool) -> (TsMode, SolidMode) {
     use SolidMode::*;
-    if arm == 'B' {
-        return terrain_modes(!hw);
-    }
     if hw {
         return match arm {
             'A' => (TsMode::Pages, Fine),
+            'B' => (TsMode::Spatial, Fine),
             'C' => (TsMode::ViewTrim, Fine),
             'D' => (TsMode::Spatial, HwFaces),
             'E' => (TsMode::Spatial, HwCells),
@@ -196,6 +197,7 @@ fn modes(arm: char, hw: bool) -> (TsMode, SolidMode) {
     }
     match arm {
         'A' => (TsMode::Pages, Fine),
+        'B' => terrain_modes(true),
         'C' => (TsMode::Spatial, Fine),
         'D' => (TsMode::ViewTrim, Fine),
         'E' => (TsMode::ViewTrim, Clusters),
@@ -828,7 +830,7 @@ impl Game<'_> {
         }
         let version = match test {
             Test::TsHwvp => 8,
-            Test::Final | Test::WalkA | Test::WalkB => 6,
+            Test::Final | Test::WalkA | Test::WalkB => 9,
             Test::Hwvp => 5,
             Test::Planes => 4,
             _ if hw => 3,
@@ -1319,15 +1321,31 @@ mod tests {
     }
 
     #[test]
-    fn final_uses_main_and_the_active_device_policy_at_full_distance() {
+    fn final_and_walk_compare_the_same_candidate_at_full_distance() {
         let test = Test::parse("terrain_final").unwrap();
         let (lead, slot, warm) = test.schedule();
         assert!(test.automatic() && !test.cadence());
         assert_eq!((slot - warm, lead + slot * FINAL.len() as u32), (20, 320));
         for hw in [false, true] {
             assert_eq!(test.order(hw), b"ABBAABBA");
-            assert!(modes('A', hw) == (TsMode::Pages, SolidMode::Fine));
-            assert!(modes('B', hw) == terrain_modes(!hw));
+            let baseline = (TsMode::Pages, SolidMode::Fine);
+            let candidate = if hw {
+                assert!(Test::TsHwvp.arm_modes('D', hw) == (TsMode::Transfer, SolidMode::Fine));
+                Test::TsHwvp.arm_modes('D', hw)
+            } else {
+                terrain_modes(true)
+            };
+            for (walk, arm, expected) in
+                [(Test::WalkA, 'A', baseline), (Test::WalkB, 'B', candidate)]
+            {
+                assert_eq!(walk.arm(0, hw), Some(arm));
+                assert!(walk.arm_modes(arm, hw) == expected);
+                assert!(test.arm_modes(arm, hw) == expected);
+            }
+            assert!(candidate == terrain_modes(!hw));
+            if hw {
+                assert!(Test::Auto.arm_modes('B', hw) == (TsMode::Spatial, SolidMode::Fine));
+            }
             assert_eq!(test.arm(FINAL.len(), hw), None);
         }
     }

@@ -18,7 +18,7 @@ pub enum TsMode {
     ViewTrim = 0,
     Spatial,
     Pages,
-    // HWVP trials only. All use Spatial's exact cuts and eye traversal.
+    // HWVP. All use Spatial's exact cuts and eye traversal.
     Reuse,
     Pack,
     Transfer,

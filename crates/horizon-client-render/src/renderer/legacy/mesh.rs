@@ -669,6 +669,19 @@ impl Renderer {
         if let (Some(w), Some(start)) = (&mut self.terrain_probe, conversion) {
             w.synchronous += 1;
             w.sync_conversion += start.elapsed();
+            if let Some(elapsed) = ready.pack_time {
+                w.pack_sync_ns += elapsed.as_nanos();
+                w.pack_sync_calls += 1;
+                w.pack_sync_vertices += ready.gpu.len() as u64;
+                w.pack_sync_bytes += ready.gpu.bytes().len() as u64;
+                // Track only the extra raw copy for pending compression.
+                // Compressed data or shared storage does not take that copy.
+                if ready.shadow.compression_pending()
+                    && matches!(&ready.gpu, convert::Upload::Owned(_))
+                {
+                    w.shadow_copied += ready.gpu.bytes().len() as u64;
+                }
+            }
             if let Some(cost) = &ready.alpha_cost {
                 w.ts_sync_ns += cost.elapsed.as_nanos();
                 w.ts_sync_plans += 1;
@@ -683,6 +696,14 @@ impl Renderer {
         }
         let mut batch = dx::UploadBatch::new(self.device.max_vertices())?;
         self.queue_arrival(&mut batch, key, &gpu)?;
+        // This batch holds a single synchronous update. Multi-page data
+        // cannot use the borrowed single-page path, even if the VB is resident.
+        if let Some(w) = &mut self.terrain_probe {
+            w.page_copied += batch.bytes();
+            if gpu.len() <= self.device.max_vertices() {
+                w.page_eligible += batch.bytes();
+            }
+        }
         self.commit_arrivals(batch);
         Ok(())
     }
@@ -703,6 +724,7 @@ impl Renderer {
         }
         let convert::Converted {
             pack_time,
+            fast_pack,
             alpha_cost,
             modes,
             solid,
@@ -720,7 +742,7 @@ impl Renderer {
         if let (Some(w), Some(elapsed)) = (&mut self.terrain_probe, pack_time) {
             w.pack_ns += elapsed.as_nanos();
             w.pack_calls += 1;
-            w.pack_fast += u64::from(dx::TsMode::repacks(modes[0]));
+            w.pack_fast += u64::from(fast_pack);
             w.pack_bytes += gpu.bytes().len() as u64;
             if matches!(&gpu, convert::Upload::Shared(_)) {
                 w.shadow_saved += gpu.bytes().len() as u64;
