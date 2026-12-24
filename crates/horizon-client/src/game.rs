@@ -8188,6 +8188,10 @@ impl Game<'_> {
                 view
             }
         });
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let Some((eye, _, _)) = view {
+            self.profile.chunk_eye(eye);
+        }
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
             sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))

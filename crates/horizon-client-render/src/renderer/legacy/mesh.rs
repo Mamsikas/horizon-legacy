@@ -325,10 +325,9 @@ impl Renderer {
         let replace =
             self.sections.contains_key(&key) || self.pending_sections.remove(&key).is_some();
         if !replace
-            && self
-                .compactor
-                .as_ref()
-                .is_some_and(|w| w.try_upload(key, self.upload_ticket, mesh))
+            && self.compactor.as_ref().is_some_and(|w| {
+                w.try_upload(key, self.upload_ticket, mesh, self.chunks.run.as_ref())
+            })
         {
             self.pending_sections.insert(key, self.upload_ticket);
         } else if let Err(error) = self.upload_section(key, mesh) {
@@ -350,7 +349,13 @@ impl Renderer {
         let replace =
             self.sections.contains_key(&key) || self.pending_sections.remove(&key).is_some();
         let mesh = if !replace && let Some(worker) = &self.compactor {
-            match worker.try_upload_owned(key, self.upload_ticket, mesh, Some(recycler)) {
+            match worker.try_upload_owned(
+                key,
+                self.upload_ticket,
+                mesh,
+                Some(recycler),
+                self.chunks.run.as_ref(),
+            ) {
                 None => {
                     self.pending_sections.insert(key, self.upload_ticket);
                     self.upload_cpu += started.elapsed();
@@ -376,6 +381,9 @@ impl Renderer {
                 break;
             };
             if self.pending_sections.get(&ready.key) != Some(&ready.ticket) {
+                if let Some(s) = &mut self.chunks.frame {
+                    s.stale += 1;
+                }
                 continue;
             }
             self.pending_sections.remove(&ready.key);
@@ -390,7 +398,18 @@ impl Renderer {
             let converted = ready
                 .result
                 .map_err(|e| format!("D3D9 staged section {:?}: {e}", ready.key))?;
+            if let Some(s) = &mut self.chunks.frame {
+                s.staged += 1;
+                s.queue_us += chunks::us(ready.queue);
+                s.convert_us += chunks::us(ready.conversion);
+                s.shadow_us += chunks::us(converted.shadow_time);
+            }
             let gpu = self.apply_converted(ready.key, converted);
+            if let Some(s) = &mut self.chunks.frame {
+                let elapsed = chunks::us(ready.submitted.elapsed());
+                s.install_us += elapsed;
+                s.install_max_us = s.install_max_us.max(elapsed);
+            }
             self.queue_arrival(&mut batch, ready.key, &gpu)?;
             self.staged_sections += 1;
             self.upload_cpu += started.elapsed();
@@ -404,6 +423,9 @@ impl Renderer {
         if mesh.solid.is_empty() && mesh.translucent.is_empty() && mesh.block_entities.is_empty() {
             self.release_gpu_section(key);
             if let Some(old) = self.sections.remove(&key) {
+                if old.vertices.retained() {
+                    self.chunks.retained.remove(&old.revision);
+                }
                 self.mesh_bytes -= old.bytes;
                 self.decoded_mesh_bytes -=
                     old.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;
@@ -423,6 +445,7 @@ impl Renderer {
         } else {
             None
         };
+        let started = self.chunks.run.as_ref().map(|_| Instant::now());
         let ready = self.convert_scratch.prepare(
             &self.sprites.layout,
             key,
@@ -430,7 +453,13 @@ impl Renderer {
             self.device.compact_vertices(),
             self.compactor.is_some(),
             previous,
+            self.chunks.run.as_deref(),
         )?;
+        if let (Some(s), Some(start)) = (&mut self.chunks.frame, started) {
+            s.sync += 1;
+            s.sync_us += chunks::us(start.elapsed());
+            s.sync_shadow_us += chunks::us(ready.shadow_time);
+        }
         let gpu = self.apply_converted(key, ready);
         if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
             return Ok(());
@@ -453,7 +482,11 @@ impl Renderer {
                     .admit(key, ready.shadow.bytes() as usize)
         });
         if ready.shadow.compression_pending() && !defer {
+            let t = self.chunks.run.as_ref().map(|_| Instant::now());
             ready.shadow = Arc::new(self.convert_scratch.compress(&ready.shadow).unwrap());
+            if let (Some(s), Some(start)) = (&mut self.chunks.frame, t) {
+                s.sync_shadow_us += chunks::us(start.elapsed());
+            }
         }
         let convert::Converted {
             solid,
@@ -467,7 +500,20 @@ impl Renderer {
             bounds,
             visibility,
             gpu,
+            shadow_time: _,
+            attempted_retention,
         } = ready;
+        if let Some(s) = &mut self.chunks.frame {
+            let bytes = gpu.bytes().len() as u64;
+            s.converted_bytes += bytes;
+            if shadow.retained() {
+                s.retained_bytes += bytes;
+                s.retained_sections += 1;
+            } else if attempted_retention && bytes > 0 {
+                s.fallback_bytes += bytes;
+                s.fallback_sections += 1;
+            }
+        }
         let bytes = shadow.bytes()
             + solid
                 .iter()
@@ -479,10 +525,16 @@ impl Renderer {
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;
         self.release_gpu_section(key);
         if let Some(old) = self.sections.remove(&key) {
+            if old.vertices.retained() {
+                self.chunks.retained.remove(&old.revision);
+            }
             self.mesh_bytes -= old.bytes;
             self.decoded_mesh_bytes -= old.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;
         }
         self.revision = self.revision.wrapping_add(1);
+        if shadow.retained() {
+            self.chunks.retained.insert(self.revision, key);
+        }
         self.sections.insert(
             key,
             Section {
@@ -548,6 +600,9 @@ impl Renderer {
                 .then_some(key)
             })
             .collect();
+        if let Some(s) = &mut self.chunks.frame {
+            s.pruned += hidden.len() as u64;
+        }
         for key in hidden {
             self.release_gpu_section(key);
         }
@@ -678,6 +733,7 @@ impl Renderer {
             self.schedule_compaction();
             return Ok(());
         }
+        let demand = self.chunks.run.as_ref().map(|_| Instant::now());
         let mut stale: Vec<_> = self
             .arenas
             .iter()
@@ -733,7 +789,7 @@ impl Renderer {
             if live == 0 {
                 continue;
             }
-            match self.device.mesh_encoded(&page.vertices) {
+            match self.upload_terrain_page(&page.vertices, chunks::UploadKind::Demand) {
                 Ok(mesh) => {
                     self.gpu_mesh_bytes += mesh.bytes();
                     self.arenas.insert(
@@ -770,6 +826,9 @@ impl Renderer {
                 }
             }
         }
+        if let (Some(s), Some(t)) = (&mut self.chunks.frame, demand) {
+            s.demand_us += chunks::us(t.elapsed());
+        }
         self.schedule_compaction();
         Ok(())
     }
@@ -783,6 +842,7 @@ impl Renderer {
             worker.cancel_uploads();
             worker.shadow_queue.clear();
         }
+        self.chunks.retained.clear();
         self.sections.clear();
         self.sections.set_min_y(layout.min_y());
         if self.layout != layout {
@@ -816,6 +876,9 @@ impl Renderer {
         for key in keys {
             self.release_gpu_section(key);
             if let Some(s) = self.sections.remove(&key) {
+                if s.vertices.retained() {
+                    self.chunks.retained.remove(&s.revision);
+                }
                 removed_block_entities |= !s.blocks.is_empty();
                 self.mesh_bytes -= s.bytes;
                 self.decoded_mesh_bytes -= s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;

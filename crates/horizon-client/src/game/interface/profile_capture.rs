@@ -151,12 +151,21 @@ impl Dx9BenchmarkMode {
     }
 }
 
-#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[path = "profile_capture/chunks.rs"]
+mod chunks;
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
     if tree.has_horizon_profiler() {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
+        for command in ["chunks_a", "chunks_b"] {
+            let node = tree.literal(client, command);
+            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        }
+        #[cfg(feature = "legacy-d3d9-dev")]
         for command in RouteArm::ARMS
             .map(RouteArm::command)
             .into_iter()
@@ -195,6 +204,8 @@ pub(super) struct Profile {
     spans_were_on: bool,
     #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
     dx9_benchmark: Option<Dx9Benchmark>,
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    chunks: Option<chunks::Walk>,
     /// The file the running capture was asked to write by `trace` or `HORIZON_TRACE`.
     trace_file: Option<String>,
     hardware_warmed: bool,
@@ -235,6 +246,8 @@ impl Profile {
             spans_were_on: false,
             #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
             dx9_benchmark: None,
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            chunks: None,
             trace_file: None,
             hardware_warmed: false,
             env_tried: false,
@@ -768,6 +781,8 @@ impl Game<'_> {
     }
 
     fn stop_profile_with(&mut self, reason: StopReason, bench: Vec<BenchResult>) -> Result<()> {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.finish_chunks();
         if self.profile.perf.capturing() {
             self.take_memory_snapshot("stop");
             #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -880,7 +895,7 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             with_dx9_route_commands(tree)
         } else {
@@ -912,6 +927,14 @@ impl Game<'_> {
             if let Some(arm) = RouteArm::ARMS.into_iter().find(|arm| arm.command() == mode) {
                 return self.start_dx9_trial(Dx9BenchmarkMode::Route(arm));
             }
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let [_, action, side, mode] = literals.as_slice()
+            && action == "start"
+            && side == "client"
+            && matches!(mode.as_str(), "chunks_a" | "chunks_b")
+        {
+            return self.start_chunks(mode == "chunks_b");
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
@@ -1200,8 +1223,15 @@ impl Game<'_> {
         if self.profile.perf.window_ends(t) {
             self.stage_dx9_world();
         }
-        let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if self.profile.chunks.is_some() {
+            self.record_chunk_frame(t, cpu_ms, entities, frame_spans);
+            if self.profile.perf.window_ends(t) {
+                self.finish_chunks();
+            }
+        }
+        let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         self.profile.perf.frame_with_gpu(
             t,
             wall_ms,

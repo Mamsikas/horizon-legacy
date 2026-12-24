@@ -4,6 +4,7 @@ This fork packages the native Minecraft Java Edition 26.3 client for Windows 7,
 with a Direct3D 9 HAL fallback for hardware such as Atom N455 / Intel GMA3150.
 Preserve vanilla gameplay, protocol, resources, lighting inputs and player choices.
 The DX9 performance work is tracked in TZ 3.
+The [TZ 6 server walk](legacy-d3d9-chunks.md) covers DX9 chunk streaming.
 
 ## Repository and upstream
 

@@ -1,7 +1,67 @@
 //! Exact CPU-to-GPU encodings for the optional hardware VS2 path.
 //! FFP/software-vertex devices keep the original 32-byte vertex.
 use crate::Vertex;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 mod pack;
+
+/// One byte quota shared by the conversion worker and synchronous uploads.
+/// A full quota only changes how the lossless CPU shadow is stored.
+#[derive(Clone)]
+pub struct ShadowBudget(Arc<Budget>);
+
+struct Budget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl ShadowBudget {
+    pub fn new(limit: usize) -> Self {
+        Self(Arc::new(Budget {
+            limit,
+            used: AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn used(&self) -> usize {
+        self.0.used.load(Ordering::Relaxed)
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<Reservation> {
+        // The counter protects capacity only. Arc and the worker channels
+        // handle ownership and publication of the actual vertex data.
+        let mut used = self.used();
+        loop {
+            let next = used.checked_add(bytes).filter(|&new| new <= self.0.limit)?;
+            match self.0.used.compare_exchange_weak(
+                used,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
+        }
+        Some(Reservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+
+struct Reservation {
+    budget: ShadowBudget,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.0.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
 
 #[cfg(any(windows, test))]
 #[path = "terrain_program.rs"]
@@ -92,6 +152,9 @@ pub struct EncodedVertices {
     bytes: Vec<u8>,
     encoding: VertexEncoding,
     count: usize,
+    // Keep the charge with the allocation until the last owner goes away,
+    // even if a cancelled section releases its shadow before its upload.
+    reservation: Option<Reservation>,
 }
 impl EncodedVertices {
     pub fn empty(encoding: VertexEncoding) -> Self {
@@ -99,9 +162,32 @@ impl EncodedVertices {
             bytes: Vec::new(),
             encoding,
             count: 0,
+            reservation: None,
         }
     }
+    pub(crate) fn try_retain(mut self, budget: &ShadowBudget) -> Result<Arc<Self>, Self> {
+        // Charge spare capacity as well as the shared value and Arc counters.
+        let overhead = size_of::<Self>() + 2 * size_of::<AtomicUsize>();
+        if self.is_empty() || self.reservation.is_some() {
+            return Err(self);
+        }
+        let Some(lease) = self
+            .bytes
+            .capacity()
+            .checked_add(overhead)
+            .and_then(|bytes| budget.reserve(bytes))
+        else {
+            return Err(self);
+        };
+        self.reservation = Some(lease);
+        Ok(Arc::new(self))
+    }
     pub fn try_reserve_vertices(&mut self, additional: usize) -> Option<()> {
+        // Even if the caller regains unique ownership, a charged allocation
+        // must stay immutable so that it cannot outgrow its reservation.
+        if self.reservation.is_some() {
+            return None;
+        }
         let bytes = additional.checked_mul(self.encoding.stride())?;
         self.bytes.try_reserve_exact(bytes).ok()
     }
@@ -122,7 +208,8 @@ impl EncodedVertices {
         source: &crate::MeshData,
         material_compaction: bool,
     ) -> Result<(), String> {
-        if source.encoding() != self.encoding || source.len() % 4 != 0 {
+        if self.reservation.is_some() || source.encoding() != self.encoding || source.len() % 4 != 0
+        {
             return Err("D3D9 incompatible encoded mesh".into());
         }
         let count = self
@@ -133,11 +220,16 @@ impl EncodedVertices {
         let end = count
             .checked_mul(self.encoding.stride())
             .ok_or("D3D9 combined vertex bytes overflow")?;
-        let start = self.bytes.len();
-        self.bytes.resize(end, 0);
-        if let Err(error) = source.decode_bytes(&mut self.bytes[start..], material_compaction) {
-            self.bytes.truncate(start);
-            return Err(error);
+        if let Some(bytes) = source.retained_bytes() {
+            debug_assert_eq!(self.bytes.len() + bytes.len(), end);
+            self.bytes.extend_from_slice(bytes);
+        } else {
+            let start = self.bytes.len();
+            self.bytes.resize(end, 0);
+            if let Err(error) = source.decode_bytes(&mut self.bytes[start..], material_compaction) {
+                self.bytes.truncate(start);
+                return Err(error);
+            }
         }
         self.count = count;
         Ok(())
@@ -148,7 +240,8 @@ impl EncodedVertices {
         source: &Self,
         range: std::ops::Range<usize>,
     ) -> Result<(), String> {
-        if self.encoding != source.encoding
+        if self.reservation.is_some()
+            || self.encoding != source.encoding
             || range.start > range.end
             || range.end > source.count
             || range.start % 4 != 0
@@ -203,6 +296,7 @@ impl EncodedVertices {
             bytes,
             encoding,
             count: vertices.len(),
+            reservation: None,
         }
     }
     pub fn encoding(&self) -> VertexEncoding {

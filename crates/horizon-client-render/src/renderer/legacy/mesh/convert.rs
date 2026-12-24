@@ -33,8 +33,8 @@ pub(in super::super) struct Scratch {
     software_vertices: bool,
 }
 
-// Only deferred HWVP compression and the GPU upload need simultaneous
-// access to a packed payload. Keep the other paths allocation-free.
+// Share the packed payload for deferred HWVP compression or retention.
+// All other paths can move the original allocation into the upload.
 pub(super) enum Upload {
     Owned(dx::EncodedVertices),
     Shared(Arc<dx::EncodedVertices>),
@@ -61,6 +61,8 @@ pub(in super::super) struct Converted {
     pub bounds: Option<[Vec3; 2]>,
     pub visibility: u64,
     pub(super) gpu: Upload,
+    pub(super) shadow_time: Duration,
+    pub(super) attempted_retention: bool,
 }
 impl Scratch {
     pub(in super::super) fn new(software_vertices: bool) -> Self {
@@ -82,6 +84,7 @@ impl Scratch {
                 .map_or(0, dx::AlphaBuilder::scratch_bytes)
             + self.transforms.capacity() * size_of::<dx::AtlasUv>()
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         layout: &dx::AtlasSet,
@@ -90,6 +93,7 @@ impl Scratch {
         hardware: bool,
         defer_shadow: bool,
         previous: Option<&mut dx::AlphaPlan>,
+        trial: Option<&chunks::Run>,
     ) -> std::result::Result<Converted, String> {
         let mut phases = crate::spans::laps();
         if self.transforms.is_empty() {
@@ -281,7 +285,43 @@ impl Scratch {
             dx::EncodedVertices::new(vertices, hardware)
         };
         phases.lap("d3d9_mesh_pack");
-        let (gpu, shadow) = if defer_shadow && hw {
+        let started = trial.map(|_| Instant::now());
+        let (gpu, shadow) = self.make_shadow(gpu, defer_shadow, hw, trial);
+        let shadow_time = started.map_or(Duration::ZERO, |t| t.elapsed());
+        let shadow = Arc::new(shadow);
+        phases.lap("d3d9_mesh_shadow");
+        Ok(Converted {
+            solid,
+            solid_bounds,
+            solid_clusters: solid_clusters.into_boxed_slice(),
+            edge_boxes,
+            translucent,
+            shadow,
+            shadow_time,
+            attempted_retention: trial.is_some_and(|r| r.budget.is_some()),
+            sides,
+            blocks: mesh.block_entities.clone(),
+            bounds: mesh.bounds,
+            visibility: mesh.visibility,
+            gpu,
+        })
+    }
+    fn make_shadow(
+        &mut self,
+        gpu: dx::EncodedVertices,
+        defer_shadow: bool,
+        hw: bool,
+        trial: Option<&chunks::Run>,
+    ) -> (Upload, dx::MeshData) {
+        let gpu = if let Some(budget) = trial.and_then(|run| run.budget.as_deref()) {
+            match dx::MeshData::try_retain(gpu, budget) {
+                Ok((shared, shadow)) => return (Upload::Shared(shared), shadow),
+                Err(gpu) => gpu,
+            }
+        } else {
+            gpu
+        };
+        if defer_shadow && hw {
             let gpu = Arc::new(gpu);
             let shadow = dx::MeshData::pending_shared(gpu.clone());
             (Upload::Shared(gpu), shadow)
@@ -292,24 +332,13 @@ impl Scratch {
                 dx::MeshData::from_encoded(&gpu, &mut self.shadow)
             };
             (Upload::Owned(gpu), shadow)
-        };
-        let shadow = Arc::new(shadow);
-        phases.lap("d3d9_mesh_shadow");
-        Ok(Converted {
-            solid,
-            solid_bounds,
-            solid_clusters: solid_clusters.into_boxed_slice(),
-            edge_boxes,
-            translucent,
-            shadow,
-            sides,
-            blocks: mesh.block_entities.clone(),
-            bounds: mesh.bounds,
-            visibility: mesh.visibility,
-            gpu,
-        })
+        }
     }
     pub(super) fn compress(&mut self, source: &dx::MeshData) -> Option<dx::MeshData> {
-        source.compress_pending(&mut self.shadow)
+        if source.retained() {
+            source.compress_retained(&mut self.shadow)
+        } else {
+            source.compress_pending(&mut self.shadow)
+        }
     }
 }

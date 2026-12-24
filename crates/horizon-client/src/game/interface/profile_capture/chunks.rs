@@ -1,0 +1,355 @@
+//! One manual server walk, one DX9 policy. The completed frame interval
+//! includes this frame's streaming and draw work, even on an upload spike.
+use super::*;
+use horizon_client::renderer::thread_cycles;
+use horizon_client::streaming::job_stats;
+use std::fmt::Write;
+
+const BLOCK_S: f64 = 5.0;
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us";
+// At most 48 * (17 + 42) * 21 bytes even for all u64::MAX values.
+const PART: usize = 48;
+
+#[derive(Default)]
+struct Block {
+    n: usize,
+    parts: usize,
+    wall_us: u64,
+    worst_us: u64,
+    peak_pending: usize,
+    max_rain: f32,
+    max_thunder: f32,
+    crossings: u32,
+}
+
+pub(super) struct Walk {
+    arm: char,
+    started: f64,
+    last: f64,
+    last_cycles: Option<u64>,
+    eye: Option<glam::DVec3>,
+    distance: f64,
+    limit: Option<i32>,
+    block: Block,
+    number: u32,
+    lines: String,
+}
+
+impl Walk {
+    fn new(arm: char, now: f64) -> Self {
+        Self {
+            arm,
+            started: now,
+            last: now,
+            last_cycles: thread_cycles(),
+            eye: None,
+            distance: 0.,
+            limit: None,
+            block: Block::default(),
+            number: 1,
+            lines: String::with_capacity(12 * 1024),
+        }
+    }
+
+    fn moved(&mut self, eye: glam::DVec3) {
+        if let Some(prev) = self.eye.replace(eye) {
+            self.distance += prev.distance(eye);
+            self.block.crossings += u32::from((prev / 16.).floor() != (eye / 16.).floor());
+        }
+    }
+
+    fn row(&mut self, game: [u64; 17], renderer: [u64; 42]) {
+        let b = &mut self.block;
+        if self.lines.is_empty() {
+            let _ = write!(
+                self.lines,
+                "DX9 chunks frames arm={} block={} part={} samples=",
+                self.arm, self.number, b.parts
+            );
+        }
+        // Spread formatting over frames. Only the profiler file gets these rows.
+        for value in game.into_iter().chain(renderer) {
+            let _ = write!(self.lines, "{value},");
+        }
+        self.lines.pop();
+        self.lines.push(';');
+        b.n += 1;
+        b.wall_us += game[0];
+        b.worst_us = b.worst_us.max(game[0]);
+        b.peak_pending = b.peak_pending.max(game[6] as usize);
+    }
+
+    fn flush(&mut self, mut mark: impl FnMut(&str)) {
+        if !self.lines.is_empty() {
+            mark(&self.lines);
+            self.lines.clear();
+            self.block.parts += 1;
+        }
+    }
+}
+
+impl Profile {
+    pub(in crate::game) fn chunk_eye(&mut self, eye: glam::DVec3) {
+        if let Some(walk) = &mut self.chunks {
+            walk.moved(eye);
+        }
+    }
+
+    // Use the actual limiter decision, including AFK, battery and mod hooks.
+    pub(in crate::game) fn chunk_limit(&mut self, cap: i32) {
+        if let Some(walk) = &mut self.chunks {
+            walk.limit = Some(cap);
+        }
+    }
+}
+
+impl Game<'_> {
+    fn chunks_mark(&mut self, now: f64, line: String) {
+        log::info!("{line}");
+        self.profile.perf.mark(now, &line);
+    }
+
+    fn chunks_graphics(&mut self, now: f64, phase: &str, arm: char) {
+        let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
+            return;
+        };
+        let s = &self.settings;
+        let h = &s.horizon;
+        self.chunks_mark(now, format!(
+            "DX9 chunks graphics phase={phase} arm={arm} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} {}",
+            s.render_distance, self.effective_render_distance(), self.terrain_distance(),
+            h.chunk_updates, h.upload_budget_kib, s.fov, s.vsync, s.max_fps, h.battery,
+            h.pacing, h.fog, s.mipmap_levels, h.resolution_scale, h.cave_culling,
+            h.animated_textures, h.entity_culling.name(), h.d3d9_async_motion_culling,
+            h.d3d9_async_mob_culling, r.dx9_chunk_info(),
+        ));
+    }
+
+    pub(super) fn start_chunks(&mut self, candidate: bool) {
+        if self.profile_busy() {
+            self.profiler_status();
+            return;
+        }
+        let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
+            return;
+        };
+        if !candidate && !r.dx9_chunks_baseline_ready() {
+            self.notify(lines::chunks_rejoin());
+            return;
+        }
+        // Exclude the one-time Win64 thread clock calibration from both arms.
+        let _ = spans::thread_cpu();
+        let options = StartOptions {
+            samples: false,
+            ..Default::default()
+        };
+        if let Err(e) = self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command) {
+            self.notify(lines::error(&e.to_string()));
+            return;
+        }
+        let arm = if candidate { 'B' } else { 'A' };
+        if let Some(r) = &mut self.renderer {
+            r.set_dx9_chunks(Some(candidate));
+        }
+        let now = self.profile.perf.now();
+        self.chunks_mark(
+            now,
+            format!("DX9 chunks suite v=1 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count=42"),
+        );
+        self.chunks_graphics(now, "start", arm);
+        let _ = job_stats::take();
+        job_stats::enable(true);
+        self.profile.chunks = Some(Walk::new(arm, self.profile.perf.now()));
+        self.notify(lines::chunks_started(arm));
+    }
+
+    pub(super) fn record_chunk_frame(
+        &mut self,
+        now: f64,
+        cpu_ms: f32,
+        entities: u32,
+        spans: &[Span],
+    ) {
+        let Some(r) = self.renderer.as_mut().filter(|r| r.is_d3d9()) else {
+            self.stop_chunks_on_logout();
+            return;
+        };
+        let dx = r.take_dx9_chunk_sample();
+        let remote = self.remote_backlog();
+        let Some(w) = self.profile.chunks.as_mut() else {
+            return;
+        };
+        let current = thread_cycles();
+        let cycles = current
+            .zip(w.last_cycles)
+            .and_then(|(a, b)| a.checked_sub(b));
+        w.last_cycles = current;
+        let flags = u64::from(!self.focused)
+            | (u64::from(self.settings.vsync) << 1)
+            | (u64::from(self.screen != crate::game::Screen::Playing) << 2)
+            | (u64::from(w.limit.is_none()) << 3)
+            | (u64::from(cycles.is_none()) << 4)
+            | (u64::from(w.last == w.started) << 5);
+        let mut costs = [0u64; 6];
+        for s in spans {
+            let at = match s.name {
+                "update_world" => 0,
+                "streaming_plan" => 1,
+                "streaming" => 2,
+                "upload_queue" => 3,
+                "poll_remote" => 4,
+                "tick" => 5,
+                _ => continue,
+            };
+            costs[at] += (s.ms * 1000.).round() as u64;
+        }
+        let (rain, thunder) = self.world.weather.levels(1.);
+        w.block.max_rain = w.block.max_rain.max(rain);
+        w.block.max_thunder = w.block.max_thunder.max(thunder);
+        let gap = ((now - w.last) * 1e6).round() as u64;
+        let cap = w.limit.take().unwrap_or_default() as u64;
+        w.last = now;
+        w.row(
+            [
+                gap,
+                (w.distance * 1000.).round() as u64,
+                u64::from(entities),
+                cycles.unwrap_or_default(),
+                (cpu_ms * 1000.).round() as u64,
+                self.world.chunks.len() as u64,
+                self.pending_uploads.len() as u64,
+                remote as u64,
+                u64::from(self.view_arriving),
+                cap,
+                flags,
+                costs[0],
+                costs[1],
+                costs[2],
+                costs[3],
+                costs[4],
+                costs[5],
+            ],
+            dx,
+        );
+        if now - w.started >= f64::from(w.number) * BLOCK_S {
+            self.end_chunk_block(now, false);
+        } else if w.block.n.is_multiple_of(PART) {
+            w.flush(|s| {
+                self.profile.perf.mark(now, s);
+            });
+        }
+    }
+
+    fn end_chunk_block(&mut self, now: f64, partial: bool) {
+        let Some(w) = &mut self.profile.chunks else {
+            return;
+        };
+        if w.block.n == 0 {
+            return;
+        }
+        w.flush(|s| {
+            self.profile.perf.mark(now, s);
+        });
+        let b = std::mem::take(&mut w.block);
+        let elapsed = w.last - w.started;
+        let arm = w.arm;
+        let distance_mm = (w.distance * 1000.).round() as u64;
+        let number = w.number;
+        w.number += 1;
+        let (_, cpu_ns, jobs) = job_stats::take()
+            .into_iter()
+            .find(|(k, _, _)| *k == "mesh")
+            .expect("mesh counter");
+        let ns = if cfg!(target_arch = "x86_64") && (jobs == 0 || cpu_ns > 0) {
+            i128::from(cpu_ns)
+        } else {
+            -1
+        };
+        let rss = horizon_threads::process_memory::resident_bytes().map_or(-1, i128::from);
+        let mut line = format!(
+            "DX9 chunks block arm={arm} block={number} partial={partial} elapsed={elapsed:.6} n={} parts={} wall_us={} worst_us={} distance_mm={distance_mm} crossings={} peak_pending={} mesh_jobs={jobs} worker_ns={ns} dirty={} rss={rss} rain={:.3} thunder={:.3} effective_chunks={} terrain_chunks={}",
+            b.n,
+            b.parts,
+            b.wall_us,
+            b.worst_us,
+            b.crossings,
+            b.peak_pending,
+            self.world.dirty_sections.len(),
+            b.max_rain,
+            b.max_thunder,
+            self.effective_render_distance(),
+            self.terrain_distance(),
+        );
+        for (stage, count) in self.streaming.stages() {
+            let _ = write!(line, " {stage}={count}");
+        }
+        self.chunks_mark(now, line);
+    }
+
+    pub(super) fn finish_chunks(&mut self) {
+        if self.profile.chunks.is_none() {
+            return;
+        }
+        let now = self.profile.perf.now();
+        job_stats::enable(false);
+        self.end_chunk_block(now, true);
+        if let Some(w) = self.profile.chunks.take() {
+            self.chunks_graphics(now, "stop", w.arm);
+        }
+        if let Some(r) = &mut self.renderer {
+            r.set_dx9_chunks(None);
+        }
+    }
+
+    pub(in crate::game) fn stop_chunks_on_logout(&mut self) {
+        if self.profile.chunks.is_some() {
+            let _ = self.stop_profile(StopReason::Disconnected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_parts_and_partial_tail_keep_every_row() {
+        let mut w = Walk::new('A', 0.);
+        let mut parts = Vec::new();
+        for i in 0..PART + 1 {
+            let mut game = [u64::MAX; 17];
+            game[0] = i as u64;
+            w.row(game, [u64::MAX; 42]);
+            if w.block.n.is_multiple_of(PART) {
+                w.flush(|s| parts.push(s.to_owned()));
+            }
+        }
+        w.flush(|s| parts.push(s.to_owned()));
+        w.flush(|_| panic!("duplicate tail"));
+        assert_eq!(parts.len(), 2);
+        for (part, data) in parts.iter().enumerate() {
+            assert!(data.len() < 64 * 1024);
+            let (header, rows) = data.split_once(" samples=").unwrap();
+            assert!(header.ends_with(&format!("block=1 part={part}")));
+            assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
+            for (i, row) in rows.split_terminator(';').enumerate() {
+                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + 42);
+                assert!(row.starts_with(&format!("{},", part * PART + i)));
+            }
+        }
+    }
+
+    #[test]
+    fn distance_is_relative_and_includes_the_first_step_of_a_new_block() {
+        let mut w = Walk::new('B', 0.);
+        w.moved(glam::DVec3::new(257., 60., -1.));
+        w.moved(glam::DVec3::new(260., 60., -1.));
+        assert_eq!(w.distance, 3.);
+        w.block = Block::default();
+        for _ in 0..10 {
+            w.moved(glam::DVec3::new(260., 60., 1.));
+        }
+        assert_eq!(w.distance, 5.);
+        assert_eq!(w.block.crossings, 1);
+    }
+}

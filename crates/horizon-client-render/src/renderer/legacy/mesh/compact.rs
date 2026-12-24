@@ -13,6 +13,7 @@ pub(super) struct Job {
     resident: bool,
     material_runs: Option<Vec<materials::Run>>,
     profile_decode: bool,
+    trial: bool,
 }
 struct Prepared {
     region: RegionKey,
@@ -21,6 +22,7 @@ struct Prepared {
     encoded: dx::EncodedVertices,
     material_parts: Option<Vec<dx::UploadPart<usize>>>,
     material_decode: Option<Duration>,
+    trial_decode: Option<(Duration, u64)>,
 }
 #[derive(Default)]
 struct DecodeStats {
@@ -50,7 +52,7 @@ pub(in super::super) struct Compactor {
     pub(super) shadow_queue: dx::ShadowQueue<SectionKey>,
     pub(super) shadow_busy: bool,
     pub(super) shadow_stats: [u64; 3],
-    busy: bool,
+    pub(super) busy: bool,
     material_decode: DecodeStats,
     #[cfg(feature = "legacy-d3d9-dev")]
     pub(super) visible_packs: Receiver<visible_pack::Finished>,
@@ -101,6 +103,7 @@ impl Compactor {
                             continue;
                         }
                         Work::Upload(job) => {
+                            let trial = job.trial.clone();
                             let (ready, pending) = upload::prepare_batch(
                                 job,
                                 &input,
@@ -110,8 +113,13 @@ impl Compactor {
                                 hardware,
                             );
                             next = pending;
+                            let started = trial.as_ref().map(|_| Instant::now());
                             if uploads.send(ready).is_err() {
                                 break;
+                            }
+                            if let (Some(run), Some(t)) = (trial, started) {
+                                run.send_us
+                                    .fetch_add(chunks::us(t.elapsed()), Ordering::Relaxed);
                             }
                             continue;
                         }
@@ -128,7 +136,12 @@ impl Compactor {
                         let material_compaction = job.material_runs.is_some();
                         let decode_start =
                             (material_compaction && job.profile_decode).then(Instant::now);
+                        let start = job.trial.then(Instant::now);
+                        let mut retained = 0;
                         for (key, revision, data) in job.sections {
+                            if job.trial && data.retained() {
+                                retained += data.bytes();
+                            }
                             let first = combined.len() as u32;
                             if material_compaction {
                                 combined.append_mesh_for_material_compaction(&data)?;
@@ -138,6 +151,7 @@ impl Compactor {
                             sections.push((key, revision, first..combined.len() as u32));
                         }
                         let material_decode = decode_start.map(|start| start.elapsed());
+                        let trial_decode = start.map(|t| (t.elapsed(), retained));
                         let (encoded, material_parts) = match job
                             .material_runs
                             .and_then(|runs| materials::pack(&combined, runs))
@@ -152,6 +166,7 @@ impl Compactor {
                             encoded,
                             material_parts,
                             material_decode,
+                            trial_decode,
                         })
                     };
                     let prepared = prepare();
@@ -221,6 +236,12 @@ impl Renderer {
                 return Ok(());
             }
         };
+        if let (Some(s), Some((elapsed, retained))) =
+            (&mut self.chunks.frame, prepared.trial_decode)
+        {
+            s.decode_us += chunks::us(elapsed);
+            s.decode_raw_bytes += retained;
+        }
         if let Some(wall) = prepared.material_decode {
             let stats = &mut worker.material_decode;
             stats.jobs += 1;
@@ -245,7 +266,12 @@ impl Renderer {
             return Ok(());
         }
         // Allocate first: a failed optimization must keep the old scene drawable.
-        let uploaded = self.device.mesh_encoded(&prepared.encoded);
+        let source = if prepared.resident {
+            chunks::UploadKind::Compact
+        } else {
+            chunks::UploadKind::Prefetch
+        };
+        let uploaded = self.upload_terrain_page(&prepared.encoded, source);
         let mesh = match uploaded {
             Ok(mesh) => mesh,
             Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
@@ -395,6 +421,7 @@ impl Renderer {
                 resident: true,
                 material_runs,
                 profile_decode: self.diagnostics,
+                trial: self.chunks.run.is_some(),
             }))
             .is_ok();
     }
@@ -445,6 +472,7 @@ impl Renderer {
                 resident: false,
                 material_runs: None,
                 profile_decode: false,
+                trial: self.chunks.run.is_some(),
             }))
             .is_ok();
         self.prefetch_scan = self.frames + 1;

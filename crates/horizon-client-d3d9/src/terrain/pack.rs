@@ -113,6 +113,7 @@ mod sse2 {
             bytes,
             encoding,
             count: vertices.len(),
+            reservation: None,
         }
     }
 }

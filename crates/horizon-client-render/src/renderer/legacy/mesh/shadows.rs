@@ -38,6 +38,14 @@ impl Renderer {
         };
         if let Ok(ready) = worker.shadow_done.try_recv() {
             worker.shadow_busy = false;
+            if let Some(s) = &mut self.chunks.frame {
+                if ready.job.source.retained() {
+                    s.pressure_us += chunks::us(ready.elapsed);
+                    s.pressure_bytes += ready.job.source.bytes();
+                } else {
+                    s.deferred_us += chunks::us(ready.elapsed);
+                }
+            }
             let ns = ready.elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
             worker.shadow_stats[0] += 1;
             worker.shadow_stats[1] += ns;
@@ -79,7 +87,29 @@ impl Renderer {
                     worker.shadow_queue.admit(key, bytes);
                 }
             }
-            break;
+            return;
         }
+        // Lowest priority. Only schedule between bursts of staging, after
+        // ordinary edits and compaction. No new queue or synchronous eviction.
+        if worker.busy || worker.reserved_uploads() != 0 {
+            return;
+        }
+        let Some((revision, key)) = self.chunks.oldest_under_pressure() else {
+            return;
+        };
+        if let Some(section) = self.sections.get(&key)
+            && section.revision == revision
+            && section.vertices.retained()
+        {
+            let job = Job {
+                key,
+                source: section.vertices.clone(),
+            };
+            if worker.jobs.try_send(compact::Work::Shadow(job)).is_err() {
+                return; // Keep this revision eligible for the next quiet frame.
+            }
+            worker.shadow_busy = true;
+        }
+        self.chunks.retained.remove(&revision);
     }
 }

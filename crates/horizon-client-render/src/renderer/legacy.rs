@@ -20,6 +20,7 @@ use std::{
 };
 use winit::window::Window;
 mod atlas;
+mod chunks;
 mod compat;
 mod entity_timing;
 mod frame;
@@ -88,6 +89,7 @@ pub struct Renderer {
     arenas: HashMap<u64, Arena>,
     next_arena: u64,
     compactor: Option<mesh::Compactor>,
+    chunks: chunks::Trial,
     pending_sections: HashMap<SectionKey, u64>,
     upload_ticket: u64,
     staged_sections: u64,
@@ -399,6 +401,7 @@ impl Renderer {
             arenas: HashMap::default(),
             next_arena: 0,
             compactor,
+            chunks: chunks::Trial::default(),
             pending_sections: HashMap::default(),
             upload_ticket: 0,
             staged_sections: 0,

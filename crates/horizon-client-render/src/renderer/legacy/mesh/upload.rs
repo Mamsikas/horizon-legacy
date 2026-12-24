@@ -12,6 +12,7 @@ pub(super) struct Job {
     epoch: usize,
     submitted: Instant,
     recording: bool,
+    pub(super) trial: Option<Arc<chunks::Run>>,
 }
 struct Input {
     mesh: Option<SectionMesh>,
@@ -41,6 +42,7 @@ pub(in super::super) struct Ready {
     pub key: SectionKey,
     pub ticket: u64,
     pub result: std::result::Result<convert::Converted, String>,
+    pub submitted: Instant,
     pub queue: Duration,
     pub conversion: Duration,
     _permit: Permit,
@@ -65,6 +67,7 @@ pub(super) fn prepare(
                 hardware,
                 false,
                 None,
+                job.trial.as_deref(),
             )
         } else {
             Err("discarded section from the preceding world".into())
@@ -74,6 +77,7 @@ pub(super) fn prepare(
     let _ = crate::spans::take_raw();
     crate::spans::record_here(false);
     Ready {
+        submitted: job.submitted,
         key: job.key,
         ticket: job.ticket,
         result,
@@ -140,6 +144,7 @@ impl Compactor {
         key: SectionKey,
         ticket: u64,
         mesh: &SectionMesh,
+        trial: Option<&Arc<chunks::Run>>,
     ) -> bool {
         if !self.upload_room(mesh) || Self::charge(mesh) > LIMIT {
             return false;
@@ -153,7 +158,8 @@ impl Compactor {
             block_entities: mesh.block_entities.clone(),
             ..Default::default()
         };
-        self.try_upload_owned(key, ticket, input, None).is_none()
+        self.try_upload_owned(key, ticket, input, None, trial)
+            .is_none()
     }
     /// None means accepted; otherwise the caller still owns the input.
     pub(in super::super) fn try_upload_owned(
@@ -162,6 +168,7 @@ impl Compactor {
         ticket: u64,
         mesh: SectionMesh,
         recycler: Option<crate::streaming::MeshRecycler>,
+        trial: Option<&Arc<chunks::Run>>,
     ) -> Option<SectionMesh> {
         // The charge covers source, grouped/full vertices, shadow, encoded GPU
         // data and packets. Repeating UVs may expand; those stay synchronous.
@@ -210,6 +217,7 @@ impl Compactor {
             permit,
             epoch: self.upload_epoch.load(Ordering::Relaxed),
             submitted: Instant::now(),
+            trial: trial.cloned(),
             recording: crate::spans::recording_here(),
         })) {
             Ok(()) => None,

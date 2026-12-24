@@ -121,6 +121,19 @@ fn link(url: &str) -> Text {
     )
 }
 
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn chunks_started(arm: char) -> Notice {
+    say(tr(
+        "horizon.perf.chunks.started",
+        &[Text::literal(arm.to_string()), stop()],
+    ))
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) fn chunks_rejoin() -> Notice {
+    fail(tr("horizon.perf.chunks.rejoin", &[]))
+}
+
 pub(super) fn started(side: Option<ProfileSide>) -> Notice {
     let key = match side {
         None => "horizon.perf.started",

@@ -264,6 +264,7 @@ impl Renderer {
             return Err(error.into());
         }
         let started = Instant::now();
+        let cycles = self.chunks.run.as_ref().and_then(|_| dx::thread_cycles());
         self.device.profile_begin_frame();
         self.profile_laps = crate::spans::laps();
         self.timings.clear();
@@ -309,6 +310,12 @@ impl Renderer {
             return Err(error);
         }
         self.last_encode = started.elapsed();
+        if let Some(s) = &mut self.chunks.frame {
+            s.encode_us += chunks::us(self.last_encode);
+            s.encode_cycles += cycles
+                .and_then(|begin| dx::thread_cycles()?.checked_sub(begin))
+                .unwrap_or(0);
+        }
         let wait = Instant::now();
         self.device.profile_pass(dx::SubmitPass::Present);
         let finished = self.device.finish();
@@ -514,6 +521,18 @@ impl Renderer {
             }
         }
 
+        if let Some(s) = &mut self.chunks.frame {
+            s.shown += u64::from(shown);
+            s.present_us += chunks::us(self.last_wait);
+            s.upload_us += chunks::us(self.upload_cpu);
+            s.draws += self.device.draws;
+            s.solid_us += self
+                .timings
+                .iter()
+                .filter(|(name, _)| *name == "terrain solid")
+                .map(|(_, ms)| (*ms * 1000.) as u64)
+                .sum::<u64>();
+        }
         self.upload_cpu = Duration::ZERO;
         Ok(shown)
     }

@@ -942,6 +942,8 @@ impl Game<'_> {
             return;
         }
         let limit = self.framerate_limit();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.profile.chunk_limit(limit);
         // Win7 timer resolution is system-wide. Only a foreground DX9 game
         // with a user-selected cap may request it, after a late sleep.
         #[cfg(all(windows, feature = "legacy-d3d9"))]

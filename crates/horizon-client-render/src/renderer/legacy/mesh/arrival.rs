@@ -67,7 +67,9 @@ impl Renderer {
             if parts.is_empty() {
                 continue;
             }
-            let mesh = match self.device.mesh_encoded(page.vertices.borrow()) {
+            let mesh = match self
+                .upload_terrain_page(page.vertices.borrow(), chunks::UploadKind::Arrival)
+            {
                 Ok(mesh) => mesh,
                 Err(error) => {
                     if dx::is_device_lost(error.as_ref()) {

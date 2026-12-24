@@ -1231,6 +1231,8 @@
   "horizon.recipes.fuel.minecraft": "Minecraft",
   "horizon.perf.idle": "Not profiling. %s",
   "horizon.perf.marked": "Marked %s",
+  "horizon.perf.chunks.started": "DX9 Walk %s is recording. Follow the route, then stand still for 10 seconds. %s",
+  "horizon.perf.chunks.rejoin": "Rejoin the world before running A again after B.",
   "horizon.perf.started.client": "Profiling the client. %s",
   "horizon.perf.started.server": "Profiling the server. %s",
   "horizon.perf.saving": "Saving the profile…",

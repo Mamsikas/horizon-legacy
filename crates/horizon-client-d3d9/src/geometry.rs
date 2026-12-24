@@ -55,8 +55,9 @@ pub(crate) fn staged_quad_range(
     Some(((first + range.start) as i32, range.end - range.start))
 }
 
-// When compression is deferred, a synchronous upload and its CPU shadow
-// can read one immutable allocation. Compression always produces owned bytes.
+// The upload and its CPU shadow can share one immutable allocation either
+// until deferred compression finishes or for the entire section lifetime.
+// Compression always produces owned bytes.
 enum ShadowBytes {
     Local(Vec<u8>),
     Shared(std::sync::Arc<crate::EncodedVertices>),
@@ -79,6 +80,31 @@ pub struct MeshData {
     encoding: crate::VertexEncoding,
 }
 impl MeshData {
+    /// Retain the original upload allocation for compaction and device recovery.
+    /// On pressure, return the untouched input for the ordinary compression path.
+    pub fn try_retain(
+        vertices: crate::EncodedVertices,
+        budget: &crate::ShadowBudget,
+    ) -> Result<(std::sync::Arc<crate::EncodedVertices>, Self), crate::EncodedVertices> {
+        let upload = vertices.try_retain(budget)?;
+        let shadow = Self {
+            vertices: upload.len(),
+            encoding: upload.encoding(),
+            compressed: false,
+            pending: false,
+            bytes: ShadowBytes::Shared(upload.clone()),
+        };
+        Ok((upload, shadow))
+    }
+    pub fn retained(&self) -> bool {
+        self.retained_bytes().is_some()
+    }
+    pub(crate) fn retained_bytes(&self) -> Option<&[u8]> {
+        match &self.bytes {
+            ShadowBytes::Shared(source) if !self.pending => Some(source.bytes()),
+            _ => None,
+        }
+    }
     /// Drawable immediately; only the optional lossless storage compression is deferred.
     pub fn pending(vertices: &crate::EncodedVertices) -> Self {
         Self {
@@ -104,6 +130,12 @@ impl MeshData {
     pub fn compress_pending(&self, scratch: &mut Vec<u8>) -> Option<Self> {
         self.pending
             .then(|| Self::encode(&self.bytes, self.vertices, self.encoding, scratch))
+    }
+    /// Reclaim retained storage under pressure. Existing readers keep their
+    /// reservation until the last reference to the original upload is dropped.
+    pub fn compress_retained(&self, scratch: &mut Vec<u8>) -> Option<Self> {
+        self.retained_bytes()
+            .map(|raw| Self::encode(raw, self.vertices, self.encoding, scratch))
     }
     pub fn new(vertices: &[Vertex]) -> Self {
         Self::with_scratch(vertices, &mut Vec::new())
@@ -529,6 +561,174 @@ mod tests {
         assert_eq!(super::staged_quad_range(u32::MAX, 4, 0..4), None);
     }
     use super::*;
+    #[test]
+    fn retained_shadows_share_exact_upload_bytes_for_all_encodings() {
+        use crate::{EncodedVertices, ShadowBudget, VertexEncoding};
+        let budget = ShadowBudget::new(1 << 20);
+        for (x, light, encoding) in [
+            (1., 0., VertexEncoding::Compact),
+            (0.12345, 0., VertexEncoding::Wide),
+            (1., -0., VertexEncoding::Full),
+        ] {
+            let v = Vertex {
+                pos: [x, 0., 1.],
+                color: 0xff208080,
+                uv: [0.5, 0.],
+                light: [light, 0.],
+            };
+            let mut vertices = [v; 68];
+            if encoding == VertexEncoding::Full {
+                vertices[1].pos[2] = f32::from_bits(0x7fc01234);
+            }
+            let gpu = EncodedVertices::new(&vertices, true);
+            let original = gpu.bytes().as_ptr();
+            let (upload, data) = MeshData::try_retain(gpu, &budget).ok().unwrap();
+            assert_eq!(upload.bytes().as_ptr(), original);
+            assert_eq!(data.retained_bytes().unwrap().as_ptr(), original);
+            assert_eq!(data.encoding(), encoding);
+            assert!(data.retained());
+            assert!(!data.compression_pending());
+            assert!(data.compress_pending(&mut Vec::new()).is_none());
+            let expected = upload.bytes().to_vec();
+            drop(upload);
+            let mut decoded = Vec::new();
+            data.decode(&mut decoded).unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&decoded),
+                bytemuck::cast_slice::<_, u8>(&vertices)
+            );
+            let mut page = EncodedVertices::empty(encoding);
+            page.append_mesh(&data).unwrap();
+            page.append_mesh_for_material_compaction(&data).unwrap();
+            assert_eq!(page.len(), vertices.len() * 2);
+            assert_eq!(page.bytes(), expected.repeat(2));
+            assert!(budget.used() > expected.len());
+            drop(data);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn retained_compression_restores_all_encodings_and_keeps_old_readers_charged() {
+        use crate::{EncodedVertices, ShadowBudget, VertexEncoding};
+        use std::sync::Arc;
+        let budget = ShadowBudget::new(1 << 20);
+        let mut scratch = Vec::new();
+        for (x, light, encoding) in [
+            (1., 0., VertexEncoding::Compact),
+            (0.12345, 0., VertexEncoding::Wide),
+            (1., -0., VertexEncoding::Full),
+        ] {
+            let v = Vertex {
+                pos: [x, 0., 1.],
+                color: 0xff208080,
+                uv: [0.5, 0.],
+                light: [light, 0.],
+            };
+            let gpu = EncodedVertices::new(&[v; 68], true);
+            let expected = gpu.bytes().to_vec();
+            let (upload, shadow) = MeshData::try_retain(gpu, &budget).ok().unwrap();
+            let pending = MeshData::pending_shared(upload);
+            assert!(pending.compress_retained(&mut scratch).is_none());
+            drop(pending);
+            let mut section = Arc::new(shadow);
+            let reader = section.clone();
+            let charge = budget.used();
+            assert!(charge > 0);
+            section = Arc::new(section.compress_retained(&mut scratch).unwrap());
+            assert!(section.compressed);
+            assert!(!section.compression_pending());
+            assert!(section.compress_retained(&mut scratch).is_none());
+            assert_eq!(budget.used(), charge);
+            assert_eq!(reader.retained_bytes().unwrap(), expected);
+            drop(reader);
+            assert_eq!(budget.used(), 0);
+            let mut page = EncodedVertices::empty(encoding);
+            page.append_mesh(&section).unwrap();
+            assert_eq!(page.bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn retained_quota_charges_capacity_and_survives_both_owner_drop_orders() {
+        use crate::{EncodedVertices, ShadowBudget};
+        use std::sync::Arc;
+        let make = || {
+            let mut gpu = EncodedVertices::new(&[bytemuck::Zeroable::zeroed(); 4], false);
+            gpu.try_reserve_vertices(256).unwrap();
+            gpu
+        };
+        let input = make();
+        let ptr = input.bytes().as_ptr();
+        let insufficient = ShadowBudget::new(260 * size_of::<Vertex>());
+        let returned = MeshData::try_retain(input, &insufficient).err().unwrap();
+        assert_eq!(returned.bytes().as_ptr(), ptr);
+        assert_eq!(insufficient.used(), 0);
+        let fallback = MeshData::from_encoded(&returned, &mut Vec::new());
+        assert!(!fallback.retained());
+        assert!(!MeshData::pending(&returned).retained());
+        assert!(!MeshData::pending_shared(Arc::new(returned)).retained());
+
+        let unlimited = ShadowBudget::new(usize::MAX);
+        let sample = MeshData::try_retain(make(), &unlimited).ok().unwrap();
+        let charge = unlimited.used();
+        drop(sample);
+        assert_eq!(unlimited.used(), 0);
+        let budget = ShadowBudget::new(charge);
+        for shadow_first in [false, true] {
+            let (upload, shadow) = MeshData::try_retain(make(), &budget).ok().unwrap();
+            let section = Arc::new(shadow);
+            let job = section.clone();
+            drop(section);
+            let still_full = || {
+                assert_eq!(budget.used(), charge);
+                assert!(MeshData::try_retain(make(), &budget).is_err());
+            };
+            if shadow_first {
+                drop(job);
+                still_full();
+                let mut single = Arc::try_unwrap(upload).ok().unwrap();
+                assert!(single.try_reserve_vertices(4096).is_none());
+                assert!(single.append_mesh(&fallback).is_err());
+                assert!(single.append_range(&make(), 0..4).is_err());
+            } else {
+                drop(upload);
+                still_full();
+                drop(job);
+            }
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn shadow_budget_is_shared_by_concurrent_workers() {
+        use crate::{EncodedVertices, ShadowBudget};
+        use std::sync::Barrier;
+        let make = || EncodedVertices::new(&[bytemuck::Zeroable::zeroed(); 64], false);
+        let budget = ShadowBudget::new(usize::MAX);
+        let sample = MeshData::try_retain(make(), &budget).ok().unwrap();
+        let limit = 2 * budget.used();
+        drop(sample);
+        let budget = ShadowBudget::new(limit);
+        let barrier = Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let budget = budget.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let result = MeshData::try_retain(make(), &budget);
+                    barrier.wait();
+                    let charged = budget.used();
+                    barrier.wait();
+                    drop(result);
+                    assert_eq!(charged, limit);
+                });
+            }
+        });
+        assert_eq!(budget.used(), 0);
+    }
+
     #[test]
     fn ordered_groups_preserve_quad_order_and_tight_per_draw_vertex_bounds() {
         let mut batch = IndexBatch::default();

@@ -8,7 +8,7 @@ on:
         default: auto
         options: [auto, x64, x86]
   push:
-    branches: [main, dx9-dev]
+    branches: [main, dx9-dev, dx9-optimize-chunks]
     paths:
       - 'crates/**'
       - 'third_party/**'
@@ -87,7 +87,8 @@ jobs:
     # Also run after an x64 failure or when an x86-only dispatch skips x64.
     if: >-
       ${{ !cancelled() && (inputs.architecture == 'x86' ||
-        (inputs.architecture != 'x64' && (github.ref == 'refs/heads/main' || github.base_ref == 'main'))) }}
+        (inputs.architecture != 'x64' && (github.ref == 'refs/heads/main' ||
+        github.ref == 'refs/heads/dx9-optimize-chunks' || github.base_ref == 'main'))) }}
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x86

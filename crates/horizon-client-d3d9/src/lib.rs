@@ -29,7 +29,7 @@ pub use frame_timer::FrameTimer;
 #[cfg(windows)]
 mod thread_time;
 #[cfg(windows)]
-pub use thread_time::{system_cpu_ticks, thread_cpu_time};
+pub use thread_time::{system_cpu_ticks, thread_cpu_time, thread_cycles};
 
 mod atlas;
 pub use atlas::{AtlasLayout, AtlasSet, AtlasUv};
@@ -54,7 +54,7 @@ pub use fog::{Fog, FogProgram};
 mod tiles;
 pub use tiles::TileImage;
 mod terrain;
-pub use terrain::{EncodedVertices, VertexEncoding};
+pub use terrain::{EncodedVertices, ShadowBudget, VertexEncoding};
 mod animation;
 pub use animation::AnimationCache;
 mod upload_batch;
