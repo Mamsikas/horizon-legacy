@@ -552,51 +552,103 @@ For the original comparisons see the
 and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
 The paired hardware measurements used the identified test revisions.
 
-### Manual DX9 mob overdraw trial
+### DX9 close-up mob trial
 
-This test branch compares two DX9 paths in one client. In the GMA3150
-capture of 23 December, consecutive intervals averaged 58.55, 22.89 and
-59.63 FPS with one submitted mob and 960 source vertices per frame.
-The earlier `d3d9_present` span included the final EndScene. Those data
-alone cannot identify the cause of the stall.
+On the GMA3150 the original 23 December capture fell from 58.55 to 22.89
+and recovered to 59.63 FPS with one submitted mob and 960 source vertices
+per frame. Its presentation span included the final EndScene.
 
-Use one isolated adult villager with a profession. Keep the same equipment,
-world, resolution, FOV, filtering and camera angle for both runs. Use
-Texture Filtering None or RGSS. The client rejects the test when anisotropic
-sampling is active. Run without VSync or a frame cap.
+The 25 December manual runs used `38b1945781`, SWVP, 1024×600 RGB565,
+exclusive immediate presentation, point filtering and two chunks. A drew
+the original model and B skipped faces with a fully transparent texture
+footprint. All 7,292 frames were presented. The same mob was present
+through each run. These are the stable portions of the close views, using
+the common interval from second 10 to second 19. Area is the sum of
+projected quad areas in units of the world render target, before depth and
+alpha tests. It counts overlapping surfaces.
 
-1. Run `/profiler start client mob_a`. Watch from a few blocks away for five
-   seconds, stay close with the mob filling the view for 15–20 seconds, then
-   back away for five seconds. Run `/profiler stop`.
-2. Repeat with `/profiler start client mob_b` and `/profiler stop`. Check
-   the hat, face, sleeves, clothing and badge for visual differences.
-3. Repeat the pair with a cow as a simpler model, or the same villager on
-   another GPU. Both software and hardware VP use the same test.
+| Model | Arm | Blocks | Source → submitted faces | Area before → after | FPS | Present ms | CPU in Present ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Villager | A | 0.986 | 240 → 240 | 5.55 → 5.55 | 31.8 | 19.2 | 0.3 |
+| Villager | B | 0.682 | 240 → 116 | 11.35 → 4.61 | 35.4 | 15.7 | 0.6 |
+| Cow | A | 0.991 | 60 → 60 | 1.78 → 1.78 | 58.0 | 6.5 | 0.3 |
+| Cow | B | 1.108 | 60 → 60 | 1.33 → 1.33 | 64.9 | 3.5 | 0.6 |
 
-A runs the usual renderer with measurements. B also skips ordinary two-sided
-mob quads whose full texture footprint, including a filtering margin, has
-zero alpha. Uncertain faces stay in the draw. This affects only the DX9
-submission during B. No camera script, mob AI or saved option changes.
+The different distances preclude a direct speedup estimate. EndScene
+averaged under 0.01 ms. Each close view used a single dynamic draw.
+For a villager at 3.443 blocks, A and B averaged 81.2 and 80.3 FPS
+respectively (seconds 23–29 of A and 1–4 of B). In B the alpha check
+cost about 0.21 ms there. Results from one villager do not quantify
+village throughput.
+
+A descriptive fit across the four captures gives about 3.7 ms more
+frame time per additional screen of submitted area. This uses 87
+one-second bins, excluding the first and last full seconds and bins
+where sampled area varied by more than 0.2 screens. These repeated
+observations of a few views point to pixel cost but cannot establish
+hardware execution time or identify a driver wait.
+
+#### Same-view comparison
+
+Run `/profiler start client mob_compare` with a fixed camera for 35 seconds
+on each view. Use one adult villager with a profession, close and then
+several blocks away. Repeat with a cow. Keep FOV, resolution, filtering
+(None or RGSS), lighting and resource packs fixed. Disable VSync and frame
+limiting. A dense village is a useful additional view. The command leaves
+mob behaviour and camera control with the player.
+
+| Arm | Rendering path |
+|---|---|
+| A | Original full mob shader |
+| B | Skip proven empty faces, caching the alpha classification |
+| C | Use the equivalent unfogged shader when both fog contributions are zero |
+| D | B and C together |
+| E | D plus opaque writes for proven binary samples, keeping alpha testing |
+
+Ordinary play on this branch uses C, including without a profiler. Check
+the transition into water, blindness and the distance fog boundary.
+Groups of up to 64 consecutive source quads use camera-relative bounds
+and the same conservative shader selection as terrain. If the group
+may see any fog or the shader is unavailable the original path stays
+active. The runtime fog settings, lighting and model selection are unchanged.
+For a manual comparison, `/profiler start client mob_a` through `mob_e`
+select one arm until `/profiler stop`, without any blocking queries.
+
+The first 30 seconds of the automatic capture use four balanced runs
+of each arm, 1.5 seconds each. Use shown frames with `steady=1`, starting
+300 ms after a switch. Compare wall time per frame within each window
+before combining windows. Check distance, input geometry and projected
+area for camera or AI changes. The last five seconds isolate queue
+behaviour with up to three D3D9 event samples per arm. Expect possible
+brief stalls during these diagnostics. Exclude the entire tail from FPS.
 
 The `.hzperf` file contains `DX9 mob start`, `frames` and `stop` marks.
-The start mark lists the columns. Frame rows are comma-separated with a semicolon terminator.
+Version 2 names all columns in the start mark. Frame rows are comma-separated
+with a semicolon terminator. The arm column numbers A through E from zero.
 Stop maps one-based nearest mob IDs to registry names. Zero means unknown.
-Distance is horizontal from the camera in thousandths of a block. Match
-windows with similar distance, source geometry and projected area. Exclude
-transitions, chat and frames that were not presented.
+Distance is horizontal from the camera in thousandths of a block.
 
-- `input`, `eligible`, `unknown` and `skipped` count source quads. Check
-  for skipped faces in B before crediting any FPS difference to the filter.
-- Where `projected=1`, `in_px` and `skip_px` sum clipped face areas before
-  depth and alpha tests, including overlaps. Sample every fourth frame
-  up to 2,048 quads. The limit applies only to the area measurement.
-- `dynamic_us` and draw counts cover the shared dynamic pass. The filter
+- `input`, `eligible`, `unknown` and `skipped` count source quads. A
+  face is skipped only when every texel in its padded footprint is clear.
+  `unfogged` and `no_blend` count retained faces using each optimization.
+  Fog starts are raw f32 bits. `fog_available` checks both shader objects.
+- Where `projected=1`, `in_px`, `skip_px`, `plain_px` and `binary_px`
+  sum clipped source, skipped, unfogged and unblended face areas. The last
+  two may overlap. Sample every fourth frame and on diagnostic requests
+  up to 2,048 quads. This limit only bounds the measurement.
+- `dynamic_us` and draw counts cover the shared dynamic pass. Filter
   and projection timers precede that pass. `encode_us` includes them.
-- `present_us` measures swap-chain Present separately from the final
-  `end_scene_us`. Sum `present_cpu_us` over many frames because thread CPU
-  accounting is coarse. An unavailable reading is encoded as `u64::MAX`.
-  Wall time in Present can include queue pressure or scheduling waits.
-  The trial does not measure GPU execution time directly.
+- `present_us` measures swap-chain Present separately from `end_scene_us`.
+  Average `present_cpu_us` over many frames because thread CPU accounting
+  is coarse. An unavailable reading is encoded as `u64::MAX`.
+- For `fence_status=5`, `prior_us` drains preceding work, `empty_us`
+  measures an empty event and `tail_us` waits after dynamic submission.
+  Compare the sum of dynamic submission and tail against the empty
+  control. These intervals include driver, scheduling and query costs.
+  Status 0 means no attempt, 1 unavailable, and 2, 3 or 4 an incomplete
+  prior, empty or tail event. The first failure disables further probes.
+  Each sequence shares a 120 ms polling deadline. Ordinary play and
+  timed windows do not issue these events.
 
 ## Build, CI and validation
 

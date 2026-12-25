@@ -1,5 +1,7 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
 use super::Game;
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+use super::dx9_scene::manual::{COMPARE_SECONDS, MOB_COMMANDS};
 use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
@@ -157,7 +159,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in ["mob_a", "mob_b"] {
+        for command in MOB_COMMANDS {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
@@ -889,6 +891,7 @@ impl Game<'_> {
             return;
         };
         let options = StartOptions {
+            seconds: (mode == "mob_compare").then_some(COMPARE_SECONDS),
             samples: false,
             ..StartOptions::default()
         };
@@ -912,12 +915,9 @@ impl Game<'_> {
             s.horizon.d3d9_async_mob_culling,
         );
         let now = self.profile.perf.now();
-        self.dx9_scene.get_mut().start_mob_trial(
-            &mut self.profile.perf,
-            now,
-            mode == "mob_b",
-            &settings,
-        );
+        self.dx9_scene
+            .get_mut()
+            .start_mob_trial(&mut self.profile.perf, now, mode, &settings);
         self.notify(lines::started(Some(ProfileSide::Client)));
         self.notify(lines::marked(mode));
     }
@@ -956,7 +956,7 @@ impl Game<'_> {
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
             && side == "client"
-            && matches!(mode.as_str(), "mob_a" | "mob_b")
+            && MOB_COMMANDS.contains(&mode.as_str())
         {
             return self.start_mob_trial(mode);
         }
@@ -1452,7 +1452,7 @@ mod tests {
     fn mob_commands_extend_only_the_dx9_client_alias() {
         let tree = with_dx9_route_commands(Dispatcher::profiler());
         let registries = Registries::default();
-        for mode in ["mob_a", "mob_b"] {
+        for mode in MOB_COMMANDS {
             let text = format!("profiler start client {mode}");
             let parsed = tree.parse(&text, &registries);
             let (context, _) = parsed.executable().unwrap_or_else(|_| panic!("{text}"));

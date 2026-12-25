@@ -1,33 +1,95 @@
-//! Conservative zero-alpha proof in virtual atlas coordinates. Only B requests
-//! it, on ordinary non-repeating, non-mipmapped point or bilinear mob quads.
+//! Alpha classification in virtual atlas coordinates for non-repeating,
+//! non-mipmapped mob faces. All three proofs use the same padded footprint.
 use super::TileImage;
 
-// At most 64 * 129² * 2 bytes for the DX9 HUD atlas. Never evict a busy tile
-// in the middle of a crowd just to decode it again on the next model.
+// At most 64 * 129² * 4 bytes of summed tiles and 1024 two-way sets. Never
+// evict a busy tile in a crowd just to decode it again on the next model.
 const MAX_TILES: usize = 64;
+const SETS: usize = 1024;
+type Uv = [[u32; 2]; 4];
+
+#[derive(Default)]
+struct TileSums {
+    sums: Option<Box<[u32]>>,
+    changed: u64,
+    tracked: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Face {
+    uv: Uv,
+    result: (bool, bool, bool),
+    revision: u64,
+    first: u32,
+    width: u8,
+    height: u8,
+}
+
+fn index(uv: &Uv) -> usize {
+    let h =
+        uv[0][0] ^ uv[0][1].rotate_left(11) ^ uv[2][0].rotate_left(17) ^ uv[2][1].rotate_left(23);
+    (h.wrapping_mul(0x9e37_79b9) >> (32 - SETS.ilog2())) as usize
+}
 
 #[derive(Default)]
 pub(super) struct Coverage {
-    sums: Vec<Option<Box<[u16]>>>,
+    tiles: Vec<TileSums>,
     count: usize,
     scratch: Vec<u8>,
+    faces: Vec<[Option<Face>; 2]>,
+    revision: u64,
 }
 
 impl Coverage {
     pub(super) fn invalidate(&mut self, id: usize) {
-        if self
-            .sums
-            .get_mut(id)
-            .is_some_and(|slot| slot.take().is_some())
-        {
+        let Some(tile) = self.tiles.get_mut(id) else {
+            return;
+        };
+        if !std::mem::take(&mut tile.tracked) {
+            return;
+        }
+        if tile.sums.take().is_some() {
             self.count -= 1;
+        }
+        // Even an empty tile can be a dependency, including through a gutter.
+        // Never walk the face cache when an atlas animation updates.
+        self.revision = self.revision.wrapping_add(1);
+        tile.changed = self.revision;
+        if self.revision == 0 {
+            self.faces.clear();
+            for tile in &mut self.tiles {
+                tile.changed = 0;
+            }
         }
     }
 
+    fn lookup(&mut self, set: usize, uv: &Uv, columns: u32) -> Option<(bool, bool, bool)> {
+        for face in self.faces.get_mut(set)?.iter_mut().flatten() {
+            if face.uv != *uv {
+                continue;
+            }
+            if face.revision != self.revision {
+                // At most three by three tiles. Most faces touch just one.
+                for row in 0..u32::from(face.height) {
+                    let start = (face.first + row * columns) as usize;
+                    for tile in &self.tiles[start..start + usize::from(face.width)] {
+                        if tile.changed > face.revision {
+                            return None;
+                        }
+                    }
+                }
+                face.revision = self.revision;
+            }
+            return Some(face.result);
+        }
+        None
+    }
+
     pub(super) fn bytes(&self, tile: u32) -> usize {
-        self.sums.capacity() * size_of::<Option<Box<[u16]>>>()
+        self.tiles.capacity() * size_of::<TileSums>()
+            + self.faces.capacity() * size_of::<[Option<Face>; 2]>()
             + self.scratch.capacity()
-            + self.count * (tile as usize + 1).pow(2) * size_of::<u16>()
+            + self.count * (tile as usize + 1).pow(2) * size_of::<u32>()
     }
 }
 
@@ -44,10 +106,21 @@ fn bounds(min: f32, max: f32, extent: u32) -> Option<(u32, u32)> {
 }
 
 impl TileImage {
-    /// None on unsupported UVs or a cache limit. The caller draws on uncertainty.
     pub fn transparent_face(&mut self, uv: [[f32; 2]; 4]) -> Option<bool> {
+        self.mob_face_coverage(uv).map(|flags| flags.0)
+    }
+
+    /// (fully transparent, binary alpha, fully opaque). A binary texture
+    /// can still yield fractional samples with linear filtering. None means
+    /// the caller must draw with the original state.
+    pub fn mob_face_coverage(&mut self, uv: [[f32; 2]; 4]) -> Option<(bool, bool, bool)> {
         if self.tile > 128 || self.padding == 0 || !self.tile.is_power_of_two() {
             return None;
+        }
+        let key = uv.map(|p| p.map(f32::to_bits));
+        let set = index(&key);
+        if let Some(flags) = self.coverage.lookup(set, &key, self.columns) {
+            return Some(flags);
         }
         let mut lo = [1f32; 2];
         let mut hi = [0f32; 2];
@@ -67,30 +140,62 @@ impl TileImage {
             return None;
         }
         let shift = tile.trailing_zeros();
+        let (left, right) = (x0 >> shift, (x1 - 1) >> shift);
+        let (top, bottom) = (y0 >> shift, (y1 - 1) >> shift);
+        if self.coverage.tiles.is_empty() {
+            let n = (self.columns * self.rows) as usize;
+            self.coverage.tiles.try_reserve_exact(n).ok()?;
+            self.coverage.tiles.resize_with(n, TileSums::default);
+        }
         // Windows and compact placements copy the same virtual texels, including
         // the gutters at tile seams. Check every touched original tile.
-        for ty in (y0 >> shift)..=((y1 - 1) >> shift) {
-            for tx in (x0 >> shift)..=((x1 - 1) >> shift) {
+        let mut counts = 0u32;
+        for ty in top..=bottom {
+            for tx in left..=right {
                 let id = (ty * self.columns + tx) as usize;
+                self.coverage.tiles[id].tracked = true;
                 if !self.present(id) {
                     continue;
                 }
-                if !self.coverage.sums.get(id).is_some_and(Option::is_some) {
+                if self.coverage.tiles[id].sums.is_none() {
                     self.build_coverage(id)?;
                 }
-                let table = self.coverage.sums[id].as_deref()?;
+                let table = self.coverage.tiles[id].sums.as_deref()?;
                 let (x, y) = (tx * tile, ty * tile);
                 let at = |a: u32, b: u32| {
                     let col = a.saturating_sub(x).min(tile);
                     let row = b.saturating_sub(y).min(tile);
-                    table[(row * (tile + 1) + col) as usize] as u32
+                    table[(row * (tile + 1) + col) as usize]
                 };
-                if at(x1, y1) + at(x0, y0) != at(x1, y0) + at(x0, y1) {
-                    return Some(false);
-                }
+                counts += (at(x1, y1) + at(x0, y0)) - (at(x1, y0) + at(x0, y1));
             }
         }
-        Some(true)
+        let nonzero = counts & 0xffff;
+        let opaque = counts >> 16;
+        let result = (
+            nonzero == 0,
+            nonzero == opaque,
+            opaque == (x1 - x0) * (y1 - y0),
+        );
+        let c = &mut self.coverage;
+        if c.faces.is_empty() {
+            c.faces.try_reserve_exact(SETS).ok()?;
+            c.faces.resize(SETS, [None; 2]);
+        }
+        let pair = &mut c.faces[set];
+        // Refresh a patched key in place so its neighbour stays cached.
+        if pair[0].is_none_or(|f| f.uv != key) {
+            pair[1] = pair[0];
+        }
+        pair[0] = Some(Face {
+            uv: key,
+            result,
+            revision: c.revision,
+            first: top * self.columns + left,
+            width: (right - left + 1) as u8,
+            height: (bottom - top + 1) as u8,
+        });
+        Some(result)
     }
 
     fn build_coverage(&mut self, id: usize) -> Option<()> {
@@ -105,26 +210,26 @@ impl TileImage {
             .ok()?;
         self.decode(id, &mut rgba).ok()?;
         let stride = tile + 1;
-        let mut sums = Vec::<u16>::new();
+        // Pack independent nonzero/opaque counts into low/high 16-bit halves.
+        // Even adding two whole 128² prefix values reaches at most 32768 per
+        // half. Rectangle subtraction is nonnegative in both halves and the
+        // queried area is at most 130², so no cross-half carry or borrow.
+        let mut sums = Vec::<u32>::new();
         sums.try_reserve_exact(stride * stride).ok()?;
         sums.resize(stride * stride, 0);
         for y in 0..tile {
             let start = ((y + pad) * cell + pad) * 4;
             let mut row = 0;
             for x in 0..tile {
-                row += u16::from(rgba[start + 4 * x + 3] != 0);
+                let alpha = rgba[start + 4 * x + 3];
+                row += u32::from(alpha != 0) | (u32::from(alpha == 255) << 16);
                 let at = y * stride + x + 1;
                 sums[at + stride] = sums[at] + row;
             }
         }
         let c = &mut self.coverage;
         c.scratch = rgba;
-        if c.sums.is_empty() {
-            let n = (self.columns * self.rows) as usize;
-            c.sums.try_reserve_exact(n).ok()?;
-            c.sums.resize_with(n, || None);
-        }
-        c.sums[id] = Some(sums.into_boxed_slice());
+        c.tiles[id].sums = Some(sums.into_boxed_slice());
         c.count += 1;
         Some(())
     }
@@ -156,28 +261,91 @@ mod tests {
     #[test]
     fn summed_tiles_match_brute_force_through_seams_windows_and_patches() {
         let mut data = vec![0u8; 32 * 32 * 4];
-        for p in data.chunks_exact_mut(4) {
+        for (i, p) in data.chunks_exact_mut(4).enumerate() {
             p[0] = 255;
+            p[3] = if (i / 32) < 16 { 255 } else { 0 };
         }
         let mut image = TileImage::new(&data, 32, 32, 8, 1).unwrap();
         image.register_window([6, 7, 8, 8]);
         for i in 0..48 {
             let (x, y) = ((i * 7 + 3) % 32, (i * 3 + 9) % 32);
-            let a = if i < 32 { 1 } else { 0 };
+            let a = [1, 255, 254, 0, 128][i as usize % 5];
             data[((y * 32 + x) * 4 + 3) as usize] = a;
             image.patch(x, y, 1, 1, &[255, 0, 0, a]).unwrap();
             for t in 0u32..26 {
                 for l in 0u32..28 {
                     let b = t + 6;
                     let r = l + 4;
-                    let clear = (t.saturating_sub(1)..(b + 1).min(32)).all(|y| {
-                        (l.saturating_sub(1)..(r + 1).min(32))
-                            .all(|x| data[((y * 32 + x) * 4 + 3) as usize] == 0)
-                    });
-                    assert_eq!(image.transparent_face(face(l, t, r, b)), Some(clear));
+                    let mut expected = (true, true, true);
+                    for y in t.saturating_sub(1)..(b + 1).min(32) {
+                        for x in l.saturating_sub(1)..(r + 1).min(32) {
+                            let a = data[((y * 32 + x) * 4 + 3) as usize];
+                            expected.0 &= a == 0;
+                            expected.1 &= a == 0 || a == 255;
+                            expected.2 &= a == 255;
+                        }
+                    }
+                    let uv = face(l, t, r, b);
+                    assert_eq!(image.mob_face_coverage(uv), Some(expected));
+                    assert_eq!(image.mob_face_coverage(uv), Some(expected));
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_uv_keys_survive_collisions_and_unrelated_patches() {
+        let mut image = TileImage::new(&[0; 32 * 32 * 4], 32, 32, 8, 1).unwrap();
+        let a = face(4, 1, 5, 5);
+        let mut b = a;
+        b[1][0] = 12. / 32.;
+        let ka = a.map(|p| p.map(f32::to_bits));
+        let kb = b.map(|p| p.map(f32::to_bits));
+        let set = index(&ka);
+        assert_eq!(index(&kb), set);
+        let clear = Some((true, true, false));
+        let mixed = Some((false, true, false));
+        let fractional = Some((false, false, false));
+        assert_eq!(image.mob_face_coverage(a), clear);
+        assert_eq!(image.mob_face_coverage(b), clear);
+        let revision = image.coverage.revision;
+        image.patch(28, 28, 1, 1, &[1; 4]).unwrap();
+        assert_eq!(image.coverage.revision, revision);
+        assert_eq!(image.coverage.lookup(set, &ka, image.columns), clear);
+        assert_eq!(image.coverage.lookup(set, &kb, image.columns), clear);
+
+        // b touches the formerly empty tile at the right through its border.
+        image.patch(12, 4, 1, 1, &[255; 4]).unwrap();
+        assert_eq!(image.coverage.lookup(set, &ka, image.columns), clear);
+        assert_eq!(image.coverage.lookup(set, &kb, image.columns), None);
+        assert_eq!(image.mob_face_coverage(b), mixed);
+        assert_eq!(image.mob_face_coverage(a), clear);
+        for alpha in [1, 127, 254] {
+            image.patch(12, 4, 1, 1, &[0, 0, 0, alpha]).unwrap();
+            assert_eq!(image.mob_face_coverage(b), fractional);
+            assert_eq!(image.mob_face_coverage(a), clear);
+        }
+        image.patch(12, 4, 1, 1, &[0; 4]).unwrap();
+        assert_eq!(image.mob_face_coverage(b), clear);
+    }
+
+    #[test]
+    fn max_size_and_three_tile_spans_preserve_both_counts() {
+        let mut image = TileImage::new(&vec![255; 512 * 512 * 4], 512, 512, 128, 1).unwrap();
+        let uv = face(8, 8, 16, 16);
+        let solid = Some((false, true, true));
+        assert_eq!(image.mob_face_coverage(uv), solid);
+        // This includes 128² opaque texels and the surrounding 1-texel ring.
+        image.patch(256, 256, 1, 1, &[0; 4]).unwrap();
+        assert_eq!(image.mob_face_coverage(uv), Some((false, true, false)));
+        image.patch(127, 127, 1, 1, &[4; 4]).unwrap();
+        assert_eq!(image.mob_face_coverage(uv), Some((false, false, false)));
+        image.patch(127, 127, 1, 1, &[255; 4]).unwrap();
+        image.patch(256, 256, 1, 1, &[255; 4]).unwrap();
+        assert_eq!(image.mob_face_coverage(uv), solid);
+        image.coverage.revision = u64::MAX;
+        image.patch(184, 183, 1, 1, &[254; 4]).unwrap();
+        assert_eq!(image.mob_face_coverage(uv), Some((false, false, false)));
     }
 
     #[test]

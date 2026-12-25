@@ -56,6 +56,7 @@ macro_rules! profile_count {
     };
 }
 mod fullscreen;
+mod mob_fence;
 #[path = "terrain_device.rs"]
 mod terrain_device;
 use terrain_device::TerrainPipeline;
@@ -70,6 +71,7 @@ mod texture_levels;
 #[path = "world_target.rs"]
 mod world_target;
 pub use gui_device::ScreenTriangles;
+pub use mob_fence::MobFence;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blend {
     Opaque,
@@ -1375,6 +1377,11 @@ impl Device {
         }
         Ok(())
     }
+    pub fn mob_unfogged_supported(&self) -> bool {
+        self.fog_shader.is_some()
+            && self.fog_variants[crate::FogProgram::Unfogged as usize - 1].is_some()
+    }
+
     pub fn mob_filter_supported(&self, linear: bool) -> bool {
         !linear || self.anisotropy == 1
     }

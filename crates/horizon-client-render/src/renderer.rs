@@ -16,7 +16,7 @@ pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks};
 ))]
 pub use legacy::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use legacy::{ItemBufferStats, MobSample, ShelfDraw, ShelfTemplate};
+pub use legacy::{ItemBufferStats, MobArm, MobRequest, MobSample, ShelfDraw, ShelfTemplate};
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
 mod unified;
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]

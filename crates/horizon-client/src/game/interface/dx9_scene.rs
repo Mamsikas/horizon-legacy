@@ -2,7 +2,7 @@
 //! Counts for a client capture. Geometry counts are after occlusion, before DX9
 //! tile clipping. One-second marks use sums, so a moving scene can be averaged.
 #[path = "dx9_scene/manual.rs"]
-mod manual;
+pub(super) mod manual;
 use super::Game;
 use horizon_client::{client_perf::ClientPerf, renderer::ItemBufferStats};
 use std::{collections::HashMap, fmt::Write, ops::Range, sync::Arc};
@@ -203,8 +203,8 @@ pub(super) struct Scene {
 impl Scene {
     pub(super) fn begin_frame(&mut self, active: bool) {
         self.active = active;
+        self.mob_range = 0..0;
         if active {
-            self.mob_range = 0..0;
             if let Some(trial) = &mut self.trial {
                 trial.begin_frame();
             }

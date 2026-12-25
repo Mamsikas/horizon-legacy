@@ -23,7 +23,7 @@ mod atlas;
 mod compat;
 mod entity_timing;
 mod frame;
-pub use frame::mob_probe::MobSample;
+pub use frame::mob_probe::{MobArm, MobRequest, MobSample};
 pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
 mod mesh;
@@ -161,12 +161,16 @@ impl Renderer {
     ) {
         self.shelf_buffers.stage(items, profile);
     }
-    pub fn stage_dx9_mob_probe(&mut self, request: Option<(bool, bool, Range<usize>)>) {
-        self.mob_probe = request.map(frame::mob_probe::Probe::new);
+    pub fn stage_dx9_mob_probe(&mut self, range: Range<usize>, request: Option<MobRequest>) {
+        self.mob_probe = (!range.is_empty() || request.is_some())
+            .then(|| frame::mob_probe::Probe::new(range, request));
     }
 
     pub fn dx9_mob_sample(&self) -> Option<MobSample> {
-        self.mob_probe.as_ref().map(|p| p.sample)
+        self.mob_probe
+            .as_ref()
+            .filter(|p| p.measuring())
+            .map(|p| p.sample)
     }
 
     pub fn dx9_mob_setup(&self) -> Option<String> {

@@ -312,7 +312,7 @@ impl Renderer {
         self.last_encode = started.elapsed();
         let wait = Instant::now();
         self.device.profile_pass(dx::SubmitPass::Present);
-        let finished = if let Some(probe) = &mut self.mob_probe {
+        let finished = if let Some(probe) = self.mob_probe.as_mut().filter(|p| p.measuring()) {
             probe.sample.encode_us = self.last_encode.as_micros() as u64;
             self.device.finish_timed(Some(&mut probe.sample.times))
         } else {
@@ -899,18 +899,45 @@ impl Renderer {
                     projection * view.view,
                     self.device.active_world_size(),
                     self.device.mob_filter_supported(self.linear),
-                    |uv| self.hud.atlas.transparent_face(uv),
+                    self.linear,
+                    fog,
+                    self.device.mob_unfogged_supported(),
+                    |uv| self.hud.atlas.mob_face_coverage(uv),
                 );
             }
+            // Only the dedicated diagnostic tail of mob_compare drains the
+            // queue. Check completion of earlier terrain work and the cost of
+            // a second, empty marker before isolating the dynamic entity pass.
+            let mut fence = self
+                .mob_probe
+                .as_mut()
+                .filter(|p| p.request.is_some_and(|r| r.fence))
+                .and_then(|probe| {
+                    let s = &mut probe.sample;
+                    s.fence_status = 1;
+                    let mut query = self.device.mob_fence()?;
+                    s.fence_status = 2;
+                    s.prior_us = query.wait_us()?;
+                    s.fence_status = 3;
+                    s.empty_us = query.wait_us()?;
+                    s.fence_status = 4;
+                    Some(query)
+                });
             let dynamic = self
                 .mob_probe
                 .as_ref()
+                .filter(|p| p.measuring())
                 .map(|_| (self.device.draws, Instant::now()));
             self.draw_entities(frame, frame.entities, fog, 0)?;
             if let (Some(probe), Some((draws, start))) = (&mut self.mob_probe, dynamic) {
                 probe.sample.dynamic_draws = self.device.draws - draws;
                 probe.sample.dynamic_us = start.elapsed().as_micros() as u64;
+                if let Some(tail) = fence.as_mut().and_then(dx::MobFence::wait_us) {
+                    probe.sample.tail_us = tail;
+                    probe.sample.fence_status = 5;
+                }
             }
+            drop(fence);
             if let Some(timing) = &mut self.entity_timing {
                 timing.finish_dynamic(frame.entities.len() / 4, clock.elapsed());
             }
@@ -1144,6 +1171,14 @@ impl Renderer {
                     continue;
                 }
             }
+            let mob_mode = if phase == 0 && packet.is_none() {
+                self.mob_probe
+                    .as_ref()
+                    .map(|probe| probe.mode(range.start))
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
             let category = self.shelf_buffers.category(&range, phase);
             let started = (category.is_some() || timing.is_some()).then(Instant::now);
             let (mut remaining, ordinal_end) = if let Some(index) = packet {
@@ -1178,7 +1213,9 @@ impl Renderer {
                 let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);
                 let additive = matches!(overlay, 2 | 3 | 4 | 37 | 45);
                 let state = DrawState {
-                    blend: if matches!(overlay, 11 | 12) {
+                    blend: if mob_mode.binary {
+                        Blend::Opaque
+                    } else if matches!(overlay, 11 | 12) {
                         Blend::Cracks
                     } else if additive {
                         Blend::Additive
@@ -1209,6 +1246,11 @@ impl Renderer {
                     alpha_test: true,
                     alpha_ref: 25,
                     fog,
+                    fog_program: if mob_mode.plain {
+                        dx::FogProgram::Unfogged
+                    } else {
+                        dx::FogProgram::Dual
+                    },
                     linear: self.linear,
                     mipmaps: false,
                     ..Default::default()
@@ -1550,7 +1592,7 @@ impl Renderer {
             }
         }
         if phase == 0
-            && let Some(probe) = &mut self.mob_probe
+            && let Some(probe) = self.mob_probe.as_mut().filter(|p| p.measuring())
         {
             // Count only the final conversion after any atlas upload fallback.
             probe.sample.batch_vertices = batches
