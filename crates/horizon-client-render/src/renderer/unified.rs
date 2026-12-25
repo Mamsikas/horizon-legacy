@@ -253,21 +253,30 @@ impl Renderer {
     }
     pub fn dx9_chunks_baseline_ready(&self) -> bool {
         self.as_d3d9()
-            .is_some_and(legacy::Renderer::chunks_baseline_ready)
+            .is_some_and(legacy::Renderer::dx9_chunks_baseline_ready)
     }
-    pub fn set_dx9_chunks(&mut self, arm: Option<bool>) {
+    pub fn dx9_chunk_arrivals(
+        &mut self,
+        dropped: &[(SectionKey, SectionMesh)],
+        fresh: &[(SectionKey, SectionMesh)],
+    ) {
         if let Self::D3d9(r) = self {
-            r.set_chunks(arm);
+            r.dx9_chunk_arrivals(dropped, fresh);
+        }
+    }
+    pub fn set_dx9_chunks(&mut self, arm: Option<super::ChunkArm>) {
+        if let Self::D3d9(r) = self {
+            r.set_dx9_chunks(arm);
         }
     }
     pub fn dx9_chunk_info(&self) -> String {
         self.as_d3d9()
-            .map_or_else(String::new, legacy::Renderer::chunk_info)
+            .map_or_else(String::new, legacy::Renderer::dx9_chunk_info)
     }
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 42] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 48] {
         match self {
-            Self::D3d9(r) => r.take_chunk_sample(),
-            _ => [0; 42],
+            Self::D3d9(r) => r.take_dx9_chunk_sample(),
+            _ => [0; 48],
         }
     }
     pub fn urgent_upload(&self, key: SectionKey) -> bool {

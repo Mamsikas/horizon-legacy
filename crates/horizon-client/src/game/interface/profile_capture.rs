@@ -161,7 +161,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in ["chunks_a", "chunks_b"] {
+        for command in ["chunks_a", "chunks_b", "chunks_c"] {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
@@ -932,9 +932,14 @@ impl Game<'_> {
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
             && side == "client"
-            && matches!(mode.as_str(), "chunks_a" | "chunks_b")
         {
-            return self.start_chunks(mode == "chunks_b");
+            use horizon_client::renderer::ChunkArm;
+            match mode.as_str() {
+                "chunks_a" => return self.start_chunks(ChunkArm::Main),
+                "chunks_b" => return self.start_chunks(ChunkArm::Retain),
+                "chunks_c" => return self.start_chunks(ChunkArm::Stream),
+                _ => {}
+            }
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),

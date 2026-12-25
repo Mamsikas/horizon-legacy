@@ -111,7 +111,10 @@ pub(super) fn prepare_batch(
             return (ready, None);
         }
         match input.recv_timeout(remaining) {
-            Ok(compact::Work::Upload(job)) => next = job,
+            // A capture can start while the preceding batch waits for input.
+            Ok(compact::Work::Upload(job)) if !job.trial.as_ref().is_some_and(|run| run.stream) => {
+                next = job
+            }
             Ok(work) => return (ready, Some(work)),
             Err(_) => return (ready, None),
         }
@@ -230,6 +233,13 @@ impl Compactor {
     }
     pub(in super::super) fn take_upload(&mut self) -> Option<Ready> {
         if self.upload_ready.is_empty() {
+            // Drain both paths even after /profiler stop. The caller always
+            // checks the ticket before installing a result from either path.
+            if let Ok(ready) = self.streamed.try_recv() {
+                self.upload_batches[0] += 1;
+                self.upload_batches[1] = self.upload_batches[1].max(1);
+                return Some(ready);
+            }
             let batch = self.upload_done.try_recv().ok()?;
             self.upload_batches[0] += 1;
             self.upload_batches[1] = self.upload_batches[1].max(batch.len() as u64);

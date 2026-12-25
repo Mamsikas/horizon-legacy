@@ -3,6 +3,14 @@
 pub use crate::gfx::Frame;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 mod legacy;
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkArm {
+    Main,
+    Retain,
+    Stream,
+}
 #[cfg(not(all(windows, feature = "legacy-d3d9")))]
 pub use crate::gfx::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]

@@ -18,6 +18,9 @@ impl Renderer {
     // Keep the normal split path when more than one page is necessary.
     pub(super) fn upload_single(&mut self, key: SectionKey, gpu: &dx::EncodedVertices) -> bool {
         if !self.can_upload(key, gpu, 0) {
+            if let Some(sample) = &mut self.chunks.frame {
+                self.chunks.latency.finish(&FxHashSet::default(), sample);
+            }
             return true;
         }
         let Some(page) = dx::UploadPage::single(
@@ -137,6 +140,9 @@ impl Renderer {
         for key in partial {
             self.release_gpu_section(key);
             uploaded.remove(&key);
+        }
+        if let Some(sample) = &mut self.chunks.frame {
+            self.chunks.latency.finish(&uploaded, sample);
         }
         self.eager_sections += uploaded.len() as u64;
         self.arrival_sections += uploaded.len() as u64;

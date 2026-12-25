@@ -43,6 +43,7 @@ pub(in super::super) struct Compactor {
     pub(super) jobs: SyncSender<Work>,
     done: Receiver<std::result::Result<Prepared, String>>,
     pub(super) upload_done: Receiver<Vec<upload::Ready>>,
+    pub(super) streamed: Receiver<upload::Ready>,
     pub(super) upload_ready: VecDeque<upload::Ready>,
     pub(super) upload_batches: [u64; 2],
     pub(super) upload_quota: Arc<AtomicUsize>,
@@ -69,6 +70,9 @@ impl Compactor {
         let (jobs, input) = mpsc::sync_channel::<Work>(upload::MAX_JOBS + 3);
         let (output, done) = mpsc::sync_channel(1);
         let (uploads, upload_done) = mpsc::sync_channel(2);
+        // Every result still owns a job permit until consumed or cancelled.
+        // These slots cover the *same* MAX_JOBS and 8 MiB of admitted work.
+        let (stream, streamed) = mpsc::sync_channel(upload::MAX_JOBS);
         let (shadows, shadow_done) = mpsc::sync_channel(1);
         #[cfg(feature = "legacy-d3d9-dev")]
         let (visible_output, visible_packs) = mpsc::sync_channel(1);
@@ -104,6 +108,19 @@ impl Compactor {
                         }
                         Work::Upload(job) => {
                             let trial = job.trial.clone();
+                            if let Some(run) = trial.as_ref().filter(|run| run.stream) {
+                                // Publish immediately. The render thread already groups
+                                // adjacent results by region in one arrival batch per frame.
+                                let ready =
+                                    upload::prepare(job, &layout, &mut scratch, &epoch, hardware);
+                                let started = Instant::now();
+                                if stream.send(ready).is_err() {
+                                    break;
+                                }
+                                run.send_us
+                                    .fetch_add(chunks::us(started.elapsed()), Ordering::Relaxed);
+                                continue;
+                            }
                             let (ready, pending) = upload::prepare_batch(
                                 job,
                                 &input,
@@ -181,6 +198,7 @@ impl Compactor {
             jobs,
             done,
             upload_done,
+            streamed,
             upload_ready: VecDeque::new(),
             upload_batches: [0; 2],
             upload_quota,

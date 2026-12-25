@@ -1,14 +1,14 @@
 //! One manual server walk, one DX9 policy. The completed frame interval
 //! includes this frame's streaming and draw work, even on an upload spike.
 use super::*;
-use horizon_client::renderer::thread_cycles;
+use horizon_client::renderer::{ChunkArm, thread_cycles};
 use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
 const BLOCK_S: f64 = 5.0;
-const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us";
-// At most 48 * (17 + 42) * 21 bytes even for all u64::MAX values.
-const PART: usize = 48;
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us";
+// At most 40 * (24 + 48) * 21 bytes even for all u64::MAX values.
+const PART: usize = 40;
 
 #[derive(Default)]
 struct Block {
@@ -20,6 +20,7 @@ struct Block {
     max_rain: f32,
     max_thunder: f32,
     crossings: u32,
+    stream_frames: u32,
 }
 
 pub(super) struct Walk {
@@ -58,7 +59,7 @@ impl Walk {
         }
     }
 
-    fn row(&mut self, game: [u64; 17], renderer: [u64; 42]) {
+    fn row(&mut self, game: [u64; 24], renderer: [u64; 48]) {
         let b = &mut self.block;
         if self.lines.is_empty() {
             let _ = write!(
@@ -89,6 +90,10 @@ impl Walk {
 }
 
 impl Profile {
+    pub(in crate::game) fn recording_chunks(&self) -> bool {
+        self.chunks.is_some()
+    }
+
     pub(in crate::game) fn chunk_eye(&mut self, eye: glam::DVec3) {
         if let Some(walk) = &mut self.chunks {
             walk.moved(eye);
@@ -125,7 +130,7 @@ impl Game<'_> {
         ));
     }
 
-    pub(super) fn start_chunks(&mut self, candidate: bool) {
+    pub(super) fn start_chunks(&mut self, candidate: ChunkArm) {
         if self.profile_busy() {
             self.profiler_status();
             return;
@@ -133,11 +138,11 @@ impl Game<'_> {
         let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
             return;
         };
-        if !candidate && !r.dx9_chunks_baseline_ready() {
+        if !r.dx9_chunks_baseline_ready() {
             self.notify(lines::chunks_rejoin());
             return;
         }
-        // Exclude the one-time Win64 thread clock calibration from both arms.
+        // Exclude the one-time Win64 thread clock calibration from all arms.
         let _ = spans::thread_cpu();
         let options = StartOptions {
             samples: false,
@@ -147,14 +152,18 @@ impl Game<'_> {
             self.notify(lines::error(&e.to_string()));
             return;
         }
-        let arm = if candidate { 'B' } else { 'A' };
+        let arm = match candidate {
+            ChunkArm::Main => 'A',
+            ChunkArm::Retain => 'B',
+            ChunkArm::Stream => 'C',
+        };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
         }
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=1 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count=42"),
+            format!("DX9 chunks suite v=2 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count=48"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -190,7 +199,7 @@ impl Game<'_> {
             | (u64::from(w.limit.is_none()) << 3)
             | (u64::from(cycles.is_none()) << 4)
             | (u64::from(w.last == w.started) << 5);
-        let mut costs = [0u64; 6];
+        let mut costs = [0u64; 13];
         for s in spans {
             let at = match s.name {
                 "update_world" => 0,
@@ -199,6 +208,13 @@ impl Game<'_> {
                 "upload_queue" => 3,
                 "poll_remote" => 4,
                 "tick" => 5,
+                "prepare" => 6,
+                "entities" => 7,
+                "eg_block_entities" => 8,
+                "eg_armor_stands" => 9,
+                "d3d9_dynamic_entity_submit" => 10,
+                "terrain translucent" => 11,
+                "tp_animate" => 12,
                 _ => continue,
             };
             costs[at] += (s.ms * 1000.).round() as u64;
@@ -206,6 +222,7 @@ impl Game<'_> {
         let (rain, thunder) = self.world.weather.levels(1.);
         w.block.max_rain = w.block.max_rain.max(rain);
         w.block.max_thunder = w.block.max_thunder.max(thunder);
+        w.block.stream_frames += u32::from(self.audio.engine.used_channels()[1] != 0);
         let gap = ((now - w.last) * 1e6).round() as u64;
         let cap = w.limit.take().unwrap_or_default() as u64;
         w.last = now;
@@ -228,6 +245,13 @@ impl Game<'_> {
                 costs[3],
                 costs[4],
                 costs[5],
+                costs[6],
+                costs[7],
+                costs[8],
+                costs[9],
+                costs[10],
+                costs[11],
+                costs[12],
             ],
             dx,
         );
@@ -266,8 +290,11 @@ impl Game<'_> {
             -1
         };
         let rss = horizon_threads::process_memory::resident_bytes().map_or(-1, i128::from);
+        // Streamed buffers are separate and not counted by the static sound cache.
+        let audio_streams = self.audio.engine.used_channels()[1];
+        let audio_cache_bytes = self.audio.cache_stats().1;
         let mut line = format!(
-            "DX9 chunks block arm={arm} block={number} partial={partial} elapsed={elapsed:.6} n={} parts={} wall_us={} worst_us={} distance_mm={distance_mm} crossings={} peak_pending={} mesh_jobs={jobs} worker_ns={ns} dirty={} rss={rss} rain={:.3} thunder={:.3} effective_chunks={} terrain_chunks={}",
+            "DX9 chunks block arm={arm} block={number} partial={partial} elapsed={elapsed:.6} n={} parts={} wall_us={} worst_us={} distance_mm={distance_mm} crossings={} peak_pending={} mesh_jobs={jobs} worker_ns={ns} dirty={} rss={rss} rain={:.3} thunder={:.3} audio_streams={audio_streams} stream_frames={} audio_cache_bytes={audio_cache_bytes} effective_chunks={} terrain_chunks={}",
             b.n,
             b.parts,
             b.wall_us,
@@ -277,6 +304,7 @@ impl Game<'_> {
             self.world.dirty_sections.len(),
             b.max_rain,
             b.max_thunder,
+            b.stream_frames,
             self.effective_render_distance(),
             self.terrain_distance(),
         );
@@ -317,9 +345,9 @@ mod tests {
         let mut w = Walk::new('A', 0.);
         let mut parts = Vec::new();
         for i in 0..PART + 1 {
-            let mut game = [u64::MAX; 17];
+            let mut game = [u64::MAX; 24];
             game[0] = i as u64;
-            w.row(game, [u64::MAX; 42]);
+            w.row(game, [u64::MAX; 48]);
             if w.block.n.is_multiple_of(PART) {
                 w.flush(|s| parts.push(s.to_owned()));
             }
@@ -333,7 +361,7 @@ mod tests {
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {
-                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + 42);
+                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + 48);
                 assert!(row.starts_with(&format!("{},", part * PART + i)));
             }
         }

@@ -324,6 +324,10 @@ impl Renderer {
         self.upload_ticket = self.upload_ticket.wrapping_add(1);
         let replace =
             self.sections.contains_key(&key) || self.pending_sections.remove(&key).is_some();
+        // A direct update can invalidate a previously queued owned mesh.
+        if self.chunks.frame.is_some() {
+            self.chunks.latency.cancel_submission(key);
+        }
         if !replace
             && self.compactor.as_ref().is_some_and(|w| {
                 w.try_upload(key, self.upload_ticket, mesh, self.chunks.run.as_ref())
@@ -348,6 +352,9 @@ impl Renderer {
         self.upload_ticket = self.upload_ticket.wrapping_add(1);
         let replace =
             self.sections.contains_key(&key) || self.pending_sections.remove(&key).is_some();
+        if self.chunks.frame.is_some() {
+            self.chunks.latency.submit(key);
+        }
         let mesh = if !replace && let Some(worker) = &self.compactor {
             match worker.try_upload_owned(
                 key,
@@ -557,6 +564,9 @@ impl Renderer {
         self.mesh_bytes += bytes;
         self.decoded_mesh_bytes += decoded_bytes;
         self.occlusion.set(key, visibility);
+        if let Some(sample) = &mut self.chunks.frame {
+            self.chunks.latency.installed(key, sample);
+        }
         gpu
     }
     pub(super) fn release_gpu_section(&mut self, key: SectionKey) {
@@ -842,6 +852,7 @@ impl Renderer {
             worker.cancel_uploads();
             worker.shadow_queue.clear();
         }
+        self.chunks.latency = Default::default();
         self.chunks.retained.clear();
         self.sections.clear();
         self.sections.set_min_y(layout.min_y());
@@ -867,6 +878,9 @@ impl Renderer {
         self.pending_sections
             .retain(|k, _| !columns.contains(&(k.0, k.2)));
         self.occlusion.remove_columns(&columns);
+        if self.chunks.frame.is_some() {
+            self.chunks.latency.forget(&columns);
+        }
         let keys: Vec<_> = self
             .sections
             .keys()

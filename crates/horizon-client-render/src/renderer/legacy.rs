@@ -1,5 +1,6 @@
 //! DX9 fixed-function vertices consume the same Frame/SectionMesh/HudBatch as gfx.
 //! wgpu types below are CPU metadata only; this module never creates a wgpu device.
+use super::ChunkArm;
 use crate::{
     Result,
     block_entity_render::{StaticCacheFrameStats, StaticSectionRevision},

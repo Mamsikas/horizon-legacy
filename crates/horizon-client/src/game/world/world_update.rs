@@ -325,12 +325,18 @@ impl Game<'_> {
                 let mut spent: Vec<_> = pending
                     .extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k))
                     .collect();
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                let queued_before = pending.len();
                 for upload in uploads {
                     if loaded(&upload.0) {
                         pending.push(upload);
                     } else {
                         spent.push(upload);
                     }
+                }
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if self.profile.recording_chunks() {
+                    renderer.dx9_chunk_arrivals(&spent, &pending[queued_before..]);
                 }
                 let centre = self.streaming.center;
                 // Section keys count from the world's bottom (`origin`'s min_y + y * 16).
