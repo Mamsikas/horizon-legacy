@@ -13,11 +13,13 @@ pub(super) const RECLAIM_BYTES: usize = 256 << 10;
 pub(super) struct Policy {
     pub limit: usize,
     pub batch: usize,
+    pub direct_pages: bool,
 }
 impl Policy {
     fn new(mode: ChunkArm) -> Self {
         Self {
-            limit: if mode == ChunkArm::Roomy {
+            direct_pages: mode == ChunkArm::DirectPages,
+            limit: if matches!(mode, ChunkArm::Roomy | ChunkArm::DirectPages) {
                 ROOMY_LIMIT
             } else {
                 LIMIT
@@ -50,6 +52,7 @@ pub(super) struct Latency {
     waiting: HashMap<SectionKey, Instant>,
     submitted: HashMap<SectionKey, Instant>,
     applied: Vec<(SectionKey, Instant)>,
+    sync_keys: FxHashSet<SectionKey>,
 }
 
 impl Latency {
@@ -66,12 +69,25 @@ impl Latency {
         self.submitted.remove(&key);
     }
 
-    pub fn installed(&mut self, key: SectionKey, sample: &mut Sample) {
+    pub fn sync_update(&mut self, key: SectionKey, sample: &mut Sample) {
+        if !self.sync_keys.insert(key) {
+            sample.sync_repeat_n += 1;
+        }
+    }
+
+    pub fn installed(&mut self, key: SectionKey, sample: &mut Sample, staged: bool) {
         if let Some(start) = self.submitted.remove(&key) {
             let elapsed = us(start.elapsed());
             sample.pipeline_n += 1;
             sample.pipeline_us += elapsed;
             sample.pipeline_max_us = sample.pipeline_max_us.max(elapsed);
+            if staged {
+                sample.staged_pipeline_max_us = sample.staged_pipeline_max_us.max(elapsed);
+            } else {
+                sample.sync_pipeline_n += 1;
+                sample.sync_pipeline_us += elapsed;
+                sample.sync_pipeline_max_us = sample.sync_pipeline_max_us.max(elapsed);
+            }
             self.applied.push((key, start));
         }
     }
@@ -92,6 +108,7 @@ impl Latency {
 
     pub fn forget(&mut self, columns: &FxHashSet<(i32, i32)>) {
         if !columns.is_empty() {
+            self.sync_keys.retain(|k| !columns.contains(&(k.0, k.2)));
             self.waiting.retain(|k, _| !columns.contains(&(k.0, k.2)));
             self.submitted.retain(|k, _| !columns.contains(&(k.0, k.2)));
         }
@@ -126,7 +143,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 60] { [$(self.$key),+] }
+            fn values(self) -> [u64; 82] { [$(self.$key),+] }
         }
     };
 }
@@ -192,6 +209,28 @@ sample!(
     cooled_first_bytes,
     cooled_read_n,
     cooled_read_bytes,
+    page_new_n,
+    page_new_bytes,
+    page_new_us,
+    compact_new_n,
+    compact_new_us,
+    tile_n,
+    tile_bytes,
+    tile_decode_us,
+    tile_patch_us,
+    pixel_prepare_us,
+    dynamic_pixel_us,
+    dynamic_vertices,
+    dynamic_draws,
+    dynamic_submit_cycles,
+    sync_existing_n,
+    sync_pending_n,
+    sync_repeat_n,
+    sync_bytes,
+    sync_pipeline_n,
+    sync_pipeline_us,
+    sync_pipeline_max_us,
+    staged_pipeline_max_us,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -242,11 +281,14 @@ impl Renderer {
             }
             self.chunks.budget = Arc::new(dx::ShadowBudget::new(Policy::new(mode).limit));
         }
+        self.hud
+            .atlas
+            .set_walk_pages(arm.map(|mode| Policy::new(mode).direct_pages));
         self.chunks.latency = Latency::default();
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
-                stream: matches!(mode, ChunkArm::Stream | ChunkArm::Reclaim | ChunkArm::Roomy),
+                stream: !matches!(mode, ChunkArm::Main | ChunkArm::Retain),
                 policy: Policy::new(mode),
                 reads: Arc::default(),
                 budget: (mode != ChunkArm::Main).then(|| Arc::clone(&self.chunks.budget)),
@@ -272,7 +314,7 @@ impl Renderer {
             None => "off",
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -289,13 +331,15 @@ impl Renderer {
             config.high(),
             config.batch,
             self.chunks.budget.used(),
+            config.direct_pages,
+            self.hud.atlas.live_main_pages(),
             Sample::fields()
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 60] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 82] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 60];
+            return [0; 82];
         };
         let mut out = std::mem::take(frame);
         out.mesh_cpu_bytes = self.mesh_bytes;
@@ -316,6 +360,7 @@ impl Renderer {
             out.cooled_read_n,
             out.cooled_read_bytes,
         ] = run.reads.take();
+        self.hud.atlas.take_walk_pages(&mut out);
         out.values()
     }
 
@@ -367,6 +412,43 @@ mod tests {
     }
 
     #[test]
+    fn cold_page_trial_keeps_the_same_storage_as_roomy() {
+        let old = Policy::new(ChunkArm::Roomy);
+        let new = Policy::new(ChunkArm::DirectPages);
+        assert_eq!((old.limit, old.batch), (new.limit, new.batch));
+        assert!(!old.direct_pages && new.direct_pages);
+    }
+
+    #[test]
+    fn separate_queue_timers_and_forget_repeated_edits_on_unload() {
+        let mut timing = Latency::default();
+        let mut frame = Sample::default();
+        let key = (-2, 4, 6);
+        for staged in [true, false, false] {
+            timing
+                .waiting
+                .insert(key, Instant::now() - Duration::from_millis(1));
+            timing.submit(key);
+            if !staged {
+                timing.sync_update(key, &mut frame);
+            }
+            timing.installed(key, &mut frame, staged);
+        }
+        assert_eq!(
+            (frame.pipeline_n, frame.sync_pipeline_n, frame.sync_repeat_n),
+            (3, 2, 1)
+        );
+        assert_eq!(
+            frame.pipeline_us - frame.sync_pipeline_us,
+            frame.staged_pipeline_max_us
+        );
+        assert!(frame.sync_pipeline_max_us >= 1000);
+        timing.forget(&[(-2, 6)].into_iter().collect());
+        timing.sync_update(key, &mut frame);
+        assert_eq!(frame.sync_repeat_n, 1);
+    }
+
+    #[test]
     fn a_queued_replacement_cannot_change_the_age_of_an_older_result() {
         let mut timing = Latency::default();
         let mut frame = Sample::default();
@@ -376,12 +458,12 @@ mod tests {
         timing.waiting.insert(key, earlier);
         timing.submit(key);
         timing.waiting.insert(key, now);
-        timing.installed(key, &mut frame);
+        timing.installed(key, &mut frame, true);
         assert_eq!(timing.applied, [(key, earlier)]);
         timing.finish(&FxHashSet::default(), &mut frame);
         assert_eq!((frame.pipeline_n, frame.resident_n), (1, 0));
         timing.submit(key);
-        timing.installed(key, &mut frame);
+        timing.installed(key, &mut frame, true);
         assert_eq!(timing.applied, [(key, now)]);
         let resident = [key].into_iter().collect();
         timing.finish(&resident, &mut frame);
@@ -406,7 +488,7 @@ mod tests {
         timing.waiting.insert(key, Instant::now());
         timing.cancel_submission(key);
         assert!(timing.waiting.is_empty());
-        timing.installed(key, &mut frame);
+        timing.installed(key, &mut frame, true);
         assert_eq!(frame.pipeline_n, 0);
     }
 }

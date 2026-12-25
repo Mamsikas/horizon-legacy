@@ -137,6 +137,71 @@ The extra memory should be justified by lower work or better latency without
 worse tail frames, backlog or low system headroom. Check larger distances
 separately on HWVP before choosing a default.
 
+## Walk 3 results
+
+One walk per arm on `439afbc2a6`, GMA3150 at two chunks. D ran first,
+then C and E in the same process. Each covered 743.7–744.0 blocks in dry
+weather. All moving frames were present and the queues were empty at the
+finish. Means and percentiles below cover the moving interval only.
+
+| Metric | C, 24 MiB | D, batch | E, 48 MiB |
+| --- | ---: | ---: | ---: |
+| FPS / mean frame, ms | 20.63 / 48.48 | 20.18 / 49.57 | 20.84 / 47.99 |
+| p95 / p99, ms | 74.52 / 92.09 | 79.41 / 117.99 | 72.09 / 84.72 |
+| Frames over 100 ms / worst frame, ms | 19 / 160.24 | 51 / 425.22 | 2 / 110.39 |
+| Staged installations / synchronous conversions | 1,975 / 271 | 1,975 / 256 | 1,975 / 429 |
+| Mean staging submission to CPU installation, ms | 46.00 | 43.37 | 41.18 |
+| Mean backlog entry to CPU installation, ms | 85.63 | 88.59 | 80.45 |
+| Mean backlog entry to immediate VB upload, ms | 76.33 | 75.95 | 70.29 |
+| Immediate VB samples | 1,407 | 1,413 | 1,488 |
+| Converted MiB / share retained by bytes | 243.18 / 95.81% | 243.87 / 99.78% | 283.87 / 100% |
+| Fallback revisions / MiB | 105 / 10.19 | 6 / 0.53 | 0 / 0 |
+| Peak sampled raw pool / mean CPU mesh payload, MiB | 24.00 / 22.56 | 23.97 / 21.96 | 33.03 / 26.02 |
+| Pressure input / output, MiB | 118.51 / 21.07 | 131.44 / 23.42 | 0 / 0 |
+| Pressure worker elapsed, s | 2.34 | 2.63 | 0 |
+| Installed pressure outputs read again / installed | 98 / 1,362 | 176 / 1,549 | 0 / 0 |
+
+E is the next GMA control. It eliminated pressure compression at a mean
+increase of 3.45 MiB in CPU mesh payload over C. The lowest 5 s available
+physical memory sample across the three recordings was 657 MiB. Process
+RSS started at different levels. The test cannot size a pool for HWVP or
+a larger radius. D reclaimed space earlier and increased repeat reads.
+Keep its measurements for comparison and leave it out of E and F.
+
+Pressure work began only after 80 blocks in C and D. Of C's 19 frames
+above 100 ms, 18 occurred before this point. After 80 blocks, C and E
+averaged 46.60 and 46.75 ms with p99 of 80.23 and 80.47 ms. Mean backlog
+to CPU latency was 79.16 and 78.87 ms. E also processed more synchronous
+changes. The full-walk differences cannot establish a causal FPS gain.
+E's maximum individual backlog to CPU delay was 903 ms on a frame with
+one synchronous conversion and no staged completions.
+
+D had 20 frames with over 20 ms in dynamic entity submission, totalling
+1.69 s in that span. Neither later run had any. D's worst frame spent
+349 ms in block entity preparation, a separate issue. The captures did
+not time individual texture pages. A first-use cost is a hypothesis.
+
+## Walk 4 procedure
+
+Compare E and F on GMA3150 at two chunks. **Start a fresh client process
+for each arm.** Reconnecting alone can keep the shared pixel atlas warm.
+Use the same starting location, avoid visiting the route first, and
+keep the same settings and similar time at the starting point.
+
+1. Start `/profiler start client chunks_e`. Wait about 10 s, walk the usual
+   route, wait about 10 s, run `/profiler stop` and save the log and profile.
+2. Fully exit, restart the client and repeat with `/profiler start client chunks_f`.
+   Save the second log separately.
+
+Both use streamed delivery and 48 / 44 MiB retention. F initializes new
+main pages of the shared HUD and entity atlas with transparent black
+directly in the managed texture. This avoids a temporary RGBA buffer and
+a complete channel conversion. Compact page initialization, tile placement,
+sampling, geometry and upload priorities are unchanged. Existing pages
+are left alone. Compare the number and size of new pages and their time
+per MiB. A run with zero new pages cannot validate this change.
+
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -156,6 +221,26 @@ path immediately. Under sustained pressure B may have low coverage. Validate
 that case independently at longer distances on HWVP.
 
 ## Reading the capture
+
+- Version 4 records 30 game fields and 82 renderer fields. `main_pages`
+  counts initialized shared main pages at each endpoint. `direct_pages`
+  records the selected initialization path. `page_new_*` and `compact_new_*`
+  count attempts and time, including failures. `page_new_bytes` is requested
+  main page storage. Tile counters cover decode and patch calls for both
+  layouts. `pixel_prepare_us` includes these operations and the cleanup of
+  pending tiles. Independent picture atlases are outside this measurement.
+- `dynamic_pixel_us` measures the subset inside dynamic entity submission.
+  Compare with `dynamic_submit_us`, input vertices, draw calls and thread
+  cycles. Missing cycle samples add zero. CPU elapsed time inside a DX9
+  call may include driver waits. Nested timings overlap.
+- `sync_existing_n` and `sync_pending_n` count synchronous conversions that
+  replace known sections or queued submissions. Other synchronous conversions
+  include staging rejections. `sync_repeat_n` counts repeat keys since the
+  capture started or the column was last unloaded. It does not imply identical
+  contents. `sync_bytes` counts output vertex bytes. `sync_pipeline_*` is
+  the synchronous subset of `pipeline_*`. Subtract its time and count from
+  the totals for the staged subset. The two maxima are reported separately.
+  Direct edits outside the game backlog have no queue timestamp.
 
 - Version 3 adds 12 DX9 fields. `pressure_selected` counts scheduled revisions,
   `pressure_skipped` counts unprocessed extras when a command arrived.

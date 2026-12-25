@@ -6,10 +6,43 @@ use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
 const BLOCK_S: f64 = 5.0;
-const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us";
-const DX_COUNT: usize = 60;
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us";
+const COST_COUNT: usize = 19;
+const DX_COUNT: usize = 82;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
-const PART: usize = 36;
+const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + DX_COUNT));
+
+// Only the frame thread contributes here. Background conversions have
+// separate renderer counters and can overlap the spans below.
+fn span_costs<'a>(spans: impl IntoIterator<Item = (&'a str, f32)>) -> [u64; COST_COUNT] {
+    let mut costs = [0u64; COST_COUNT];
+    for (name, ms) in spans {
+        let at = match name {
+            "update_world" => 0,
+            "streaming_plan" => 1,
+            "streaming" => 2,
+            "upload_queue" => 3,
+            "poll_remote" => 4,
+            "tick" => 5,
+            "prepare" => 6,
+            "entities" => 7,
+            "eg_block_entities" => 8,
+            "eg_armor_stands" => 9,
+            "d3d9_dynamic_entity_submit" => 10,
+            "terrain translucent" => 11,
+            "tp_animate" => 12,
+            "d3d9_dynamic_entity_convert" => 13,
+            "d3d9_static_entity_build" => 14,
+            "d3d9_static_entity_fallback" => 15,
+            "d3d9_static_entity_submit" => 16,
+            "d3d9_mesh_atlas" => 17,
+            "d3d9_mesh_pack" => 18,
+            _ => continue,
+        };
+        costs[at] += (ms * 1000.).round() as u64;
+    }
+    costs
+}
 
 #[derive(Default)]
 struct Block {
@@ -60,7 +93,7 @@ impl Walk {
         }
     }
 
-    fn row(&mut self, game: [u64; 24], renderer: [u64; DX_COUNT]) {
+    fn row(&mut self, game: [u64; 11], costs: [u64; COST_COUNT], renderer: [u64; DX_COUNT]) {
         let b = &mut self.block;
         if self.lines.is_empty() {
             let _ = write!(
@@ -70,7 +103,7 @@ impl Walk {
             );
         }
         // Spread formatting over frames. Only the profiler file gets these rows.
-        for value in game.into_iter().chain(renderer) {
+        for value in game.into_iter().chain(costs).chain(renderer) {
             let _ = write!(self.lines, "{value},");
         }
         self.lines.pop();
@@ -159,6 +192,7 @@ impl Game<'_> {
             ChunkArm::Stream => 'C',
             ChunkArm::Reclaim => 'D',
             ChunkArm::Roomy => 'E',
+            ChunkArm::DirectPages => 'F',
         };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
@@ -166,7 +200,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=3 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=4 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -202,26 +236,7 @@ impl Game<'_> {
             | (u64::from(w.limit.is_none()) << 3)
             | (u64::from(cycles.is_none()) << 4)
             | (u64::from(w.last == w.started) << 5);
-        let mut costs = [0u64; 13];
-        for s in spans {
-            let at = match s.name {
-                "update_world" => 0,
-                "streaming_plan" => 1,
-                "streaming" => 2,
-                "upload_queue" => 3,
-                "poll_remote" => 4,
-                "tick" => 5,
-                "prepare" => 6,
-                "entities" => 7,
-                "eg_block_entities" => 8,
-                "eg_armor_stands" => 9,
-                "d3d9_dynamic_entity_submit" => 10,
-                "terrain translucent" => 11,
-                "tp_animate" => 12,
-                _ => continue,
-            };
-            costs[at] += (s.ms * 1000.).round() as u64;
-        }
+        let costs = span_costs(spans.iter().map(|s| (s.name, s.ms)));
         let (rain, thunder) = self.world.weather.levels(1.);
         w.block.max_rain = w.block.max_rain.max(rain);
         w.block.max_thunder = w.block.max_thunder.max(thunder);
@@ -242,20 +257,8 @@ impl Game<'_> {
                 u64::from(self.view_arriving),
                 cap,
                 flags,
-                costs[0],
-                costs[1],
-                costs[2],
-                costs[3],
-                costs[4],
-                costs[5],
-                costs[6],
-                costs[7],
-                costs[8],
-                costs[9],
-                costs[10],
-                costs[11],
-                costs[12],
             ],
+            costs,
             dx,
         );
         if now - w.started >= f64::from(w.number) * BLOCK_S {
@@ -349,9 +352,9 @@ mod tests {
         let mut w = Walk::new('A', 0.);
         let mut parts = Vec::new();
         for i in 0..PART + 1 {
-            let mut game = [u64::MAX; 24];
+            let mut game = [u64::MAX; 11];
             game[0] = i as u64;
-            w.row(game, [u64::MAX; DX_COUNT]);
+            w.row(game, [u64::MAX; COST_COUNT], [u64::MAX; DX_COUNT]);
             if w.block.n.is_multiple_of(PART) {
                 w.flush(|s| parts.push(s.to_owned()));
             }
@@ -365,10 +368,43 @@ mod tests {
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {
-                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + 60);
+                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + DX_COUNT);
                 assert!(row.starts_with(&format!("{},", part * PART + i)));
             }
         }
+    }
+
+    #[test]
+    fn frame_costs_are_summed_in_the_declared_columns() {
+        let mut w = Walk::new('F', 0.);
+        let costs = span_costs([
+            ("d3d9_static_entity_submit", 1.0),
+            ("d3d9_mesh_pack", 0.125),
+            ("d3d9_dynamic_entity_convert", 0.5),
+            ("d3d9_static_entity_build", 0.25),
+            ("d3d9_static_entity_fallback", 2.0),
+            ("d3d9_mesh_atlas", 1.5),
+            ("d3d9_dynamic_entity_convert", 0.25),
+            ("unrelated", 20.0),
+        ]);
+        w.row([0; 11], costs, [0; DX_COUNT]);
+        let (_, row) = w.lines.split_once(" samples=").unwrap();
+        let values: Vec<_> = FIELDS
+            .split(',')
+            .zip(row.split(','))
+            .filter(|(_, v)| *v != "0")
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("dynamic_convert_us", "750"),
+                ("static_build_us", "250"),
+                ("static_fallback_us", "2000"),
+                ("static_submit_us", "1000"),
+                ("sync_atlas_us", "1500"),
+                ("sync_pack_us", "125"),
+            ]
+        );
     }
 
     #[test]

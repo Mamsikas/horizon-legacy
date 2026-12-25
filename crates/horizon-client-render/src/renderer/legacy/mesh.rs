@@ -334,7 +334,7 @@ impl Renderer {
             })
         {
             self.pending_sections.insert(key, self.upload_ticket);
-        } else if let Err(error) = self.upload_section(key, mesh) {
+        } else if let Err(error) = self.upload_section(key, mesh, replace) {
             log::error!("D3D9 section {key:?}: {error}");
             self.pending_error = Some(format!("D3D9 section {key:?}: {error}"));
         }
@@ -373,7 +373,7 @@ impl Renderer {
         } else {
             mesh
         };
-        if let Err(error) = self.upload_section(key, &mesh) {
+        if let Err(error) = self.upload_section(key, &mesh, replace) {
             log::error!("D3D9 section {key:?}: {error}");
             self.pending_error = Some(format!("D3D9 section {key:?}: {error}"));
         }
@@ -411,7 +411,7 @@ impl Renderer {
                 s.convert_us += chunks::us(ready.conversion);
                 s.shadow_us += chunks::us(converted.shadow_time);
             }
-            let gpu = self.apply_converted(ready.key, converted);
+            let gpu = self.apply_converted(ready.key, converted, true);
             if let Some(s) = &mut self.chunks.frame {
                 let elapsed = chunks::us(ready.submitted.elapsed());
                 s.install_us += elapsed;
@@ -426,7 +426,7 @@ impl Renderer {
         self.upload_cpu += started.elapsed();
         Ok(())
     }
-    fn upload_section(&mut self, key: SectionKey, mesh: &SectionMesh) -> Result<()> {
+    fn upload_section(&mut self, key: SectionKey, mesh: &SectionMesh, replace: bool) -> Result<()> {
         if mesh.solid.is_empty() && mesh.translucent.is_empty() && mesh.block_entities.is_empty() {
             self.release_gpu_section(key);
             if let Some(old) = self.sections.remove(&key) {
@@ -464,10 +464,19 @@ impl Renderer {
         )?;
         if let (Some(s), Some(start)) = (&mut self.chunks.frame, started) {
             s.sync += 1;
+            s.sync_bytes += ready.gpu.bytes().len() as u64;
+            self.chunks.latency.sync_update(key, s);
+            if replace {
+                if self.sections.contains_key(&key) {
+                    s.sync_existing_n += 1;
+                } else {
+                    s.sync_pending_n += 1;
+                }
+            }
             s.sync_us += chunks::us(start.elapsed());
             s.sync_shadow_us += chunks::us(ready.shadow_time);
         }
-        let gpu = self.apply_converted(key, ready);
+        let gpu = self.apply_converted(key, ready, false);
         if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
             return Ok(());
         }
@@ -480,6 +489,7 @@ impl Renderer {
         &mut self,
         key: SectionKey,
         mut ready: convert::Converted,
+        staged: bool,
     ) -> convert::Upload {
         let defer = self.compactor.as_mut().is_some_and(|worker| {
             worker.shadow_queue.cancel(key);
@@ -565,7 +575,7 @@ impl Renderer {
         self.decoded_mesh_bytes += decoded_bytes;
         self.occlusion.set(key, visibility);
         if let Some(sample) = &mut self.chunks.frame {
-            self.chunks.latency.installed(key, sample);
+            self.chunks.latency.installed(key, sample, staged);
         }
         gpu
     }

@@ -12,6 +12,7 @@ pub enum ChunkArm {
     Stream,
     Reclaim,
     Roomy,
+    DirectPages,
 }
 #[cfg(not(all(windows, feature = "legacy-d3d9")))]
 pub use crate::gfx::Renderer;
