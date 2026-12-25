@@ -29,7 +29,7 @@ pub use frame_timer::FrameTimer;
 #[cfg(windows)]
 mod thread_time;
 #[cfg(windows)]
-pub use thread_time::{system_cpu_ticks, thread_cpu_time, thread_cycles};
+pub use thread_time::{memory_headroom, system_cpu_ticks, thread_cpu_time, thread_cycles};
 
 mod atlas;
 pub use atlas::{AtlasLayout, AtlasSet, AtlasUv};
@@ -42,7 +42,9 @@ pub use solid_edges::{EdgeGroups, SolidEdges};
 mod solid_faces;
 pub use solid_faces::{SolidFaceBands, SolidWindow};
 mod geometry;
-pub use geometry::{IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, Vertex, fog_interval};
+pub use geometry::{
+    IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, ShadowReads, Vertex, fog_interval,
+};
 mod preferences;
 pub use preferences::{ColorDepth, Preferences, VertexProcessing};
 #[cfg(any(windows, test))]

@@ -79,6 +79,64 @@ validate tickets on the render thread and share the same per-frame arrival
 batching. Compare publication delays, bursts of uploads and tail frames.
 The 4.93 seconds in B include worker waits that overlap gameplay.
 
+## Walk 2 results
+
+The second pair used `2e33fcbd8a`, the same GMA3150 settings and dry weather.
+C ran first. Both had about 10 s stationary at each end. Only moving intervals
+are shown, except for RSS which is sampled over the whole recording.
+
+| Metric | B, batched | C, streamed |
+| --- | ---: | ---: |
+| Distance, blocks | 744.72 | 744.34 |
+| FPS / mean frame, ms | 20.35 / 49.14 | 20.44 / 48.93 |
+| Median / p95 / p99, ms | 47.40 / 73.01 / 86.30 | 47.44 / 73.67 / 85.64 |
+| Frames above 100 ms / worst frame, ms | 6 / 162.91 | 5 / 239.68 |
+| Worker time publishing results, s | 4.57 | 0.01 |
+| Mean staging submission to CPU installation, ms | 62.82 | 39.27 |
+| Mean backlog entry to CPU installation, ms (samples) | 114.33 (2,192) | 83.43 (2,232) |
+| Mean backlog entry to immediate VB upload, ms (samples) | 84.97 (1,235) | 74.53 (1,358) |
+| Retained bytes as a share of arrivals | 93.71% | 96.39% |
+| Fallback revisions / MiB | 118 / 14.92 | 81 / 8.56 |
+| Recompressed MiB / worker elapsed seconds | 115.67 / 2.25 | 119.65 / 2.33 |
+| Maximum 5 s RSS sample, MiB | 810.94 | 812.73 |
+
+Backlog to CPU installation improved in 20 of 23 complete 32-block segments,
+immediate VB arrival in 16 and mean frame time in 11. These are segments of
+one pair. Both queues drained. The immediate VB subset differs, so subtracting
+the averages cannot estimate time in the driver. The worst C frame included
+125 ms of dynamic entity submission and zero measured chunk upload time.
+C becomes the provisional control for section latency. Frame pacing remains open.
+
+## Walk 3 procedure
+
+Use the Win7 DX9 client at two chunks on the GMA3150. Keep the same VSync,
+FPS limit, weather where possible and other settings. Use a fresh connection
+at the same starting point per capture. Start the command, remain still for
+about 10 s, walk the same route in the same direction, stand for about 10 s,
+then run `/profiler stop`. Save all three profiles and the client log.
+
+| Order | Command | Raw limit / pressure threshold | Old revisions per quiet frame |
+| --- | --- | ---: | ---: |
+| 1 | `/profiler start client chunks_d` | 24 / 20 MiB | Up to four |
+| 2 | `/profiler start client chunks_c` | 24 / 20 MiB | One |
+| 3 | `/profiler start client chunks_e` | 48 / 44 MiB | One |
+
+Compare D and E separately against C. D checks whether small old sections
+can be compressed fast enough to absorb bursts. The oldest is always eligible
+even above 256 KiB. Extra sections must fit both the 256 KiB total and the
+excess above threshold. The worker checks the command queue between sections
+and leaves skipped revisions eligible. The whole group uses one job and one
+result slot. The regular edit queue still takes priority.
+
+E tests how much compression and decoding can be avoided with more RAM.
+The limit is a ceiling on shared allocations, with no up-front allocation.
+C peaked at 33.20 MiB of live vertex data expressed in the full 32-byte layout.
+This excludes queued results and capacity slack. The 8.56 MiB of fallback
+traffic in C accumulated across 24 frames and cannot size the pool on its own.
+The extra memory should be justified by lower work or better latency without
+worse tail frames, backlog or low system headroom. Check larger distances
+separately on HWVP before choosing a default.
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -88,16 +146,33 @@ and leaves already loaded sections as they are. Stopping restores the original
 policy for new submissions. Live buffers expire naturally. No arm changes
 settings, geometry, visibility, the upload queue limits or when edits can display.
 
-The 24 MiB cap counts capacity and allocation metadata for shared vertex
+The cap counts capacity and allocation metadata for shared vertex
 buffers until their last owner releases them. It is independent of render
-distance and is separate from total process RSS. When above 20 MiB the existing
-worker can compress one old revision at a time between bursts. Staged jobs,
+distance and is separate from total process RSS. Above the pressure threshold,
+the existing worker can compress old revisions between bursts. Staged jobs,
 ordinary deferred edits and active compaction take precedence. A replaced
 section rejects a stale compression result. Full storage uses A's lossless
 path immediately. Under sustained pressure B may have low coverage. Validate
 that case independently at longer distances on HWVP.
 
 ## Reading the capture
+
+- Version 3 adds 12 DX9 fields. `pressure_selected` counts scheduled revisions,
+  `pressure_skipped` counts unprocessed extras when a command arrived.
+  `pressure_n`, `pressure_bytes` and `pressure_output_bytes` include stale
+  work. `pressure_installed_n/bytes` count accepted revisions and their input
+  bytes only. Scheduling and completion can fall in different frames.
+  `deferred_pending_bytes` and `upload_reserved_bytes` sample queued edit
+  work and admitted upload charges at frame end.
+- `cooled_first_n/bytes` counts the first successful CPU read of each installed
+  pressure output, `cooled_read_n/bytes` counts all such reads, both in original
+  encoded bytes. These include page assembly even if a later upload is skipped.
+  Old revisions still live at the end may be read later. The counters exclude
+  ordinary fallback, initial world data and direct use of a resident GPU buffer.
+- Version 3 samples available physical RAM, remaining commit and unreserved
+  process address space in bytes alongside RSS every five seconds and at
+  the final partial block. All three are zero if Windows could not report
+  them. They cannot rule out shorter spikes or address-space fragmentation.
 
 - Version 2 adds two overlapping latency measurements for nonempty meshes.
   Both begin on entry to the game upload backlog, after upstream meshing.

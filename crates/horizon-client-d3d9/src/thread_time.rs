@@ -1,7 +1,8 @@
-//! Sampled CPU consumption, separate from wall time spent inside driver calls.
+//! Sampled CPU and memory counters, separate from wall time spent inside driver calls.
 use std::time::Duration;
 use windows::Win32::{
     Foundation::FILETIME,
+    System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
     System::Threading::{GetCurrentThread, GetSystemTimes, GetThreadTimes},
     System::WindowsProgramming::QueryThreadCycleTime,
 };
@@ -55,4 +56,21 @@ pub fn system_cpu_ticks() -> Option<(u64, u64)> {
     }
     let total = ticks(kernel) + ticks(user);
     Some((total.saturating_sub(ticks(idle)), total))
+}
+
+/// Available physical RAM, remaining commit available to the process and
+/// unreserved virtual address space in bytes. The latter can be fragmented.
+pub fn memory_headroom() -> Option<[u64; 3]> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the synchronous Win32 query fills this local structure whose
+    // length field matches its size on both Win7 targets.
+    unsafe { GlobalMemoryStatusEx(&mut status).ok()? };
+    Some([
+        status.ullAvailPhys,
+        status.ullAvailPageFile,
+        status.ullAvailVirtual,
+    ])
 }

@@ -161,7 +161,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in ["chunks_a", "chunks_b", "chunks_c"] {
+        for command in ["chunks_a", "chunks_b", "chunks_c", "chunks_d", "chunks_e"] {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
@@ -938,6 +938,8 @@ impl Game<'_> {
                 "chunks_a" => return self.start_chunks(ChunkArm::Main),
                 "chunks_b" => return self.start_chunks(ChunkArm::Retain),
                 "chunks_c" => return self.start_chunks(ChunkArm::Stream),
+                "chunks_d" => return self.start_chunks(ChunkArm::Reclaim),
+                "chunks_e" => return self.start_chunks(ChunkArm::Roomy),
                 _ => {}
             }
         }

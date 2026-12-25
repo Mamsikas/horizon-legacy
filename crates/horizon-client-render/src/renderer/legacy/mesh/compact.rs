@@ -34,8 +34,8 @@ struct DecodeStats {
 pub(super) enum Work {
     Compact(Job),
     Upload(upload::Job),
-    Shadow(shadows::Job),
-    ReleaseShadow(Arc<dx::MeshData>),
+    Shadow(shadows::Batch),
+    ReleaseShadow(shadows::Released),
     #[cfg(feature = "legacy-d3d9-dev")]
     PackVisible(visible_pack::Job),
 }
@@ -49,7 +49,7 @@ pub(in super::super) struct Compactor {
     pub(super) upload_quota: Arc<AtomicUsize>,
     pub(super) upload_count: Arc<AtomicUsize>,
     pub(super) upload_epoch: Arc<AtomicUsize>,
-    pub(super) shadow_done: Receiver<shadows::Ready>,
+    pub(super) shadow_done: Receiver<shadows::Finished>,
     pub(super) shadow_queue: dx::ShadowQueue<SectionKey>,
     pub(super) shadow_busy: bool,
     pub(super) shadow_stats: [u64; 3],
@@ -88,7 +88,11 @@ impl Compactor {
                 while let Some(work) = next.take().or_else(|| input.recv().ok()) {
                     let job = match work {
                         Work::Shadow(job) => {
-                            if shadows.send(shadows::prepare(job, &mut scratch)).is_err() {
+                            let finished = shadows::prepare(job, &mut scratch, || {
+                                next = input.try_recv().ok();
+                                next.is_some()
+                            });
+                            if shadows.send(finished).is_err() {
                                 break;
                             }
                             continue;

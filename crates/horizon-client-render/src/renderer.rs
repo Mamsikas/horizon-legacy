@@ -10,13 +10,15 @@ pub enum ChunkArm {
     Main,
     Retain,
     Stream,
+    Reclaim,
+    Roomy,
 }
 #[cfg(not(all(windows, feature = "legacy-d3d9")))]
 pub use crate::gfx::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 pub use horizon_client_d3d9::benchmark as dx9_benchmark;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks, thread_cycles};
+pub use horizon_client_d3d9::{FrameTimer, memory_headroom, system_cpu_ticks, thread_cycles};
 #[cfg(all(
     windows,
     feature = "legacy-d3d9",

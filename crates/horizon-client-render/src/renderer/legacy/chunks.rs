@@ -4,12 +4,41 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const LIMIT: usize = 24 << 20;
-// Leave 4 MiB for bursts. At long view distances, old sections may stay
-// resident long after the last use of their uncompressed vertices.
-const HIGH_WATER: usize = 20 << 20;
+const ROOMY_LIMIT: usize = 48 << 20;
+const HEADROOM: usize = 4 << 20;
+pub(super) const MAX_RECLAIM: usize = 4;
+pub(super) const RECLAIM_BYTES: usize = 256 << 10;
+
+#[derive(Clone, Copy)]
+pub(super) struct Policy {
+    pub limit: usize,
+    pub batch: usize,
+}
+impl Policy {
+    fn new(mode: ChunkArm) -> Self {
+        Self {
+            limit: if mode == ChunkArm::Roomy {
+                ROOMY_LIMIT
+            } else {
+                LIMIT
+            },
+            batch: if mode == ChunkArm::Reclaim {
+                MAX_RECLAIM
+            } else {
+                1
+            },
+        }
+    }
+
+    pub fn high(self) -> usize {
+        self.limit - HEADROOM
+    }
+}
 
 pub(super) struct Run {
     pub stream: bool,
+    pub policy: Policy,
+    pub reads: Arc<dx::ShadowReads>,
     pub budget: Option<Arc<dx::ShadowBudget>>,
     pub send_us: AtomicU64,
 }
@@ -90,17 +119,6 @@ impl Default for Trial {
     }
 }
 
-impl Trial {
-    pub fn oldest_under_pressure(&self) -> Option<(u64, SectionKey)> {
-        if self.run.as_ref()?.budget.as_ref()?.used() <= HIGH_WATER {
-            return None;
-        }
-        self.retained
-            .first_key_value()
-            .map(|(&rev, &key)| (rev, key))
-    }
-}
-
 // Keep the serialized order and the profile's field names in one place.
 macro_rules! sample {
     ($($key:ident),+ $(,)?) => {
@@ -108,7 +126,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 48] { [$(self.$key),+] }
+            fn values(self) -> [u64; 60] { [$(self.$key),+] }
         }
     };
 }
@@ -162,6 +180,18 @@ sample!(
     resident_n,
     resident_us,
     resident_max_us,
+    pressure_n,
+    pressure_output_bytes,
+    pressure_installed_n,
+    pressure_installed_bytes,
+    pressure_selected,
+    pressure_skipped,
+    deferred_pending_bytes,
+    upload_reserved_bytes,
+    cooled_first_n,
+    cooled_first_bytes,
+    cooled_read_n,
+    cooled_read_bytes,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -199,16 +229,26 @@ impl Renderer {
     }
 
     pub fn dx9_chunks_baseline_ready(&self) -> bool {
-        // A queued B/C job may reserve storage even after the recording ends.
+        // A queued retention job may reserve storage even after the recording ends.
         Arc::strong_count(&self.chunks.budget) == 1 && self.chunks.budget.used() == 0
     }
 
     pub fn set_dx9_chunks(&mut self, arm: Option<ChunkArm>) {
+        // Never replace a quota while a worker or a live upload still owns it.
+        // Stopping keeps the old quota for the rejoin check.
+        if let Some(mode) = arm {
+            if !self.dx9_chunks_baseline_ready() {
+                return;
+            }
+            self.chunks.budget = Arc::new(dx::ShadowBudget::new(Policy::new(mode).limit));
+        }
         self.chunks.latency = Latency::default();
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
-                stream: mode == ChunkArm::Stream,
+                stream: matches!(mode, ChunkArm::Stream | ChunkArm::Reclaim | ChunkArm::Roomy),
+                policy: Policy::new(mode),
+                reads: Arc::default(),
                 budget: (mode != ChunkArm::Main).then(|| Arc::clone(&self.chunks.budget)),
                 send_us: AtomicU64::new(0),
             })
@@ -216,6 +256,11 @@ impl Renderer {
     }
 
     pub fn dx9_chunk_info(&self) -> String {
+        let config = self
+            .chunks
+            .run
+            .as_ref()
+            .map_or(Policy::new(ChunkArm::Main), |run| run.policy);
         let delivery = if self.chunks.run.as_ref().is_some_and(|run| run.stream) {
             "stream"
         } else {
@@ -227,7 +272,7 @@ impl Renderer {
             None => "off",
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={LIMIT} shadow_high={HIGH_WATER} shadow_used={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -240,14 +285,17 @@ impl Renderer {
             self.device.exclusive_active(),
             self.compactor.is_some(),
             self.mesh_budget,
+            config.limit,
+            config.high(),
+            config.batch,
             self.chunks.budget.used(),
             Sample::fields()
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 48] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 60] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 48];
+            return [0; 60];
         };
         let mut out = std::mem::take(frame);
         out.mesh_cpu_bytes = self.mesh_bytes;
@@ -258,6 +306,16 @@ impl Renderer {
         out.reach = u64::from(self.occlusion.reach().is_some());
         out.resets = self.device.resets;
         out.send_us = run.send_us.swap(0, Ordering::Relaxed);
+        if let Some(worker) = &self.compactor {
+            out.deferred_pending_bytes = worker.shadow_status().1 as u64;
+            out.upload_reserved_bytes = worker.reserved_uploads() as u64;
+        }
+        [
+            out.cooled_first_n,
+            out.cooled_first_bytes,
+            out.cooled_read_n,
+            out.cooled_read_bytes,
+        ] = run.reads.take();
         out.values()
     }
 
@@ -288,6 +346,25 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_changes_only_one_storage_parameter_per_variant() {
+        let base = Policy::new(ChunkArm::Stream);
+        let reclaim = Policy::new(ChunkArm::Reclaim);
+        let roomy = Policy::new(ChunkArm::Roomy);
+        assert_eq!(
+            (base.limit, base.high(), base.batch),
+            (24 << 20, 20 << 20, 1)
+        );
+        assert_eq!(
+            (reclaim.limit, reclaim.high(), reclaim.batch),
+            (base.limit, base.high(), 4)
+        );
+        assert_eq!(
+            (roomy.limit, roomy.high(), roomy.batch),
+            (48 << 20, 44 << 20, base.batch)
+        );
+    }
 
     #[test]
     fn a_queued_replacement_cannot_change_the_age_of_an_older_result() {

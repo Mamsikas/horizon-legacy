@@ -1,14 +1,15 @@
 //! One manual server walk, one DX9 policy. The completed frame interval
 //! includes this frame's streaming and draw work, even on an upload spike.
 use super::*;
-use horizon_client::renderer::{ChunkArm, thread_cycles};
+use horizon_client::renderer::{ChunkArm, memory_headroom, thread_cycles};
 use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
 const BLOCK_S: f64 = 5.0;
 const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us";
-// At most 40 * (24 + 48) * 21 bytes even for all u64::MAX values.
-const PART: usize = 40;
+const DX_COUNT: usize = 60;
+// Stay below the 64 KiB mark limit including header and 21 bytes per value.
+const PART: usize = 36;
 
 #[derive(Default)]
 struct Block {
@@ -59,7 +60,7 @@ impl Walk {
         }
     }
 
-    fn row(&mut self, game: [u64; 24], renderer: [u64; 48]) {
+    fn row(&mut self, game: [u64; 24], renderer: [u64; DX_COUNT]) {
         let b = &mut self.block;
         if self.lines.is_empty() {
             let _ = write!(
@@ -156,6 +157,8 @@ impl Game<'_> {
             ChunkArm::Main => 'A',
             ChunkArm::Retain => 'B',
             ChunkArm::Stream => 'C',
+            ChunkArm::Reclaim => 'D',
+            ChunkArm::Roomy => 'E',
         };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
@@ -163,7 +166,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=2 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count=48"),
+            format!("DX9 chunks suite v=3 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -290,11 +293,12 @@ impl Game<'_> {
             -1
         };
         let rss = horizon_threads::process_memory::resident_bytes().map_or(-1, i128::from);
+        let [phys, commit, address] = memory_headroom().unwrap_or_default();
         // Streamed buffers are separate and not counted by the static sound cache.
         let audio_streams = self.audio.engine.used_channels()[1];
         let audio_cache_bytes = self.audio.cache_stats().1;
         let mut line = format!(
-            "DX9 chunks block arm={arm} block={number} partial={partial} elapsed={elapsed:.6} n={} parts={} wall_us={} worst_us={} distance_mm={distance_mm} crossings={} peak_pending={} mesh_jobs={jobs} worker_ns={ns} dirty={} rss={rss} rain={:.3} thunder={:.3} audio_streams={audio_streams} stream_frames={} audio_cache_bytes={audio_cache_bytes} effective_chunks={} terrain_chunks={}",
+            "DX9 chunks block arm={arm} block={number} partial={partial} elapsed={elapsed:.6} n={} parts={} wall_us={} worst_us={} distance_mm={distance_mm} crossings={} peak_pending={} mesh_jobs={jobs} worker_ns={ns} dirty={} rss={rss} available_phys_bytes={phys} available_commit_bytes={commit} available_virtual_bytes={address} rain={:.3} thunder={:.3} audio_streams={audio_streams} stream_frames={} audio_cache_bytes={audio_cache_bytes} effective_chunks={} terrain_chunks={}",
             b.n,
             b.parts,
             b.wall_us,
@@ -347,7 +351,7 @@ mod tests {
         for i in 0..PART + 1 {
             let mut game = [u64::MAX; 24];
             game[0] = i as u64;
-            w.row(game, [u64::MAX; 48]);
+            w.row(game, [u64::MAX; DX_COUNT]);
             if w.block.n.is_multiple_of(PART) {
                 w.flush(|s| parts.push(s.to_owned()));
             }
@@ -361,7 +365,7 @@ mod tests {
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {
-                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + 48);
+                assert_eq!(row.split(',').count(), FIELDS.split(',').count() + 60);
                 assert!(row.starts_with(&format!("{},", part * PART + i)));
             }
         }

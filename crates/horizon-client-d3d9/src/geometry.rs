@@ -1,5 +1,8 @@
 //! Lossless CPU shadows and quad index batches, independent of COM/Windows.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
@@ -55,12 +58,44 @@ pub(crate) fn staged_quad_range(
     Some(((first + range.start) as i32, range.end - range.start))
 }
 
+/// One capture's successful decodes of previously evicted raw revisions.
+/// Draining and recording share a lock so a frame boundary cannot separate
+/// a read from its byte count, even during concurrent page assembly.
+#[derive(Default)]
+pub struct ShadowReads(Mutex<[u64; 4]>);
+
+impl ShadowReads {
+    /// First reads, their raw bytes, all reads, all raw bytes since the last drain.
+    pub fn take(&self) -> [u64; 4] {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+struct TrackedShadow {
+    bytes: Vec<u8>,
+    reads: Arc<ShadowReads>,
+    seen: AtomicBool,
+}
+
+impl TrackedShadow {
+    fn record(&self, bytes: u64) {
+        let mut counts = self.reads.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.seen.swap(true, Ordering::Relaxed) {
+            counts[0] += 1;
+            counts[1] += bytes;
+        }
+        counts[2] += 1;
+        counts[3] += bytes;
+    }
+}
+
 // The upload and its CPU shadow can share one immutable allocation either
 // until deferred compression finishes or for the entire section lifetime.
 // Compression always produces owned bytes.
 enum ShadowBytes {
     Local(Vec<u8>),
     Shared(std::sync::Arc<crate::EncodedVertices>),
+    Tracked(Box<TrackedShadow>),
 }
 impl std::ops::Deref for ShadowBytes {
     type Target = [u8];
@@ -68,6 +103,7 @@ impl std::ops::Deref for ShadowBytes {
         match self {
             Self::Local(bytes) => bytes,
             Self::Shared(source) => source.bytes(),
+            Self::Tracked(shadow) => &shadow.bytes,
         }
     }
 }
@@ -80,6 +116,20 @@ pub struct MeshData {
     encoding: crate::VertexEncoding,
 }
 impl MeshData {
+    /// Attach diagnostics to the worker's pressure output before publication.
+    /// Move its owned buffer without retaining the old upload or its reservation.
+    pub fn track_pressure_reads(&mut self, reads: &Arc<ShadowReads>) {
+        if !self.pending
+            && let ShadowBytes::Local(bytes) = &mut self.bytes
+        {
+            self.bytes = ShadowBytes::Tracked(Box::new(TrackedShadow {
+                bytes: std::mem::take(bytes),
+                reads: reads.clone(),
+                seen: AtomicBool::new(false),
+            }));
+        }
+    }
+
     /// Retain the original upload allocation for compaction and device recovery.
     /// On pressure, return the untouched input for the ordinary compression path.
     pub fn try_retain(
@@ -233,6 +283,9 @@ impl MeshData {
             }
         } else {
             dest.copy_from_slice(&self.bytes);
+        }
+        if let ShadowBytes::Tracked(shadow) = &self.bytes {
+            shadow.record(dest.len() as u64);
         }
         Ok(())
     }
@@ -647,6 +700,44 @@ mod tests {
             page.append_mesh(&section).unwrap();
             assert_eq!(page.bytes(), expected);
         }
+    }
+
+    #[test]
+    fn pressure_reads_count_each_revision_once_across_threads_and_frames() {
+        use crate::{EncodedVertices, ShadowBudget};
+        let reads = Arc::new(ShadowReads::default());
+        let budget = ShadowBudget::new(1 << 20);
+        let gpu = EncodedVertices::new(&[bytemuck::Zeroable::zeroed(); 68], true);
+        let expected = gpu.bytes().to_vec();
+        let bytes = expected.len() as u64;
+        let (upload, source) = MeshData::try_retain(gpu, &budget).ok().unwrap();
+        let encode = || {
+            let mut output = source.compress_retained(&mut Vec::new()).unwrap();
+            output.track_pressure_reads(&reads);
+            output
+        };
+        let first = encode();
+        let second = encode();
+        drop((upload, source));
+        assert_eq!(budget.used(), 0);
+        assert!(first.bytes() < bytes);
+        assert!(first.decode_bytes(&mut [], false).is_err());
+        assert_eq!(reads.take(), [0; 4]);
+
+        let decode = |mesh: &MeshData, material| {
+            let mut out = vec![0xff; expected.len()];
+            mesh.decode_bytes(&mut out, material).unwrap();
+            assert_eq!(out, expected);
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| decode(&first, true));
+            scope.spawn(|| decode(&first, false));
+        });
+        assert_eq!(reads.take(), [1, bytes, 2, 2 * bytes]);
+        decode(&first, false);
+        decode(&second, true);
+        assert_eq!(reads.take(), [1, bytes, 2, 2 * bytes]);
+        assert_eq!(reads.take(), [0; 4]);
     }
 
     #[test]
