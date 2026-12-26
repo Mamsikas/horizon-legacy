@@ -597,6 +597,14 @@ pub(super) fn load_resources(
             UiResources::server(source)
         } else {
             UiResources::load(source).map(|ui| {
+                // Only the background menu loader with a confirmed DX9 device.
+                // This atlas goes into the game when the loading screen hands off.
+                #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
+                if menu && progress.d3d9.load(Ordering::Relaxed) {
+                    ui.atlas
+                        .font
+                        .dx9_prepare_unihex(settings.force_unicode, settings.japanese_glyphs);
+                }
                 ui.with_splashes(
                     source,
                     vanilla_root,

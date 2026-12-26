@@ -268,6 +268,67 @@ rectangles, time in native calls, packing overhead, total frame tails,
 section latency and memory together. Count the 161-block spike in full
 route statistics and report it separately as well.
 
+## Walk 5 results
+
+The two cold Atom N455 / GMA3150 walks on `3858242a56` used two chunks,
+SWVP, identical graphics settings and clear weather. Moving windows
+cover 742.96 and 744.89 blocks. The attached client log covers G.
+Both profiles include frame timings, graphics and startup state of the atlas.
+
+| Moving metric | F, separate patches | G, adjacent patches |
+| --- | ---: | ---: |
+| FPS / mean frame, ms | 20.38 / 49.06 | 20.57 / 48.61 |
+| Median / p95 / p99, ms | 45.52 / 75.30 / 97.78 | 46.81 / 74.59 / 90.49 |
+| Frames over 100 / 150 ms | 28 / 16 | 11 / 4 |
+| Total wall time above 100 ms per frame, ms | 2,051 | 699 |
+| Worst frame / Unihex within that frame, ms | 424.36 / 351.41 | 385.53 / 312.50 |
+| All updated tiles / rectangles | 361 / 361 | 375 / 179 |
+| Dynamic submission / strip packing, ms | 6,265 / 0 | 4,928 / 20 |
+| Staged installs / synchronous replacements | 1,974 / 364 | 1,975 / 266 |
+| Worker submission to installation, ms | 43.91 | 40.59 |
+| Backlog to installation, all / staged only, ms | 89.20 / 99.72 | 95.60 / 101.23 |
+| Backlog to immediate VB, ms (samples) | 81.12 (1,459) | 75.92 (1,378) |
+| Peak raw pool / peak sampled RSS, MiB | 33.72 / 728.97 | 32.49 / 668.35 |
+
+Keep G. For frames updating at least seven tiles on an already allocated
+compact page, 21 of 21 exceeded 100 ms in F versus 1 of 14 in G. Median
+CPU time in DrawIndexedPrimitiveUP fell from 70.67 to 4.11 ms and median
+whole frame from 158.73 to 81.58 ms in that subset. These calls can wait
+on the driver. The profiles do not expose internal driver transfers.
+At 225.5 blocks G still issued 12 compact patches and allocated a main
+page. At 26.4 blocks G needed only one compact patch but the first use
+of the 16 MiB page still took 176 ms in UP calls.
+
+Both runs had one lazy Unihex load near block 161. It accounted for
+351.41 of 355.00 and 312.50 of 315.29 ms in block entity preparation.
+The runs differ in update counts and timings. Neither a general FPS
+change nor a gain in section loading speed is established. Both upload
+queues drained without storage pressure. Some sections in G took more
+than a second from backlog to installation even away from texture spikes.
+
+## Walk 6 procedure
+
+Run **one** fresh launch on the same GMA3150, two chunks. Use
+`/profiler start client chunks_g`, wait about 10 s, walk the usual route,
+wait another 10 s, then `/profiler stop`. Save the profile and the log from
+startup. Check the signs around the usual hitch for missing or shifted text.
+
+Use the G recording from Walk 5 as the cold reference. This build prepares
+the default font's first active Unihex fallback on the existing menu resource
+worker after DX9 selection. This happens before any profiler command, for
+every arm. Switching arms or reconnecting cannot reproduce the old baseline.
+The terrain and tile policies stay at G. Check preparation time and memory
+alongside the lookup count near the sign. A run without a lookup cannot
+establish the benefit.
+
+The table stores only populated codepoint pages and original-width rows.
+Glyphs keep their provider order, filters, width overrides and ordinary
+on-demand placement. The table belongs to the font's resource generation.
+The trial retains up to 8 MiB of table data including index capacity, even
+when a session never needs it. Temporary archive and decode memory is extra.
+Missing DX9 confirmation, unsuitable packs and failed reads retain the
+lazy path. Resource reloads outside this startup path also remain lazy.
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -288,6 +349,20 @@ that case independently at longer distances on HWVP.
 
 ## Reading the capture
 
+- Version 6 records 41 game fields and 97 renderer fields. `hex_glyphs`,
+  `hex_bytes` and `hex_build_us` describe a successfully prepared table.
+  All three are zero when unavailable. `hex_lookup_n` and `hex_lookup_us`
+  cover prepared table probes, including misses. `unihex_us` still times
+  lazy loads. These measurements exclude rasterization.
+- For nonempty game upload passes `admit_before_n` sums lengths after
+  merging arrivals and `admit_n` counts popped meshes, including empty ones.
+  `admit_auto_us` sums auto budgets. The five remaining `admit_*` counts
+  identify drain, worker capacity, time, count and byte stops. They add
+  across passes. The same waiting mesh can contribute to multiple lengths.
+- `waiting_n` and `waiting_oldest_us` sample tracked nonempty meshes still
+  waiting at frame end. `dispatch_n`, `dispatch_wait_us` and `dispatch_max_us`
+  measure backlog to admission for tracked meshes dispatched this frame.
+  A newer revision resets the clock. Completions can occur on a later frame.
 - Version 5 records 31 game fields and 92 renderer fields. `unihex_us` times
   lazy font table loads anywhere on the DX9 frame thread. It may overlap
   block entity preparation. `grouped_tiles` identifies the patch policy.

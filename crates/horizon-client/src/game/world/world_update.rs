@@ -3,6 +3,16 @@
 //! and block entities saved out first); and far terrain (`prepare_lod`, `clear_lod`).
 use super::*;
 
+// Index order matches the DX9 walk's admission counters.
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub(super) enum UploadStop {
+    Drained,
+    WorkerFull,
+    AutoTime,
+    Count,
+    Bytes,
+}
+
 impl Game<'_> {
     pub(super) fn clear_lod(&mut self) {
         // The samplers waiting on the server stop first: dropping the far
@@ -368,22 +378,36 @@ impl Game<'_> {
                 // time, more with a backlog, at most 2 ms; at least one goes): a burst
                 // of finished meshes spreads over frames, nearest first.
                 let auto = (!budgeted).then(|| self.upload_pace.budget(pending.len(), arriving));
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                let mut stop = UploadStop::Drained;
                 let started = Instant::now();
                 let upload_span = horizon_client::spans::guard("upload_queue");
                 while let Some((_key, mesh)) = pending.last() {
                     #[cfg(all(windows, feature = "legacy-d3d9"))]
                     if !renderer.upload_room(*_key, mesh) {
+                        stop = UploadStop::WorkerFull;
                         break;
                     }
                     if auto.is_some_and(|time| count > 0 && started.elapsed() >= time) {
+                        #[cfg(all(windows, feature = "legacy-d3d9"))]
+                        {
+                            stop = UploadStop::AutoTime;
+                        }
                         break;
                     }
                     let size = ((mesh.solid.len() + mesh.translucent.len())
                         * std::mem::size_of::<horizon_client::mesher::TerrainVertex>())
                         as u64;
-                    if (limit > 0 && count >= limit)
-                        || (budget > 0 && bytes > 0 && bytes + size > budget)
-                    {
+                    let at_limit = limit > 0 && count >= limit;
+                    if at_limit || (budget > 0 && bytes > 0 && bytes + size > budget) {
+                        #[cfg(all(windows, feature = "legacy-d3d9"))]
+                        {
+                            stop = if at_limit {
+                                UploadStop::Count
+                            } else {
+                                UploadStop::Bytes
+                            };
+                        }
                         break;
                     }
                     let (key, mesh) = pending.pop().expect("checked above");
@@ -402,6 +426,11 @@ impl Game<'_> {
                     bytes += size;
                 }
                 drop(upload_span);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if self.profile.recording_chunks() && (count != 0 || !pending.is_empty()) {
+                    self.profile
+                        .chunk_admission(pending.len() + count, count, auto, stop);
+                }
                 self.streaming.free(spent);
             }
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));

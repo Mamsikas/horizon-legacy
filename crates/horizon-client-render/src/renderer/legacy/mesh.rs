@@ -352,8 +352,8 @@ impl Renderer {
         self.upload_ticket = self.upload_ticket.wrapping_add(1);
         let replace =
             self.sections.contains_key(&key) || self.pending_sections.remove(&key).is_some();
-        if self.chunks.frame.is_some() {
-            self.chunks.latency.submit(key);
+        if let Some(sample) = &mut self.chunks.frame {
+            self.chunks.latency.submit(key, started, sample);
         }
         let mesh = if !replace && let Some(worker) = &self.compactor {
             match worker.try_upload_owned(

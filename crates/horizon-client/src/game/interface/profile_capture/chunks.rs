@@ -6,11 +6,12 @@ use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
 const BLOCK_S: f64 = 5.0;
-const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us";
-const COST_COUNT: usize = 20;
-const DX_COUNT: usize = 92;
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
+const COST_COUNT: usize = 22;
+const ADMISSION_COUNT: usize = 8;
+const DX_COUNT: usize = 97;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
-const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + DX_COUNT));
+const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
 
 // Only the frame thread contributes here. Background conversions have
 // separate renderer counters and can overlap the spans below.
@@ -38,6 +39,10 @@ fn span_costs<'a>(spans: impl IntoIterator<Item = (&'a str, f32)>) -> [u64; COST
             "d3d9_mesh_atlas" => 17,
             "d3d9_mesh_pack" => 18,
             "dx9_walk_unihex" => 19,
+            "dx9_walk_hex_lookup" => {
+                costs[20] += 1;
+                21
+            }
             _ => continue,
         };
         costs[at] += (ms * 1000.).round() as u64;
@@ -58,6 +63,45 @@ struct Block {
     stream_frames: u32,
 }
 
+// Sum every nonempty pass until the next frame row. Requeued meshes can
+// appear in multiple before counts. The admitted count includes empty meshes.
+#[derive(Default)]
+struct Admission {
+    before: u64,
+    admitted: u64,
+    auto_us: u64,
+    stops: [u64; 5],
+}
+
+impl Admission {
+    fn observe(
+        &mut self,
+        before: usize,
+        admitted: usize,
+        auto: Option<std::time::Duration>,
+        stop: usize,
+    ) {
+        self.before += before as u64;
+        self.admitted += admitted as u64;
+        self.auto_us += auto.map_or(0, |d| d.as_micros() as u64);
+        self.stops[stop] += 1;
+    }
+
+    fn values(self) -> [u64; ADMISSION_COUNT] {
+        let [drain, room, time, count, bytes] = self.stops;
+        [
+            self.before,
+            self.admitted,
+            self.auto_us,
+            drain,
+            room,
+            time,
+            count,
+            bytes,
+        ]
+    }
+}
+
 pub(super) struct Walk {
     arm: char,
     started: f64,
@@ -66,6 +110,7 @@ pub(super) struct Walk {
     eye: Option<glam::DVec3>,
     distance: f64,
     limit: Option<i32>,
+    admission: Admission,
     block: Block,
     number: u32,
     lines: String,
@@ -81,6 +126,7 @@ impl Walk {
             eye: None,
             distance: 0.,
             limit: None,
+            admission: Admission::default(),
             block: Block::default(),
             number: 1,
             lines: String::with_capacity(12 * 1024),
@@ -104,7 +150,13 @@ impl Walk {
             );
         }
         // Spread formatting over frames. Only the profiler file gets these rows.
-        for value in game.into_iter().chain(costs).chain(renderer) {
+        let admission = std::mem::take(&mut self.admission).values();
+        for value in game
+            .into_iter()
+            .chain(costs)
+            .chain(admission)
+            .chain(renderer)
+        {
             let _ = write!(self.lines, "{value},");
         }
         self.lines.pop();
@@ -125,6 +177,19 @@ impl Walk {
 }
 
 impl Profile {
+    pub(in crate::game) fn chunk_admission(
+        &mut self,
+        before: usize,
+        admitted: usize,
+        auto: Option<std::time::Duration>,
+        stop: crate::game::world_update::UploadStop,
+    ) {
+        if let Some(walk) = &mut self.chunks {
+            walk.admission
+                .observe(before, admitted, auto, stop as usize);
+        }
+    }
+
     pub(in crate::game) fn recording_chunks(&self) -> bool {
         self.chunks.is_some()
     }
@@ -155,8 +220,9 @@ impl Game<'_> {
         };
         let s = &self.settings;
         let h = &s.horizon;
+        let (hex_glyphs, hex_bytes, hex_build_us) = self.gui.atlas.font.dx9_walk_font();
         self.chunks_mark(now, format!(
-            "DX9 chunks graphics phase={phase} arm={arm} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} {}",
+            "DX9 chunks graphics phase={phase} arm={arm} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} hex_glyphs={hex_glyphs} hex_bytes={hex_bytes} hex_build_us={hex_build_us} {}",
             s.render_distance, self.effective_render_distance(), self.terrain_distance(),
             h.chunk_updates, h.upload_budget_kib, s.fov, s.vsync, s.max_fps, h.battery,
             h.pacing, h.fog, s.mipmap_levels, h.resolution_scale, h.cave_culling,
@@ -202,7 +268,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=5 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=6 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -388,6 +454,8 @@ mod tests {
             ("d3d9_mesh_atlas", 1.5),
             ("d3d9_dynamic_entity_convert", 0.25),
             ("dx9_walk_unihex", 332.125),
+            ("dx9_walk_hex_lookup", 0.0),
+            ("dx9_walk_hex_lookup", 0.007),
             ("unrelated", 20.0),
         ]);
         w.row([0; 11], costs, [0; DX_COUNT]);
@@ -407,8 +475,36 @@ mod tests {
                 ("sync_atlas_us", "1500"),
                 ("sync_pack_us", "125"),
                 ("unihex_us", "332125"),
+                ("hex_lookup_n", "2"),
+                ("hex_lookup_us", "7"),
             ]
         );
+    }
+
+    #[test]
+    fn admission_counts_each_pass_then_resets_for_the_next_row() {
+        let mut w = Walk::new('G', 0.);
+        w.admission
+            .observe(6, 0, Some(std::time::Duration::from_millis(2)), 1);
+        w.admission
+            .observe(7, 3, Some(std::time::Duration::from_millis(6)), 2);
+        w.admission.observe(4, 4, None, 0);
+        for _ in 0..2 {
+            w.row([0; 11], [0; COST_COUNT], [0; DX_COUNT]);
+        }
+        let (_, samples) = w.lines.split_once(" samples=").unwrap();
+        let rows: Vec<_> = samples
+            .split_terminator(';')
+            .map(|row| {
+                FIELDS
+                    .split(',')
+                    .zip(row.split(','))
+                    .filter_map(|(key, v)| key.starts_with("admit_").then_some(v))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(rows[0], ["17", "7", "8000", "1", "1", "1", "0", "0"]);
+        assert_eq!(rows[1], ["0"; ADMISSION_COUNT]);
     }
 
     #[test]

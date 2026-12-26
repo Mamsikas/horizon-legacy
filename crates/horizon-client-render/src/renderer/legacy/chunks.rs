@@ -61,8 +61,21 @@ pub(super) struct Latency {
 }
 
 impl Latency {
-    pub fn submit(&mut self, key: SectionKey) {
+    pub fn sample_waiting(&self, sample: &mut Sample) {
+        sample.waiting_n = self.waiting.len() as u64;
+        sample.waiting_oldest_us = self
+            .waiting
+            .values()
+            .min()
+            .map_or(0, |first| us(first.elapsed()));
+    }
+
+    pub fn submit(&mut self, key: SectionKey, now: Instant, sample: &mut Sample) {
         if let Some(start) = self.waiting.remove(&key) {
+            let delay = us(now.duration_since(start));
+            sample.dispatch_n += 1;
+            sample.dispatch_wait_us += delay;
+            sample.dispatch_max_us = sample.dispatch_max_us.max(delay);
             self.submitted.insert(key, start);
         } else {
             self.submitted.remove(&key);
@@ -148,7 +161,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 92] { [$(self.$key),+] }
+            fn values(self) -> [u64; 97] { [$(self.$key),+] }
         }
     };
 }
@@ -246,6 +259,11 @@ sample!(
     dynamic_bind_us,
     dynamic_up_us,
     dynamic_up_n,
+    waiting_n,
+    waiting_oldest_us,
+    dispatch_n,
+    dispatch_wait_us,
+    dispatch_max_us,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -357,9 +375,9 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 92] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 97] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 92];
+            return [0; 97];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -381,6 +399,7 @@ impl Renderer {
             out.cooled_read_n,
             out.cooled_read_bytes,
         ] = run.reads.take();
+        self.chunks.latency.sample_waiting(&mut out);
         self.hud.atlas.take_walk_pages(&mut out);
         out.values()
     }
@@ -453,7 +472,7 @@ mod tests {
             timing
                 .waiting
                 .insert(key, Instant::now() - Duration::from_millis(1));
-            timing.submit(key);
+            timing.submit(key, Instant::now(), &mut frame);
             if !staged {
                 timing.sync_update(key, &mut frame);
             }
@@ -481,13 +500,26 @@ mod tests {
         let now = Instant::now();
         let earlier = now - Duration::from_millis(30);
         timing.waiting.insert(key, earlier);
-        timing.submit(key);
+        timing.sample_waiting(&mut frame);
+        assert_eq!(frame.waiting_n, 1);
+        assert!(frame.waiting_oldest_us >= 30_000);
+        timing.submit(key, now, &mut frame);
+        assert_eq!(
+            (
+                frame.dispatch_n,
+                frame.dispatch_wait_us,
+                frame.dispatch_max_us
+            ),
+            (1, 30_000, 30_000)
+        );
+        timing.sample_waiting(&mut frame);
+        assert_eq!((frame.waiting_n, frame.waiting_oldest_us), (0, 0));
         timing.waiting.insert(key, now);
         timing.installed(key, &mut frame, true);
         assert_eq!(timing.applied, [(key, earlier)]);
         timing.finish(&FxHashSet::default(), &mut frame);
         assert_eq!((frame.pipeline_n, frame.resident_n), (1, 0));
-        timing.submit(key);
+        timing.submit(key, Instant::now(), &mut frame);
         timing.installed(key, &mut frame, true);
         assert_eq!(timing.applied, [(key, now)]);
         let resident = [key].into_iter().collect();
@@ -504,12 +536,12 @@ mod tests {
         let mut frame = Sample::default();
         let key = (-1, 1, 2);
         timing.waiting.insert(key, Instant::now());
-        timing.submit(key);
+        timing.submit(key, Instant::now(), &mut frame);
         timing.waiting.insert(key, Instant::now());
         timing.forget(&[(-1, 2)].into_iter().collect());
         assert!(timing.waiting.is_empty() && timing.submitted.is_empty());
         timing.waiting.insert(key, Instant::now());
-        timing.submit(key);
+        timing.submit(key, Instant::now(), &mut frame);
         timing.waiting.insert(key, Instant::now());
         timing.cancel_submission(key);
         assert!(timing.waiting.is_empty());

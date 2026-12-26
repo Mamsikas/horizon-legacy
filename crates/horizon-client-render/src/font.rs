@@ -15,6 +15,9 @@ use crate::{
 use ab_glyph::{Font as _, ScaleFont as _};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+mod dx9_unihex;
+
 /// `FontDescription.DEFAULT`.
 pub const DEFAULT: &str = "minecraft:default";
 
@@ -109,6 +112,8 @@ enum Provider {
     Bitmap(Filter, HashMap<char, BitmapGlyph>),
     /// The definition, and its glyphs once read.
     Unihex(Filter, serde_json::Value, Option<HashMap<u32, HexGlyph>>),
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    Dx9Unihex(Filter, Box<dx9_unihex::Table>),
     TrueType(Filter, Box<TrueType>),
 }
 /// One font (`FontSet`): its providers and the glyphs resolved so far.
@@ -161,6 +166,12 @@ fn parse_hex_digit(b: u8) -> Option<u32> {
 }
 /// UnihexProvider.readFromStream over one `.hex` file.
 fn parse_hex(text: &[u8], out: &mut HashMap<u32, HexGlyph>) {
+    visit_hex(text, |codepoint, glyph, _| {
+        out.insert(codepoint, glyph);
+    });
+}
+
+fn visit_hex(text: &[u8], mut emit: impl FnMut(u32, HexGlyph, usize)) {
     for line in text.split(|b| *b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let Some(colon) = line.iter().position(|b| *b == b':') else {
@@ -209,7 +220,11 @@ fn parse_hex(text: &[u8], out: &mut HashMap<u32, HexGlyph>) {
         } else {
             (mask.leading_zeros(), 31 - mask.trailing_zeros())
         };
-        out.insert(codepoint, HexGlyph { rows, left, right });
+        emit(
+            codepoint,
+            HexGlyph { rows, left, right },
+            digits_per_row / 2,
+        );
     }
 }
 fn read_json(source: &ResourceSource, path: &str) -> Option<serde_json::Value> {
@@ -639,17 +654,8 @@ fn load_hex(source: &ResourceSource, p: &serde_json::Value) -> HashMap<u32, HexG
             parse_hex(&bytes, &mut glyphs);
         }
     }
-    for o in p["size_overrides"].as_array().into_iter().flatten() {
-        let bound = |k: &str| {
-            o[k].as_str()
-                .and_then(|s| s.chars().next())
-                .map_or(0, u32::from)
-        };
-        let (left, right) = (
-            o["left"].as_u64().unwrap_or(0) as u32,
-            o["right"].as_u64().unwrap_or(15) as u32,
-        );
-        for c in bound("from")..=bound("to") {
+    for (range, left, right) in hex_overrides(p) {
+        for c in range {
             if let Some(g) = glyphs.get_mut(&c) {
                 g.left = left;
                 g.right = right;
@@ -657,6 +663,27 @@ fn load_hex(source: &ResourceSource, p: &serde_json::Value) -> HashMap<u32, HexG
         }
     }
     glyphs
+}
+
+fn hex_overrides(
+    p: &serde_json::Value,
+) -> impl Iterator<Item = (std::ops::RangeInclusive<u32>, u32, u32)> {
+    p["size_overrides"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| {
+            let bound = |k: &str| {
+                o[k].as_str()
+                    .and_then(|s| s.chars().next())
+                    .map_or(0, u32::from)
+            };
+            let (left, right) = (
+                o["left"].as_u64().unwrap_or(0) as u32,
+                o["right"].as_u64().unwrap_or(15) as u32,
+            );
+            (bound("from")..=bound("to"), left, right)
+        })
 }
 /// The ids of every font definition (`font/**/*.json` of each namespace).
 fn font_ids(source: &ResourceSource) -> Vec<String> {
@@ -1026,6 +1053,14 @@ impl Font {
                         return self.rasterize_hex(region, h);
                     }
                 }
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                Provider::Dx9Unihex(filter, table) if filter.passes(uniform, japanese) => {
+                    if let Some(h) = table.get(c)
+                        && !(non_fishy && fishy_advance(hex_advance(&h)))
+                    {
+                        return self.rasterize_hex(region, h);
+                    }
+                }
                 Provider::TrueType(filter, ttf) if filter.passes(uniform, japanese) => {
                     if let Some(id) = ttf.ids.get(&c)
                         && !(non_fishy && fishy_advance(ttf.advance(*id)))
@@ -1180,6 +1215,12 @@ impl Font {
                     let glyphs = glyphs.get_or_insert_with(|| load_hex(&self.source, def));
                     if let Some(h) = glyphs.get(&u32::from(c)) {
                         return Some(hex_advance(h));
+                    }
+                }
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                Provider::Dx9Unihex(filter, table) if filter.passes(uniform, japanese) => {
+                    if let Some(h) = table.get(c) {
+                        return Some(hex_advance(&h));
                     }
                 }
                 Provider::TrueType(filter, ttf) if filter.passes(uniform, japanese) => {
