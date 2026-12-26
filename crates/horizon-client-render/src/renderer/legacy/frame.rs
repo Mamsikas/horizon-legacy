@@ -903,7 +903,7 @@ impl Renderer {
                     self.linear,
                     fog,
                     self.device.mob_unfogged_supported(),
-                    |uv| self.hud.atlas.mob_face_coverage(uv),
+                    self.hud.atlas.mob_coverage(),
                 );
             }
             // Only the dedicated diagnostic tail of mob_compare drains the
@@ -1149,6 +1149,14 @@ impl Renderer {
         };
         let [mut batches, mut sprite_batches, mut glints] =
             scratch.lists.map(entity_output::Output::new);
+        let join = phase == 0
+            && self
+                .mob_probe
+                .as_ref()
+                .is_some_and(mob_probe::Probe::joining);
+        if join {
+            batches.join_mob_states();
+        }
         let mut armor_glint = None;
         let use_faces = matches!(phase, 0 | 1);
         let compact_glint = compact && use_faces;
@@ -1481,6 +1489,9 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if join && let Some(probe) = &mut self.mob_probe {
+            (probe.sample.joins, probe.sample.rechecked) = batches.finish_mob_states();
         }
         let [pixels, sprites, glints] =
             [batches, sprite_batches, glints].map(entity_output::Output::finish);

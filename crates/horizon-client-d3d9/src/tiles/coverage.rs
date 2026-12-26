@@ -25,6 +25,36 @@ struct Face {
     height: u8,
 }
 
+/// Texture dependencies of one set of model faces. Keep this with the
+/// TileImage that produced it and discard both together on atlas reload.
+#[derive(Default, Debug)]
+pub struct CoverageStamp {
+    revision: u64,
+    epoch: u64,
+    tiles: Vec<u32>,
+}
+
+impl CoverageStamp {
+    pub fn bytes(&self) -> usize {
+        self.tiles.capacity() * size_of::<u32>()
+    }
+
+    fn include(&mut self, face: &Face, columns: u32) -> Option<()> {
+        // Record original tiles, even when their contents are currently
+        // empty or the renderer sampled them through a model window.
+        for row in 0..u32::from(face.height) {
+            let first = face.first + row * columns;
+            for id in first..first + u32::from(face.width) {
+                if !self.tiles.contains(&id) {
+                    self.tiles.try_reserve(1).ok()?;
+                    self.tiles.push(id);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 fn index(uv: &Uv) -> usize {
     let h =
         uv[0][0] ^ uv[0][1].rotate_left(11) ^ uv[2][0].rotate_left(17) ^ uv[2][1].rotate_left(23);
@@ -38,6 +68,7 @@ pub(super) struct Coverage {
     scratch: Vec<u8>,
     faces: Vec<[Option<Face>; 2]>,
     revision: u64,
+    epoch: u64,
 }
 
 impl Coverage {
@@ -56,6 +87,8 @@ impl Coverage {
         self.revision = self.revision.wrapping_add(1);
         tile.changed = self.revision;
         if self.revision == 0 {
+            // Stamps can outlive entries in the per-face cache.
+            self.epoch = self.epoch.saturating_add(1);
             self.faces.clear();
             for tile in &mut self.tiles {
                 tile.changed = 0;
@@ -63,7 +96,7 @@ impl Coverage {
         }
     }
 
-    fn lookup(&mut self, set: usize, uv: &Uv, columns: u32) -> Option<(bool, bool, bool)> {
+    fn lookup(&mut self, set: usize, uv: &Uv, columns: u32) -> Option<&Face> {
         for face in self.faces.get_mut(set)?.iter_mut().flatten() {
             if face.uv != *uv {
                 continue;
@@ -80,7 +113,7 @@ impl Coverage {
                 }
                 face.revision = self.revision;
             }
-            return Some(face.result);
+            return Some(face);
         }
         None
     }
@@ -114,14 +147,71 @@ impl TileImage {
     /// can still yield fractional samples with linear filtering. None means
     /// the caller must draw with the original state.
     pub fn mob_face_coverage(&mut self, uv: [[f32; 2]; 4]) -> Option<(bool, bool, bool)> {
+        self.with_mob_face(uv, |face| Some(face.result))
+    }
+
+    /// As mob_face_coverage, collecting the padded footprint of every
+    /// successful lookup. Start a fresh stamp when rebuilding a layout.
+    pub fn mob_face_tracked(
+        &mut self,
+        uv: [[f32; 2]; 4],
+        stamp: &mut CoverageStamp,
+    ) -> Option<(bool, bool, bool)> {
+        if !self.coverage_valid(stamp) {
+            return None;
+        }
+        let columns = self.columns;
+        self.with_mob_face(uv, |face| {
+            stamp.include(face, columns)?;
+            Some(face.result)
+        })
+    }
+
+    /// Recheck only this layout's original tiles after tracked atlas patches.
+    /// An unrelated change advances the stamp once for all sharing instances.
+    pub fn coverage_valid(&self, stamp: &mut CoverageStamp) -> bool {
+        let c = &self.coverage;
+        if c.epoch == u64::MAX {
+            return false;
+        }
+        if stamp.epoch != c.epoch {
+            if !stamp.tiles.is_empty() {
+                return false;
+            }
+            stamp.epoch = c.epoch;
+        }
+        if stamp.revision != c.revision {
+            for &id in &stamp.tiles {
+                if c.tiles
+                    .get(id as usize)
+                    .is_none_or(|t| t.changed > stamp.revision)
+                {
+                    return false;
+                }
+            }
+            stamp.revision = c.revision;
+        }
+        true
+    }
+
+    #[inline]
+    fn with_mob_face(
+        &mut self,
+        uv: [[f32; 2]; 4],
+        consume: impl FnOnce(&Face) -> Option<(bool, bool, bool)>,
+    ) -> Option<(bool, bool, bool)> {
         if self.tile > 128 || self.padding == 0 || !self.tile.is_power_of_two() {
             return None;
         }
         let key = uv.map(|p| p.map(f32::to_bits));
         let set = index(&key);
-        if let Some(flags) = self.coverage.lookup(set, &key, self.columns) {
-            return Some(flags);
+        if let Some(face) = self.coverage.lookup(set, &key, self.columns) {
+            return consume(face);
         }
+        consume(self.build_face(uv, key, set)?)
+    }
+
+    fn build_face(&mut self, uv: [[f32; 2]; 4], key: Uv, set: usize) -> Option<&Face> {
         let mut lo = [1f32; 2];
         let mut hi = [0f32; 2];
         for p in uv {
@@ -187,15 +277,14 @@ impl TileImage {
         if pair[0].is_none_or(|f| f.uv != key) {
             pair[1] = pair[0];
         }
-        pair[0] = Some(Face {
+        Some(pair[0].insert(Face {
             uv: key,
             result,
             revision: c.revision,
             first: top * self.columns + left,
             width: (right - left + 1) as u8,
             height: (bottom - top + 1) as u8,
-        });
-        Some(result)
+        }))
     }
 
     fn build_coverage(&mut self, id: usize) -> Option<()> {
@@ -311,13 +400,19 @@ mod tests {
         let revision = image.coverage.revision;
         image.patch(28, 28, 1, 1, &[1; 4]).unwrap();
         assert_eq!(image.coverage.revision, revision);
-        assert_eq!(image.coverage.lookup(set, &ka, image.columns), clear);
-        assert_eq!(image.coverage.lookup(set, &kb, image.columns), clear);
+        let lookup = |image: &mut TileImage, key: &Uv| {
+            image
+                .coverage
+                .lookup(set, key, image.columns)
+                .map(|f| f.result)
+        };
+        assert_eq!(lookup(&mut image, &ka), clear);
+        assert_eq!(lookup(&mut image, &kb), clear);
 
         // b touches the formerly empty tile at the right through its border.
         image.patch(12, 4, 1, 1, &[255; 4]).unwrap();
-        assert_eq!(image.coverage.lookup(set, &ka, image.columns), clear);
-        assert_eq!(image.coverage.lookup(set, &kb, image.columns), None);
+        assert_eq!(lookup(&mut image, &ka), clear);
+        assert_eq!(lookup(&mut image, &kb), None);
         assert_eq!(image.mob_face_coverage(b), mixed);
         assert_eq!(image.mob_face_coverage(a), clear);
         for alpha in [1, 127, 254] {
@@ -327,6 +422,69 @@ mod tests {
         }
         image.patch(12, 4, 1, 1, &[0; 4]).unwrap();
         assert_eq!(image.mob_face_coverage(b), clear);
+    }
+
+    #[test]
+    fn model_stamp_tracks_empty_gutters_on_hits_and_misses_without_duplicates() {
+        let mut image = TileImage::new(&[0; 32 * 32 * 4], 32, 32, 8, 1).unwrap();
+        image.register_window([6, 6, 6, 6]);
+        let seam = face(6, 6, 12, 12);
+        let separate = face(18, 18, 20, 20);
+        let unrelated = face(26, 26, 28, 28);
+        let clear = Some((true, true, false));
+        assert_eq!(image.mob_face_coverage(seam), clear);
+        let mut stamp = CoverageStamp::default();
+        for uv in [seam, separate, seam, separate] {
+            assert_eq!(image.mob_face_tracked(uv, &mut stamp), clear);
+        }
+        assert_eq!(stamp.tiles, [0, 1, 4, 5, 10]);
+        assert!(stamp.bytes() >= 5 * size_of::<u32>());
+        assert!(image.coverage_valid(&mut stamp));
+        let mut other = CoverageStamp::default();
+        assert_eq!(image.mob_face_tracked(unrelated, &mut other), clear);
+        image.patch(28, 28, 1, 1, &[255; 4]).unwrap();
+        assert!(!image.coverage_valid(&mut other));
+        assert!(image.coverage_valid(&mut stamp));
+        assert_eq!(stamp.revision, image.coverage.revision);
+
+        // The single texel just beyond the UV edge changes only tile 5.
+        image.patch(12, 12, 1, 1, &[255; 4]).unwrap();
+        assert!(!image.coverage_valid(&mut stamp));
+        assert!(image.mob_face_tracked(separate, &mut stamp).is_none());
+        let mut fresh = CoverageStamp::default();
+        assert_eq!(
+            image.mob_face_tracked(seam, &mut fresh),
+            Some((false, true, false))
+        );
+        assert!(!image.coverage_valid(&mut stamp));
+        let presence = image.presence_revision();
+        image.patch(12, 12, 1, 1, &[1; 4]).unwrap();
+        assert_eq!(image.presence_revision(), presence);
+        assert!(!image.coverage_valid(&mut fresh));
+        assert_eq!(image.mob_face_coverage(seam), Some((false, false, false)));
+    }
+
+    #[test]
+    fn stamps_survive_face_eviction_but_never_revive_after_revision_wrap() {
+        let mut image = TileImage::new(&[255; 32 * 32 * 4], 32, 32, 8, 1).unwrap();
+        let uv = face(2, 2, 4, 4);
+        let mut stamp = CoverageStamp::default();
+        assert_eq!(
+            image.mob_face_tracked(uv, &mut stamp),
+            Some((false, true, true))
+        );
+        image.coverage.faces.clear();
+        assert!(image.coverage_valid(&mut stamp));
+        image.coverage.revision = u64::MAX;
+        image.patch(3, 3, 1, 1, &[0; 4]).unwrap();
+        assert_eq!(stamp.revision, image.coverage.revision);
+        assert!(!image.coverage_valid(&mut stamp));
+        let mut fresh = CoverageStamp::default();
+        assert_eq!(
+            image.mob_face_tracked(uv, &mut fresh),
+            Some((false, true, false))
+        );
+        assert!(image.coverage_valid(&mut fresh));
     }
 
     #[test]

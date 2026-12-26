@@ -6,6 +6,10 @@ use glam::Vec4;
 use smallvec::SmallVec;
 use std::time::Instant;
 
+mod layout;
+pub(super) use layout::Source;
+pub(in crate::renderer::legacy) use layout::{Atlas, Layouts};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum MobArm {
@@ -15,6 +19,8 @@ pub enum MobArm {
     Both,
     Binary,
     Adaptive,
+    Shared,
+    Joined,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +36,11 @@ pub struct MobSample {
     pub input: usize,
     pub eligible: usize,
     pub checked: usize,
+    pub layouts: usize,
+    pub layout_hits: usize,
+    pub reused: usize,
+    pub joins: usize,
+    pub rechecked: usize,
     pub unknown: usize,
     pub skipped: usize,
     pub projected: bool,
@@ -62,10 +73,23 @@ pub(super) struct Mode {
     pub(super) binary: bool,
 }
 
+type Runs = SmallVec<[(Range<usize>, Mode); 4]>;
+
+fn append(runs: &mut Runs, range: Range<usize>, mode: Mode) {
+    if let Some((last, prev)) = runs.last_mut()
+        && last.end == range.start
+        && *prev == mode
+    {
+        last.end = range.end;
+    } else {
+        runs.push((range, mode));
+    }
+}
+
 pub(in crate::renderer::legacy) struct Probe {
     pub(in crate::renderer::legacy) request: Option<MobRequest>,
     range: Range<usize>,
-    runs: SmallVec<[(Range<usize>, Mode); 4]>,
+    runs: Runs,
     pub(in crate::renderer::legacy) sample: MobSample,
 }
 
@@ -124,7 +148,7 @@ fn worth_alpha_checks([lo, hi]: [Vec3; 2], vp: Mat4) -> bool {
     ahead && (behind || width * height >= 0.5)
 }
 
-// Split at the existing per-entity vertex marks for F. Culled mobs may
+// Split at the existing per-entity vertex marks for F/G/H. Culled mobs may
 // repeat a mark. Only yield nonempty relative quad ranges inside the input.
 // A–E retain their original 64-quad grouping for comparison.
 fn groups(
@@ -177,6 +201,14 @@ impl Probe {
         self.request.is_some()
     }
 
+    fn arm(&self) -> MobArm {
+        self.request.map_or(MobArm::Joined, |r| r.arm)
+    }
+
+    pub(super) fn joining(&self) -> bool {
+        self.arm() == MobArm::Joined && !self.runs.is_empty()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,
@@ -188,11 +220,12 @@ impl Probe {
         linear: bool,
         fog: Option<dx::Fog>,
         fog_available: bool,
-        mut coverage: impl FnMut([[f32; 2]; 4]) -> Option<(bool, bool, bool)>,
+        mut coverage: impl Source,
     ) {
         use MobArm::*;
-        let arm = self.request.map_or(Adaptive, |r| r.arm);
-        let consider_fog = matches!(arm, Fog | Both | Binary | Adaptive) && fog_available;
+        let arm = self.arm();
+        let shared = matches!(arm, Shared | Joined);
+        let consider_fog = !matches!(arm, Baseline | Empty) && fog_available;
         let measuring = self.measuring();
         let s = &mut self.sample;
         s.size = size;
@@ -209,7 +242,10 @@ impl Probe {
         s.input = quads.len();
         let offset = self.range.start / 4;
         let start = measuring.then(Instant::now);
-        for span in groups(self.range.clone(), (arm == Adaptive).then_some(motion)) {
+        for span in groups(
+            self.range.clone(),
+            (arm == Adaptive || shared).then_some(motion),
+        ) {
             let begin = span.start;
             let group = &quads[span];
             let region = if consider_fog || arm == Adaptive {
@@ -221,6 +257,13 @@ impl Probe {
                 && region.zip(fog).is_some_and(|([lo, hi], f)| {
                     f.program([lo.to_array(), hi.to_array()]) == dx::FogProgram::Unfogged
                 });
+            if shared
+                && supported
+                && let Some(mut atlas) = coverage.atlas()
+            {
+                atlas.apply(group, offset + begin, plain, linear, s, &mut self.runs);
+                continue;
+            }
             let consider_alpha = matches!(arm, Empty | Both | Binary)
                 || (arm == Adaptive
                     && supported
@@ -240,7 +283,7 @@ impl Probe {
                 if consider_alpha {
                     let flags = if supported {
                         s.checked += 1;
-                        coverage(q.each_ref().map(|v| v.uv))
+                        coverage.face(q.each_ref().map(|v| v.uv))
                     } else {
                         None
                     };
@@ -270,14 +313,7 @@ impl Probe {
                 s.unfogged += usize::from(mode.plain);
                 s.no_blend += usize::from(mode.binary);
                 let at = offset + begin + i;
-                if let Some((last, prev)) = self.runs.last_mut()
-                    && last.end == at
-                    && *prev == mode
-                {
-                    last.end += 1;
-                } else {
-                    self.runs.push((at..at + 1, mode));
-                }
+                append(&mut self.runs, at..at + 1, mode);
             }
         }
         if let Some(start) = start {
@@ -526,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_checks_large_models_only_in_normal_play_and_measurements() {
+    fn adaptive_checks_large_models_only() {
         // A tiny model on each side would make one large combined box.
         // An empty model shares the same start as its successor.
         let q = [
@@ -539,42 +575,41 @@ mod tests {
             square(0., 1.),
         ];
         let marks = [(0, 0), (4, 1), (8, 2), (8, 3), (12, 4), (20, 5), (24, 0)];
-        for mut p in [Probe::new(4..24, None), trial(MobArm::Adaptive, 4..24)] {
-            let mut calls = 0;
-            p.prepare(
-                q.as_flattened(),
-                &marks,
-                Mat4::IDENTITY,
-                [1024, 600],
-                true,
-                false,
-                Some(fog(12.)),
-                true,
-                |_| {
-                    calls += 1;
-                    Some((calls == 1, true, false))
-                },
-            );
-            assert_eq!(calls, 2);
-            assert_eq!(p.sample.checked, 2);
+        let mut p = trial(MobArm::Adaptive, 4..24);
+        let mut calls = 0;
+        p.prepare(
+            q.as_flattened(),
+            &marks,
+            Mat4::IDENTITY,
+            [1024, 600],
+            true,
+            false,
+            Some(fog(12.)),
+            true,
+            |_| {
+                calls += 1;
+                Some((calls == 1, true, false))
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(p.sample.checked, 2);
+        assert_eq!(
+            (p.sample.unfogged, p.sample.skipped, p.sample.no_blend),
+            (4, 1, 1)
+        );
+        for i in [1, 2, 5] {
             assert_eq!(
-                (p.sample.unfogged, p.sample.skipped, p.sample.no_blend),
-                (4, 1, 1)
+                p.mode(i),
+                Mode {
+                    plain: true,
+                    ..Default::default()
+                }
             );
-            for i in [1, 2, 5] {
-                assert_eq!(
-                    p.mode(i),
-                    Mode {
-                        plain: true,
-                        ..Default::default()
-                    }
-                );
-            }
-            assert!(p.mode(3).skip);
-            assert!(p.mode(4).binary);
-            for i in [0, 6] {
-                assert_eq!(p.mode(i), Mode::default());
-            }
+        }
+        assert!(p.mode(3).skip);
+        assert!(p.mode(4).binary);
+        for i in [0, 6] {
+            assert_eq!(p.mode(i), Mode::default());
         }
     }
 
@@ -582,7 +617,7 @@ mod tests {
     fn adaptive_preserves_real_fog_filtering_and_fractional_alpha() {
         let q = [square(0., 0.9), square(0., 0.8), square(0., 0.7)];
         for (linear, supported, binary) in [(false, true, 1), (true, true, 0), (false, false, 0)] {
-            let mut p = Probe::new(0..12, None);
+            let mut p = trial(MobArm::Adaptive, 0..12);
             let mut calls = 0;
             p.prepare(
                 q.as_flattened(),
@@ -668,6 +703,158 @@ mod tests {
             assert!(!p.mode(5).binary);
             if arm == Binary && supported {
                 assert_eq!(p.sample.unknown, 1);
+            }
+        }
+    }
+
+    // A point-filtered binary patch, a clear patch and a fractional patch.
+    fn test_image() -> dx::TileImage {
+        let mut pixels = vec![0; 64 * 16 * 4];
+        for (i, rgba) in pixels.chunks_exact_mut(4).enumerate() {
+            rgba[3] = match i % 64 {
+                0..=15 => 0,
+                16..=31 => 255,
+                32..=47 => 127,
+                _ => {
+                    if i % 2 == 0 {
+                        255
+                    } else {
+                        0
+                    }
+                }
+            };
+        }
+        dx::TileImage::new(&pixels, 64, 16, 16, 1).unwrap()
+    }
+
+    fn mapped(tile: usize) -> [Vertex; 4] {
+        let mut quad = square(0., 0.02);
+        for (v, [u, w]) in quad
+            .iter_mut()
+            .zip([[3., 3.], [12., 3.], [12., 12.], [3., 12.]])
+        {
+            v.uv = [(tile as f32 * 16. + u) / 64., w / 16.];
+        }
+        quad
+    }
+
+    #[test]
+    fn ordinary_play_shares_layouts_across_moving_models_and_invalidates_changed_texels() {
+        let mut image = test_image();
+        let mut layouts = Layouts::default();
+        let mut q = [mapped(0); 64];
+        for (i, quad) in q.iter_mut().enumerate() {
+            *quad = mapped(i % 4);
+            if i >= 32 {
+                for v in quad {
+                    v.pos[0] += 0.8;
+                    v.color = 0xff00cc77;
+                    v.light = 42;
+                    v.normal[0] = 64;
+                }
+            }
+        }
+        let mut render = |q: &[[Vertex; 4]], image: &mut dx::TileImage, linear| {
+            let mut p = Probe::new(0..q.len() * 4, None);
+            p.prepare(
+                q.as_flattened(),
+                &[(0, 8), (128, 17)],
+                Mat4::IDENTITY,
+                [1024, 600],
+                true,
+                linear,
+                Some(fog(5.)),
+                true,
+                Atlas {
+                    image,
+                    layouts: &mut layouts,
+                },
+            );
+            p
+        };
+        let p = render(&q, &mut image, false);
+        assert!(p.joining() && !p.measuring());
+        assert_eq!(
+            (
+                p.sample.layouts,
+                p.sample.layout_hits,
+                p.sample.checked,
+                p.sample.reused
+            ),
+            (2, 1, 32, 32)
+        );
+        assert_eq!((p.sample.skipped, p.sample.no_blend), (16, 32));
+        q[1][2].color = 0x7f00ff00;
+        let p = render(&q, &mut image, true);
+        assert_eq!(
+            (p.sample.checked, p.sample.reused, p.sample.no_blend),
+            (0, 64, 15)
+        );
+        assert!(p.mode(0).skip && !p.mode(1).binary && !p.mode(3).binary);
+        image.patch(5, 6, 1, 1, &[0, 0, 0, 255]).unwrap();
+        let p = render(&q, &mut image, false);
+        assert_eq!(
+            (p.sample.checked, p.sample.reused, p.sample.skipped),
+            (32, 32, 0)
+        );
+        assert!(!p.mode(0).skip && p.mode(0).binary);
+        // Same index and eligibility, one changed UV outside the hash input.
+        q[4] = mapped(2);
+        let p = render(&q, &mut image, false);
+        assert_eq!(p.sample.layout_hits, 1);
+        assert!(!p.mode(4).binary && p.mode(36).binary);
+        assert!(layouts.bytes() > 0);
+    }
+
+    #[test]
+    fn shared_masks_match_individual_proofs_at_word_edges_and_for_mixed_materials() {
+        let mut image = test_image();
+        let mut layouts = Layouts::default();
+        let mut q = [mapped(0); 161];
+        q[32..64].fill(mapped(1));
+        q[64..96].fill(mapped(2));
+        for (i, quad) in q[96..].iter_mut().enumerate() {
+            *quad = mapped(i % 4);
+            match i % 11 {
+                0 => quad[1].layer = 1,
+                1 => quad[2].normal[3] = 0,
+                2 => quad[0].color = 0x80000000,
+                _ => {}
+            }
+        }
+        for linear in [true, false] {
+            for start in [0., 10.] {
+                for count in [1, 31, 32, 33, 64, 65, 128, 159, 160, 161] {
+                    let mut render = |arm| {
+                        let mut p = trial(arm, 0..count * 4);
+                        p.prepare(
+                            q.as_flattened(),
+                            &[],
+                            Mat4::IDENTITY,
+                            [640, 480],
+                            true,
+                            linear,
+                            Some(fog(start)),
+                            true,
+                            Atlas {
+                                image: &mut image,
+                                layouts: &mut layouts,
+                            },
+                        );
+                        p
+                    };
+                    let reference = render(MobArm::Binary);
+                    for arm in [MobArm::Shared, MobArm::Joined] {
+                        let shared = render(arm);
+                        assert_eq!(reference.runs, shared.runs);
+                        assert_eq!(
+                            shared.sample.checked + shared.sample.reused,
+                            reference.sample.eligible
+                        );
+                        assert_eq!(shared.sample.skipped, reference.sample.skipped);
+                        assert_eq!(shared.sample.no_blend, reference.sample.no_blend);
+                    }
+                }
             }
         }
     }

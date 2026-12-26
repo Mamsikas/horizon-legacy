@@ -620,13 +620,38 @@ zero projected pixels. E still spent 0.17 ms in the filter versus 0.06
 ms for C. One slow E window affected this comparison. The small
 differences need a repeat before drawing conclusions about small models.
 
+#### Follow-up on 26 December
+
+Build `847ade2c86` used the same GMA3150 setup and a frozen world.
+Each capture held one model, distance and sampled input projection
+constant. All 9,702 frames and 48 event sequences completed. The FPS
+statistic is the same as above with four two-second windows per arm.
+The last two columns show the median dynamic pass duration plus event
+tail less the empty control, with three isolated sequences per arm.
+These include driver costs and the other dynamic objects in that draw list.
+
+| Model | Blocks | A | C | E | F | A ms | F ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Villager | 0.843 | 25.64 | 44.87 | 67.50 | 67.14 | 31.24 | 5.86 |
+| Cow | 0.964 | 54.04 | 67.06 | 69.38 | 68.52 | 8.61 | 3.47 |
+| Villager | 4.450 | 82.71 | 83.36 | 86.09 | 82.94 | 2.13 | 1.23 |
+| Cow | 5.178 | 72.79 | 71.90 | 72.03 | 71.32 | 0.96 | 0.91 |
+
+F declined the alpha checks on both distant models. E still removed
+124 of 240 villager faces there. For the cow E checked 60 faces and
+removed none. The cow views also contained 240 live block vertices.
+The dynamic pass took one draw in A and two in C, E and F. The small
+FPS deficit in the distant cow view needs a follow-up with shared
+layouts and preserved batching. No real-route conclusion follows
+from these fixed views.
+
 #### Same-view comparison
 
-Run `/profiler start client mob_compare` with a fixed camera for 36 seconds
+Run `/profiler start client mob_compare` with a fixed camera for 45 seconds
 on each view. Use one adult villager with a profession, close and then
 several blocks away. Repeat with a cow. Keep FOV, resolution, filtering
 (None or RGSS), lighting and resource packs fixed. Disable VSync and frame
-limiting. A dense village is a useful additional view. The command leaves
+limiting. A herd is useful for checking shared layouts. The command leaves
 mob behaviour and camera control with the player.
 
 | Arm | Rendering path |
@@ -637,35 +662,48 @@ mob behaviour and camera control with the player.
 | D | B and C together |
 | E | D plus opaque writes for proven binary samples, keeping alpha testing |
 | F | Select the extra alpha checks per model, keeping C's fog proof |
+| G | Share the alpha classification of ordered groups of faces |
+| H | G plus preserve compatible batches across shader and blend changes |
 
-Ordinary play on this test branch uses F on both SWVP and HWVP. F
-uses the frame's existing entity vertex boundaries. It estimates the
-screen rectangle from the eight corners of each model's camera-relative
-bounds. At one eighth of the viewport or larger, or when the box
-straddles the eye plane, it tries E's exact UV tests. The threshold
-is experimental. Smaller models keep the original faces and blending.
-Neither the rectangle nor the threshold decides visibility.
+Ordinary play in this test build uses H on both SWVP and HWVP.
+F retains the experimental one-eighth viewport threshold for comparison.
+G and H have no screen size threshold. They split the existing entity
+spans into groups of up to 32 quads, using one bit per face. The two-way
+cache has 64 sets. An index suggests candidates and a hit requires
+the exact UV bits of all corners and the same eligible faces. Reuse
+survives movement and changes to lighting, pose and vertex tint.
+Every draw checks live vertex alpha, texture filtering and both fog
+curves. Each cached entry tracks the original atlas tiles of its padded
+footprints. A patch to any of those tiles forces a fresh classification.
+Replacing the atlas releases its cache. Unknown results use the ordinary
+alpha path and incomplete groups are left uncached.
+
+H combines consecutive compatible draws on the same atlas page. If
+any part needs blending, the whole draw uses alpha blending. If fog
+programs differ, H checks the final vertex bounds of that batch once.
+It retains both fog curves whenever the combined proof fails. Beams,
+resident packet boundaries and other state differences still separate draws.
 
 The actual fog curves and the terrain shader's conservative margin
 decide whether a group can use the unfogged shader. A–E retain groups
-of up to 64 source quads. F uses the model bounds. If either fog curve
+of up to 64 source quads. F, G and H use the model bounds. If either fog curve
 may contribute or the shader is unavailable the full fog path stays
 active. Check water, blindness and distance fog transitions.
-For a manual comparison, `/profiler start client mob_a` through `mob_f`
+For a manual comparison, `/profiler start client mob_a` through `mob_h`
 select one arm until `/profiler stop`, without blocking queries.
 
-The first 32 seconds cycle through A, C, E and F, four two-second
+The first 40 seconds cycle through A, E, F, G and H, four two-second
 windows per arm with balanced order. Use shown frames with `steady=1`,
 starting 300 ms after a switch. Compare wall time per frame within
 each window before combining windows. Check distance, input geometry
-and projected area for camera or AI changes. The last four seconds
+and projected area for camera or AI changes. The last five seconds
 isolate queue behaviour with up to three D3D9 event sequences per arm
-in order F, E, C, A. Expect possible brief stalls during these
+in order H, G, F, E, A. Expect possible brief stalls during these
 diagnostics. Exclude the entire tail from FPS.
 
 The `.hzperf` file contains `DX9 mob start`, `frames` and `stop` marks.
-Version 3 names all columns in the start mark. Frame rows are comma-separated
-with a semicolon terminator. The arm column numbers A through F from zero.
+Version 4 names all columns in the start mark. Frame rows are comma-separated
+with a semicolon terminator. The arm column numbers A through H from zero.
 Stop maps one-based nearest mob IDs to registry names. `submitted` counts
 submissions by registry ID across recorded frames, in dictionary order.
 Zero is the unknown ID, counted separately in `submitted_other`.
@@ -674,7 +712,13 @@ Distance is horizontal from the camera in thousandths of a block.
 - `input`, `eligible`, `unknown` and `skipped` count source quads.
   `checked` tracks how many received a UV test. A face is skipped only
   when every texel in its padded footprint is clear.
-  `unfogged` and `no_blend` count retained faces using each optimization.
+  `unfogged` and `no_blend` count retained candidates before H combines
+  draws. The projected areas below describe this same stage.
+  `layouts` counts eligible groups and `layout_hits` counts reused groups.
+  `reused` counts individual face lookups avoided. `checked` includes
+  lookups that hit the older individual face cache. `joins` counts
+  draw boundaries eliminated by H. `rechecked` counts mixed batches
+  that required the final fog proof.
   Fog starts are raw f32 bits. `fog_available` checks both shader objects.
 - Where `projected=1`, `in_px`, `skip_px`, `plain_px` and `binary_px`
   sum clipped source, skipped, unfogged and unblended face areas. The last

@@ -1,27 +1,29 @@
-//! Compare at one viewpoint. Four paths in balanced windows, then a separate
+//! Compare at one viewpoint. Five paths in balanced windows, then a separate
 //! queue diagnostic. Only relative distance and registry IDs are recorded.
 use super::{ClientPerf, Scene, Work, Write};
 use MobArm::*;
 use horizon_client::renderer::{MobArm, MobRequest, MobSample};
 
-pub(in crate::game) const MOB_COMMANDS: [&str; 7] = [
+pub(in crate::game) const MOB_COMMANDS: [&str; 9] = [
     "mob_a",
     "mob_b",
     "mob_c",
     "mob_d",
     "mob_e",
     "mob_f",
+    "mob_g",
+    "mob_h",
     "mob_compare",
 ];
-const ARMS: [MobArm; 6] = [Baseline, Empty, Fog, Both, Binary, Adaptive];
+const ARMS: [MobArm; 8] = [Baseline, Empty, Fog, Both, Binary, Adaptive, Shared, Joined];
 // Two forward/reverse pairs. Every automatic arm has the same mean position.
-const ORDER: [usize; 16] = [0, 2, 4, 5, 5, 4, 2, 0, 4, 0, 5, 2, 2, 5, 0, 4];
-const DIAGNOSTIC: [MobArm; 4] = [Adaptive, Binary, Fog, Baseline];
+const ORDER: [usize; 20] = [0, 4, 5, 6, 7, 7, 6, 5, 4, 0, 5, 7, 0, 6, 4, 4, 6, 0, 7, 5];
+const DIAGNOSTIC: [MobArm; 5] = [Joined, Shared, Adaptive, Binary, Baseline];
 const SLOT_US: u64 = 2_000_000;
 const COMPARE_US: u64 = SLOT_US * ORDER.len() as u64;
 pub(in crate::game) const COMPARE_SECONDS: u32 =
     (COMPARE_US / 1_000_000) as u32 + DIAGNOSTIC.len() as u32;
-const FIELDS: &str = "gap_us,shown,width,height,mobs,mob_vertices,nearest_type,nearest_mm,input,eligible,unknown,skipped,projected,in_px,skip_px,probe_us,filter_us,dynamic_us,dynamic_draws,batch_vertices,encode_us,end_scene_us,present_us,present_cpu_us,arm,slot,age_us,steady,unfogged,no_blend,plain_px,binary_px,fog_available,env_start_bits,distance_start_bits,fence_status,prior_us,empty_us,tail_us,checked";
+const FIELDS: &str = "gap_us,shown,width,height,mobs,mob_vertices,nearest_type,nearest_mm,input,eligible,unknown,skipped,projected,in_px,skip_px,probe_us,filter_us,dynamic_us,dynamic_draws,batch_vertices,encode_us,end_scene_us,present_us,present_cpu_us,arm,slot,age_us,steady,unfogged,no_blend,plain_px,binary_px,fog_available,env_start_bits,distance_start_bits,fence_status,prior_us,empty_us,tail_us,checked,layouts,layout_hits,reused,joins,rechecked";
 const ROWS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -55,7 +57,7 @@ fn select(manual: Option<MobArm>, elapsed: u64) -> Window {
         };
     }
     // No forced completion during the throughput windows. At most three
-    // isolated samples per arm in the final four seconds, even at high FPS.
+    // isolated samples per arm in the final five seconds, even at high FPS.
     let t = elapsed - COMPARE_US;
     let i = t / 1_000_000;
     let age = t % 1_000_000;
@@ -132,7 +134,7 @@ pub(super) struct Trial {
     missing: usize,
     submitted: Submissions,
     nearest: Option<(usize, f64)>,
-    rows: Vec<[u64; 40]>,
+    rows: Vec<[u64; 45]>,
     next_event: u64,
 }
 
@@ -145,8 +147,8 @@ impl Scene {
         settings: &str,
     ) {
         let i = MOB_COMMANDS.iter().position(|m| *m == mode).unwrap();
-        let label = ["A", "B", "C", "D", "E", "F", "compare"][i];
-        perf.mark(now,&format!("DX9 mob start v=3 arm={label} arms=A:stock,B:empty,C:fog,D:empty+fog,E:empty+fog+binary,F:adaptive projection_step=4 {settings} fields={FIELDS}"));
+        let label = ["A", "B", "C", "D", "E", "F", "G", "H", "compare"][i];
+        perf.mark(now,&format!("DX9 mob start v=4 arm={label} arms=A:stock,B:empty,C:fog,D:empty+fog,E:empty+fog+binary,F:adaptive,G:shared,H:shared+batching projection_step=4 {settings} fields={FIELDS}"));
         self.trial = Some(Trial {
             manual: ARMS.get(i).copied(),
             label,
@@ -258,6 +260,11 @@ impl Trial {
             s.empty_us,
             s.tail_us,
             s.checked as u64,
+            s.layouts as u64,
+            s.layout_hits as u64,
+            s.reused as u64,
+            s.joins as u64,
+            s.rechecked as u64,
         ]);
     }
 
@@ -265,10 +272,10 @@ impl Trial {
         let arm = self.label;
         if !self.rows.is_empty() && (self.rows.len() >= ROWS || end) {
             let mut buf = format!(
-                "DX9 mob frames v=3 arm={arm} first={} samples=",
+                "DX9 mob frames v=4 arm={arm} first={} samples=",
                 self.count - self.rows.len()
             );
-            buf.reserve(self.rows.len() * 176);
+            buf.reserve(self.rows.len() * 196);
             for row in self.rows.drain(..) {
                 for n in row {
                     let _ = write!(buf, "{n},");
@@ -289,7 +296,7 @@ impl Trial {
             perf.mark(
                 now,
                 &format!(
-                    "DX9 mob stop v=3 arm={arm} frames={} missing={} submitted={counts} submitted_other={other} types={types}",
+                    "DX9 mob stop v=4 arm={arm} frames={} missing={} submitted={counts} submitted_other={other} types={types}",
                     self.count, self.missing
                 ),
             );
@@ -302,14 +309,17 @@ mod tests {
     use super::*;
     #[test]
     fn equal_time_and_order_with_no_fence_in_the_timed_windows() {
-        assert_eq!(FIELDS.split(',').count(), 40);
-        assert_eq!(COMPARE_SECONDS, 36);
-        let mut counts = [0; 6];
-        let mut order = [0; 6];
+        assert_eq!(FIELDS.split(',').count(), 45);
+        assert!(FIELDS.ends_with(",checked,layouts,layout_hits,reused,joins,rechecked"));
+        assert_eq!(&MOB_COMMANDS[6..], &["mob_g", "mob_h", "mob_compare"]);
+        assert_eq!(&ARMS[6..], &[Shared, Joined]);
+        assert_eq!(COMPARE_SECONDS, 45);
+        let mut counts = [0; 8];
+        let mut order = [0; 8];
         let mut keys = std::collections::BTreeSet::new();
         for ms in 0..COMPARE_SECONDS as u64 * 1000 {
             let w = select(None, ms * 1000);
-            if ms < 32_000 {
+            if ms < 40_000 {
                 assert!(w.event.is_none());
                 if w.steady {
                     counts[w.arm as usize] += 1;
@@ -318,17 +328,23 @@ mod tests {
             } else {
                 assert!(!w.steady);
                 if let Some(k) = w.event {
-                    assert_eq!(w.arm, [Adaptive, Binary, Fog, Baseline][k as usize / 3]);
+                    assert_eq!(
+                        w.arm,
+                        [Joined, Shared, Adaptive, Binary, Baseline][k as usize / 3]
+                    );
                     keys.insert(k);
                 }
             }
         }
-        assert_eq!(counts, [6800, 0, 6800, 0, 6800, 6800]);
-        assert_eq!(order, [51000, 0, 51000, 0, 51000, 51000]);
-        assert_eq!(keys.len(), 12);
-        assert!(select(None, 36_000_000).event.is_none());
+        assert_eq!(counts, [6800, 0, 0, 0, 6800, 6800, 6800, 6800]);
+        assert_eq!(order, [64600, 0, 0, 0, 64600, 64600, 64600, 64600]);
+        assert_eq!(keys.len(), 15);
+        for pair in ORDER.chunks_exact(10) {
+            assert!(pair[..5].iter().eq(pair[5..].iter().rev()));
+        }
+        assert!(select(None, 45_000_000).event.is_none());
         for arm in ARMS {
-            let w = select(Some(arm), 36_000_000);
+            let w = select(Some(arm), 45_000_000);
             assert_eq!(w.arm, arm);
             assert!(w.steady && w.event.is_none());
         }
@@ -336,7 +352,7 @@ mod tests {
 
     #[test]
     fn timeout_skips_one_arm_and_errors_disable_later_markers() {
-        for key in 0..12 {
+        for key in 0..15 {
             assert_eq!(next_event(key, 5), key + 1);
             for status in 12..=14 {
                 assert_eq!(next_event(key, status), key - key % 3 + 3);

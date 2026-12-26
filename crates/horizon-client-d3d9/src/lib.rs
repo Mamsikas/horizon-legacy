@@ -52,7 +52,7 @@ pub use screen::{GuiDepth, ScreenVertex};
 mod fog;
 pub use fog::{Fog, FogProgram};
 mod tiles;
-pub use tiles::TileImage;
+pub use tiles::{CoverageStamp, TileImage};
 mod terrain;
 pub use terrain::{EncodedVertices, VertexEncoding};
 mod animation;

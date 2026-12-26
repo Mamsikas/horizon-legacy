@@ -1,6 +1,7 @@
 //! Sparse CPU backing for a legacy 2D atlas. GPU placement is independent of
 //! virtual atlas coordinates; immutable tiles compress, patched tiles stay raw.
 mod coverage;
+pub use coverage::CoverageStamp;
 
 enum Tile {
     Empty,

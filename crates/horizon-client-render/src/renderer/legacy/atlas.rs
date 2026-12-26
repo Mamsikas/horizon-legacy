@@ -671,8 +671,11 @@ impl Pixels {
         Ok(())
     }
 
-    pub(super) fn mob_face_coverage(&mut self, uv: [[f32; 2]; 4]) -> Option<(bool, bool, bool)> {
-        self.image.mob_face_coverage(uv)
+    pub(super) fn mob_coverage(&mut self) -> frame::mob_probe::Atlas<'_> {
+        frame::mob_probe::Atlas {
+            image: &mut self.image,
+            layouts: &mut self.entity_faces.get_mut().layouts,
+        }
     }
 
     pub fn revision(&self) -> u64 {
