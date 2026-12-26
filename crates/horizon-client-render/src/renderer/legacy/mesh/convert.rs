@@ -84,6 +84,39 @@ pub(in super::super) struct Converted {
     pub(super) shadow_time: Duration,
     pub(super) attempted_retention: bool,
 }
+impl Converted {
+    /// After recycling the input, keep charging the complete result. Only
+    /// retained shadows share the encoded allocation with the GPU upload.
+    /// A compressed or deferred shadow keeps its full original charge.
+    pub(super) fn ready_charge(&self) -> Option<usize> {
+        let Upload::Shared(shared) = &self.gpu else {
+            return None;
+        };
+        let encoded = shared.retained_charge()?;
+        // Retain the original fixed allowance too. Include container capacity,
+        // not just initialized elements, and both Arc header counters.
+        let mut bytes = 1024usize
+            + size_of::<super::upload::Ready>()
+            + size_of::<dx::MeshData>()
+            + 2 * size_of::<usize>()
+            + encoded
+            + self.blocks.capacity() * size_of::<([i32; 3], u32)>()
+            + self.solid.capacity() * size_of::<Packet>()
+            + size_of_val(self.solid_clusters.as_ref())
+            + self.edge_boxes.bytes();
+        if self.solid_bounds.is_some() {
+            bytes += size_of::<SolidBounds>();
+        }
+        for packet in &self.solid {
+            bytes += packet.face_bands.bytes();
+        }
+        if let Some(alpha) = &self.translucent {
+            bytes += size_of::<dx::AlphaPlan>() + alpha.bytes();
+        }
+        Some(bytes)
+    }
+}
+
 impl Scratch {
     pub(in super::super) fn new(software_vertices: bool) -> Self {
         Self {

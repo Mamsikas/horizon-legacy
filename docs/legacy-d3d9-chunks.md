@@ -484,6 +484,84 @@ the whole first-use frame and its neighbors, subsequent update spikes,
 100 ms episodes, p95, p99, worker and admission times, RSS and the post-walk
 stationary interval. A lower cost in one API call can hide a later stall.
 
+## Walk 8 results
+
+One N455/GMA3150 walk per arm at two chunks on f5309992aa, 1024x600,
+16-bit exclusive SWVP. No invalid moving intervals. Weather rendering
+was off and the weather pass issued zero draws. The world was rainy
+during part of I and throughout J. I already had a compact page at
+capture start. Reaching the starting point through the base can load it.
+
+| Moving interval | I | J |
+| --- | ---: | ---: |
+| Distance, blocks | 744.50 | 744.04 |
+| Duration, s | 148.10 | 148.56 |
+| FPS / mean frame, ms | 19.74 / 50.67 | 20.79 / 48.11 |
+| Median / p95 / p99, ms | 47.17 / 80.27 / 110.02 | 45.96 / 73.44 / 85.44 |
+| Frames / episodes over 100 ms | 42 / 13 | 4 / 3 |
+| Frames over 150 ms | 5 | 0 |
+| Excess over 100 ms, total ms | 1,244 | 57 |
+| Worst frame, ms | 291.78 | 123.28 |
+| Staged completions / synchronous installations | 1,975 / 397 | 1,975 / 382 |
+| Mean staged backlog to installation, ms | 89.58 | 78.77 |
+| Mean staged submission to installation, ms | 37.38 | 36.88 |
+| Mean backlog to immediate VB, ms (samples) | 68.58 (1,494) | 59.42 (1,414) |
+| Peak raw capacity, MiB | 32.49 | 33.06 |
+| Peak RSS over capture, MiB | 804 | 712 |
+| FPS after stopping movement | 17.72 | 18.69 |
+
+The previous cluster of long frames at blocks 11–15 did not recur.
+I had 30 intervals above 100 ms before block 70. Its worst frame at
+65.64 blocks had no compact allocation. After block 70 the FPS values
+were 20.58 and 21.32 respectively. Walk 7 I reached 21.35 there.
+Different starting residency and unrelated spikes prevent attributing
+the average FPS or RSS differences to the page policy.
+
+J used the streamed page continuously from the first allocation through
+capture end, with no managed retries. Allocation including clear took
+54.43 ms. The first frame at 26.26 blocks lasted 123.28 ms. Including
+the following 123.27 ms frame gives 246.55 ms against 347–356 ms in
+the three cold Walk 7 runs. Across five frames this narrows to 507 ms
+versus 521–559 ms. First-use peak reduction is the strongest finding.
+During movement all 132 strip updates together took 59.48 ms. The nine
+runs near block 242 took 3.60 ms in one 96.75 ms frame. Keep J as control.
+
+In J the input queue hit the worker limit 86 times, including 19 frames
+that admitted nothing. Those frames started with 7.33 MiB reserved on
+average and installed all 235 previously submitted sections by frame end.
+I had 20 such frames and 215 installations. The captures do not identify
+which results were ready at the earlier admission check.
+
+## Walk 9 procedure
+
+Use separate launches of the same build on GMA3150 at two chunks. If
+possible, log out at the starting point before each launch. Check the
+atlas tag in the start notice. Prefer the same state for both walks.
+A managed atlas on both starts still allows a queue comparison. Avoid
+forcing a reset during the test. Wait 10 s after starting, walk the
+usual route for about 150 s, wait 10 s and use `/profiler stop`. Save
+both profiles and logs.
+
+| Command | Reservation lifetime |
+| --- | --- |
+| `/profiler start client chunks_j` | Keep the full charge until result consumption |
+| `/profiler start client chunks_k` | Credit unused bytes after converting and recycling input |
+
+K keeps the initial charge and the same 8 MiB and 64 job limits. It
+counts the shared allocation once, including unused capacity, and
+reserves for the result, packet storage, bounds, alpha plan and other
+metadata. Untracked allocations, failed conversions and estimates above
+the initial charge keep the entire reservation. A job keeps its slot until
+its result is consumed or discarded. Revisions, ordering, synchronous
+edits, per-frame budgets and the separate 48 MiB retention cap stay
+unchanged. Both arms use J's page policy on new compact pages.
+
+Compare worker-full stops with zero admissions, admission latency, staged
+installation times and queue age alongside p95, p99, long-frame episodes,
+FPS and RSS. Check the stationary tail, upload volumes and queue drain.
+Earlier admission could increase competition on the Atom or produce
+larger installation bursts.
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -504,6 +582,21 @@ that case independently at longer distances on HWVP.
 
 ## Reading the capture
 
+- Version 9 records 41 game fields and 128 renderer fields. Graphics marks
+  include `compact_state`, `compact_slots` and `ready_charge`. Creation,
+  ColorFill and staging times for successful page creation are respectively
+  `stream_create_us`, `stream_clear_us` and `stream_stage_us`, included in
+  `stream_page_us`. Staged `convert_us` now includes input recycling and
+  charge adjustment in both arms.
+- `ready_charge_n` counts consumed results from this capture, including
+  stale ones. `ready_before_bytes` and `ready_after_bytes` sum original
+  and final charges for these results. `ready_credit_n` counts reductions.
+  `ready_charge_peak` and `ready_nominal_peak` give the maximum actual
+  reservation at admission and the sum of original charges for concurrent
+  jobs in this run, reported when the corresponding results are consumed.
+  `ready_advanced_n` counts admissions whose concurrent original charges
+  exceeded 8 MiB. This is a measure of overlap under K's schedule, not an
+  estimate of the exact number of frames saved.
 - Version 8 records 41 game fields and 118 renderer fields. `stream_page`
   identifies the requested policy. `stream_page_n` and `stream_page_us`
   count and time creation attempts including the clear within `compact_new_*`.

@@ -269,14 +269,18 @@ impl Renderer {
             r.set_dx9_chunks(arm);
         }
     }
+    pub fn dx9_chunk_atlas(&self) -> &'static str {
+        self.as_d3d9()
+            .map_or("absent", legacy::Renderer::dx9_chunk_atlas)
+    }
     pub fn dx9_chunk_info(&self) -> String {
         self.as_d3d9()
             .map_or_else(String::new, legacy::Renderer::dx9_chunk_info)
     }
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 118] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 128] {
         match self {
             Self::D3d9(r) => r.take_dx9_chunk_sample(),
-            _ => [0; 118],
+            _ => [0; 128],
         }
     }
     pub fn urgent_upload(&self, key: SectionKey) -> bool {

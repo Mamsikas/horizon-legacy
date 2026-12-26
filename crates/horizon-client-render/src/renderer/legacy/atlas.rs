@@ -348,6 +348,7 @@ struct PageFrame {
     sparse_fallbacks: u64,
     stream_page_n: u64,
     stream_page: Duration,
+    stream_steps: [Duration; 3],
     stream_restore_n: u64,
     stream_strip_n: u64,
     stream_strip: Duration,
@@ -729,6 +730,29 @@ impl Pixels {
             .is_some_and(|p| p.borrow().compact.as_ref().is_some_and(|c| c.streamed))
     }
 
+    pub(super) fn compact_state(&self) -> (&'static str, usize) {
+        let Some(pages) = &self.entities else {
+            return ("absent", 0);
+        };
+        let pages = pages.borrow();
+        let state = if self
+            .stream
+            .as_ref()
+            .and_then(dx::StreamPage::texture)
+            .is_some()
+        {
+            "streamed"
+        } else if matches!(pages.pages.first(), Some(Some(_))) {
+            "managed"
+        } else if pages.compact.as_ref().is_some_and(|c| c.streamed) {
+            "lost"
+        } else {
+            // A reserved slot alone does not imply a resident texture.
+            "absent"
+        };
+        (state, pages.slots as usize)
+    }
+
     pub(super) fn walk_page_stats(&self) -> (u64, u64, u64) {
         self.main.borrow().walk.as_ref().map_or((0, 0, 0), |walk| {
             let frame = walk.frame.borrow();
@@ -769,6 +793,10 @@ impl Pixels {
         out.sparse_fallback_n += frame.sparse_fallbacks;
         out.stream_page_n += frame.stream_page_n;
         out.stream_page_us += chunks::us(frame.stream_page);
+        let [create, clear, stage] = frame.stream_steps;
+        out.stream_create_us += chunks::us(create);
+        out.stream_clear_us += chunks::us(clear);
+        out.stream_stage_us += chunks::us(stage);
         out.stream_restore_n += frame.stream_restore_n;
         out.stream_strip_n += frame.stream_strip_n;
         out.stream_strip_us += chunks::us(frame.stream_strip);
@@ -1076,13 +1104,15 @@ impl<'a> PixelView<'a> {
                 s.requeue_compact();
                 let cell = self.image.cell();
                 let width = s.side.min(cell * CompactSlots::uploads_per_frame(cell));
-                let timer = frame.as_deref_mut().map(|f| {
+                let (timer, steps) = if let Some(f) = frame.as_deref_mut() {
                     f.stream_page_n += 1;
                     f.stream_restore_n += u64::from(restoring);
-                    &mut f.stream_page
-                });
+                    (Some(&mut f.stream_page), Some(&mut f.stream_steps))
+                } else {
+                    (None, None)
+                };
                 page_step(timer, || {
-                    device.allocate_stream_page(page, s.side, width, cell)
+                    device.allocate_stream_page(page, s.side, width, cell, steps)
                 })?;
                 s.compact.as_mut().unwrap().streamed = true;
             }
@@ -1598,6 +1628,19 @@ mod tests {
         // Opposite corners would make a nearly empty lock too expensive.
         pages.pending = vec![0, 59];
         assert!(sparse_groups(&pages, 10, 1).is_none());
+    }
+
+    #[test]
+    fn compact_state_distinguishes_reserved_slots_from_lost_storage() {
+        let mut atlas = Pixels::single_slot_fixture();
+        assert_eq!(atlas.compact_state(), ("absent", 0));
+        let page = atlas.entities.as_ref().unwrap();
+        page.borrow_mut().place(&atlas.image, 0).unwrap();
+        assert_eq!(atlas.compact_state(), ("absent", 1));
+        page.borrow_mut().compact.as_mut().unwrap().streamed = true;
+        assert_eq!(atlas.compact_state(), ("lost", 1));
+        atlas.drop_entity_page();
+        assert_eq!(atlas.compact_state(), ("absent", 0));
     }
 
     #[test]

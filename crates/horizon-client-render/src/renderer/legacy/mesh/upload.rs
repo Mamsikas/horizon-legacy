@@ -12,7 +12,11 @@ pub(super) struct Job {
     epoch: usize,
     submitted: Instant,
     recording: bool,
-    pub(super) trial: Option<Arc<chunks::Run>>,
+}
+impl Job {
+    pub(super) fn trial(&self) -> Option<&Arc<chunks::Run>> {
+        self.permit.trial.as_ref()
+    }
 }
 struct Input {
     mesh: Option<SectionMesh>,
@@ -31,9 +35,26 @@ struct Permit {
     quota: Arc<AtomicUsize>,
     jobs: Arc<AtomicUsize>,
     bytes: usize,
+    initial: usize,
+    trial: Option<Arc<chunks::Run>>,
+    admitted: usize,
+    nominal: usize,
+}
+impl Permit {
+    // The worker owns the permit exclusively until publication. Only the
+    // byte quota can be credited early. The slot always follows the result.
+    fn shrink(&mut self, charge: usize) {
+        if charge < self.bytes {
+            self.quota.fetch_sub(self.bytes - charge, Ordering::Relaxed);
+            self.bytes = charge;
+        }
+    }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
+        if let Some(run) = &self.trial {
+            run.nominal.fetch_sub(self.initial, Ordering::Relaxed);
+        }
         self.quota.fetch_sub(self.bytes, Ordering::Relaxed);
         self.jobs.fetch_sub(1, Ordering::Relaxed);
     }
@@ -45,8 +66,28 @@ pub(in super::super) struct Ready {
     pub submitted: Instant,
     pub queue: Duration,
     pub conversion: Duration,
-    _permit: Permit,
+    permit: Permit,
 }
+impl Ready {
+    pub(super) fn record_charge(&self, run: &Arc<chunks::Run>, sample: &mut chunks::Sample) {
+        let p = &self.permit;
+        if !p
+            .trial
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, run))
+        {
+            return;
+        }
+        sample.ready_charge_n += 1;
+        sample.ready_before_bytes += p.initial as u64;
+        sample.ready_after_bytes += p.bytes as u64;
+        sample.ready_credit_n += u64::from(p.initial > p.bytes);
+        sample.ready_advanced_n += u64::from(p.nominal > LIMIT);
+        sample.ready_charge_peak = sample.ready_charge_peak.max(p.admitted as u64);
+        sample.ready_nominal_peak = sample.ready_nominal_peak.max(p.nominal as u64);
+    }
+}
+
 pub(super) fn prepare(
     job: Job,
     layout: &dx::AtlasSet,
@@ -67,12 +108,26 @@ pub(super) fn prepare(
                 hardware,
                 false,
                 None,
-                job.trial.as_deref(),
+                job.permit.trial.as_deref(),
             )
         } else {
             Err("discarded section from the preceding world".into())
         }
     };
+    // Return the source to its recycler before admitting any more input.
+    // The shared scratch is reused by the single worker. A result with
+    // untracked storage keeps the full charge until it is consumed.
+    drop(job.input);
+    let mut permit = job.permit;
+    if permit
+        .trial
+        .as_ref()
+        .is_some_and(|run| run.policy.ready_charge)
+        && let Ok(ready) = &result
+        && let Some(charge) = ready.ready_charge()
+    {
+        permit.shrink(charge);
+    }
     let conversion = started.elapsed();
     let _ = crate::spans::take_raw();
     crate::spans::record_here(false);
@@ -83,7 +138,7 @@ pub(super) fn prepare(
         result,
         queue,
         conversion,
-        _permit: job.permit,
+        permit,
     }
 }
 /// Give fast render loops a bounded group of arrivals, rather than one native
@@ -112,7 +167,7 @@ pub(super) fn prepare_batch(
         }
         match input.recv_timeout(remaining) {
             // A capture can start while the preceding batch waits for input.
-            Ok(compact::Work::Upload(job)) if !job.trial.as_ref().is_some_and(|run| run.stream) => {
+            Ok(compact::Work::Upload(job)) if !job.trial().is_some_and(|run| run.stream) => {
                 next = job
             }
             Ok(work) => return (ready, Some(work)),
@@ -205,6 +260,12 @@ impl Compactor {
             quota: self.upload_quota.clone(),
             jobs: self.upload_count.clone(),
             bytes,
+            initial: bytes,
+            admitted: used + bytes,
+            // Observability only. This is the original charge of the same
+            // in-flight jobs, never a second source of admission decisions.
+            nominal: trial.map_or(0, |r| r.nominal.fetch_add(bytes, Ordering::Relaxed) + bytes),
+            trial: trial.cloned(),
         };
         // Submission is render-thread-only; background permit drops only lower
         // this count. Bound job slots too, so small meshes cannot overflow the
@@ -220,7 +281,6 @@ impl Compactor {
             permit,
             epoch: self.upload_epoch.load(Ordering::Relaxed),
             submitted: Instant::now(),
-            trial: trial.cloned(),
             recording: crate::spans::recording_here(),
         })) {
             Ok(()) => None,
@@ -255,5 +315,34 @@ impl Compactor {
     }
     pub(in super::super) fn cancel_uploads(&self) {
         self.upload_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_credit_releases_only_unused_bytes_and_keeps_its_slot() {
+        let quota = Arc::new(AtomicUsize::new(LIMIT));
+        let jobs = Arc::new(AtomicUsize::new(2));
+        let mut permit = Permit {
+            quota: quota.clone(),
+            jobs: jobs.clone(),
+            bytes: LIMIT / 2,
+            initial: LIMIT / 2,
+            trial: None,
+            admitted: LIMIT,
+            nominal: 0,
+        };
+        permit.shrink(LIMIT);
+        assert_eq!(quota.load(Ordering::Relaxed), LIMIT);
+        permit.shrink(4096);
+        permit.shrink(4096);
+        assert_eq!(quota.load(Ordering::Relaxed), LIMIT / 2 + 4096);
+        assert_eq!(jobs.load(Ordering::Relaxed), 2);
+        drop(permit);
+        assert_eq!(quota.load(Ordering::Relaxed), LIMIT / 2);
+        assert_eq!(jobs.load(Ordering::Relaxed), 1);
     }
 }

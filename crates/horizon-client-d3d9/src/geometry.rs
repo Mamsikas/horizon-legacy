@@ -754,6 +754,7 @@ mod tests {
         let insufficient = ShadowBudget::new(260 * size_of::<Vertex>());
         let returned = MeshData::try_retain(input, &insufficient).err().unwrap();
         assert_eq!(returned.bytes().as_ptr(), ptr);
+        assert_eq!(returned.retained_charge(), None);
         assert_eq!(insufficient.used(), 0);
         let fallback = MeshData::from_encoded(&returned, &mut Vec::new());
         assert!(!fallback.retained());
@@ -763,6 +764,8 @@ mod tests {
         let unlimited = ShadowBudget::new(usize::MAX);
         let sample = MeshData::try_retain(make(), &unlimited).ok().unwrap();
         let charge = unlimited.used();
+        assert_eq!(sample.0.retained_charge(), Some(charge));
+        assert!(charge > sample.0.bytes().len());
         drop(sample);
         assert_eq!(unlimited.used(), 0);
         let budget = ShadowBudget::new(charge);

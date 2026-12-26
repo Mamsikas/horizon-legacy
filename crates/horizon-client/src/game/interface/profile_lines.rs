@@ -122,10 +122,10 @@ fn link(url: &str) -> Text {
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub(super) fn chunks_started(arm: char) -> Notice {
+pub(super) fn chunks_started(arm: char, atlas: &str) -> Notice {
     say(tr(
         "horizon.perf.chunks.started",
-        &[Text::literal(arm.to_string()), stop()],
+        &[Text::literal(format!("{arm} [atlas={atlas}]")), stop()],
     ))
 }
 

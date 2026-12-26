@@ -182,6 +182,11 @@ impl EncodedVertices {
         self.reservation = Some(lease);
         Ok(Arc::new(self))
     }
+    /// Includes spare capacity, the shared value and Arc counters.
+    pub fn retained_charge(&self) -> Option<usize> {
+        self.reservation.as_ref().map(|lease| lease.bytes)
+    }
+
     pub fn try_reserve_vertices(&mut self, additional: usize) -> Option<()> {
         // Even if the caller regains unique ownership, a charged allocation
         // must stay immutable so that it cannot outgrow its reservation.

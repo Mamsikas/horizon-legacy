@@ -111,7 +111,7 @@ impl Compactor {
                             continue;
                         }
                         Work::Upload(job) => {
-                            let trial = job.trial.clone();
+                            let trial = job.trial().cloned();
                             if let Some(run) = trial.as_ref().filter(|run| run.stream) {
                                 // Publish immediately. The render thread already groups
                                 // adjacent results by region in one arrival batch per frame.

@@ -1,4 +1,4 @@
-//! The policy travels with each job. All arms have the same input permits,
+//! The policy travels with each job. All arms have the same initial input charge,
 //! frustum, geometry and device upload path.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +18,12 @@ pub(super) struct Policy {
     pub sparse_tiles: bool,
     pub fused_solid: bool,
     pub stream_page: bool,
+    pub ready_charge: bool,
 }
 impl Policy {
     fn new(mode: ChunkArm) -> Self {
-        let stream_page = mode == ChunkArm::StreamPage;
+        let ready_charge = mode == ChunkArm::ReadyCharge;
+        let stream_page = mode == ChunkArm::StreamPage || ready_charge;
         let fused_solid = mode == ChunkArm::FusedSolid || stream_page;
         let sparse_tiles = mode == ChunkArm::SparseTiles || fused_solid;
         let grouped_tiles = mode == ChunkArm::GroupedTiles || sparse_tiles;
@@ -32,6 +34,7 @@ impl Policy {
             sparse_tiles,
             fused_solid,
             stream_page,
+            ready_charge,
             limit: if mode == ChunkArm::Roomy || direct_pages {
                 ROOMY_LIMIT
             } else {
@@ -56,6 +59,7 @@ pub(super) struct Run {
     pub reads: Arc<dx::ShadowReads>,
     pub budget: Option<Arc<dx::ShadowBudget>>,
     pub send_us: AtomicU64,
+    pub nominal: std::sync::atomic::AtomicUsize,
 }
 
 /// Per-capture timestamps only. A client mesh may supersede a submitted mesh
@@ -169,7 +173,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 118] { [$(self.$key),+] }
+            fn values(self) -> [u64; 128] { [$(self.$key),+] }
         }
     };
 }
@@ -293,6 +297,16 @@ sample!(
     stream_failure_code,
     stream_live,
     stream_staging_bytes,
+    stream_create_us,
+    stream_clear_us,
+    stream_stage_us,
+    ready_charge_n,
+    ready_before_bytes,
+    ready_after_bytes,
+    ready_credit_n,
+    ready_advanced_n,
+    ready_charge_peak,
+    ready_nominal_peak,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -363,11 +377,17 @@ impl Renderer {
                 reads: Arc::default(),
                 budget: (mode != ChunkArm::Main).then(|| Arc::clone(&self.chunks.budget)),
                 send_us: AtomicU64::new(0),
+                nominal: Default::default(),
             })
         });
     }
 
+    pub fn dx9_chunk_atlas(&self) -> &'static str {
+        self.hud.atlas.compact_state().0
+    }
+
     pub fn dx9_chunk_info(&self) -> String {
+        let (compact_state, compact_slots) = self.hud.atlas.compact_state();
         let config = self
             .chunks
             .run
@@ -384,7 +404,7 @@ impl Renderer {
             None => "off",
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} stream_page={} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} stream_page={} ready_charge={} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -406,14 +426,15 @@ impl Renderer {
             config.sparse_tiles,
             config.fused_solid,
             config.stream_page,
+            config.ready_charge,
             self.hud.atlas.live_main_pages(),
             Sample::fields()
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 118] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 128] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 118];
+            return [0; 128];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -502,12 +523,17 @@ mod tests {
             ChunkArm::SparseTiles,
             ChunkArm::FusedSolid,
             ChunkArm::StreamPage,
+            ChunkArm::ReadyCharge,
         ] {
             let p = Policy::new(arm);
             assert_eq!((p.limit, p.batch), (grouped.limit, grouped.batch));
             assert!(p.direct_pages && p.grouped_tiles && p.sparse_tiles);
             assert_eq!(p.fused_solid, arm != ChunkArm::SparseTiles);
-            assert_eq!(p.stream_page, arm == ChunkArm::StreamPage);
+            assert_eq!(
+                p.stream_page,
+                matches!(arm, ChunkArm::StreamPage | ChunkArm::ReadyCharge)
+            );
+            assert_eq!(p.ready_charge, arm == ChunkArm::ReadyCharge);
         }
     }
 

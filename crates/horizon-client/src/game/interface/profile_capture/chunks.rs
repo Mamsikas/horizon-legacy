@@ -9,7 +9,7 @@ const BLOCK_S: f64 = 5.0;
 const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
 const COST_COUNT: usize = 22;
 const ADMISSION_COUNT: usize = 8;
-const DX_COUNT: usize = 118;
+const DX_COUNT: usize = 128;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
 const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
 
@@ -264,6 +264,7 @@ impl Game<'_> {
             ChunkArm::SparseTiles => 'H',
             ChunkArm::FusedSolid => 'I',
             ChunkArm::StreamPage => 'J',
+            ChunkArm::ReadyCharge => 'K',
         };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
@@ -271,13 +272,17 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=8 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=9 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
         job_stats::enable(true);
         self.profile.chunks = Some(Walk::new(arm, self.profile.perf.now()));
-        self.notify(lines::chunks_started(arm));
+        let atlas = self
+            .renderer
+            .as_ref()
+            .map_or("absent", |r| r.dx9_chunk_atlas());
+        self.notify(lines::chunks_started(arm, atlas));
     }
 
     pub(super) fn record_chunk_frame(

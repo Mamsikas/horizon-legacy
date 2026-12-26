@@ -2,6 +2,7 @@
 //! so the driver needs no managed mirror of the whole page.
 use super::*;
 use std::cell::Ref;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 
 pub fn stream_error_code(error: &(dyn std::error::Error + 'static)) -> u64 {
@@ -68,12 +69,14 @@ impl Registry {
 impl Device {
     /// Only published cells (including their gutters) may be sampled. After
     /// Reset, texture() returns None until the owner restores its occupied cells.
+    /// Successful attempts add the creation, clear and staging intervals in order.
     pub fn allocate_stream_page(
         &mut self,
         page: &StreamPage,
         side: u32,
         width: u32,
         height: u32,
+        times: Option<&mut [Duration; 3]>,
     ) -> Result<()> {
         if width == 0
             || height == 0
@@ -88,6 +91,9 @@ impl Device {
         }
         let mut raw = None;
         let mut strip = None;
+        let mark = || times.as_ref().map(|_| Instant::now());
+        let start = mark();
+        let (created, cleared);
         // SAFETY: the owner thread creates matching, non-multisampled
         // A8R8G8B8 surfaces on this device with no shared handles.
         let (raw, base, target, strip) = unsafe {
@@ -104,9 +110,11 @@ impl Device {
             let raw = raw.ok_or("D3D9 atlas texture missing")?;
             let base = raw.cast::<IDirect3DBaseTexture9>()?;
             let target = raw.GetSurfaceLevel(0)?;
+            created = mark();
             // Preserve the transparent background even with wide filter footprints.
             // No CPU-side full-page upload and no switch of the active render target.
             self.inner.device.ColorFill(&target, ptr::null(), 0)?;
+            cleared = mark();
             self.inner.device.CreateOffscreenPlainSurface(
                 width,
                 height,
@@ -140,6 +148,13 @@ impl Device {
             width,
             height,
         });
+        if let (Some([create, clear, stage]), Some(start), Some(created), Some(cleared)) =
+            (times, start, created, cleared)
+        {
+            *create += created.duration_since(start);
+            *clear += cleared.duration_since(created);
+            *stage += cleared.elapsed();
+        }
         Ok(())
     }
 

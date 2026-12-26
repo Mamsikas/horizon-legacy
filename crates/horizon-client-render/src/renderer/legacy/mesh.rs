@@ -387,6 +387,9 @@ impl Renderer {
             let Some(ready) = self.compactor.as_mut().and_then(Compactor::take_upload) else {
                 break;
             };
+            if let (Some(run), Some(sample)) = (&self.chunks.run, &mut self.chunks.frame) {
+                ready.record_charge(run, sample);
+            }
             if self.pending_sections.get(&ready.key) != Some(&ready.ticket) {
                 if let Some(s) = &mut self.chunks.frame {
                     s.stale += 1;
