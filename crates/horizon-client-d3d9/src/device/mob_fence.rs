@@ -23,12 +23,22 @@ pub struct MobFence {
     deadline: Option<Instant>,
 }
 
+/// A timeout can be retried with a new query on another diagnostic frame.
+/// An API failure or reset must stop the diagnostic.
+#[derive(Debug)]
+pub struct WaitFailure {
+    pub elapsed_us: u64,
+    pub timed_out: bool,
+}
+
 impl Device {
     pub fn mob_fence(&self) -> Option<MobFence> {
         if self.lost || self.inner.reset_prepared.get() {
             return None;
         }
-        let deadline = Instant::now() + Duration::from_millis(120);
+        // A queued close-up can already hold three 50 ms frames before
+        // the empty marker and isolated entity draw. Bound all three waits.
+        let deadline = Instant::now() + Duration::from_millis(240);
         // SAFETY: optional HAL event query on the device owner thread.
         let query = unsafe { self.inner.device.CreateQuery(D3DQUERYTYPE_EVENT) }.ok()?;
         Some(MobFence {
@@ -43,15 +53,22 @@ impl MobFence {
     /// Wall time to issue and observe completion of the preceding commands.
     /// Includes driver, flush and scheduling costs. Only a completed query
     /// can be issued again. A stalled native call itself cannot be preempted.
-    pub fn wait_us(&mut self) -> Option<u64> {
-        let deadline = self.deadline.take()?;
+    pub fn wait_us(&mut self) -> Result<u64, WaitFailure> {
         let start = Instant::now();
-        if start >= deadline || self.owner.reset_prepared.get() {
-            return None;
+        let failure = |timed_out| WaitFailure {
+            elapsed_us: start.elapsed().as_micros() as u64,
+            timed_out,
+        };
+        let deadline = self.deadline.take().ok_or_else(|| failure(false))?;
+        if self.owner.reset_prepared.get() {
+            return Err(failure(false));
+        }
+        if start >= deadline {
+            return Err(failure(true));
         }
         // SAFETY: an event query uses END alone. The previous issue, if any,
         // has completed successfully before the deadline was restored.
-        unsafe { self.query.Issue(D3DISSUE_END) }.ok()?;
+        unsafe { self.query.Issue(D3DISSUE_END) }.map_err(|_| failure(false))?;
         while Instant::now() < deadline {
             let mut done = BOOL(0);
             // SAFETY: the event result is one writable BOOL. Use the raw
@@ -68,15 +85,15 @@ impl MobFence {
                 S_OK if done.as_bool() => {
                     let end = Instant::now();
                     if end >= deadline {
-                        return None;
+                        return Err(failure(true));
                     }
                     self.deadline = Some(deadline);
-                    return Some((end - start).as_micros() as u64);
+                    return Ok((end - start).as_micros() as u64);
                 }
                 S_FALSE => std::thread::yield_now(),
-                _ => return None,
+                _ => return Err(failure(false)),
             }
         }
-        None
+        Err(failure(true))
     }
 }

@@ -1257,6 +1257,9 @@ impl Game<'_> {
         self.record_dx9_scene(t);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if self.profile.perf.window_ends(t) {
+            if self.profile.stopped_after.is_none() {
+                self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
+            }
             self.stage_dx9_world();
         }
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());

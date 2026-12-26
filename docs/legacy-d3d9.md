@@ -588,9 +588,41 @@ where sampled area varied by more than 0.2 screens. These repeated
 observations of a few views point to pixel cost but cannot establish
 hardware execution time or identify a driver wait.
 
+#### Fixed-view results on 26 December
+
+Build `0a2efff3aa` on GMA3150, SWVP, 1024×600 RGB565, point filtering,
+fog disabled, immediate presentation. Each row is a separate fixed view.
+The source geometry, horizontal distance to the nearest mob and sampled
+input area were constant within each recording. All 8,874 frames were
+presented. FPS below is 1000 divided by the median of four steady
+window means in milliseconds, omitting the first 300 ms of each
+1.5-second window and the separate five-second queue diagnostic.
+
+| Nearest mob | Mobs | Projected screens | A | B | C | D | E |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Villager 0.677 | 1 | 9.436 | 19.95 | 33.54 | 37.28 | 52.34 | 56.77 |
+| Villager 3.461 | 2 | 0.491 | 81.14 | 83.18 | 82.88 | 81.93 | 82.62 |
+| Cow 0.958 | 1 | 1.044 | 59.95 | 60.27 | 70.80 | 69.05 | 70.59 |
+| Villager 2.544 | 2 | 0.035 | 68.20 | 67.89 | 68.25 | 67.27 | 66.87 |
+
+In the first view E removed 124 of 240 quads, reducing projected area
+from 5,797,222 to 2,731,165 pixels before depth and alpha tests. A and E
+each used one dynamic draw. Mean Present fell from 36.25 to 4.97 ms
+while CPU inside Present averaged 0.33 and 0.46 ms. This is consistent
+with pressure on pixel processing and the presentation queue. The first
+event failed during the prior-work drain in that view. Its status did
+not distinguish a 120 ms timeout from a driver error, so this capture
+cannot supply an isolated GPU duration. The other three captures
+completed 15 event sequences each.
+
+The cow had no empty faces. In the last view the 124 empty faces saved
+zero projected pixels. E still spent 0.17 ms in the filter versus 0.06
+ms for C. One slow E window affected this comparison. The small
+differences need a repeat before drawing conclusions about small models.
+
 #### Same-view comparison
 
-Run `/profiler start client mob_compare` with a fixed camera for 35 seconds
+Run `/profiler start client mob_compare` with a fixed camera for 36 seconds
 on each view. Use one adult villager with a profession, close and then
 several blocks away. Repeat with a cow. Keep FOV, resolution, filtering
 (None or RGSS), lighting and resource packs fixed. Disable VSync and frame
@@ -604,32 +636,44 @@ mob behaviour and camera control with the player.
 | C | Use the equivalent unfogged shader when both fog contributions are zero |
 | D | B and C together |
 | E | D plus opaque writes for proven binary samples, keeping alpha testing |
+| F | Select the extra alpha checks per model, keeping C's fog proof |
 
-Ordinary play on this branch uses C, including without a profiler. Check
-the transition into water, blindness and the distance fog boundary.
-Groups of up to 64 consecutive source quads use camera-relative bounds
-and the same conservative shader selection as terrain. If the group
-may see any fog or the shader is unavailable the original path stays
-active. The runtime fog settings, lighting and model selection are unchanged.
-For a manual comparison, `/profiler start client mob_a` through `mob_e`
-select one arm until `/profiler stop`, without any blocking queries.
+Ordinary play on this test branch uses F on both SWVP and HWVP. F
+uses the frame's existing entity vertex boundaries. It estimates the
+screen rectangle from the eight corners of each model's camera-relative
+bounds. At one eighth of the viewport or larger, or when the box
+straddles the eye plane, it tries E's exact UV tests. The threshold
+is experimental. Smaller models keep the original faces and blending.
+Neither the rectangle nor the threshold decides visibility.
 
-The first 30 seconds of the automatic capture use four balanced runs
-of each arm, 1.5 seconds each. Use shown frames with `steady=1`, starting
-300 ms after a switch. Compare wall time per frame within each window
-before combining windows. Check distance, input geometry and projected
-area for camera or AI changes. The last five seconds isolate queue
-behaviour with up to three D3D9 event samples per arm. Expect possible
-brief stalls during these diagnostics. Exclude the entire tail from FPS.
+The actual fog curves and the terrain shader's conservative margin
+decide whether a group can use the unfogged shader. A–E retain groups
+of up to 64 source quads. F uses the model bounds. If either fog curve
+may contribute or the shader is unavailable the full fog path stays
+active. Check water, blindness and distance fog transitions.
+For a manual comparison, `/profiler start client mob_a` through `mob_f`
+select one arm until `/profiler stop`, without blocking queries.
+
+The first 32 seconds cycle through A, C, E and F, four two-second
+windows per arm with balanced order. Use shown frames with `steady=1`,
+starting 300 ms after a switch. Compare wall time per frame within
+each window before combining windows. Check distance, input geometry
+and projected area for camera or AI changes. The last four seconds
+isolate queue behaviour with up to three D3D9 event sequences per arm
+in order F, E, C, A. Expect possible brief stalls during these
+diagnostics. Exclude the entire tail from FPS.
 
 The `.hzperf` file contains `DX9 mob start`, `frames` and `stop` marks.
-Version 2 names all columns in the start mark. Frame rows are comma-separated
-with a semicolon terminator. The arm column numbers A through E from zero.
-Stop maps one-based nearest mob IDs to registry names. Zero means unknown.
+Version 3 names all columns in the start mark. Frame rows are comma-separated
+with a semicolon terminator. The arm column numbers A through F from zero.
+Stop maps one-based nearest mob IDs to registry names. `submitted` counts
+submissions by registry ID across recorded frames, in dictionary order.
+Zero is the unknown ID, counted separately in `submitted_other`.
 Distance is horizontal from the camera in thousandths of a block.
 
-- `input`, `eligible`, `unknown` and `skipped` count source quads. A
-  face is skipped only when every texel in its padded footprint is clear.
+- `input`, `eligible`, `unknown` and `skipped` count source quads.
+  `checked` tracks how many received a UV test. A face is skipped only
+  when every texel in its padded footprint is clear.
   `unfogged` and `no_blend` count retained faces using each optimization.
   Fog starts are raw f32 bits. `fog_available` checks both shader objects.
 - Where `projected=1`, `in_px`, `skip_px`, `plain_px` and `binary_px`
@@ -646,9 +690,10 @@ Distance is horizontal from the camera in thousandths of a block.
   Compare the sum of dynamic submission and tail against the empty
   control. These intervals include driver, scheduling and query costs.
   Status 0 means no attempt, 1 unavailable, and 2, 3 or 4 an incomplete
-  prior, empty or tail event. The first failure disables further probes.
-  Each sequence shares a 120 ms polling deadline. Ordinary play and
-  timed windows do not issue these events.
+  prior, empty or tail event. API errors stop probing. Status 12, 13 or
+  14 indicates expiration of the shared 240 ms polling deadline at that
+  stage. Record the elapsed wait and skip further events for that arm
+  only. Ordinary play and timed windows do not issue these events.
 
 ## Build, CI and validation
 

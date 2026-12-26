@@ -896,6 +896,7 @@ impl Renderer {
             if let Some(probe) = &mut self.mob_probe {
                 probe.prepare(
                     frame.entities,
+                    frame.entity_motion,
                     projection * view.view,
                     self.device.active_world_size(),
                     self.device.mob_filter_supported(self.linear),
@@ -908,6 +909,23 @@ impl Renderer {
             // Only the dedicated diagnostic tail of mob_compare drains the
             // queue. Check completion of earlier terrain work and the cost of
             // a second, empty marker before isolating the dynamic entity pass.
+            fn wait(query: &mut dx::MobFence, status: &mut u8, elapsed: &mut u64) -> Option<()> {
+                match query.wait_us() {
+                    Ok(us) => {
+                        *elapsed = us;
+                        Some(())
+                    }
+                    Err(error) => {
+                        // Retain the failed stage. Only deadline expiry
+                        // (12/13/14) allows a fresh query on a later frame.
+                        *elapsed = error.elapsed_us;
+                        if error.timed_out {
+                            *status += 10;
+                        }
+                        None
+                    }
+                }
+            }
             let mut fence = self
                 .mob_probe
                 .as_mut()
@@ -917,9 +935,9 @@ impl Renderer {
                     s.fence_status = 1;
                     let mut query = self.device.mob_fence()?;
                     s.fence_status = 2;
-                    s.prior_us = query.wait_us()?;
+                    wait(&mut query, &mut s.fence_status, &mut s.prior_us)?;
                     s.fence_status = 3;
-                    s.empty_us = query.wait_us()?;
+                    wait(&mut query, &mut s.fence_status, &mut s.empty_us)?;
                     s.fence_status = 4;
                     Some(query)
                 });
@@ -932,9 +950,11 @@ impl Renderer {
             if let (Some(probe), Some((draws, start))) = (&mut self.mob_probe, dynamic) {
                 probe.sample.dynamic_draws = self.device.draws - draws;
                 probe.sample.dynamic_us = start.elapsed().as_micros() as u64;
-                if let Some(tail) = fence.as_mut().and_then(dx::MobFence::wait_us) {
-                    probe.sample.tail_us = tail;
-                    probe.sample.fence_status = 5;
+                let s = &mut probe.sample;
+                if let Some(query) = &mut fence
+                    && wait(query, &mut s.fence_status, &mut s.tail_us).is_some()
+                {
+                    s.fence_status = 5;
                 }
             }
             drop(fence);
