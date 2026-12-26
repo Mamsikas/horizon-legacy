@@ -319,6 +319,7 @@ struct PixelPages {
 // failed compact page must not lose the work already charged to this frame.
 struct WalkPages {
     direct: bool,
+    grouped: bool,
     frame: RefCell<PageFrame>,
 }
 
@@ -333,6 +334,11 @@ struct PageFrame {
     tile_bytes: u64,
     tile_decode: Duration,
     tile_patch: Duration,
+    tile_pack: Duration,
+    rects: u64,
+    main_rects: Vec<u32>,
+    compact_tiles: u64,
+    compact_rects: u64,
     prepare: Duration,
 }
 
@@ -348,8 +354,18 @@ impl PageFrame {
         }
     }
 
-    fn patch(&mut self, bytes: u64) -> &mut Duration {
-        self.tile_n += 1;
+    fn patch(&mut self, compact: bool, page: usize, tiles: usize, bytes: u64) -> &mut Duration {
+        self.rects += 1;
+        if compact {
+            self.compact_tiles += tiles as u64;
+            self.compact_rects += 1;
+        } else {
+            if self.main_rects.len() <= page {
+                self.main_rects.resize(page + 1, 0);
+            }
+            self.main_rects[page] += 1;
+        }
+        self.tile_n += tiles as u64;
         self.tile_bytes += bytes;
         &mut self.tile_patch
     }
@@ -483,6 +499,21 @@ impl PixelPages {
         })
     }
 
+    // Slots may be reused or separated by a clean cell. Only join writes
+    // whose entire rectangle would be overwritten by the individual patches.
+    fn row_run(&self, start: usize, cell: u32, limit: usize) -> usize {
+        let (page, x, y) = self.locations[self.pending[start]].unwrap();
+        let mut count = 1;
+        while count < limit
+            && start + count < self.pending.len()
+            && self.locations[self.pending[start + count]]
+                == Some((page, x + count as u32 * cell, y))
+        {
+            count += 1;
+        }
+        count
+    }
+
     fn direct_init(&self) -> bool {
         self.compact.is_some() || self.walk.as_ref().is_some_and(|walk| walk.direct)
     }
@@ -552,10 +583,11 @@ impl PixelPages {
 }
 
 impl Pixels {
-    pub(super) fn set_walk_pages(&mut self, direct: Option<bool>) {
+    pub(super) fn set_walk_pages(&mut self, direct: Option<bool>, grouped: bool) {
         let walk = direct.map(|direct| {
             Rc::new(WalkPages {
                 direct,
+                grouped,
                 frame: RefCell::default(),
             })
         });
@@ -565,12 +597,19 @@ impl Pixels {
         self.main.get_mut().walk = walk;
     }
 
-    pub(super) fn walk_page_us(&self) -> u64 {
-        self.main
-            .borrow()
-            .walk
-            .as_ref()
-            .map_or(0, |walk| chunks::us(walk.frame.borrow().prepare))
+    pub(super) fn walk_page_stats(&self) -> (u64, u64, u64) {
+        self.main.borrow().walk.as_ref().map_or((0, 0, 0), |walk| {
+            let frame = walk.frame.borrow();
+            (chunks::us(frame.prepare), frame.tile_n, frame.rects)
+        })
+    }
+
+    pub(super) fn has_pending_tiles(&self) -> bool {
+        !self.main.borrow().pending.is_empty()
+            || self
+                .entities
+                .as_ref()
+                .is_some_and(|page| !page.borrow().pending.is_empty())
     }
 
     pub(super) fn take_walk_pages(&mut self, out: &mut chunks::Sample) {
@@ -587,6 +626,13 @@ impl Pixels {
         out.tile_bytes += frame.tile_bytes;
         out.tile_decode_us += chunks::us(frame.tile_decode);
         out.tile_patch_us += chunks::us(frame.tile_patch);
+        out.tile_pack_us += chunks::us(frame.tile_pack);
+        out.tile_rect_n += frame.rects;
+        out.compact_tile_n += frame.compact_tiles;
+        out.compact_rect_n += frame.compact_rects;
+        out.main_rect_peak = out.main_rect_peak.max(u64::from(
+            frame.main_rects.into_iter().max().unwrap_or_default(),
+        ));
         out.pixel_prepare_us += chunks::us(frame.prepare);
     }
 
@@ -839,8 +885,24 @@ impl<'a> PixelView<'a> {
     ) -> Result<()> {
         let mut scratch = Vec::new();
         let side = s.side;
-        // Remove only after all writes succeed; device-loss recovery may retry.
-        for i in 0..s.pending.len() {
+        let cell = self.image.cell();
+        let mut strip = Vec::new();
+        let mut max_run = 1;
+        if s.pending.len() > 1 && s.walk.as_ref().is_some_and(|walk| walk.grouped) {
+            // Reorder pending writes only. No UV, LRU or draw order changes.
+            page_step(frame.as_deref_mut().map(|f| &mut f.tile_pack), || {
+                let locations = &s.locations;
+                s.pending.sort_unstable_by_key(|&id| {
+                    let (page, x, y) = locations[id].unwrap();
+                    (page, y, x)
+                });
+            });
+            // Reuse the compact page byte limit as a scratch bound on either layout.
+            max_run = CompactSlots::uploads_per_frame(cell).max(1) as usize;
+        }
+        // Remove only after all writes succeed. Device-loss recovery may retry.
+        let mut i = 0;
+        while i < s.pending.len() {
             let id = s.pending[i];
             let (page, x, y) = s.locations[id].unwrap();
             if s.pages[page].is_none() {
@@ -859,22 +921,52 @@ impl<'a> PixelView<'a> {
                 })?;
                 s.pages[page] = Some(texture);
             }
-            page_step(frame.as_deref_mut().map(|f| &mut f.tile_decode), || {
-                self.image.decode(id, &mut scratch)
-            })?;
-            let cell = self.image.cell();
-            let timer = frame.as_deref_mut().map(|f| f.patch(scratch.len() as u64));
+            let mut count = s.row_run(i, cell, max_run);
+            let row = cell as usize * 4;
+            if count > 1 {
+                page_step(frame.as_deref_mut().map(|f| &mut f.tile_pack), || {
+                    let bytes = row * cell as usize * count;
+                    let extra = bytes.saturating_sub(strip.len());
+                    if strip.try_reserve_exact(extra).is_ok() {
+                        strip.resize(bytes, 0);
+                    } else {
+                        // Keep the single-tile path available under memory pressure.
+                        max_run = 1;
+                        count = 1;
+                    }
+                });
+            }
+            for (column, &tile) in s.pending[i..i + count].iter().enumerate() {
+                page_step(frame.as_deref_mut().map(|f| &mut f.tile_decode), || {
+                    self.image.decode(tile, &mut scratch)
+                })?;
+                if count > 1 {
+                    page_step(frame.as_deref_mut().map(|f| &mut f.tile_pack), || {
+                        for (src, dst) in scratch
+                            .chunks_exact(row)
+                            .zip(strip.chunks_exact_mut(row * count))
+                        {
+                            dst[column * row..(column + 1) * row].copy_from_slice(src);
+                        }
+                    });
+                }
+            }
+            let data = if count == 1 { &scratch } else { &strip };
+            let timer = frame
+                .as_deref_mut()
+                .map(|f| f.patch(s.compact.is_some(), page, count, data.len() as u64));
             page_step(timer, || {
                 device.patch(
                     s.pages[page].as_ref().unwrap(),
                     0,
                     x,
                     y,
+                    cell * count as u32,
                     cell,
-                    cell,
-                    &scratch,
+                    data,
                 )
             })?;
+            i += count;
         }
         while let Some(id) = s.pending.pop() {
             s.dirty[id] = false;
@@ -1134,6 +1226,29 @@ mod tests {
     }
 
     #[test]
+    fn atlas_runs_stop_at_clean_cells_row_ends_page_boundaries_and_the_scratch_limit() {
+        let image = dx::TileImage::new(&[255; 96 * 8 * 4], 96, 8, 8, 1).unwrap();
+        let mut pages = PixelPages::new(&image, 32, false).unwrap();
+        for id in 0..12 {
+            pages.place(&image, id).unwrap();
+        }
+        let cell = image.cell();
+        assert_eq!(pages.row_run(0, cell, 7), 3);
+        assert_eq!(pages.row_run(0, cell, 2), 2);
+        assert_eq!(pages.row_run(6, cell, 7), 3);
+        assert_eq!(pages.row_run(9, cell, 7), 3);
+        pages.pending = vec![0, 2, 4, 5, 6, 9, 10, 11];
+        assert_eq!(pages.row_run(0, cell, 7), 1);
+        assert_eq!(pages.row_run(2, cell, 7), 2);
+        // Adjacent X coordinates across pages must never share a lock.
+        pages.pending = vec![0, 10];
+        assert_eq!(pages.row_run(0, cell, 7), 1);
+        pages.pending = vec![0, 4];
+        assert_eq!(pages.row_run(0, cell, 7), 1);
+        assert_eq!(CompactSlots::uploads_per_frame(130), 7);
+    }
+
+    #[test]
     fn walk_page_policy_is_local_and_preserves_costs_when_compact_drops() {
         let mut atlas = Pixels::single_slot_fixture();
         let plain = Pixels::single_slot_fixture();
@@ -1144,9 +1259,9 @@ mod tests {
             )
         };
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(false));
+        atlas.set_walk_pages(Some(false), false);
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(true));
+        atlas.set_walk_pages(Some(true), true);
         assert_eq!(direct(&atlas), (true, true));
         assert_eq!(direct(&plain), (false, true));
         {
@@ -1154,7 +1269,7 @@ mod tests {
             main.place(&atlas.image, 0).unwrap();
             let mut frame = main.walk.as_ref().unwrap().frame.borrow_mut();
             *frame.allocation(false, 1024) += Duration::from_micros(5);
-            *frame.patch(400) += Duration::from_micros(2);
+            *frame.patch(false, 2, 1, 400) += Duration::from_micros(2);
             frame.prepare += Duration::from_micros(8);
         }
         // A pending tile has only reserved a slot. There is no GPU page yet.
@@ -1167,10 +1282,10 @@ mod tests {
             frame.prepare += Duration::from_micros(6);
         }
         atlas.drop_entity_page();
-        assert_eq!(atlas.walk_page_us(), 14);
+        assert_eq!(atlas.walk_page_stats(), (14, 1, 1));
         let mut sample = chunks::Sample::default();
         atlas.take_walk_pages(&mut sample);
-        assert_eq!(atlas.walk_page_us(), 0);
+        assert_eq!(atlas.walk_page_stats(), (0, 0, 0));
         assert!(atlas.main.get_mut().direct_init());
         atlas.take_walk_pages(&mut sample);
         assert_eq!(
@@ -1182,8 +1297,9 @@ mod tests {
             (sample.tile_n, sample.tile_bytes, sample.tile_patch_us),
             (1, 400, 2)
         );
+        assert_eq!((sample.tile_rect_n, sample.main_rect_peak), (1, 1));
         assert_eq!(sample.pixel_prepare_us, 14);
-        atlas.set_walk_pages(None);
+        atlas.set_walk_pages(None, false);
         assert!(!atlas.main.get_mut().direct_init());
     }
 

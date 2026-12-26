@@ -6,9 +6,9 @@ use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
 const BLOCK_S: f64 = 5.0;
-const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us";
-const COST_COUNT: usize = 19;
-const DX_COUNT: usize = 82;
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us";
+const COST_COUNT: usize = 20;
+const DX_COUNT: usize = 92;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
 const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + DX_COUNT));
 
@@ -37,6 +37,7 @@ fn span_costs<'a>(spans: impl IntoIterator<Item = (&'a str, f32)>) -> [u64; COST
             "d3d9_static_entity_submit" => 16,
             "d3d9_mesh_atlas" => 17,
             "d3d9_mesh_pack" => 18,
+            "dx9_walk_unihex" => 19,
             _ => continue,
         };
         costs[at] += (ms * 1000.).round() as u64;
@@ -193,6 +194,7 @@ impl Game<'_> {
             ChunkArm::Reclaim => 'D',
             ChunkArm::Roomy => 'E',
             ChunkArm::DirectPages => 'F',
+            ChunkArm::GroupedTiles => 'G',
         };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
@@ -200,7 +202,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=4 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=5 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -385,6 +387,7 @@ mod tests {
             ("d3d9_static_entity_fallback", 2.0),
             ("d3d9_mesh_atlas", 1.5),
             ("d3d9_dynamic_entity_convert", 0.25),
+            ("dx9_walk_unihex", 332.125),
             ("unrelated", 20.0),
         ]);
         w.row([0; 11], costs, [0; DX_COUNT]);
@@ -403,6 +406,7 @@ mod tests {
                 ("static_submit_us", "1000"),
                 ("sync_atlas_us", "1500"),
                 ("sync_pack_us", "125"),
+                ("unihex_us", "332125"),
             ]
         );
     }

@@ -13,6 +13,13 @@ pub enum ChunkArm {
     Reclaim,
     Roomy,
     DirectPages,
+    GroupedTiles,
+}
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+std::thread_local! {
+    // Only the DX9 walk's frame thread should trace cold font loads.
+    pub(crate) static DX9_WALK_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(not(all(windows, feature = "legacy-d3d9")))]
 pub use crate::gfx::Renderer;

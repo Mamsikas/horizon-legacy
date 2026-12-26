@@ -355,6 +355,15 @@ impl PixelProgram {
     }
 }
 
+/// Native CPU spans for a walk's dynamic passes with pending pixel updates.
+/// Other draws (including buffered draws) stay outside the UP measurement.
+#[derive(Default)]
+pub struct WalkSubmit {
+    pub bind: std::time::Duration,
+    pub up: std::time::Duration,
+    pub up_calls: u64,
+}
+
 pub struct Device {
     inner: Rc<Inner>,
     pub caps: Caps,
@@ -394,6 +403,7 @@ pub struct Device {
     terrain_encoding: Option<VertexEncoding>,
     vertex_constants: [[f32; 4]; 8],
     vertex_constants_dirty: bool,
+    pub walk_submit: Option<WalkSubmit>,
     pub draws: u64,
     pub fog_draws: [u64; 5],
     pub binds: u64,
@@ -776,6 +786,7 @@ impl Device {
             terrain_encoding: None,
             vertex_constants: [[0.0; 4]; 8],
             vertex_constants_dirty: true,
+            walk_submit: None,
             draws: 0,
             fog_draws: [0; 5],
             binds: 0,
@@ -950,6 +961,7 @@ impl Device {
             terrain_encoding: None,
             vertex_constants: [[0.0; 4]; 8],
             vertex_constants_dirty: true,
+            walk_submit: None,
             draws: 0,
             fog_draws: [0; 5],
             binds: 0,
@@ -2071,6 +2083,7 @@ impl Device {
         // Publish the whole key only after the native calls have succeeded.
         self.cached_state = None;
         if self.state_cache.textures[0] != key.1 {
+            let start = self.walk_submit.as_ref().map(|_| std::time::Instant::now());
             // SAFETY: the base texture was checked against the native owner above.
             unsafe {
                 profile_call!(
@@ -2078,6 +2091,9 @@ impl Device {
                     SetTexture,
                     self.inner.device.SetTexture(0, &texture.base)
                 )?;
+            }
+            if let (Some(start), Some(walk)) = (start, &mut self.walk_submit) {
+                walk.bind += start.elapsed();
             }
             self.state_cache.textures[0] = key.1;
             self.binds += 1;
@@ -2648,6 +2664,7 @@ impl Device {
         let indices = crate::geometry::quad_index_prefix(table, vertices.len())
             .ok_or("D3D9 invalid user-memory quad range")?;
         let count = vertices.len() as u32;
+        let start = self.walk_submit.as_ref().map(|_| std::time::Instant::now());
         // SAFETY: each INDEX16 refers to a complete quad in this live slice.
         // DX9 consumes both arrays before returning from the call.
         let result = unsafe {
@@ -2662,6 +2679,10 @@ impl Device {
                 size_of::<Vertex>() as u32,
             )
         };
+        if let (Some(start), Some(walk)) = (start, &mut self.walk_submit) {
+            walk.up += start.elapsed();
+            walk.up_calls += 1;
+        }
         // DX9 clears stream zero and the IB after DrawIndexedPrimitiveUP.
         // Force both bindings to be restored by the next buffered draw.
         self.state_cache.stream.invalidate();

@@ -201,6 +201,72 @@ sampling, geometry and upload priorities are unchanged. Existing pages
 are left alone. Compare the number and size of new pages and their time
 per MiB. A run with zero new pages cannot validate this change.
 
+## Walk 4 results
+
+Two fresh client launches on `4039fdc304`, Atom N455 / GMA3150, SWVP,
+1024×600, two chunks, clear weather. The moving windows contain every
+frame from first to last movement and cover 744.12 and 744.24 blocks.
+
+| Metric | E | F |
+| --- | ---: | ---: |
+| FPS / mean frame, ms | 20.24 / 49.40 | 20.26 / 49.35 |
+| Median / p95 / p99, ms | 46.39 / 74.75 / 99.82 | 46.24 / 75.16 / 93.98 |
+| Frames over 100 ms / worst frame, ms | 30 / 412.19 | 20 / 404.08 |
+| Mean worker submission to CPU installation, ms | 42.65 | 44.43 |
+| Mean backlog to CPU installation, all / staged only, ms | 88.29 / 95.53 | 89.74 / 95.99 |
+| Mean backlog to immediate VB upload, ms (samples) | 73.55 (1,401) | 77.74 (1,400) |
+| Staged installations / synchronous replacements | 1,975 / 299 | 1,975 / 269 |
+| Peak raw pool / peak sampled RSS, MiB | 32.49 / 721.89 | 33.01 / 724.92 |
+| New main pages / initialization, ms | 1 / 19.590 | 1 / 4.191 |
+| Dynamic submissions over 20 ms / total time in those frames, ms | 13 / 1,036 | 16 / 1,248 |
+
+Both runs drained the upload queues without pressure or fallback. The
+synchronous conversions replaced known sections. Work volumes differed.
+Each run added one 4 MiB page near block 225.5. The full frame there took
+285.79 and 236.35 ms. Only 15.40 ms of the difference was in page creation.
+In E and F respectively, 23 and 14 frames over 100 ms occurred before that
+allocation. Retain F as the next control. This pair cannot establish a
+general gain in FPS, p99 or section loading speed.
+
+Of 32 moving frames with at least seven tile writes, 29 spent over 20 ms in
+dynamic submission. None of the other 5,907 frames did. Those 29 frames
+spent only 88 ms of 2,284 ms in explicit atlas preparation. All 14 Present
+spans over 20 ms coincided with these frames. A driver transfer on first
+use after many managed texture updates is a hypothesis. Walk 4 counted
+all layouts together and did not time native draws separately.
+
+Summing only the part of each moving frame above 100 ms gives 1,518 ms
+in E and 1,462 ms in F. The 29 frames with slow dynamic submission
+accounted for 1,047 and 1,148 ms of these totals. These figures measure
+excess wall time in whole frames, including overlapping causes.
+
+The two longest frames were near block 161. Block entity preparation
+took 347.64 and 332.11 ms. Neither frame allocated a page. Walk 5 measures
+cold Unihex font initialization on the DX9 frame thread without warming
+the font or changing glyph selection.
+
+## Walk 5 procedure
+
+Use a **fresh client process for each run**, with the same two-chunk
+settings and route. Start at the usual point without visiting the route
+first. Save each profile and its matching client log.
+
+1. Run `/profiler start client chunks_f`. Wait about 10 s, walk the route,
+   wait another 10 s and use `/profiler stop`.
+2. Exit the client completely and repeat with `/profiler start client chunks_g`.
+
+Both arms use streamed delivery, 48 / 44 MiB retention and direct page
+clears. G sorts pending writes by physical page, row and column and submits
+adjacent cells in a single rectangular patch. The scratch strip is bounded
+to 512 KiB and released after the upload batch. Allocation failure falls
+back to single writes. The same cells and gutters are updated in the same
+frame. Page placement, eviction, draw order and upload quotas are unchanged.
+Check newly visible items, signs and HUD textures for missing or stale pixels.
+
+Compare frames with similar tile counts and distance. Check the number of
+rectangles, time in native calls, packing overhead, total frame tails,
+section latency and memory together. Count the 161-block spike in full
+route statistics and report it separately as well.
 
 ## Storage policy
 
@@ -222,6 +288,19 @@ that case independently at longer distances on HWVP.
 
 ## Reading the capture
 
+- Version 5 records 31 game fields and 92 renderer fields. `unihex_us` times
+  lazy font table loads anywhere on the DX9 frame thread. It may overlap
+  block entity preparation. `grouped_tiles` identifies the patch policy.
+- `tile_n` counts cells and `tile_rect_n` counts patch attempts. Subtract
+  `compact_tile_n` and `compact_rect_n` for main totals. `main_rect_peak`
+  is the most patches to any one main page across the frame. The compact
+  layout has at most one page. `tile_pack_us` covers sorting, strip allocation
+  and row copies. `dynamic_tile_n` and `dynamic_rect_n` are the subset inside
+  dynamic entity submission.
+- In dynamic passes starting with pending tiles, `dynamic_bind_us` times
+  stage-zero SetTexture calls and `dynamic_up_us` times DrawIndexedPrimitiveUP.
+  Check `dynamic_up_n` before interpreting a zero. Buffered draws have no UP
+  sample. These are nested CPU durations and include any driver waits.
 - Version 4 records 30 game fields and 82 renderer fields. `main_pages`
   counts initialized shared main pages at each endpoint. `direct_pages`
   records the selected initialization path. `page_new_*` and `compact_new_*`

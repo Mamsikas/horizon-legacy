@@ -617,6 +617,10 @@ impl TrueType {
     }
 }
 fn load_hex(source: &ResourceSource, p: &serde_json::Value) -> HashMap<u32, HexGlyph> {
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    let _walk = crate::renderer::DX9_WALK_ACTIVE
+        .get()
+        .then(|| crate::spans::guard("dx9_walk_unihex"));
     let mut glyphs = HashMap::new();
     let Some(file) = p["hex_file"].as_str() else {
         return glyphs;

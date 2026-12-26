@@ -1451,8 +1451,14 @@ impl Renderer {
         // Measure only the page work inside this submission. Shared HUD atlas
         // uploads from other passes go into the frame total separately.
         let before_submit = (dynamic && self.chunks.frame.is_some()).then(|| {
+            // Only read per-call clocks on passes that can service dirty tiles.
+            self.device.walk_submit = self
+                .hud
+                .atlas
+                .has_pending_tiles()
+                .then(dx::WalkSubmit::default);
             (
-                self.hud.atlas.walk_page_us(),
+                self.hud.atlas.walk_page_stats(),
                 self.device.draws,
                 dx::thread_cycles(),
             )
@@ -1586,7 +1592,15 @@ impl Renderer {
                 .and_then(|c| dx::thread_cycles()?.checked_sub(c))
                 .unwrap_or(0);
             sample.dynamic_draws += self.device.draws.saturating_sub(draws);
-            sample.dynamic_pixel_us += self.hud.atlas.walk_page_us().saturating_sub(start);
+            let (elapsed, tiles, rects) = self.hud.atlas.walk_page_stats();
+            sample.dynamic_pixel_us += elapsed.saturating_sub(start.0);
+            sample.dynamic_tile_n += tiles.saturating_sub(start.1);
+            sample.dynamic_rect_n += rects.saturating_sub(start.2);
+            if let Some(calls) = self.device.walk_submit.take() {
+                sample.dynamic_bind_us += chunks::us(calls.bind);
+                sample.dynamic_up_us += chunks::us(calls.up);
+                sample.dynamic_up_n += calls.up_calls;
+            }
             sample.dynamic_vertices += input.len() as u64;
         }
         if phase == 0 {
