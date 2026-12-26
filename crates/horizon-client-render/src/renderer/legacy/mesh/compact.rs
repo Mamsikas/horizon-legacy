@@ -111,8 +111,7 @@ impl Compactor {
                             continue;
                         }
                         Work::Upload(job) => {
-                            let trial = job.trial().cloned();
-                            if let Some(run) = trial.as_ref().filter(|run| run.stream) {
+                            if let Some(run) = job.trial().cloned() {
                                 // Publish immediately. The render thread already groups
                                 // adjacent results by region in one arrival batch per frame.
                                 let ready =
@@ -134,13 +133,8 @@ impl Compactor {
                                 hardware,
                             );
                             next = pending;
-                            let started = trial.as_ref().map(|_| Instant::now());
                             if uploads.send(ready).is_err() {
                                 break;
-                            }
-                            if let (Some(run), Some(t)) = (trial, started) {
-                                run.send_us
-                                    .fetch_add(chunks::us(t.elapsed()), Ordering::Relaxed);
                             }
                             continue;
                         }

@@ -2,14 +2,9 @@
 //! input/results; edits to present/pending sections use the synchronous path.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-// L only changes the aggregate quota. Keep the baseline eligibility of
-// oversized individual meshes and the same number of outstanding jobs.
 const LIMIT: usize = chunks::STAGING_BASE;
 pub(super) const MAX_JOBS: usize = chunks::STAGING_SLOTS;
 
-fn staging_limit(run: Option<&chunks::Run>) -> usize {
-    run.map_or(LIMIT, |r| r.policy.staging_limit)
-}
 pub(super) struct Job {
     key: SectionKey,
     ticket: u64,
@@ -125,10 +120,7 @@ pub(super) fn prepare(
     // untracked storage keeps the full charge until it is consumed.
     drop(job.input);
     let mut permit = job.permit;
-    if permit
-        .trial
-        .as_ref()
-        .is_some_and(|run| run.policy.ready_charge)
+    if permit.trial.as_ref().is_some_and(|run| run.ready_charge)
         && let Ok(ready) = &result
         && let Some(charge) = ready.ready_charge()
     {
@@ -173,9 +165,7 @@ pub(super) fn prepare_batch(
         }
         match input.recv_timeout(remaining) {
             // A capture can start while the preceding batch waits for input.
-            Ok(compact::Work::Upload(job)) if !job.trial().is_some_and(|run| run.stream) => {
-                next = job
-            }
+            Ok(compact::Work::Upload(job)) if job.trial().is_none() => next = job,
             Ok(work) => return (ready, Some(work)),
             Err(_) => return (ready, None),
         }
@@ -207,7 +197,7 @@ impl Compactor {
             .upload_quota
             .load(Ordering::Relaxed)
             .saturating_add(bytes);
-        if !slots_full && required <= staging_limit(trial) {
+        if !slots_full && required <= LIMIT {
             return true;
         }
         // Only classify stops in the game backlog. Direct submissions can
@@ -272,10 +262,9 @@ impl Compactor {
         if bytes > LIMIT {
             return Some(mesh);
         }
-        let limit = staging_limit(trial.map(Arc::as_ref));
         let mut used = self.upload_quota.load(Ordering::Relaxed);
         loop {
-            let Some(next) = used.checked_add(bytes).filter(|&n| n <= limit) else {
+            let Some(next) = used.checked_add(bytes).filter(|&n| n <= LIMIT) else {
                 return Some(mesh);
             };
             match self.upload_quota.compare_exchange_weak(

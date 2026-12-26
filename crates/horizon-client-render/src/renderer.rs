@@ -7,18 +7,10 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    Main,
-    Retain,
-    Stream,
-    Reclaim,
-    Roomy,
-    DirectPages,
-    GroupedTiles,
-    SparseTiles,
-    FusedSolid,
-    StreamPage,
-    ReadyCharge,
-    WideStaging,
+    /// Hold the initial reservation through installation.
+    Base,
+    /// Return the surplus after conversion and source recycling.
+    Reuse,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

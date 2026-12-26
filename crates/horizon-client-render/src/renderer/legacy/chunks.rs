@@ -6,64 +6,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(super) const STAGING_BASE: usize = 8 << 20;
 pub(super) const STAGING_SLOTS: usize = 64;
 
-const LIMIT: usize = 24 << 20;
-const ROOMY_LIMIT: usize = 48 << 20;
-const HEADROOM: usize = 4 << 20;
+const SHADOW_LIMIT: usize = 48 << 20;
+pub(super) const SHADOW_HIGH: usize = SHADOW_LIMIT - (4 << 20);
+pub(super) const SHADOW_BATCH: usize = 1;
 pub(super) const MAX_RECLAIM: usize = 4;
 pub(super) const RECLAIM_BYTES: usize = 256 << 10;
 
-#[derive(Clone, Copy)]
-pub(super) struct Policy {
-    pub limit: usize,
-    pub batch: usize,
-    pub direct_pages: bool,
-    pub grouped_tiles: bool,
-    pub sparse_tiles: bool,
-    pub fused_solid: bool,
-    pub stream_page: bool,
-    pub ready_charge: bool,
-    pub staging_limit: usize,
-}
-impl Policy {
-    fn new(mode: ChunkArm) -> Self {
-        let ready_charge = mode == ChunkArm::ReadyCharge;
-        let wide = mode == ChunkArm::WideStaging;
-        let stream_page = mode == ChunkArm::StreamPage || ready_charge || wide;
-        let fused_solid = mode == ChunkArm::FusedSolid || stream_page;
-        let sparse_tiles = mode == ChunkArm::SparseTiles || fused_solid;
-        let grouped_tiles = mode == ChunkArm::GroupedTiles || sparse_tiles;
-        let direct_pages = mode == ChunkArm::DirectPages || grouped_tiles;
-        Self {
-            direct_pages,
-            grouped_tiles,
-            sparse_tiles,
-            fused_solid,
-            stream_page,
-            ready_charge,
-            staging_limit: if wide { 2 * STAGING_BASE } else { STAGING_BASE },
-            limit: if mode == ChunkArm::Roomy || direct_pages {
-                ROOMY_LIMIT
-            } else {
-                LIMIT
-            },
-            batch: if mode == ChunkArm::Reclaim {
-                MAX_RECLAIM
-            } else {
-                1
-            },
-        }
-    }
-
-    pub fn high(self) -> usize {
-        self.limit - HEADROOM
-    }
-}
-
 pub(super) struct Run {
-    pub stream: bool,
-    pub policy: Policy,
+    pub ready_charge: bool,
     pub reads: Arc<dx::ShadowReads>,
-    pub budget: Option<Arc<dx::ShadowBudget>>,
+    pub budget: Arc<dx::ShadowBudget>,
     pub send_us: AtomicU64,
     pub nominal: AtomicUsize,
     pub admission: Admission,
@@ -178,7 +130,7 @@ pub(super) struct Trial {
 impl Default for Trial {
     fn default() -> Self {
         Self {
-            budget: Arc::new(dx::ShadowBudget::new(LIMIT)),
+            budget: Arc::new(dx::ShadowBudget::new(SHADOW_LIMIT)),
             retained: BTreeMap::new(),
             latency: Latency::default(),
             run: None,
@@ -394,29 +346,25 @@ impl Renderer {
     pub fn set_dx9_chunks(&mut self, arm: Option<ChunkArm>) {
         // Never replace a quota while a worker or a live upload still owns it.
         // Stopping keeps the old quota for the rejoin check.
-        if let Some(mode) = arm {
+        let active = arm.is_some();
+        if active {
             if !self.dx9_chunks_baseline_ready() {
                 return;
             }
-            self.chunks.budget = Arc::new(dx::ShadowBudget::new(Policy::new(mode).limit));
+            self.chunks.budget = Arc::new(dx::ShadowBudget::new(SHADOW_LIMIT));
         }
-        let policy = arm.map(Policy::new);
-        crate::renderer::DX9_WALK_ACTIVE.set(arm.is_some());
+        crate::renderer::DX9_WALK_ACTIVE.set(active);
         self.device.walk_submit = None;
-        self.hud.atlas.set_walk_pages(
-            policy.map(|p| p.direct_pages),
-            policy.is_some_and(|p| p.grouped_tiles),
-            policy.is_some_and(|p| p.sparse_tiles),
-            policy.is_some_and(|p| p.stream_page),
-        );
+        self.hud
+            .atlas
+            .set_walk_pages(active.then_some(true), active, active, active);
         self.chunks.latency = Latency::default();
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
-                stream: !matches!(mode, ChunkArm::Main | ChunkArm::Retain),
-                policy: Policy::new(mode),
+                ready_charge: mode == ChunkArm::Reuse,
                 reads: Arc::default(),
-                budget: (mode != ChunkArm::Main).then(|| Arc::clone(&self.chunks.budget)),
+                budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
                 nominal: Default::default(),
                 admission: Admission::default(),
@@ -430,23 +378,15 @@ impl Renderer {
 
     pub fn dx9_chunk_info(&self) -> String {
         let (compact_state, compact_slots) = self.hud.atlas.compact_state();
-        let config = self
-            .chunks
-            .run
-            .as_ref()
-            .map_or(Policy::new(ChunkArm::Main), |run| run.policy);
-        let delivery = if self.chunks.run.as_ref().is_some_and(|run| run.stream) {
-            "stream"
+        let active = self.chunks.run.is_some();
+        let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
+        let (delivery, policy) = if active {
+            ("stream", "retain")
         } else {
-            "batch"
-        };
-        let policy = match &self.chunks.run {
-            Some(run) if run.budget.is_some() => "retain",
-            Some(_) => "baseline",
-            None => "off",
+            ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} stream_page={} ready_charge={} staging_limit={} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -459,17 +399,7 @@ impl Renderer {
             self.device.exclusive_active(),
             self.compactor.is_some(),
             self.mesh_budget,
-            config.limit,
-            config.high(),
-            config.batch,
             self.chunks.budget.used(),
-            config.direct_pages,
-            config.grouped_tiles,
-            config.sparse_tiles,
-            config.fused_solid,
-            config.stream_page,
-            config.ready_charge,
-            config.staging_limit,
             self.hud.atlas.live_main_pages(),
             Sample::fields()
         )
@@ -537,66 +467,6 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn policy_changes_only_one_storage_parameter_per_variant() {
-        let base = Policy::new(ChunkArm::Stream);
-        let reclaim = Policy::new(ChunkArm::Reclaim);
-        let roomy = Policy::new(ChunkArm::Roomy);
-        assert_eq!(
-            (base.limit, base.high(), base.batch),
-            (24 << 20, 20 << 20, 1)
-        );
-        assert_eq!(
-            (reclaim.limit, reclaim.high(), reclaim.batch),
-            (base.limit, base.high(), 4)
-        );
-        assert_eq!(
-            (roomy.limit, roomy.high(), roomy.batch),
-            (48 << 20, 44 << 20, base.batch)
-        );
-    }
-
-    #[test]
-    fn cold_page_trial_keeps_the_same_storage_as_roomy() {
-        let old = Policy::new(ChunkArm::Roomy);
-        let new = Policy::new(ChunkArm::DirectPages);
-        assert_eq!((old.limit, old.batch), (new.limit, new.batch));
-        assert!(!old.direct_pages && new.direct_pages);
-        let grouped = Policy::new(ChunkArm::GroupedTiles);
-        assert_eq!((grouped.limit, grouped.batch), (new.limit, new.batch));
-        assert!(grouped.direct_pages && grouped.grouped_tiles);
-        assert!(!new.grouped_tiles && !old.grouped_tiles);
-        assert!(!grouped.sparse_tiles && !grouped.fused_solid);
-        for arm in [
-            ChunkArm::SparseTiles,
-            ChunkArm::FusedSolid,
-            ChunkArm::StreamPage,
-            ChunkArm::ReadyCharge,
-            ChunkArm::WideStaging,
-        ] {
-            let p = Policy::new(arm);
-            assert_eq!((p.limit, p.batch), (grouped.limit, grouped.batch));
-            assert!(p.direct_pages && p.grouped_tiles && p.sparse_tiles);
-            assert_eq!(p.fused_solid, arm != ChunkArm::SparseTiles);
-            assert_eq!(
-                p.stream_page,
-                matches!(
-                    arm,
-                    ChunkArm::StreamPage | ChunkArm::ReadyCharge | ChunkArm::WideStaging
-                )
-            );
-            assert_eq!(p.ready_charge, arm == ChunkArm::ReadyCharge);
-            assert_eq!(
-                p.staging_limit,
-                if arm == ChunkArm::WideStaging {
-                    16 << 20
-                } else {
-                    8 << 20
-                }
-            );
-        }
-    }
 
     #[test]
     fn separate_queue_timers_and_forget_repeated_edits_on_unload() {

@@ -163,16 +163,13 @@ impl Renderer {
         let Some(run) = self.chunks.run.as_ref() else {
             return;
         };
-        let Some(budget) = &run.budget else {
-            return;
-        };
-        let over = budget.used().saturating_sub(run.policy.high());
+        let over = run.budget.used().saturating_sub(chunks::SHADOW_HIGH);
         if over == 0 {
             return;
         }
         let mut batch = Batch::default();
         let mut bytes = 0;
-        for (&revision, &key) in self.chunks.retained.iter().take(run.policy.batch) {
+        for (&revision, &key) in self.chunks.retained.iter().take(chunks::SHADOW_BATCH) {
             let Some(section) = self
                 .sections
                 .get(&key)

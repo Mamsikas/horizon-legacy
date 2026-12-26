@@ -161,10 +161,7 @@ pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
-        for command in [
-            "chunks_a", "chunks_b", "chunks_c", "chunks_d", "chunks_e", "chunks_f", "chunks_g",
-            "chunks_h", "chunks_i", "chunks_j", "chunks_k", "chunks_l",
-        ] {
+        for (command, _) in chunks::COMMANDS {
             let node = tree.literal(client, command);
             tree.executes(node, horizon_client::command::PROFILER_COMMAND);
         }
@@ -935,23 +932,9 @@ impl Game<'_> {
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
             && side == "client"
+            && let Some(&(command, arm)) = chunks::COMMANDS.iter().find(|(name, _)| *name == mode)
         {
-            use horizon_client::renderer::ChunkArm;
-            match mode.as_str() {
-                "chunks_a" => return self.start_chunks(ChunkArm::Main),
-                "chunks_b" => return self.start_chunks(ChunkArm::Retain),
-                "chunks_c" => return self.start_chunks(ChunkArm::Stream),
-                "chunks_d" => return self.start_chunks(ChunkArm::Reclaim),
-                "chunks_e" => return self.start_chunks(ChunkArm::Roomy),
-                "chunks_f" => return self.start_chunks(ChunkArm::DirectPages),
-                "chunks_g" => return self.start_chunks(ChunkArm::GroupedTiles),
-                "chunks_h" => return self.start_chunks(ChunkArm::SparseTiles),
-                "chunks_i" => return self.start_chunks(ChunkArm::FusedSolid),
-                "chunks_j" => return self.start_chunks(ChunkArm::StreamPage),
-                "chunks_k" => return self.start_chunks(ChunkArm::ReadyCharge),
-                "chunks_l" => return self.start_chunks(ChunkArm::WideStaging),
-                _ => {}
-            }
+            return self.start_chunks(command, arm);
         }
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
@@ -1420,6 +1403,30 @@ mod tests {
         );
         let elsewhere = std::env::temp_dir().join("captures").join("a.hzperf");
         assert_eq!(shown_in(&elsewhere, &home), elsewhere.display().to_string());
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn dx9_walk_commands_keep_standard_capture_and_retire_old_suffixes() {
+        let tree = with_dx9_route_commands(Dispatcher::profiler());
+        let accepts = |line: &str| {
+            tree.parse(line, &Registries::default())
+                .executable()
+                .is_ok_and(|(_, command)| command == horizon_client::command::PROFILER_COMMAND)
+        };
+        let reg = Registries::default();
+        let line = "profiler start client walk_";
+        let (_, suggestions) = tree.client_suggestions(&tree.parse(line, &reg), line.len(), &reg);
+        let names: Vec<_> = suggestions.into_iter().map(|s| s.text).collect();
+        assert_eq!(names, ["walk_base", "walk_reuse"]);
+        for mode in ["walk_base", "walk_reuse", "gpu_detail"] {
+            assert!(accepts(&format!("profiler start client {mode}")));
+        }
+        for suffix in 'a'..='l' {
+            assert!(!accepts(&format!("profiler start client chunks_{suffix}")));
+        }
+        assert!(accepts("profiler stop"));
+        assert!(!accepts("profiler start server walk_base"));
     }
 
     fn chat_request(line: &str) -> std::result::Result<request::Parsed, String> {

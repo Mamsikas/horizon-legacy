@@ -5,6 +5,12 @@ use horizon_client::renderer::{ChunkArm, memory_headroom, thread_cycles};
 use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
+// Registration, dispatch and the recorded name all use this list.
+pub(super) const COMMANDS: [(&str, ChunkArm); 2] = [
+    ("walk_base", ChunkArm::Base),
+    ("walk_reuse", ChunkArm::Reuse),
+];
+
 const BLOCK_S: f64 = 5.0;
 const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
 const COST_COUNT: usize = 22;
@@ -103,7 +109,7 @@ impl Admission {
 }
 
 pub(super) struct Walk {
-    arm: char,
+    arm: &'static str,
     started: f64,
     last: f64,
     last_cycles: Option<u64>,
@@ -117,7 +123,7 @@ pub(super) struct Walk {
 }
 
 impl Walk {
-    fn new(arm: char, now: f64) -> Self {
+    fn new(arm: &'static str, now: f64) -> Self {
         Self {
             arm,
             started: now,
@@ -214,7 +220,7 @@ impl Game<'_> {
         self.profile.perf.mark(now, &line);
     }
 
-    fn chunks_graphics(&mut self, now: f64, phase: &str, arm: char) {
+    fn chunks_graphics(&mut self, now: f64, phase: &str, arm: &'static str) {
         let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
             return;
         };
@@ -231,7 +237,7 @@ impl Game<'_> {
         ));
     }
 
-    pub(super) fn start_chunks(&mut self, candidate: ChunkArm) {
+    pub(super) fn start_chunks(&mut self, arm: &'static str, candidate: ChunkArm) {
         if self.profile_busy() {
             self.profiler_status();
             return;
@@ -253,27 +259,13 @@ impl Game<'_> {
             self.notify(lines::error(&e.to_string()));
             return;
         }
-        let arm = match candidate {
-            ChunkArm::Main => 'A',
-            ChunkArm::Retain => 'B',
-            ChunkArm::Stream => 'C',
-            ChunkArm::Reclaim => 'D',
-            ChunkArm::Roomy => 'E',
-            ChunkArm::DirectPages => 'F',
-            ChunkArm::GroupedTiles => 'G',
-            ChunkArm::SparseTiles => 'H',
-            ChunkArm::FusedSolid => 'I',
-            ChunkArm::StreamPage => 'J',
-            ChunkArm::ReadyCharge => 'K',
-            ChunkArm::WideStaging => 'L',
-        };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
         }
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=10 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=11 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -426,7 +418,7 @@ mod tests {
 
     #[test]
     fn bounded_parts_and_partial_tail_keep_every_row() {
-        let mut w = Walk::new('A', 0.);
+        let mut w = Walk::new(COMMANDS[1].0, 0.);
         let mut parts = Vec::new();
         for i in 0..PART + 1 {
             let mut game = [u64::MAX; 11];
@@ -442,6 +434,7 @@ mod tests {
         for (part, data) in parts.iter().enumerate() {
             assert!(data.len() < 64 * 1024);
             let (header, rows) = data.split_once(" samples=").unwrap();
+            assert!(header.starts_with("DX9 chunks frames arm=walk_reuse "));
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {
@@ -453,7 +446,7 @@ mod tests {
 
     #[test]
     fn frame_costs_are_summed_in_the_declared_columns() {
-        let mut w = Walk::new('F', 0.);
+        let mut w = Walk::new(COMMANDS[1].0, 0.);
         let costs = span_costs([
             ("d3d9_static_entity_submit", 1.0),
             ("d3d9_mesh_pack", 0.125),
@@ -492,7 +485,7 @@ mod tests {
 
     #[test]
     fn admission_counts_each_pass_then_resets_for_the_next_row() {
-        let mut w = Walk::new('G', 0.);
+        let mut w = Walk::new(COMMANDS[1].0, 0.);
         w.admission
             .observe(6, 0, Some(std::time::Duration::from_millis(2)), 1);
         w.admission
@@ -518,7 +511,7 @@ mod tests {
 
     #[test]
     fn distance_is_relative_and_includes_the_first_step_of_a_new_block() {
-        let mut w = Walk::new('B', 0.);
+        let mut w = Walk::new(COMMANDS[1].0, 0.);
         w.moved(glam::DVec3::new(257., 60., -1.));
         w.moved(glam::DVec3::new(260., 60., -1.));
         assert_eq!(w.distance, 3.);

@@ -1,6 +1,103 @@
 # TZ 6 · DX9 server walks
 
-This experiment compares CPU storage of converted terrain. The baseline is
+## Walk 11 · HWVP queue comparison
+
+Use the Windows 7 DX9 client. Only these two walk commands are active.
+
+| Command | Staging reservation |
+| --- | --- |
+| `/profiler start client walk_base` | Keep the full charge until the result leaves the queue. |
+| `/profiler start client walk_reuse` | Release unused bytes once the worker has converted the mesh and recycled the input. |
+
+Run both commands on each row, one capture per launch.
+
+| GPU | Effective terrain distance | First | Second |
+| --- | ---: | --- | --- |
+| GT 310M | 9 chunks | `walk_base` | `walk_reuse` |
+| GT 310M | 2 chunks | `walk_reuse` | `walk_base` |
+| HD 4570 | 9 chunks | `walk_reuse` | `walk_base` |
+
+1. Launch a fresh client at the same starting point. Keep graphics and audio
+   settings fixed within each pair, VSync off and the FPS limit nonbinding.
+2. Start the capture. Note the atlas state in chat and aim for the same
+   state in both runs. A managed atlas in both runs allows a queue comparison.
+3. Stand still for 10 s, walk the usual route in the same direction for
+   about 150 s, stand still for 10 s and run `/profiler stop`.
+4. Save each `.hzperf` and matching log before restarting. Reconnecting
+   alone can leave the atlas warm.
+
+Check hardware VP and the effective terrain distance in the graphics marks.
+Compare variants on the same GPU and radius first. Use the two GT 310M
+pairs to check how the result changes with distance. A server capped at
+nine chunks cannot validate a larger radius. Report moving FPS, p95, p99,
+long frames, section latency, queue drain, memory and stationary FPS.
+
+## Storage policy
+
+Both walks share an 8 MiB staging budget (`16ddf30f46`) and 64 job slots
+(`6dd98162dc`). The initial reservation estimates 192 bytes per input
+vertex, 64 per block entity and 1,024 per section. Each job owns its slot
+through consumption or discard. In `walk_reuse`, the remaining charge
+covers shared vertex capacity, packets, bounds, alpha data and metadata.
+Untracked allocations, failed conversions and estimates above the initial
+charge keep the full reservation.
+
+The renderer allocates shared vertex buffers on demand. The 48 MiB cap
+counts their capacity and metadata until their last owner releases them.
+Above 44 MiB the worker can compress old revisions between bursts.
+Staging, deferred edits and compaction take priority. Full storage falls
+back to lossless compression. Check fallback traffic and system headroom
+at each radius.
+
+The test applies to new submissions. Stopping restores the previous
+policy for new work. Live buffers expire naturally. Both walks preserve
+player settings, geometry, visibility and immediate block edits.
+
+## Walk 10 results
+
+Three runs on `9f740e2143` used an Atom N455 and GMA3150, SWVP, 1024×600,
+two chunks and dry weather. Each installed 1,975 staged sections and drained
+the queue. J corresponds to `walk_base`, K to `walk_reuse`. L raised J's
+aggregate staging budget to 16 MiB, keeping the 8 MiB single-job limit.
+
+| Metric | J | K | L |
+| --- | ---: | ---: | ---: |
+| Distance, blocks | 744.97 | 744.69 | 745.29 |
+| Moving FPS | 20.63 | 20.80 | 20.28 |
+| Frame p95 / p99, ms | 74.00 / 86.34 | 73.12 / 86.55 | 74.95 / 91.55 |
+| Frames above 100 ms / consecutive episodes | 5 / 5 | 10 / 6 | 8 / 8 |
+| Worst frame, ms | 112.57 | 153.79 | 114.62 |
+| Mean staged wait for admission, ms | 51.84 | 26.22 | 27.63 |
+| Mean staged backlog to CPU installation, ms | 89.66 | 73.23 | 86.24 |
+| Staged installations over 250 / 500 ms | 72 / 0 | 12 / 0 | 37 / 7 |
+| Byte stops / frames with no admissions at those stops | 97 / 24 | 56 / 1 | 3 / 0 |
+| Peak jobs / slot stops | 23 / 0 | 28 / 0 | 29 / 0 |
+| Peak retained storage, MiB | 32.49 | 33.47 | 33.77 |
+| Peak sampled RSS, MiB | 701 | 600 | 695 |
+| Synchronous conversions | 309 | 275 | 402 |
+| Stationary tail FPS | 18.47 | 18.46 | 18.42 |
+
+K had 18.3% lower mean staged delay than J in these captures. K was
+faster in 18 of the 23 complete 32-block segments. These segments share
+the same two walks. No walk needed pressure compression or fallback.
+L had the fewest byte stops, yet seven sections took over 500 ms to
+install near block 250. The prior 13 frames exhausted the automatic
+time budget while processing synchronous updates.
+Walk 11 keeps the 8 MiB limit.
+
+The Walk 9 spike at blocks 148–160 did not recur. Five of K's ten long
+frames formed one episode near blocks 226–230. No admissions used extra
+room there. Audio activity and synchronous workloads varied across runs.
+J and K started with managed atlases. L created a streamed atlas during
+the walk. One run each cannot establish a gain in FPS or memory savings.
+
+## Earlier measurements
+
+Letter labels below identify archived captures. The
+[previous revision](https://github.com/Mamsikas/horizon-legacy/blob/9f740e2143b39b6600d452fe40276abcaec99859/docs/legacy-d3d9-chunks.md)
+contains the original protocols.
+
+The initial experiment compared CPU storage of converted terrain against
 `fa9104b379` (main after #12). In one previous Atom N455 walk at two chunks,
 756 of 2,974 frames included a section conversion result, a synchronous update
 or terrain VB traffic. This included 26 of the slowest 30 frames. Native VB
@@ -9,7 +106,7 @@ creation, lock, copy and unlock averaged 0.26 ms over the whole walk. Of
 synchronous update. These correlations motivate separating reuploads and
 CPU work. They cannot establish a cause for individual stalls.
 
-## Walk 1 results
+### Walk 1 results
 
 The first pair on an Atom N455 / GMA3150, SWVP, 1024×600, two chunks,
 was captured on `c83a01527e`. The moving intervals cover 744.0 and 744.5
@@ -55,31 +152,11 @@ A had rain, B had rain and thunder. Beyond 64 blocks p99 was 89.47 vs
 81.29 ms. This is a post hoc check. The cause of the initial stalls and
 the full RSS difference remain open. Treat B as a provisional control.
 
-## Walk 2 procedure
+### Walk 2 results
 
-Use the Win7 DX9 client. Keep the same display mode, nonbinding FPS limit,
-VSync off, render distance (two on GMA3150), audio settings and route.
-Run C first and then B. Start each capture from a fresh connection, after
-roughly the same time in the loaded starting area.
-
-1. Enter `/profiler start client chunks_c`, walk the usual route for about
-   150 seconds, then stand still at the end for 10 seconds and use `/profiler stop`.
-2. Return to the start outside the recording and rejoin. Enter
-   `/profiler start client chunks_b`, repeat the walk in the same direction,
-   include the same tail and stop. Keep both files from `reports` and the log.
-3. The client rejects a new walk while a previous run still owns allocations
-   or staging jobs can acquire them. `/profiler start client chunks_a` remains
-   available for a separate main control.
-
-C keeps B's storage policy. B waits up to 2 ms after the first conversion to
-form a batch and has room for two batches of results. C publishes individual
-results immediately into a channel sized for the existing 64 job permits.
-Each permit stays with its result. Both keep the 8 MiB input charge limit,
-validate tickets on the render thread and share the same per-frame arrival
-batching. Compare publication delays, bursts of uploads and tail frames.
-The 4.93 seconds in B include worker waits that overlap gameplay.
-
-## Walk 2 results
+B waited up to 2 ms to batch results. C published each result immediately
+through a channel sized for 64 outstanding jobs. Both applied the same
+8 MiB staging limit, ticket checks and per-frame arrival batching.
 
 The second pair used `2e33fcbd8a`, the same GMA3150 settings and dry weather.
 C ran first. Both had about 10 s stationary at each end. Only moving intervals
@@ -107,37 +184,12 @@ the averages cannot estimate time in the driver. The worst C frame included
 125 ms of dynamic entity submission and zero measured chunk upload time.
 C becomes the provisional control for section latency. Frame pacing remains open.
 
-## Walk 3 procedure
+### Walk 3 results
 
-Use the Win7 DX9 client at two chunks on the GMA3150. Keep the same VSync,
-FPS limit, weather where possible and other settings. Use a fresh connection
-at the same starting point per capture. Start the command, remain still for
-about 10 s, walk the same route in the same direction, stand for about 10 s,
-then run `/profiler stop`. Save all three profiles and the client log.
-
-| Order | Command | Raw limit / pressure threshold | Old revisions per quiet frame |
-| --- | --- | ---: | ---: |
-| 1 | `/profiler start client chunks_d` | 24 / 20 MiB | Up to four |
-| 2 | `/profiler start client chunks_c` | 24 / 20 MiB | One |
-| 3 | `/profiler start client chunks_e` | 48 / 44 MiB | One |
-
-Compare D and E separately against C. D checks whether small old sections
-can be compressed fast enough to absorb bursts. The oldest is always eligible
-even above 256 KiB. Extra sections must fit both the 256 KiB total and the
-excess above threshold. The worker checks the command queue between sections
-and leaves skipped revisions eligible. The whole group uses one job and one
-result slot. The regular edit queue still takes priority.
-
-E tests how much compression and decoding can be avoided with more RAM.
-The limit is a ceiling on shared allocations, with no up-front allocation.
-C peaked at 33.20 MiB of live vertex data expressed in the full 32-byte layout.
-This excludes queued results and capacity slack. The 8.56 MiB of fallback
-traffic in C accumulated across 24 frames and cannot size the pool on its own.
-The extra memory should be justified by lower work or better latency without
-worse tail frames, backlog or low system headroom. Check larger distances
-separately on HWVP before choosing a default.
-
-## Walk 3 results
+C and D retained up to 24 MiB and started compressing above 20 MiB.
+D raised the number of old revisions eligible per quiet frame from one
+to four, with extras subject to a 256 KiB budget and worker availability.
+E retained up to 48 MiB and compressed one revision above 44 MiB.
 
 One walk per arm on `439afbc2a6`, GMA3150 at two chunks. D ran first,
 then C and E in the same process. Each covered 743.7–744.0 blocks in dry
@@ -181,27 +233,11 @@ D had 20 frames with over 20 ms in dynamic entity submission, totalling
 349 ms in block entity preparation, a separate issue. The captures did
 not time individual texture pages. A first-use cost is a hypothesis.
 
-## Walk 4 procedure
+### Walk 4 results
 
-Compare E and F on GMA3150 at two chunks. **Start a fresh client process
-for each arm.** Reconnecting alone can keep the shared pixel atlas warm.
-Use the same starting location, avoid visiting the route first, and
-keep the same settings and similar time at the starting point.
-
-1. Start `/profiler start client chunks_e`. Wait about 10 s, walk the usual
-   route, wait about 10 s, run `/profiler stop` and save the log and profile.
-2. Fully exit, restart the client and repeat with `/profiler start client chunks_f`.
-   Save the second log separately.
-
-Both use streamed delivery and 48 / 44 MiB retention. F initializes new
-main pages of the shared HUD and entity atlas with transparent black
-directly in the managed texture. This avoids a temporary RGBA buffer and
-a complete channel conversion. Compact page initialization, tile placement,
-sampling, geometry and upload priorities are unchanged. Existing pages
-are left alone. Compare the number and size of new pages and their time
-per MiB. A run with zero new pages cannot validate this change.
-
-## Walk 4 results
+F initialized new main pages directly in the managed texture, removing
+the temporary RGBA buffer and a complete channel conversion. Both arms
+used streamed delivery and the same 48 / 44 MiB retention policy.
 
 Two fresh client launches on `4039fdc304`, Atom N455 / GMA3150, SWVP,
 1024×600, two chunks, clear weather. The moving windows contain every
@@ -245,30 +281,11 @@ took 347.64 and 332.11 ms. Neither frame allocated a page. Walk 5 measures
 cold Unihex font initialization on the DX9 frame thread without warming
 the font or changing glyph selection.
 
-## Walk 5 procedure
+### Walk 5 results
 
-Use a **fresh client process for each run**, with the same two-chunk
-settings and route. Start at the usual point without visiting the route
-first. Save each profile and its matching client log.
-
-1. Run `/profiler start client chunks_f`. Wait about 10 s, walk the route,
-   wait another 10 s and use `/profiler stop`.
-2. Exit the client completely and repeat with `/profiler start client chunks_g`.
-
-Both arms use streamed delivery, 48 / 44 MiB retention and direct page
-clears. G sorts pending writes by physical page, row and column and submits
-adjacent cells in a single rectangular patch. The scratch strip is bounded
-to 512 KiB and released after the upload batch. Allocation failure falls
-back to single writes. The same cells and gutters are updated in the same
-frame. Page placement, eviction, draw order and upload quotas are unchanged.
-Check newly visible items, signs and HUD textures for missing or stale pixels.
-
-Compare frames with similar tile counts and distance. Check the number of
-rectangles, time in native calls, packing overhead, total frame tails,
-section latency and memory together. Count the 161-block spike in full
-route statistics and report it separately as well.
-
-## Walk 5 results
+G sorted writes by physical page, row and column and combined adjacent
+cells into one patch. Scratch space was bounded to 512 KiB. Allocation
+failure fell back to individual writes.
 
 The two cold Atom N455 / GMA3150 walks on `3858242a56` used two chunks,
 SWVP, identical graphics settings and clear weather. Moving windows
@@ -306,30 +323,13 @@ change nor a gain in section loading speed is established. Both upload
 queues drained without storage pressure. Some sections in G took more
 than a second from backlog to installation even away from texture spikes.
 
-## Walk 6 procedure
+### Walk 6 results
 
-Run **one** fresh launch on the same GMA3150, two chunks. Use
-`/profiler start client chunks_g`, wait about 10 s, walk the usual route,
-wait another 10 s, then `/profiler stop`. Save the profile and the log from
-startup. Check the signs around the usual hitch for missing or shifted text.
-
-Use the G recording from Walk 5 as the cold reference. This build prepares
-the default font's first active Unihex fallback on the existing menu resource
-worker after DX9 selection. This happens before any profiler command, for
-every arm. Switching arms or reconnecting cannot reproduce the old baseline.
-The terrain and tile policies stay at G. Check preparation time and memory
-alongside the lookup count near the sign. A run without a lookup cannot
-establish the benefit.
-
-The table stores only populated codepoint pages and original-width rows.
-Glyphs keep their provider order, filters, width overrides and ordinary
-on-demand placement. The table belongs to the font's resource generation.
-The trial retains up to 8 MiB of table data including index capacity, even
-when a session never needs it. Temporary archive and decode memory is extra.
-Missing DX9 confirmation, unsuitable packs and failed reads retain the
-lazy path. Resource reloads outside this startup path also remain lazy.
-
-## Walk 6 results
+This revision prepared the default font's first active Unihex fallback
+on the menu resource worker after DX9 selection, before capture. Font
+table data was limited to 8 MiB, excluding temporary decode memory.
+Unsupported packs, read failures and later resource reloads kept the
+lazy path. The comparison uses Walk 5 G as the cold reference.
 
 One GMA3150 walk at two chunks on `bb08085160` covered 744.34 blocks in
 147.22 s of movement. The startup worker spent 422 ms preparing 114,432
@@ -378,40 +378,12 @@ omits particle and precipitation geometry but can still use weather
 levels for lighting and sky. The difference in mean FPS between the
 two walks cannot be attributed to precipitation from these recordings.
 
-## Walk 7 procedure
+### Walk 7 results
 
-Use one build on GMA3150 at two chunks, unchanged settings and route.
-Make three fresh client launches. At the same starting point use the
-corresponding command, wait about 10 s, walk for roughly 150 s, wait
-10 s at the finish and use `/profiler stop`. Preserve each profile and
-startup log. Avoid visiting the route before the capture.
-
-| Command | Comparison |
-| --- | --- |
-| `/profiler start client chunks_g` | Walk 6 control with the new counters |
-| `/profiler start client chunks_h` | G plus sparse writes on the existing compact page |
-| `/profiler start client chunks_i` | H plus fused solid assembly on the worker and synchronous paths |
-
-H tries to keep the page within five locks per frame, including earlier
-preparations. This is an empirical target. Greedily join nearby runs
-by added area, with up to seven tiles per batch, 512 KiB packing space
-and 24 extra cell areas per preparation. Decode before locking. Each
-ordinary managed lock covers one bounding rectangle. Only dirty tiles
-are written, using the runtime pitch. Unchanged gaps retain their texels.
-Ineligible pages, oversized plans or failed packing reservations use G.
-A failed write leaves all updates queued. Keep the same UVs, uploads per
-frame, texture sizes and draw order. Check entity textures for stale cells.
-
-I translates solid vertices while copying the groups into the section.
-SWVP builds edge and face metadata from local groups and measures cluster
-bounds from the translated copies. HWVP keeps its original packet and
-index policy. Both paths preserve the local translucent input until the
-alpha plan is built. The same admission and storage budgets apply in G/H/I.
-Compare conversion time by vertex count, backlog age and frame intervals.
-Compare texture stalls at similar update counts and inspect the same route
-segments. A walk without large compact updates cannot validate H.
-
-## Walk 7 results
+H grouped sparse writes to the compact page, targeting five locks per
+frame and writing only dirty texels. I also translated solid vertices
+while copying groups into a section. Both vertex processing paths kept
+local translucent input until the alpha plan was built.
 
 One moving interval per arm on the N455 and GMA3150 at two chunks,
 1024x600, exclusive, 16-bit, SWVP, VSync off. Each walk lasted about
@@ -454,37 +426,12 @@ The dynamic draw calls took 182, 181 and 80 ms respectively. In I another
 thread waited. They cannot identify the driver's internal transfer or
 prove the translucent workload became more expensive.
 
-## Walk 8 procedure
+### Walk 8 results
 
-Run I and J on the same build at two chunks on GMA3150. For each command,
-launch the client afresh, start at the same point before visiting the route,
-wait 10 s, walk the usual route for about 150 s, wait 10 s at the finish
-and issue `/profiler stop`. Keep both profiles and logs. After stopping J,
-optionally switch away from exclusive fullscreen and back to check the
-textures of nearby objects. Keep this switch outside the measured walk.
-
-| Command | Compact page |
-| --- | --- |
-| `/profiler start client chunks_i` | Walk 7 control with a managed texture |
-| `/profiler start client chunks_j` | Same layout with a default-pool texture and explicit strip uploads |
-
-J clears the page once with ColorFill. It sends contiguous dirty runs
-through UpdateSurface with a system-memory staging surface bounded by
-512 KiB. Seven 130-square cells transfer 473,200 bytes of pixel data.
-Both arms retain the same 16 MiB texture capacity, filtering, draw order
-and geometry. Main pages still use managed storage. A late beam fallback
-uses the main layout after compact uploads. Device reset releases the
-default-pool page and the next preparation restores every current cell.
-Unsupported creation or upload retries the entire current layout through
-the managed path before the draw. A live streamed layout survives capture
-stop, so restart before crossing arms.
-
-Verify that J actually used a new streamed page and stayed on it. Compare
-the whole first-use frame and its neighbors, subsequent update spikes,
-100 ms episodes, p95, p99, worker and admission times, RSS and the post-walk
-stationary interval. A lower cost in one API call can hide a later stall.
-
-## Walk 8 results
+J replaced the managed compact page used in I with a default-pool page
+cleared once using ColorFill. Dirty runs went through UpdateSurface with
+at most 512 KiB of staging storage. Unsupported creation or upload retried
+the current layout through the managed path before drawing.
 
 One N455/GMA3150 walk per arm at two chunks on f5309992aa, 1024x600,
 16-bit exclusive SWVP. No invalid moving intervals. Weather rendering
@@ -532,37 +479,11 @@ average and installed all 235 previously submitted sections by frame end.
 I had 20 such frames and 215 installations. The captures do not identify
 which results were ready at the earlier admission check.
 
-## Walk 9 procedure
+### Walk 9 results
 
-Use separate launches of the same build on GMA3150 at two chunks. If
-possible, log out at the starting point before each launch. Check the
-atlas tag in the start notice. Prefer the same state for both walks.
-A managed atlas on both starts still allows a queue comparison. Avoid
-forcing a reset during the test. Wait 10 s after starting, walk the
-usual route for about 150 s, wait 10 s and use `/profiler stop`. Save
-both profiles and logs.
-
-| Command | Reservation lifetime |
-| --- | --- |
-| `/profiler start client chunks_j` | Keep the full charge until result consumption |
-| `/profiler start client chunks_k` | Credit unused bytes after converting and recycling input |
-
-K keeps the initial charge and the same 8 MiB and 64 job limits. It
-counts the shared allocation once, including unused capacity, and
-reserves for the result, packet storage, bounds, alpha plan and other
-metadata. Untracked allocations, failed conversions and estimates above
-the initial charge keep the entire reservation. A job keeps its slot until
-its result is consumed or discarded. Revisions, ordering, synchronous
-edits, per-frame budgets and the separate 48 MiB retention cap stay
-unchanged. Both arms use J's page policy on new compact pages.
-
-Compare worker-full stops with zero admissions, admission latency, staged
-installation times and queue age alongside p95, p99, long-frame episodes,
-FPS and RSS. Check the stationary tail, upload volumes and queue drain.
-Earlier admission could increase competition on the Atom or produce
-larger installation bursts.
-
-## Walk 9 results
+J held the entire staging reservation through result consumption.
+K credited unused bytes after conversion and input recycling. Both
+retained the 8 MiB staging budget and 64 slots.
 
 Both GMA3150 captures on 2d1f4d9067 started with no compact texture,
 two chunks at 1024x600, 16-bit exclusive SWVP, dry weather. Both used
@@ -606,62 +527,13 @@ There were 2 versus 23 frames above 100 ms there and 11 each elsewhere.
 From 148 to 160 neither walk had staged or synchronous work or pending
 terrain jobs, yet K had 14 frames above 100 ms. Static entity submission
 and Solid both took longer. Outside 148–180 the p99 values were 93.79
-and 94.22 ms. This post hoc split cannot rule out a regression. Repeat
-both arms and compare static workload and CPU cycles on this segment.
-
-## Walk 10 procedure
-
-The original 8 MiB staging allowance dates to 16ddf30f46. The shared
-64-job limit in 6dd98162dc stops small tasks from exhausting channel
-slots first. The initial charge is 192 bytes per input vertex, 64 bytes
-per block entity and 1,024 bytes per section. It accounts for simultaneous
-input, conversion and output. The separate 48 MiB shadow ceiling comes
-from Walk 3. None of these values is a device limit.
-
-| Command | Aggregate staging allowance | Charge after conversion |
-| --- | ---: | --- |
-| `/profiler start client chunks_j` | 8 MiB | Full |
-| `/profiler start client chunks_k` | 8 MiB | Credit unused bytes on retained results |
-| `/profiler start client chunks_l` | 16 MiB | Full |
-
-Compare K and L independently with J. The larger ceiling in L covers
-the 14.10 MiB concurrent nominal peak observed in K with some headroom.
-It applies only during this experiment. All arms preserve the same
-8 MiB individual job eligibility, 64 slots, immediate edits, time budgets
-and 48 MiB retained storage. Capture admission and publication tails,
-worker competition, total frame intervals, RSS and available memory.
-A lower stop count alone is insufficient to select a policy.
-
-Use the same server route with a fresh launch at the starting point
-for each capture. Check the atlas state and keep settings constant within
-each set. Wait about 10 s after starting, walk the route, wait 10 s and
-use `/profiler stop`. Keep the profiles and logs. Run K, L, J on the GMA
-at two chunks first. For wider HWVP validation use the server's effective
-radius on the GT 310M and HD 4570. Rotate the starting arm between
-machines. Use the same HWVP machine at a second radius to isolate distance.
-Use effective terrain distance in the graphics marks. Testing beyond the
-server's cap needs a world or server that supplies those chunks.
-
-## Storage policy
-
-A runs main's shadow policy with the same counters as B. B shares the immutable
-encoded allocation between upload and CPU storage. It skips byte shuffling,
-LZ4 and later decompression on that path. The experiment starts with new work
-and leaves already loaded sections as they are. Stopping restores the original
-policy for new submissions. Live buffers expire naturally. No arm changes
-settings, geometry, visibility, the upload queue limits or when edits can display.
-
-The cap counts capacity and allocation metadata for shared vertex
-buffers until their last owner releases them. It is independent of render
-distance and is separate from total process RSS. Above the pressure threshold,
-the existing worker can compress old revisions between bursts. Staged jobs,
-ordinary deferred edits and active compaction take precedence. A replaced
-section rejects a stale compression result. Full storage uses A's lossless
-path immediately. Under sustained pressure B may have low coverage. Validate
-that case independently at longer distances on HWVP.
+and 94.22 ms. This post hoc split cannot rule out a regression. Walk 10
+repeated both arms with static workload and CPU cycle counters.
 
 ## Reading the capture
 
+- Version 11 identifies the command as `arm=walk_base` or `arm=walk_reuse`
+  throughout the capture. The frame fields are unchanged from version 10.
 - Version 10 records 41 game and 143 renderer fields. `staging_limit`,
   `staging_slots` and `staging_single` identify the limits. `stage_jobs_peak`
   is the largest outstanding count on successful submission in the frame.
@@ -807,8 +679,8 @@ that case independently at longer distances on HWVP.
   fallback compression. `send_us` includes time blocked publishing batches.
   `worker_ns` measures upstream meshing CPU where available (-1 otherwise).
   Use thread cycles within each machine only.
-- Check B admission by bytes and count over distance using `retained_*` and
-  `fallback_*`. Compare `budget_used`, `mesh_cpu_bytes`, expanded 32-byte
+- Check retained storage admission by bytes and count over distance
+  using `retained_*` and `fallback_*`. Compare `budget_used`, `mesh_cpu_bytes`, expanded 32-byte
   `decoded_mesh_bytes`, native `gpu_bytes` and RSS separately. They overlap.
   `pressure_*` includes completed background recompression even for stale results.
 - `arrival_bytes`, `compact_bytes`, `prefetch_bytes` and `demand_bytes` separate

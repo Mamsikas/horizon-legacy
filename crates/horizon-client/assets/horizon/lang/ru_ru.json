@@ -1,6 +1,6 @@
 {
-  "horizon.perf.chunks.started": "Идёт запись DX9 Walk %s. Пройди маршрут и постой 10 секунд в конце. %s",
-  "horizon.perf.chunks.rejoin": "После B или C перезайди в мир перед следующим замером.",
+  "horizon.perf.chunks.started": "Запись %s. Подожди 10 секунд, пройди маршрут и постой ещё 10 секунд. %s",
+  "horizon.perf.chunks.rejoin": "Перезапусти клиент перед следующим замером DX9 Walk.",
   "horizon.extras.header.world": "Мир",
   "horizon.extras.pregen": "Предгенерация чанков",
   "horizon.extras.pregen.tooltip": "Включает /pregen в ваших одиночных мирах и мирах по локальной сети. С включёнными читами используйте /pregen start, чтобы создать область до её исследования. Не включает команду на серверах, к которым вы подключаетесь.",
