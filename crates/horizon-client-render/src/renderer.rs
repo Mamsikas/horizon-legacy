@@ -14,6 +14,8 @@ pub enum ChunkArm {
     Roomy,
     DirectPages,
     GroupedTiles,
+    SparseTiles,
+    FusedSolid,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

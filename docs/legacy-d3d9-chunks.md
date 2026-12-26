@@ -329,6 +329,88 @@ when a session never needs it. Temporary archive and decode memory is extra.
 Missing DX9 confirmation, unsuitable packs and failed reads retain the
 lazy path. Resource reloads outside this startup path also remain lazy.
 
+## Walk 6 results
+
+One GMA3150 walk at two chunks on `bb08085160` covered 744.34 blocks in
+147.22 s of movement. The startup worker spent 422 ms preparing 114,432
+glyphs in 4.37 MiB. The frame at 161.17 blocks took 88.49 ms with 11 µs
+of prepared lookups and no lazy load. Walk 5 G took 385.53 ms including
+312.50 ms of lazy loading there. Retain the existing DX9 startup path.
+
+| Moving metric | Walk 5 F | Walk 5 G | Walk 6 G |
+| --- | ---: | ---: | ---: |
+| FPS / mean frame, ms | 20.38 / 49.06 | 20.57 / 48.61 | 20.05 / 49.87 |
+| Median / p95 / p99, ms | 45.52 / 75.30 / 97.78 | 46.81 / 74.59 / 90.49 | 47.28 / 75.41 / 91.60 |
+| Frames / episodes over 100 ms | 28 / 18 | 11 / 9 | 10 / 8 |
+| Frames over 150 / 200 ms | 16 / 5 | 4 / 3 | 3 / 1 |
+| Episodes above twice the local median | 16 | 5 | 4 |
+| Excess above 100 ms, summed ms | 2,051 | 699 | 359 |
+| Worst interval, ms | 424.36 | 385.53 | 265.35 |
+
+An episode groups consecutive qualifying frames. Use the 20 preceding
+and 20 following valid moving intervals for each local median, excluding
+the frame being tested. Sum `max(gap_us - 100000, 0)` and convert to ms
+for the excess metric. These intervals measure completion on the client.
+Actual scanout and driver-internal transfers are unobserved.
+
+All three Walk 6 frames over 150 ms had seven compact locks on a live page.
+The other 95 frames with compact updates used one to four locks each.
+The three account for 309 of 359 ms excess. The correlation suggests a
+managed-page first-use stall. The exact cause inside the driver is unknown.
+
+| Blocks | Frame ms | Compact tiles / locks | DrawIndexedPrimitiveUP ms | Present ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 225.81 | 265.35 | 15 / 7 | 121.98 | 40.84 |
+| 241.69 | 184.28 | 13 / 7 | 78.68 | 2.73 |
+| 706.92 | 159.48 | 8 / 7 | 94.46 | 0.96 |
+
+There were 1,974 staged conversions and 425 synchronous conversions.
+The 387 frames with synchronous work accounted for 2.31 of 2.63 s in
+the upload queue. Geometry preparation before packing took 1.70 of
+1.87 s in synchronous conversion. Worker conversion elapsed time was
+2.93 s and can overlap rendering. Admission hit the time budget on 202
+passes, including 175 with synchronous work. The oldest mesh waiting
+at frame end reached 863 ms. The raw pool peaked at 32.49 of 48 MiB.
+
+The prior G walk had 266 synchronous conversions. Weather in earlier
+captures represents world state. With precipitation disabled, the client
+omits particle and precipitation geometry but can still use weather
+levels for lighting and sky. The difference in mean FPS between the
+two walks cannot be attributed to precipitation from these recordings.
+
+## Walk 7 procedure
+
+Use one build on GMA3150 at two chunks, unchanged settings and route.
+Make three fresh client launches. At the same starting point use the
+corresponding command, wait about 10 s, walk for roughly 150 s, wait
+10 s at the finish and use `/profiler stop`. Preserve each profile and
+startup log. Avoid visiting the route before the capture.
+
+| Command | Comparison |
+| --- | --- |
+| `/profiler start client chunks_g` | Walk 6 control with the new counters |
+| `/profiler start client chunks_h` | G plus sparse writes on the existing compact page |
+| `/profiler start client chunks_i` | H plus fused solid assembly on the worker and synchronous paths |
+
+H tries to keep the page within five locks per frame, including earlier
+preparations. This is an empirical target. Greedily join nearby runs
+by added area, with up to seven tiles per batch, 512 KiB packing space
+and 24 extra cell areas per preparation. Decode before locking. Each
+ordinary managed lock covers one bounding rectangle. Only dirty tiles
+are written, using the runtime pitch. Unchanged gaps retain their texels.
+Ineligible pages, oversized plans or failed packing reservations use G.
+A failed write leaves all updates queued. Keep the same UVs, uploads per
+frame, texture sizes and draw order. Check entity textures for stale cells.
+
+I translates solid vertices while copying the groups into the section.
+SWVP builds edge and face metadata from local groups and measures cluster
+bounds from the translated copies. HWVP keeps its original packet and
+index policy. Both paths preserve the local translucent input until the
+alpha plan is built. The same admission and storage budgets apply in G/H/I.
+Compare conversion time by vertex count, backlog age and frame intervals.
+Compare texture stalls at similar update counts and inspect the same route
+segments. A walk without large compact updates cannot validate H.
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -349,6 +431,17 @@ that case independently at longer distances on HWVP.
 
 ## Reading the capture
 
+- Version 7 records 41 game fields and 108 renderer fields. `weather` in
+  both graphics marks is the client option. `rain` and `thunder` remain
+  block maxima of world levels. `weather_quads_n` and `weather_draws_n`
+  count precipitation input quads and native draws in the weather pass.
+  `compact_prepare_n` counts nonempty preparations, `compact_run_n` the
+  original row runs and `compact_rect_n` actual lock attempts.
+  `sparse_patch_n` counts locks under the new plan. `sparse_extra_bytes`
+  is the nominal area of gaps included in those rectangles, in bytes.
+  The driver may transfer a different amount. `sparse_fallback_n` counts
+  plans that reverted to the row path. `sync_solid_n`, `sync_translucent_n`,
+  `staged_solid_n` and `staged_translucent_n` count installed output vertices.
 - Version 6 records 41 game fields and 97 renderer fields. `hex_glyphs`,
   `hex_bytes` and `hex_build_us` describe a successfully prepared table.
   All three are zero when unavailable. `hex_lookup_n` and `hex_lookup_us`

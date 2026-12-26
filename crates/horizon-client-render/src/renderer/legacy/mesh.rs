@@ -522,6 +522,15 @@ impl Renderer {
         } = ready;
         if let Some(s) = &mut self.chunks.frame {
             let bytes = gpu.bytes().len() as u64;
+            let solid_n = solid.last().map_or(0, |p| u64::from(p.first + p.count));
+            let translucent_n = gpu.len() as u64 - solid_n;
+            if staged {
+                s.staged_solid_n += solid_n;
+                s.staged_translucent_n += translucent_n;
+            } else {
+                s.sync_solid_n += solid_n;
+                s.sync_translucent_n += translucent_n;
+            }
             s.converted_bytes += bytes;
             if shadow.retained() {
                 s.retained_bytes += bytes;

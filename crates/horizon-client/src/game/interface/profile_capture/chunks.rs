@@ -9,7 +9,7 @@ const BLOCK_S: f64 = 5.0;
 const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
 const COST_COUNT: usize = 22;
 const ADMISSION_COUNT: usize = 8;
-const DX_COUNT: usize = 97;
+const DX_COUNT: usize = 108;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
 const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
 
@@ -222,10 +222,10 @@ impl Game<'_> {
         let h = &s.horizon;
         let (hex_glyphs, hex_bytes, hex_build_us) = self.gui.atlas.font.dx9_walk_font();
         self.chunks_mark(now, format!(
-            "DX9 chunks graphics phase={phase} arm={arm} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} hex_glyphs={hex_glyphs} hex_bytes={hex_bytes} hex_build_us={hex_build_us} {}",
+            "DX9 chunks graphics phase={phase} arm={arm} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} weather={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} hex_glyphs={hex_glyphs} hex_bytes={hex_bytes} hex_build_us={hex_build_us} {}",
             s.render_distance, self.effective_render_distance(), self.terrain_distance(),
             h.chunk_updates, h.upload_budget_kib, s.fov, s.vsync, s.max_fps, h.battery,
-            h.pacing, h.fog, s.mipmap_levels, h.resolution_scale, h.cave_culling,
+            h.pacing, h.fog, h.weather, s.mipmap_levels, h.resolution_scale, h.cave_culling,
             h.animated_textures, h.entity_culling.name(), h.d3d9_async_motion_culling,
             h.d3d9_async_mob_culling, r.dx9_chunk_info(),
         ));
@@ -261,6 +261,8 @@ impl Game<'_> {
             ChunkArm::Roomy => 'E',
             ChunkArm::DirectPages => 'F',
             ChunkArm::GroupedTiles => 'G',
+            ChunkArm::SparseTiles => 'H',
+            ChunkArm::FusedSolid => 'I',
         };
         if let Some(r) = &mut self.renderer {
             r.set_dx9_chunks(Some(candidate));
@@ -268,7 +270,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=6 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=7 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();

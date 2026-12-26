@@ -15,16 +15,21 @@ pub(super) struct Policy {
     pub batch: usize,
     pub direct_pages: bool,
     pub grouped_tiles: bool,
+    pub sparse_tiles: bool,
+    pub fused_solid: bool,
 }
 impl Policy {
     fn new(mode: ChunkArm) -> Self {
+        let fused_solid = mode == ChunkArm::FusedSolid;
+        let sparse_tiles = mode == ChunkArm::SparseTiles || fused_solid;
+        let grouped_tiles = mode == ChunkArm::GroupedTiles || sparse_tiles;
+        let direct_pages = mode == ChunkArm::DirectPages || grouped_tiles;
         Self {
-            direct_pages: matches!(mode, ChunkArm::DirectPages | ChunkArm::GroupedTiles),
-            grouped_tiles: mode == ChunkArm::GroupedTiles,
-            limit: if matches!(
-                mode,
-                ChunkArm::Roomy | ChunkArm::DirectPages | ChunkArm::GroupedTiles
-            ) {
+            direct_pages,
+            grouped_tiles,
+            sparse_tiles,
+            fused_solid,
+            limit: if mode == ChunkArm::Roomy || direct_pages {
                 ROOMY_LIMIT
             } else {
                 LIMIT
@@ -161,7 +166,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 97] { [$(self.$key),+] }
+            fn values(self) -> [u64; 108] { [$(self.$key),+] }
         }
     };
 }
@@ -264,6 +269,17 @@ sample!(
     dispatch_n,
     dispatch_wait_us,
     dispatch_max_us,
+    weather_quads_n,
+    weather_draws_n,
+    compact_prepare_n,
+    compact_run_n,
+    sparse_patch_n,
+    sparse_extra_bytes,
+    sparse_fallback_n,
+    sync_solid_n,
+    sync_translucent_n,
+    staged_solid_n,
+    staged_translucent_n,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -320,6 +336,7 @@ impl Renderer {
         self.hud.atlas.set_walk_pages(
             policy.map(|p| p.direct_pages),
             policy.is_some_and(|p| p.grouped_tiles),
+            policy.is_some_and(|p| p.sparse_tiles),
         );
         self.chunks.latency = Latency::default();
         self.chunks.frame = arm.map(|_| Sample::default());
@@ -351,7 +368,7 @@ impl Renderer {
             None => "off",
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -370,14 +387,16 @@ impl Renderer {
             self.chunks.budget.used(),
             config.direct_pages,
             config.grouped_tiles,
+            config.sparse_tiles,
+            config.fused_solid,
             self.hud.atlas.live_main_pages(),
             Sample::fields()
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 97] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 108] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 97];
+            return [0; 108];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -461,6 +480,13 @@ mod tests {
         assert_eq!((grouped.limit, grouped.batch), (new.limit, new.batch));
         assert!(grouped.direct_pages && grouped.grouped_tiles);
         assert!(!new.grouped_tiles && !old.grouped_tiles);
+        assert!(!grouped.sparse_tiles && !grouped.fused_solid);
+        for arm in [ChunkArm::SparseTiles, ChunkArm::FusedSolid] {
+            let p = Policy::new(arm);
+            assert_eq!((p.limit, p.batch), (grouped.limit, grouped.batch));
+            assert!(p.direct_pages && p.grouped_tiles && p.sparse_tiles);
+            assert_eq!(p.fused_solid, arm == ChunkArm::FusedSolid);
+        }
     }
 
     #[test]

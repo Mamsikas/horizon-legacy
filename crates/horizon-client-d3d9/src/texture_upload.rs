@@ -1,5 +1,62 @@
 //! Copy tight RGBA rows into the texel bytes of a D3D9 A8R8G8B8 lock.
 
+/// Tight [left, top, width, height] for a nonempty batch of square tiles.
+pub(crate) fn tile_rect(cell: u32, origins: &[[u32; 2]], bytes: usize) -> Option<[u32; 4]> {
+    let &[mut left, mut top] = origins.first()?;
+    let size = cell as usize;
+    if cell == 0
+        || size
+            .checked_mul(size)?
+            .checked_mul(4)?
+            .checked_mul(origins.len())?
+            != bytes
+    {
+        return None;
+    }
+    let (mut right, mut bottom) = (left, top);
+    for &[x, y] in origins {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x);
+        bottom = bottom.max(y);
+    }
+    Some([
+        left,
+        top,
+        right.checked_add(cell)? - left,
+        bottom.checked_add(cell)? - top,
+    ])
+}
+
+/// # Safety
+/// `dest` must be the top-left of a writable lock on the rectangle returned by
+/// `tile_rect(cell, origins, rgba.len())`, with `pitch` bytes between rows.
+pub(crate) unsafe fn copy_tiles(
+    dest: *mut u8,
+    pitch: usize,
+    [left, top, _, _]: [u32; 4],
+    cell: u32,
+    origins: &[[u32; 2]],
+    rgba: &[u8],
+) {
+    let row_bytes = cell as usize * 4;
+    let copy = row_copy(row_bytes);
+    for (&[x, y], tile) in origins
+        .iter()
+        .zip(rgba.chunks_exact(row_bytes * cell as usize))
+    {
+        let offset = (y - top) as usize * pitch + (x - left) as usize * 4;
+        for (row, source) in tile.chunks_exact(row_bytes).enumerate() {
+            // SAFETY: each tile lies inside the lock. Only borrow its own
+            // texels, skipping clean cells and padding. row_copy checks SIMD.
+            unsafe {
+                let target = dest.add(offset + row * pitch);
+                copy(std::slice::from_raw_parts_mut(target, row_bytes), source);
+            }
+        }
+    }
+}
+
 pub(crate) fn row_copy(_row_bytes: usize) -> unsafe fn(&mut [u8], &[u8]) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if _row_bytes >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
@@ -43,6 +100,38 @@ fn copy_ssse3(dest: &mut [u8], source: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_tiles_preserve_holes_pitch_and_neighbors() {
+        let origins = [[13, 8], [5, 12], [5, 8]];
+        let rgba = std::array::from_fn::<_, 192, _>(|i| i as u8);
+        let rect = tile_rect(4, &origins, rgba.len()).unwrap();
+        assert_eq!(rect, [5, 8, 12, 8]);
+        for pitch in [48, 56] {
+            let mut actual = [0xff; 456];
+            let mut expected = actual;
+            for (i, [x, y]) in origins.into_iter().enumerate() {
+                for row in 0..4 {
+                    let start = 4 + ((y - 8) as usize + row) * pitch + (x - 5) as usize * 4;
+                    let src = 64 * i + 16 * row;
+                    copy_scalar(&mut expected[start..start + 16], &rgba[src..src + 16]);
+                }
+            }
+            // SAFETY: the 8 rows at byte offset 4 fit for both tested pitches.
+            unsafe { copy_tiles(actual.as_mut_ptr().add(4), pitch, rect, 4, &origins, &rgba) };
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn sparse_tiles_reject_invalid_batches_before_locking() {
+        assert_eq!(tile_rect(1, &[], 0), None);
+        assert_eq!(tile_rect(0, &[[0, 0]], 0), None);
+        assert_eq!(tile_rect(2, &[[3, 4], [5, 4]], 16), None);
+        assert_eq!(tile_rect(1, &[[u32::MAX, 0]], 4), None);
+        assert_eq!(tile_rect(1, &[[0, u32::MAX]], 4), None);
+        assert_eq!(tile_rect(1 << 31, &[[0, 0]], 0), None);
+    }
 
     #[test]
     fn swizzle_preserves_alpha_and_stays_inside_each_locked_row() {

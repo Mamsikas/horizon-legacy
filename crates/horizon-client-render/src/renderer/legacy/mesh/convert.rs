@@ -15,6 +15,26 @@ fn position_bounds(vertices: &[dx::Vertex], offset: Vec3) -> Bounds {
     [lo, hi]
 }
 
+// Work on already translated vertices. Keep all three axes in one vector
+// and reject non-finite inputs even when a later min/max would hide a NaN.
+fn translated_bounds(vertices: &[dx::Vertex]) -> Bounds {
+    use glam::Vec3A;
+    let mut lo = Vec3A::splat(f32::INFINITY);
+    let mut hi = Vec3A::splat(f32::NEG_INFINITY);
+    let mut valid = glam::BVec3A::TRUE;
+    for v in vertices {
+        let pos = Vec3A::from_array(v.pos);
+        valid &= pos.is_finite_mask();
+        lo = lo.min(pos);
+        hi = hi.max(pos);
+    }
+    if valid.all() {
+        [lo.into(), hi.into()]
+    } else {
+        [Vec3::splat(f32::NAN); 2]
+    }
+}
+
 fn include_bounds(bounds: &mut Bounds, [lo, hi]: Bounds) {
     if lo.is_finite() && !bounds[0].x.is_nan() {
         bounds[0] = bounds[0].min(lo);
@@ -157,6 +177,8 @@ impl Scratch {
             (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
+        let fused = trial.is_some_and(|run| run.policy.fused_solid);
+        let mut edge_boxes = dx::SolidEdges::default();
         for (i, part) in self
             .groups
             .iter()
@@ -166,16 +188,41 @@ impl Scratch {
             let page = i / 2 % pages;
             let bucket = i / (2 * pages);
             let start = solid_clusters.len() as u16;
+            let first = vertices.len();
+            let mut face_bands = dx::SolidFaceBands::default();
+            let mut edge_groups = dx::EdgeGroups::default();
+            if fused {
+                // Face/edge tests need section-local positions. Use the source
+                // group while it is hot, then translate once on the copy out.
+                if self.software_vertices {
+                    if thresholds.is_some() {
+                        face_bands = dx::SolidFaceBands::build(bucket as u8, part);
+                    }
+                    edge_groups = edge_boxes.append(part);
+                }
+                vertices.extend(part.iter().copied().map(|mut v| {
+                    v.pos = (Vec3::from_array(v.pos) + offset).to_array();
+                    v
+                }));
+            }
             if let Some(bounds) = &mut solid_bounds {
+                let part = if fused { &vertices[first..] } else { &part[..] };
+                let measure = |v: &[dx::Vertex]| {
+                    if fused {
+                        translated_bounds(v)
+                    } else {
+                        position_bounds(v, offset)
+                    }
+                };
                 let width = cluster_vertices(part.len() as u32) as usize;
                 if solid_clusters.len() + part.len().div_ceil(width) <= MAX_SOLID_CLUSTERS {
                     for cluster in part.chunks(width) {
-                        let cluster = position_bounds(cluster, offset);
+                        let cluster = measure(cluster);
                         include_bounds(&mut bounds[bucket], cluster);
                         solid_clusters.push(cluster);
                     }
                 } else {
-                    include_bounds(&mut bounds[bucket], position_bounds(part, offset));
+                    include_bounds(&mut bounds[bucket], measure(part));
                 }
             }
             let source = thresholds.map_or(0..mesh.solid.len() as u32 / 4, |ends| {
@@ -188,26 +235,30 @@ impl Scratch {
             solid.push(Packet {
                 page,
                 opaque: i % 2 != 0,
-                first: vertices.len() as u32,
+                first: first as u32,
                 count: part.len() as u32,
                 source,
                 bucket: bucket as u8,
                 clusters: start..solid_clusters.len() as u16,
                 fine_clusters: 0..0,
-                edge_groups: Default::default(),
-                face_bands: Default::default(),
+                edge_groups,
+                face_bands,
             });
-            vertices.extend_from_slice(part);
+            if !fused {
+                vertices.extend_from_slice(part);
+            }
         }
-        let mut edge_boxes = dx::SolidEdges::default();
+        let translate_from = if fused { vertices.len() } else { 0 };
         if self.software_vertices {
-            for packet in &mut solid {
-                let first = packet.first as usize;
-                let slice = &vertices[first..first + packet.count as usize];
-                if thresholds.is_some() {
-                    packet.face_bands = dx::SolidFaceBands::build(packet.bucket, slice);
+            if !fused {
+                for packet in &mut solid {
+                    let first = packet.first as usize;
+                    let slice = &vertices[first..first + packet.count as usize];
+                    if thresholds.is_some() {
+                        packet.face_bands = dx::SolidFaceBands::build(packet.bucket, slice);
+                    }
+                    packet.edge_groups = edge_boxes.append(slice);
                 }
-                packet.edge_groups = edge_boxes.append(slice);
             }
             // Fine boxes use the remaining section budget and follow vertex order.
             for packet in &mut solid {
@@ -221,11 +272,13 @@ impl Scratch {
                     continue;
                 }
                 let first = packet.first as usize;
-                solid_clusters.extend(
-                    vertices[first..first + count]
-                        .chunks(width)
-                        .map(|part| position_bounds(part, offset)),
-                );
+                solid_clusters.extend(vertices[first..first + count].chunks(width).map(|part| {
+                    if fused {
+                        translated_bounds(part)
+                    } else {
+                        position_bounds(part, offset)
+                    }
+                }));
                 packet.fine_clusters = start as u16..solid_clusters.len() as u16;
             }
         }
@@ -272,7 +325,7 @@ impl Scratch {
                 previous,
             )?))
         };
-        for v in vertices.iter_mut() {
+        for v in &mut vertices[translate_from..] {
             for axis in 0..3 {
                 v.pos[axis] += offset[axis];
             }
@@ -339,6 +392,34 @@ impl Scratch {
             source.compress_retained(&mut self.shadow)
         } else {
             source.compress_pending(&mut self.shadow)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translated_cluster_bounds_match_local_bounds_and_reject_bad_positions() {
+        let offset = section_offset((-1, 2, -3));
+        for x in [0.125, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut vertices = [-1.0, x, 16.25].map(|x| dx::Vertex {
+                pos: [x, x + 1.0, -x],
+                uv: [0.0; 2],
+                color: 0,
+                light: [0.0; 2],
+            });
+            let expected = position_bounds(&vertices, offset);
+            for v in &mut vertices {
+                v.pos = (Vec3::from_array(v.pos) + offset).to_array();
+            }
+            let actual = translated_bounds(&vertices);
+            if x.is_finite() {
+                assert_eq!(actual, expected);
+            } else {
+                assert!(actual.iter().all(|v| v.is_nan_mask().all()));
+            }
         }
     }
 }

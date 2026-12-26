@@ -320,6 +320,7 @@ struct PixelPages {
 struct WalkPages {
     direct: bool,
     grouped: bool,
+    sparse: bool,
     frame: RefCell<PageFrame>,
 }
 
@@ -339,6 +340,11 @@ struct PageFrame {
     main_rects: Vec<u32>,
     compact_tiles: u64,
     compact_rects: u64,
+    compact_prepares: u64,
+    compact_runs: u64,
+    sparse_patches: u64,
+    sparse_extra_bytes: u64,
+    sparse_fallbacks: u64,
     prepare: Duration,
 }
 
@@ -424,6 +430,86 @@ pub(super) const ENTITY_PAGE_BYTES: u64 = ENTITY_PAGE_SIDE as u64 * ENTITY_PAGE_
 // Limit compulsory tile uploads while the camera moves into new material runs.
 // Existing texture patches still update both layouts.
 const ENTITY_TILE_UPLOAD_BYTES: u32 = 512 << 10;
+
+// On the N455, seven dirty rectangles on the same live managed page
+// correlated with long stalls on the next draw. This is a trial target,
+// not an API limit. Keep the ordinary row path for small or dense updates.
+const SPARSE_TARGET: usize = 5;
+const SPARSE_BATCH: usize = 7;
+const SPARSE_MAX: usize = SPARSE_TARGET * SPARSE_BATCH;
+const EXTRA_CELLS: u32 = 24;
+const _: () = assert!(SPARSE_MAX <= u64::BITS as usize);
+
+#[derive(Clone, Copy, Default)]
+struct DirtyGroup {
+    tiles: u64,
+    lo: [u32; 2],
+    hi: [u32; 2],
+}
+
+impl DirtyGroup {
+    fn area(self) -> u32 {
+        (self.hi[0] - self.lo[0] + 1) * (self.hi[1] - self.lo[1] + 1)
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            tiles: self.tiles | other.tiles,
+            lo: std::array::from_fn(|i| self.lo[i].min(other.lo[i])),
+            hi: std::array::from_fn(|i| self.hi[i].max(other.hi[i])),
+        }
+    }
+}
+
+// Merge the closest physical runs first. The mask indexes pending, never
+// the full virtual atlas. Bound both temporary storage and extra dirty area.
+fn sparse_groups(s: &PixelPages, cell: u32, target: usize) -> Option<[DirtyGroup; SPARSE_TARGET]> {
+    let limit = SPARSE_BATCH.min(CompactSlots::uploads_per_frame(cell) as usize);
+    if !(1..=SPARSE_TARGET).contains(&target) || s.pending.len() > target * limit {
+        return None;
+    }
+    let mut groups = [DirtyGroup::default(); SPARSE_MAX];
+    let mut start = 0;
+    let mut n = 0;
+    while start < s.pending.len() {
+        let len = s.row_run(start, cell, limit);
+        let (_, x, y) = s.locations[s.pending[start]]?;
+        groups[n] = DirtyGroup {
+            tiles: ((1 << len) - 1) << start,
+            lo: [x / cell, y / cell],
+            hi: [x / cell + len as u32 - 1, y / cell],
+        };
+        n += 1;
+        start += len;
+    }
+    while n > target {
+        let mut best = None;
+        for i in 0..n {
+            for j in i + 1..n {
+                let merged = groups[i].join(groups[j]);
+                if merged.tiles.count_ones() as usize <= limit {
+                    let cost = merged.area() as i32 - (groups[i].area() + groups[j].area()) as i32;
+                    best = Some(best.map_or((cost, i, j), |v| std::cmp::min(v, (cost, i, j))));
+                }
+            }
+        }
+        let (_, i, j) = best?;
+        groups[i] = groups[i].join(groups[j]);
+        n -= 1;
+        groups[j] = groups[n];
+    }
+    let cells: u32 = groups[..n].iter().map(|g| g.area()).sum();
+    if cells > s.pending.len() as u32 + EXTRA_CELLS {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        if i < n {
+            groups[i]
+        } else {
+            DirtyGroup::default()
+        }
+    }))
+}
 
 impl CompactSlots {
     fn uploads_per_frame(cell: u32) -> u32 {
@@ -583,11 +669,12 @@ impl PixelPages {
 }
 
 impl Pixels {
-    pub(super) fn set_walk_pages(&mut self, direct: Option<bool>, grouped: bool) {
+    pub(super) fn set_walk_pages(&mut self, direct: Option<bool>, grouped: bool, sparse: bool) {
         let walk = direct.map(|direct| {
             Rc::new(WalkPages {
                 direct,
                 grouped,
+                sparse,
                 frame: RefCell::default(),
             })
         });
@@ -630,6 +717,11 @@ impl Pixels {
         out.tile_rect_n += frame.rects;
         out.compact_tile_n += frame.compact_tiles;
         out.compact_rect_n += frame.compact_rects;
+        out.compact_prepare_n += frame.compact_prepares;
+        out.compact_run_n += frame.compact_runs;
+        out.sparse_patch_n += frame.sparse_patches;
+        out.sparse_extra_bytes += frame.sparse_extra_bytes;
+        out.sparse_fallback_n += frame.sparse_fallbacks;
         out.main_rect_peak = out.main_rect_peak.max(u64::from(
             frame.main_rects.into_iter().max().unwrap_or_default(),
         ));
@@ -900,8 +992,35 @@ impl<'a> PixelView<'a> {
             // Reuse the compact page byte limit as a scratch bound on either layout.
             max_run = CompactSlots::uploads_per_frame(cell).max(1) as usize;
         }
-        // Remove only after all writes succeed. Device-loss recovery may retry.
+        // Count the G layout even when H uses fewer dirty rectangles. Multiple
+        // preparations can touch this same managed texture during one frame.
         let mut i = 0;
+        if s.compact.is_some()
+            && let Some(f) = frame.as_deref_mut()
+        {
+            f.compact_prepares += 1;
+            let mut runs = 0;
+            let mut start = 0;
+            while start < s.pending.len() {
+                start += s.row_run(start, cell, max_run);
+                runs += 1;
+            }
+            f.compact_runs += runs as u64;
+            let target = SPARSE_TARGET
+                .saturating_sub(f.compact_rects as usize)
+                .max(1);
+            if runs > target
+                && s.walk.as_ref().is_some_and(|walk| walk.sparse)
+                && let Some(Some(texture)) = s.pages.first()
+            {
+                if self.write_sparse(device, s, texture, f, target)? {
+                    i = s.pending.len();
+                } else {
+                    f.sparse_fallbacks += 1;
+                }
+            }
+        }
+        // Remove only after all writes succeed. Device-loss recovery may retry.
         while i < s.pending.len() {
             let id = s.pending[i];
             let (page, x, y) = s.locations[id].unwrap();
@@ -973,6 +1092,54 @@ impl<'a> PixelView<'a> {
         }
         Ok(())
     }
+    fn write_sparse(
+        self,
+        device: &mut dx::Device,
+        s: &PixelPages,
+        texture: &dx::Texture,
+        frame: &mut PageFrame,
+        target: usize,
+    ) -> Result<bool> {
+        let cell = self.image.cell();
+        let tile_bytes = cell as usize * cell as usize * 4;
+        let mut data = Vec::new();
+        let Some(groups) = page_step(Some(&mut frame.tile_pack), || {
+            let groups = sparse_groups(s, cell, target)?;
+            let biggest = groups.iter().map(|g| g.tiles.count_ones()).max()?;
+            data.try_reserve_exact(biggest as usize * tile_bytes).ok()?;
+            Some(groups)
+        }) else {
+            return Ok(false);
+        };
+        let mut scratch = Vec::new();
+        for group in groups.into_iter().filter(|g| g.tiles != 0) {
+            data.clear();
+            let mut origins = [[0; 2]; SPARSE_BATCH];
+            let count = group.tiles.count_ones() as usize;
+            let mut bits = group.tiles;
+            for origin in &mut origins[..count] {
+                let id = s.pending[bits.trailing_zeros() as usize];
+                bits &= bits - 1;
+                let (page, x, y) = s.locations[id].unwrap();
+                debug_assert_eq!(page, 0);
+                *origin = [x, y];
+                page_step(Some(&mut frame.tile_decode), || {
+                    self.image.decode(id, &mut scratch)
+                })?;
+                page_step(Some(&mut frame.tile_pack), || {
+                    data.extend_from_slice(&scratch)
+                });
+            }
+            frame.sparse_patches += 1;
+            frame.sparse_extra_bytes += u64::from(group.area() - count as u32) * tile_bytes as u64;
+            let timer = frame.patch(true, 0, count, data.len() as u64);
+            page_step(Some(timer), || {
+                device.patch_tiles(texture, cell, &origins[..count], &data)
+            })?;
+        }
+        Ok(true)
+    }
+
     /// Route every tile through its assigned layout in polygon order. A miss
     /// on the compact page can always use the corresponding main-atlas tile.
     pub fn polygon(self, input: &[dx::Vertex], mut emit: impl FnMut(usize, &[dx::Vertex])) {
@@ -1249,6 +1416,39 @@ mod tests {
     }
 
     #[test]
+    fn sparse_groups_cover_every_update_once_and_bound_extra_area() {
+        let image = dx::TileImage::new(&vec![255; 64 * 64 * 4], 64, 64, 8, 1).unwrap();
+        let mut pages = PixelPages::new(&image, 128, true).unwrap();
+        for id in 0..64 {
+            pages.place(&image, id).unwrap();
+        }
+        // More input than fits in the five scratch batches.
+        assert!(sparse_groups(&pages, 10, 5).is_none());
+        pages.pending = vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 28, 30, 32];
+        let groups = sparse_groups(&pages, 10, 5).unwrap();
+        let mut seen = 0;
+        let mut cells = 0;
+        for g in groups {
+            assert!((1..=7).contains(&g.tiles.count_ones()));
+            assert_eq!(seen & g.tiles, 0);
+            seen |= g.tiles;
+            cells += g.area();
+            for (i, &id) in pages.pending.iter().enumerate() {
+                if g.tiles & (1 << i) != 0 {
+                    let (_, x, y) = pages.locations[id].unwrap();
+                    assert!((g.lo[0]..=g.hi[0]).contains(&(x / 10)));
+                    assert!((g.lo[1]..=g.hi[1]).contains(&(y / 10)));
+                }
+            }
+        }
+        assert_eq!(seen, (1 << pages.pending.len()) - 1);
+        assert!(cells <= pages.pending.len() as u32 + EXTRA_CELLS);
+        // Opposite corners would make a nearly empty lock too expensive.
+        pages.pending = vec![0, 59];
+        assert!(sparse_groups(&pages, 10, 1).is_none());
+    }
+
+    #[test]
     fn walk_page_policy_is_local_and_preserves_costs_when_compact_drops() {
         let mut atlas = Pixels::single_slot_fixture();
         let plain = Pixels::single_slot_fixture();
@@ -1259,9 +1459,9 @@ mod tests {
             )
         };
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(false), false);
+        atlas.set_walk_pages(Some(false), false, false);
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(true), true);
+        atlas.set_walk_pages(Some(true), true, false);
         assert_eq!(direct(&atlas), (true, true));
         assert_eq!(direct(&plain), (false, true));
         {
@@ -1299,7 +1499,7 @@ mod tests {
         );
         assert_eq!((sample.tile_rect_n, sample.main_rect_peak), (1, 1));
         assert_eq!(sample.pixel_prepare_us, 14);
-        atlas.set_walk_pages(None, false);
+        atlas.set_walk_pages(None, false, false);
         assert!(!atlas.main.get_mut().direct_init());
     }
 

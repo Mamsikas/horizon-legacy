@@ -1626,6 +1626,24 @@ impl Device {
         self.write_texture(texture, level, x, y, width, height, Some(rgba))
     }
 
+    /// Patch square level-zero tiles in input order with one managed lock.
+    /// RGBA tiles are concatenated without padding. Gaps retain their texels.
+    pub fn patch_tiles(
+        &mut self,
+        texture: &Texture,
+        cell: u32,
+        origins: &[[u32; 2]],
+        rgba: &[u8],
+    ) -> Result<()> {
+        let rect = crate::texture_upload::tile_rect(cell, origins, rgba.len())
+            .ok_or("D3D9 invalid texture tile batch")?;
+        self.with_texture_lock(texture, 0, rect, rgba.len() as u64, |dest, pitch| {
+            // SAFETY: tile_rect validated the payload and every tile fits
+            // inside this lock. The device has checked the runtime pitch.
+            unsafe { crate::texture_upload::copy_tiles(dest, pitch, rect, cell, origins, rgba) };
+        })
+    }
+
     fn write_texture(
         &mut self,
         texture: &Texture,
@@ -1636,15 +1654,54 @@ impl Device {
         height: u32,
         rgba: Option<&[u8]>,
     ) -> Result<()> {
+        let bytes = (u64::from(width) * u64::from(height))
+            .checked_mul(4)
+            .ok_or("D3D9 texture patch size overflow")?;
+        if rgba.is_some_and(|pixels| pixels.len() as u64 != bytes) {
+            return Err("D3D9 texture patch size mismatch".into());
+        }
+        self.with_texture_lock(
+            texture,
+            level,
+            [x, y, width, height],
+            bytes,
+            |dest, pitch| {
+                let row_bytes = width as usize * 4;
+                // SAFETY: the lock covers every row, and the input length was checked.
+                unsafe {
+                    if let Some(rgba) = rgba {
+                        let copy_row = crate::texture_upload::row_copy(row_bytes);
+                        for row in 0..height as usize {
+                            let dest =
+                                std::slice::from_raw_parts_mut(dest.add(row * pitch), row_bytes);
+                            let source = &rgba[row * row_bytes..(row + 1) * row_bytes];
+                            copy_row(dest, source);
+                        }
+                    } else {
+                        zero_texture_rows(dest, row_bytes, pitch, height as usize);
+                    }
+                }
+            },
+        )
+    }
+
+    fn with_texture_lock(
+        &mut self,
+        texture: &Texture,
+        level: u32,
+        [x, y, width, height]: [u32; 4],
+        bytes: u64,
+        write: impl FnOnce(*mut u8, usize),
+    ) -> Result<()> {
         if !Rc::ptr_eq(&texture.owner, &self.inner)
             || level >= texture.levels
             || width == 0
             || height == 0
+            || width > i32::MAX as u32 / 4
             || x.checked_add(width)
-                .is_none_or(|v| v > (texture.width >> level).max(1))
+                .is_none_or(|v| v > (texture.width >> level).max(1) || v > i32::MAX as u32)
             || y.checked_add(height)
-                .is_none_or(|v| v > (texture.height >> level).max(1))
-            || rgba.is_some_and(|pixels| pixels.len() != width as usize * height as usize * 4)
+                .is_none_or(|v| v > (texture.height >> level).max(1) || v > i32::MAX as u32)
         {
             return Err("D3D9 texture patch bounds/device mismatch".into());
         }
@@ -1656,34 +1713,24 @@ impl Device {
         };
         let row_bytes = width as usize * 4;
         let mut locked = D3DLOCKED_RECT::default();
-        // SAFETY: validated input length and rect. Each write stays within
-        // the texel bytes of the locked rows, using the runtime's pitch.
+        // SAFETY: validated texture ownership and rect. The pointer passed to
+        // the writer is valid until UnlockRect, with one pitch between rows.
         unsafe {
             profile_call!(
                 self.inner,
                 LockTexture,
                 texture.raw.LockRect(level, &mut locked, &rect, 0)
             )?;
-            if locked.pBits.is_null() || locked.Pitch < row_bytes as i32 {
+            if locked.pBits.is_null()
+                || locked.Pitch < row_bytes as i32
+                || (height - 1) as u64 * locked.Pitch as u64 + row_bytes as u64 > isize::MAX as u64
+            {
                 profile_call!(self.inner, UnlockTexture, texture.raw.UnlockRect(level))?;
                 return Err("D3D9 invalid texture lock pitch".into());
             }
-            let dest = locked.pBits.cast::<u8>();
-            let pitch = locked.Pitch as usize;
-            if let Some(rgba) = rgba {
-                let copy_row = crate::texture_upload::row_copy(row_bytes);
-                for row in 0..height as usize {
-                    let dest = std::slice::from_raw_parts_mut(dest.add(row * pitch), row_bytes);
-                    let source = &rgba[row * row_bytes..(row + 1) * row_bytes];
-                    // The row copier checks CPU support before selecting the SIMD function.
-                    copy_row(dest, source);
-                }
-            } else {
-                zero_texture_rows(dest, row_bytes, pitch, height as usize);
-            }
+            write(locked.pBits.cast::<u8>(), locked.Pitch as usize);
             profile_call!(self.inner, UnlockTexture, texture.raw.UnlockRect(level))?;
         }
-        let bytes = row_bytes as u64 * u64::from(height);
         self.uploads += bytes;
         profile_count!(self.inner, |c| c.upload_bytes[3] += bytes);
         Ok(())

@@ -1042,7 +1042,12 @@ impl Renderer {
             self.draw_entities(frame, frame.additive, None, 2)?;
             self.draw_entities(frame, frame.see_through, None, 3)?;
             self.draw_entities(frame, frame.world_primitives.quads_through, None, 3)?;
+            let before_weather = self.device.draws;
             self.draw_weather(frame, fog)?;
+            if let Some(s) = &mut self.chunks.frame {
+                s.weather_quads_n += (frame.weather.len() / 4) as u64;
+                s.weather_draws_n += self.device.draws.saturating_sub(before_weather);
+            }
             self.draw_lines(frame)?;
             self.device.clear_depth()?;
             let hand_projection = View::screen(
