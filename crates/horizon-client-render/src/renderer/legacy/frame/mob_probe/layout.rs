@@ -26,6 +26,8 @@ struct Entry {
 pub(in crate::renderer::legacy) struct Layouts {
     sets: Vec<Set>,
     stamp_bytes: usize,
+    // Scratch for one model, reused even for large custom meshes.
+    blocks: Vec<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -36,7 +38,9 @@ struct Set {
 
 impl Layouts {
     pub(in crate::renderer::legacy) fn bytes(&self) -> usize {
-        self.sets.capacity() * size_of::<Set>() + self.stamp_bytes
+        self.sets.capacity() * size_of::<Set>()
+            + self.stamp_bytes
+            + self.blocks.capacity() * size_of::<(u32, u32)>()
     }
 }
 
@@ -147,9 +151,24 @@ impl Atlas<'_> {
         s: &mut MobSample,
         runs: &mut Runs,
     ) {
+        // Disable blending only if every retained ordinary face in this
+        // model permits it. Alternating alpha on fins or a custom skin must
+        // not split one draw into dozens. Defer two masks per block so we
+        // can make the decision without revisiting the vertices.
+        self.layouts.blocks.clear();
+        if self
+            .layouts
+            .blocks
+            .try_reserve(group.len().div_ceil(WIDTH))
+            .is_err()
+        {
+            return;
+        }
+        let mut no_blend = true;
+        let mut retained = 0;
         // Start each model at a fresh block so a changing neighbour cannot
         // shift the keys. Eligibility and vertex opacity stay live.
-        for (block, q) in group.chunks(WIDTH).enumerate() {
+        for q in group.chunks(WIDTH) {
             let mut eligible = 0u32;
             let mut solid = 0u32;
             for (i, quad) in q.iter().enumerate() {
@@ -161,6 +180,7 @@ impl Atlas<'_> {
                 }
             }
             if eligible == 0 {
+                self.layouts.blocks.push((0, 0));
                 continue;
             }
             s.eligible += eligible.count_ones() as usize;
@@ -168,34 +188,48 @@ impl Atlas<'_> {
             let kept = eligible & !mask.empty;
             // Linear filtering can mix zero and full alpha. In that case only
             // an entirely opaque padded texture footprint permits a plain write.
-            let binary = kept & solid & if linear { mask.opaque } else { mask.binary };
-            let unfogged = if plain { kept } else { 0 };
+            let binary = solid & if linear { mask.opaque } else { mask.binary };
+            no_blend &= kept & !binary == 0;
+            retained += kept.count_ones() as usize;
+            self.layouts.blocks.push((mask.empty, kept));
             s.skipped += mask.empty.count_ones() as usize;
-            s.no_blend += binary.count_ones() as usize;
-            s.unfogged += unfogged.count_ones() as usize;
+        }
+        if no_blend {
+            s.no_blend += retained;
+        }
+        if plain {
+            s.unfogged += retained;
+        }
+        let mode = Mode {
+            skip: false,
+            plain,
+            binary: no_blend,
+        };
+        // Most models are one continuous range, even across mask words.
+        if retained == group.len() {
+            if plain || no_blend {
+                append(runs, first..first + retained, mode);
+            }
+            return;
+        }
+        for (block, &(empty, kept)) in self.layouts.blocks.iter().enumerate() {
             let base = first + block * WIDTH;
-            let mut pending = mask.empty | unfogged | binary;
+            let mut pending = empty | if plain || no_blend { kept } else { 0 };
             while pending != 0 {
                 let i = pending.trailing_zeros();
-                let bit = 1 << i;
-                let same = if mask.empty & bit != 0 {
-                    mask.empty
-                } else if binary & bit != 0 {
-                    binary
-                } else {
-                    unfogged & !binary
-                };
+                let skip = empty & (1 << i) != 0;
+                let same = if skip { empty } else { kept };
                 let n = (same >> i).trailing_ones();
                 let start = base + i as usize;
-                append(
-                    runs,
-                    start..start + n as usize,
+                let state = if skip {
                     Mode {
-                        skip: mask.empty & bit != 0,
-                        plain: unfogged & bit != 0,
-                        binary: binary & bit != 0,
-                    },
-                );
+                        skip,
+                        ..Mode::default()
+                    }
+                } else {
+                    mode
+                };
+                append(runs, start..start + n as usize, state);
                 // The run may cover the entire word, including bit 31.
                 pending &= !((u32::MAX >> (u32::BITS - n)) << i);
             }

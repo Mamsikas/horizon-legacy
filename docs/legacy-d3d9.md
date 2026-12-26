@@ -700,6 +700,24 @@ dynamic pass cost 5.653 ms versus 5.634 ms for A's dynamic pass
 alone. The earlier pen comparison does not establish a gain or
 rule out a small regression. The v5 control removes the A scan.
 
+#### Pen control and thin model parts
+
+Build `ebc9a80f7b` recorded all 3,130 frames on the same GMA3150.
+In the twelve paired windows A averaged 25.79 FPS and G 25.53.
+The last pair included a system CPU spike and simultaneous slowdowns
+in terrain, GUI and ticks. Excluding that whole pair gives 25.80 and
+25.83 FPS. The pen showed no clear throughput change.
+
+With only the 46 cows, G used one dynamic draw. In all 55 steady G
+frames with one additional salmon, the pass used 20 draws. Of the
+48 additional faces 20 had unknown alpha. The old footprint check
+rejected a constant U or V, splitting the five flat fins between
+blended and unblended runs and preventing reuse of both layout blocks.
+Replaying this pattern with synthetic single-page geometry produced
+20 state runs for one fish and 920 for 46 consecutive fish. The new
+path produces one run in both cases. These are CPU checks of the
+planned runs. Verify actual draws and frame times on hardware.
+
 #### Stock and shared control
 
 Run `/profiler start client mob_compare` for 122 seconds with a fixed
@@ -717,6 +735,15 @@ curves. Each cached entry tracks the original atlas tiles of its padded
 footprints. A patch to any of those tiles forces a fresh classification.
 Replacing the atlas releases its cache. Unknown results use the ordinary
 alpha path and incomplete groups are left uncached.
+
+Constant U or V uses the same padded atlas footprint, including both
+sides of a tile boundary. UV width alone never proves that geometry
+is invisible. G disables blending only if every retained ordinary face
+of the model permits it. A fractional sample, unknown footprint or
+faded vertex keeps blending for that model's ordinary faces, including
+earlier blocks. Empty-face removal and fog selection remain independent.
+This preserves the original order and alpha test. Distinct pages,
+overlays and fog states can still require separate draws.
 
 G uses each model's bounds and the terrain shader's conservative
 margin to prove both fog contributions inactive. The bounds reduction

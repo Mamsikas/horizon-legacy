@@ -130,7 +130,9 @@ impl Coverage {
 // 1/4 texel for atlas conversion and interpolation error, even for point
 // sampling. The atlas's external gutter repeats its last texel.
 fn bounds(min: f32, max: f32, extent: u32) -> Option<(u32, u32)> {
-    if !(0.0 <= min && min < max && max <= 1.0) {
+    // Thin parts such as fins have faces with a constant U or V. A line
+    // or point still samples texels. Pad both sides, including at seams.
+    if !(0.0 <= min && min <= max && max <= 1.0) {
         return None;
     }
     let lo = (min * extent as f32 - 0.75).floor().max(0.) as u32;
@@ -507,14 +509,40 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_degenerate_coordinates_and_budget_exhaustion_keep_geometry() {
+    fn constant_uvs_check_both_sides_of_seams_and_track_the_original_tiles() {
+        let mut img = TileImage::new(&[0; 32 * 32 * 4], 32, 32, 8, 1).unwrap();
+        for uv in [face(8, 4, 8, 12), face(4, 8, 12, 8), face(8, 8, 8, 8)] {
+            for (x, y) in [(7, 7), (7, 8), (8, 7), (8, 8)] {
+                let mut stamp = CoverageStamp::default();
+                assert_eq!(
+                    img.mob_face_tracked(uv, &mut stamp),
+                    Some((true, true, false))
+                );
+                img.patch(x, y, 1, 1, &[255; 4]).unwrap();
+                assert!(!img.coverage_valid(&mut stamp));
+                assert_eq!(img.mob_face_coverage(uv), Some((false, true, false)));
+                img.patch(x, y, 1, 1, &[127; 4]).unwrap();
+                assert_eq!(img.mob_face_coverage(uv), Some((false, false, false)));
+                img.patch(x, y, 1, 1, &[0; 4]).unwrap();
+            }
+        }
+        for edge in [0, 32] {
+            let point = face(edge, edge, edge, edge);
+            let at = edge.min(31);
+            img.patch(at, at, 1, 1, &[255; 4]).unwrap();
+            assert_eq!(img.mob_face_coverage(point), Some((false, true, true)));
+        }
+    }
+
+    #[test]
+    fn unknown_coordinates_and_budget_exhaustion_keep_geometry() {
         let mut img = TileImage::new(&[0; 32 * 32 * 4], 32, 32, 8, 1).unwrap();
         for bad in [-0.001, f32::INFINITY, f32::NAN, 1.001] {
             let mut f = face(1, 2, 4, 5);
             f[1][1] = bad;
             assert_eq!(img.transparent_face(f), None);
         }
-        assert_eq!(img.transparent_face(face(4, 4, 4, 7)), None);
+        assert_eq!(img.transparent_face(face(4, 4, 4, 7)), Some(true));
         assert_eq!(img.transparent_face(face(0, 0, 6, 6)), Some(true));
         img.patch(0, 0, 1, 1, &[255; 4]).unwrap();
         assert_eq!(img.transparent_face(face(0, 0, 6, 6)), Some(false));

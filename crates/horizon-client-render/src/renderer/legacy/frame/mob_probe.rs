@@ -401,7 +401,11 @@ mod tests {
     }
     #[test]
     fn ordinary_play_uses_real_fog_bounds_and_keeps_fog_inside_water_or_blindness() {
-        let mut vertices = [vertex(); 8];
+        // Sample an opaque texel so the fog test exercises retained faces.
+        let mut vertices = [Vertex {
+            uv: [24. / 64., 0.5],
+            ..vertex()
+        }; 8];
         for (start, supported, expected) in [
             (1e9, true, 2),
             (4., true, 2),
@@ -426,7 +430,7 @@ mod tests {
                     layouts: &mut Layouts::default(),
                 },
             );
-            assert_eq!(p.sample.unfogged, expected);
+            assert_eq!((p.sample.skipped, p.sample.unfogged), (0, expected));
             assert!(!p.measuring());
         }
         for z in [2.5, 24., f32::NAN, f32::INFINITY] {
@@ -446,7 +450,7 @@ mod tests {
                     layouts: &mut Layouts::default(),
                 },
             );
-            assert_eq!(p.sample.unfogged, 0);
+            assert_eq!((p.sample.skipped, p.sample.unfogged), (0, 0));
         }
         vertices[7].pos[2] = 25.;
         let [lo, hi] = bounds(vertices.as_chunks::<4>().0).unwrap();
@@ -660,12 +664,115 @@ mod tests {
     }
 
     #[test]
+    fn thin_parts_share_one_opaque_run_with_the_herd_across_model_and_word_edges() {
+        // Three boxes and five fins. The four narrow sides of each fin
+        // have a constant U or V. Keep their geometry nonzero in this test.
+        let body = [mapped(1); 6];
+        let mut vertical = body;
+        let mut horizontal = body;
+        for i in [0, 1, 3, 5] {
+            for v in &mut vertical[i] {
+                v.uv[0] = 24. / 64.;
+            }
+        }
+        for side in &mut horizontal[2..] {
+            for v in side {
+                v.uv[1] = 8. / 16.;
+            }
+        }
+        let fish = [
+            body, vertical, body, vertical, vertical, body, horizontal, horizontal,
+        ];
+        let mut image = test_image();
+        let mut layouts = Layouts::default();
+        for (cows, fish_count) in [(46, 1), (0, 46)] {
+            let mut q = vec![mapped(1); cows * 60];
+            let mut marks: Vec<_> = (0..cows).map(|i| ((i * 240) as u32, i as u64)).collect();
+            for i in 0..fish_count {
+                marks.push(((q.len() * 4) as u32, (cows + i) as u64));
+                q.extend_from_slice(fish.as_flattened());
+            }
+            let mut p = trial(MobArm::Shared, 0..q.len() * 4);
+            p.prepare(
+                q.as_flattened(),
+                &marks,
+                Mat4::IDENTITY,
+                [1024, 600],
+                true,
+                false,
+                Some(fog(10.)),
+                true,
+                Atlas {
+                    image: &mut image,
+                    layouts: &mut layouts,
+                },
+            );
+            let s = p.sample;
+            assert_eq!((s.skipped, s.unknown, s.no_blend), (0, 0, q.len()));
+            assert_eq!(s.unfogged, q.len());
+            assert_eq!(p.runs.len(), 1);
+            assert_eq!(p.runs[0].0, 0..q.len());
+            if cows == 0 {
+                assert_eq!((s.checked, s.reused), (0, 46 * 48));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_alpha_falls_back_only_for_its_own_model_and_keeps_fog_and_skips() {
+        let mut image = test_image();
+        let mut layouts = Layouts::default();
+        let mut faded = mapped(1);
+        faded[2].color = 0x80ffffff;
+        let mut unknown = mapped(1);
+        unknown[1].uv[0] = -1.;
+        // The first and last models have the same valid layout. The middle
+        // model needs alpha only in its second block, after 32 solid faces.
+        for (material, linear) in [
+            (mapped(2), false),
+            (mapped(3), true),
+            (faded, false),
+            (unknown, false),
+        ] {
+            let mut q = [mapped(1); 3 * 48];
+            q[48 + 7] = mapped(0);
+            for i in (32..48).step_by(2) {
+                q[48 + i] = material;
+            }
+            for start in [0., 10.] {
+                let mut p = trial(MobArm::Shared, 0..q.len() * 4);
+                p.prepare(
+                    q.as_flattened(),
+                    &[(0, 1), (192, 2), (384, 3)],
+                    Mat4::IDENTITY,
+                    [1024, 600],
+                    true,
+                    linear,
+                    Some(fog(start)),
+                    true,
+                    Atlas {
+                        image: &mut image,
+                        layouts: &mut layouts,
+                    },
+                );
+                assert_eq!((p.sample.no_blend, p.sample.skipped), (96, 1));
+                for i in 0..q.len() {
+                    let mode = p.mode(i);
+                    assert_eq!(mode.skip, i == 55);
+                    assert_eq!(mode.binary, !(48..96).contains(&i));
+                    assert_eq!(mode.plain, i != 55 && start > 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_play_shares_layouts_across_moving_models_and_invalidates_changed_texels() {
         let mut image = test_image();
         let mut layouts = Layouts::default();
         let mut q = [mapped(0); 64];
         for (i, quad) in q.iter_mut().enumerate() {
-            *quad = mapped(i % 4);
+            *quad = mapped([0, 1, 1, 3][i % 4]);
             if i >= 32 {
                 for v in quad {
                     v.pos[0] += 0.8;
@@ -704,14 +811,18 @@ mod tests {
             ),
             (2, 1, 32, 32)
         );
-        assert_eq!((p.sample.skipped, p.sample.no_blend), (16, 32));
+        assert_eq!((p.sample.skipped, p.sample.no_blend), (16, 48));
         q[1][2].color = 0x7f00ff00;
         let p = render(&q, &mut image, true);
         assert_eq!(
             (p.sample.checked, p.sample.reused, p.sample.no_blend),
-            (0, 64, 15)
+            (0, 64, 0)
         );
         assert!(p.mode(0).skip && !p.mode(1).binary && !p.mode(3).binary);
+        let p = render(&q, &mut image, false);
+        assert_eq!(p.sample.no_blend, 24);
+        assert!(!p.mode(3).binary && p.mode(35).binary);
+        q[1][2].color = u32::MAX;
         image.patch(5, 6, 1, 1, &[0, 0, 0, 255]).unwrap();
         let p = render(&q, &mut image, false);
         assert_eq!(
@@ -765,7 +876,9 @@ mod tests {
                         shared.sample.checked + shared.sample.reused,
                         shared.sample.eligible
                     );
-                    for (i, quad) in q[..count].iter().enumerate() {
+                    let mut expected_modes = Vec::new();
+                    let mut all_binary = true;
+                    for quad in &q[..count] {
                         let mut expected = Mode::default();
                         if quad.iter().all(|v| v.layer == 0 && v.normal[3] == -127) {
                             let (empty, binary, opaque) = image
@@ -776,7 +889,12 @@ mod tests {
                             expected.binary = !empty
                                 && (opaque || (!linear && binary))
                                 && quad.iter().all(|v| v.color >> 24 == 255);
+                            all_binary &= empty || expected.binary;
                         }
+                        expected_modes.push(expected);
+                    }
+                    for (i, mut expected) in expected_modes.into_iter().enumerate() {
+                        expected.binary &= all_binary;
                         assert_eq!(shared.mode(i), expected);
                     }
                 }
