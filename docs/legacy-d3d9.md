@@ -645,14 +645,15 @@ FPS deficit in the distant cow view needs a follow-up with shared
 layouts and preserved batching. No real-route conclusion follows
 from these fixed views.
 
-#### Same-view comparison
+#### Shared layout and draw comparison on 26 December
 
-Run `/profiler start client mob_compare` with a fixed camera for 45 seconds
-on each view. Use one adult villager with a profession, close and then
-several blocks away. Repeat with a cow. Keep FOV, resolution, filtering
-(None or RGSS), lighting and resource packs fixed. Disable VSync and frame
-limiting. A herd is useful for checking shared layouts. The command leaves
-mob behaviour and camera control with the player.
+Build `a299af3fe1`, GMA3150 SWVP, Chell 1.8b, 1024×600 RGB565,
+point filtering, immediate presentation, two chunks, fog disabled.
+All 13,265 frames were presented and all 75 isolated event sequences
+completed. Each 45-second capture alternated A/E/F/G/H for 40 seconds.
+The FPS statistic uses the median of four steady window means in ms
+converted to FPS, excluding the first 300 ms of each two-second
+window and all five seconds of queue diagnostics.
 
 | Arm | Rendering path |
 |---|---|
@@ -665,10 +666,49 @@ mob behaviour and camera control with the player.
 | G | Share the alpha classification of ordered groups of faces |
 | H | G plus preserve compatible batches across shader and blend changes |
 
-Ordinary play in this test build uses H on both SWVP and HWVP.
-F retains the experimental one-eighth viewport threshold for comparison.
-G and H have no screen size threshold. They split the existing entity
-spans into groups of up to 32 quads, using one bit per face. The two-way
+| View | A | E | F | G | H |
+|---|---:|---:|---:|---:|---:|
+| Villager 0.689 blocks | 17.36 | 57.66 | 57.34 | 57.53 | 53.25 |
+| Cow 0.882 blocks | 50.65 | 68.37 | 68.40 | 68.76 | 60.37 |
+| Villager 4.974 blocks | 74.58 | 76.09 | 75.19 | 76.14 | 76.11 |
+| Cow 5.857 blocks plus a panda | 87.28 | 86.81 | 88.97 | 89.00 | 88.26 |
+| Pen, 46 moving cows | 24.36 | 24.45 | 24.65 | 24.58 | 24.41 |
+
+In the first view G removed 124 of 240 villager faces, reducing
+projected area from 6,411,205 to 2,611,808 pixels. Mean Present fell
+from 41.29 to 2.78 ms. Across seconds 10–16 several CPU stages slowed
+down together in H, G and F. G's four windows were 57.3, 39.9, 57.8
+and 57.7 FPS. Pooling all G steady frames gives 53.18 FPS. No
+individual window was discarded.
+
+Keep G as the candidate. E and G sent the same vertex and draw counts in
+these scenes. G reduced the median window cost of the villager
+filter from 145 to 79 microseconds in the close view and from 140
+to 74 in the distant view. F missed the distant villager savings.
+H joined a mob to 240 live block vertices in both close views.
+The shared draw had to allow alpha blending again. One draw cost
+more frame time than two. The fourth view did not reproduce the
+previous distant cow and live block combination.
+
+In the pen G hit all 20,148 layout lookups over its 219 frames, reusing
+604,440 face results. The cache was already warm during ordinary play.
+No cow faces were entirely transparent. The source area in this view was
+unavailable because v4 capped projection at 2,048 quads. Pooling
+steady frames gives 24.36 FPS for A and 24.34 for G. Stock A spent
+0.459 ms per frame counting eligible faces. The mean G filter plus
+dynamic pass cost 5.653 ms versus 5.634 ms for A's dynamic pass
+alone. The earlier pen comparison does not establish a gain or
+rule out a small regression. The v5 control removes the A scan.
+
+#### Stock and shared control
+
+Run `/profiler start client mob_compare` for 122 seconds with a fixed
+camera. Use the moving herd to check throughput. Preserve settings
+and leave the FPS limit above the measured rate. Manual `mob_a` and
+`mob_g` commands run until `/profiler stop` without blocking queries.
+Ordinary play on this test branch uses G on SWVP and HWVP.
+
+G has no screen size threshold. It splits the existing entity spans into groups of up to 32 quads, using one bit per face. The two-way
 cache has 64 sets. An index suggests candidates and a hit requires
 the exact UV bits of all corners and the same eligible faces. Reuse
 survives movement and changes to lighting, pose and vertex tint.
@@ -678,52 +718,41 @@ footprints. A patch to any of those tiles forces a fresh classification.
 Replacing the atlas releases its cache. Unknown results use the ordinary
 alpha path and incomplete groups are left uncached.
 
-H combines consecutive compatible draws on the same atlas page. If
-any part needs blending, the whole draw uses alpha blending. If fog
-programs differ, H checks the final vertex bounds of that batch once.
-It retains both fog curves whenever the combined proof fails. Beams,
-resident packet boundaries and other state differences still separate draws.
+G uses each model's bounds and the terrain shader's conservative
+margin to prove both fog contributions inactive. The bounds reduction
+now uses packed float min/max and rejects non-finite positions. If a
+fog curve may contribute or the shader is unavailable, the original fog
+program remains active. Check water, blindness and distance fog.
+The batch merging experiment and the projected size threshold are removed.
 
-The actual fog curves and the terrain shader's conservative margin
-decide whether a group can use the unfogged shader. A–E retain groups
-of up to 64 source quads. F, G and H use the model bounds. If either fog curve
-may contribute or the shader is unavailable the full fog path stays
-active. Check water, blindness and distance fog transitions.
-For a manual comparison, `/profiler start client mob_a` through `mob_h`
-select one arm until `/profiler stop`, without blocking queries.
-
-The first 40 seconds cycle through A, E, F, G and H, four two-second
-windows per arm with balanced order. Use shown frames with `steady=1`,
-starting 300 ms after a switch. Compare wall time per frame within
-each window before combining windows. Check distance, input geometry
-and projected area for camera or AI changes. The last five seconds
-isolate queue behaviour with up to three D3D9 event sequences per arm
-in order H, G, F, E, A. Expect possible brief stalls during these
-diagnostics. Exclude the entire tail from FPS.
+The first 120 seconds repeat AGGA GAAG three times. Each arm gets
+twelve five-second windows. Compare shown frames with `steady=1`,
+starting 400 ms into each window. The last two seconds isolate the
+queue, first G then A, with up to three event sequences per arm.
+Expect possible brief stalls in this tail. Exclude it from FPS.
 
 The `.hzperf` file contains `DX9 mob start`, `frames` and `stop` marks.
-Version 4 names all columns in the start mark. Frame rows are comma-separated
-with a semicolon terminator. The arm column numbers A through H from zero.
-Stop maps one-based nearest mob IDs to registry names. `submitted` counts
-submissions by registry ID across recorded frames, in dictionary order.
-Zero is the unknown ID, counted separately in `submitted_other`.
-Distance is horizontal from the camera in thousandths of a block.
+Version 5 lists all columns in the start mark. Frame rows are
+comma-separated with a semicolon terminator. Arm IDs remain 0 (A)
+and 6 (G). The stop mark maps one-based nearest mob IDs to registry
+names. `submitted` counts submissions by registry ID across recorded
+frames, in dictionary order. Zero is the unknown ID, counted separately
+in `submitted_other`. Distance is horizontal from the camera in
+thousandths of a block.
 
-- `input`, `eligible`, `unknown` and `skipped` count source quads.
-  `checked` tracks how many received a UV test. A face is skipped only
-  when every texel in its padded footprint is clear.
-  `unfogged` and `no_blend` count retained candidates before H combines
-  draws. The projected areas below describe this same stage.
-  `layouts` counts eligible groups and `layout_hits` counts reused groups.
-  `reused` counts individual face lookups avoided. `checked` includes
-  lookups that hit the older individual face cache. `joins` counts
-  draw boundaries eliminated by H. `rechecked` counts mixed batches
-  that required the final fog proof.
+- `input` counts source quads. A bypasses the eligibility scan, so its
+  `eligible=0` means unmeasured. In G, `eligible` counts ordinary
+  supported faces, `checked` counts individual texture lookups and
+  `reused` counts those avoided. `layouts` and `layout_hits` count
+  requested and reused groups. `unknown` keeps the normal alpha path.
+  `skipped` requires a clear padded footprint. `unfogged` and
+  `no_blend` count retained faces using each specialization.
   Fog starts are raw f32 bits. `fog_available` checks both shader objects.
-- Where `projected=1`, `in_px`, `skip_px`, `plain_px` and `binary_px`
-  sum clipped source, skipped, unfogged and unblended face areas. The last
-  two may overlap. Sample every fourth frame and on diagnostic requests
-  up to 2,048 quads. This limit only bounds the measurement.
+- Only the diagnostic tail requests projection, up to 8,192 source
+  quads. Where `projected=1`, `in_px`, `skip_px`, `plain_px` and
+  `binary_px` sum clipped source, skipped, unfogged and unblended
+  face areas. The last two may overlap. A zero without projection
+  provides no area measurement.
 - `dynamic_us` and draw counts cover the shared dynamic pass. Filter
   and projection timers precede that pass. `encode_us` includes them.
 - `present_us` measures swap-chain Present separately from `end_scene_us`.

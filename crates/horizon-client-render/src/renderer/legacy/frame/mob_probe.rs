@@ -2,25 +2,19 @@
 //! gameplay, visibility and outlines. The input mesh and the source ordinals
 //! used by packets and frame history remain unchanged.
 use super::{Mat4, Range, Vec3, Vertex, dx, shelf_buffers::Segments};
-use glam::Vec4;
+use glam::{Vec3A, Vec4};
 use smallvec::SmallVec;
 use std::time::Instant;
 
 mod layout;
-pub(super) use layout::Source;
 pub(in crate::renderer::legacy) use layout::{Atlas, Layouts};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum MobArm {
-    Baseline,
-    Empty,
-    Fog,
-    Both,
-    Binary,
-    Adaptive,
-    Shared,
-    Joined,
+    Baseline = 0,
+    // Keep the capture ID stable across schema versions.
+    Shared = 6,
 }
 
 #[derive(Clone, Copy)]
@@ -39,8 +33,6 @@ pub struct MobSample {
     pub layouts: usize,
     pub layout_hits: usize,
     pub reused: usize,
-    pub joins: usize,
-    pub rechecked: usize,
     pub unknown: usize,
     pub skipped: usize,
     pub projected: bool,
@@ -94,91 +86,45 @@ pub(in crate::renderer::legacy) struct Probe {
 }
 
 // Positions are camera-relative, just like the input of the Dual shader.
-// The same conservative bounds serve both decisions. Only the fog proof
-// determines shader equivalence. Projected size merely budgets CPU work.
+// A non-finite position makes the entire group keep the original fog path.
 fn bounds(quads: &[[Vertex; 4]]) -> Option<[Vec3; 2]> {
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut lo = Vec3A::splat(f32::INFINITY);
+    let mut hi = Vec3A::splat(f32::NEG_INFINITY);
     for v in quads.as_flattened() {
-        let p = Vec3::from_array(v.pos);
+        let p = Vec3A::from_array(v.pos);
         if !p.is_finite() {
             return None;
         }
         lo = lo.min(p);
         hi = hi.max(p);
     }
-    Some([lo, hi])
+    Some([lo.into(), hi.into()])
 }
 
-// Estimate how much fill we might save once per model. A small box takes
-// the ordinary alpha path, including all its original geometry. A large
-// box still needs an exact proof for each UV footprint. Crossing the eye
-// plane can make a model arbitrarily large, even if no corner is on screen.
-fn worth_alpha_checks([lo, hi]: [Vec3; 2], vp: Mat4) -> bool {
-    let mut left = 1.0f32;
-    let mut right = -1.0f32;
-    let mut bottom = 1.0f32;
-    let mut top = -1.0f32;
-    let mut behind = false;
-    let mut ahead = false;
-    for x in [lo.x, hi.x] {
-        for y in [lo.y, hi.y] {
-            for z in [lo.z, hi.z] {
-                let v = vp * Vec4::new(x, y, z, 1.);
-                if !v.is_finite() {
-                    return false;
-                }
-                if v.w <= 0. {
-                    behind = true;
-                    continue;
-                }
-                ahead = true;
-                let inv = v.w.recip();
-                left = left.min(v.x * inv);
-                right = right.max(v.x * inv);
-                bottom = bottom.min(v.y * inv);
-                top = top.max(v.y * inv);
-            }
-        }
-    }
-    // One eighth of the viewport (area 4 in NDC). This is a performance
-    // heuristic, never a visibility test.
-    let width = (right.min(1.) - left.max(-1.)).max(0.);
-    let height = (top.min(1.) - bottom.max(-1.)).max(0.);
-    ahead && (behind || width * height >= 0.5)
-}
-
-// Split at the existing per-entity vertex marks for F/G/H. Culled mobs may
-// repeat a mark. Only yield nonempty relative quad ranges inside the input.
-// A–E retain their original 64-quad grouping for comparison.
+// Preserve the original ordinals even if previous mobs emitted no geometry.
+// The frame's motion marks are vertex offsets. Yield relative quad ranges.
 fn groups(
     vertices: Range<usize>,
-    motion: Option<&[(u32, u64)]>,
+    motion: &[(u32, u64)],
 ) -> impl Iterator<Item = Range<usize>> + '_ {
     let offset = vertices.start / 4;
     let count = vertices.len() / 4;
-    let mut cuts = motion.map(|marks| {
-        let first = marks.partition_point(|&(at, _)| at as usize <= vertices.start);
-        marks[first..]
-            .iter()
-            .map(|&(at, _)| at as usize)
-            .take_while(move |&at| at < vertices.end)
-    });
+    let first = motion.partition_point(|&(at, _)| at as usize <= vertices.start);
     let mut start = 0;
-    std::iter::from_fn(move || {
-        if start == count {
-            return None;
-        }
-        let end = match &mut cuts {
-            Some(cuts) => cuts
-                .find(|&at| at.is_multiple_of(4) && at / 4 > offset + start)
-                .map_or(count, |at| at / 4 - offset),
-            None => (start + 64).min(count),
-        };
-        let span = start..end;
-        start = end;
-        Some(span)
-    })
+    motion[first..]
+        .iter()
+        .map(|&(at, _)| at as usize)
+        .take_while(move |&at| at < vertices.end)
+        .chain(std::iter::once(vertices.end))
+        .filter_map(move |at| {
+            if !at.is_multiple_of(4) || at / 4 <= offset + start {
+                return None;
+            }
+            let end = (at / 4 - offset).min(count);
+            let span = start..end;
+            start = end;
+            Some(span)
+        })
 }
 
 impl Probe {
@@ -201,14 +147,6 @@ impl Probe {
         self.request.is_some()
     }
 
-    fn arm(&self) -> MobArm {
-        self.request.map_or(MobArm::Joined, |r| r.arm)
-    }
-
-    pub(super) fn joining(&self) -> bool {
-        self.arm() == MobArm::Joined && !self.runs.is_empty()
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,
@@ -220,12 +158,9 @@ impl Probe {
         linear: bool,
         fog: Option<dx::Fog>,
         fog_available: bool,
-        mut coverage: impl Source,
+        mut coverage: Atlas<'_>,
     ) {
-        use MobArm::*;
-        let arm = self.arm();
-        let shared = matches!(arm, Shared | Joined);
-        let consider_fog = !matches!(arm, Baseline | Empty) && fog_available;
+        let baseline = self.request.is_some_and(|r| r.arm == MobArm::Baseline);
         let measuring = self.measuring();
         let s = &mut self.sample;
         s.size = size;
@@ -241,86 +176,47 @@ impl Probe {
         let quads = vertices.as_chunks::<4>().0;
         s.input = quads.len();
         let offset = self.range.start / 4;
-        let start = measuring.then(Instant::now);
-        for span in groups(
-            self.range.clone(),
-            (arm == Adaptive || shared).then_some(motion),
-        ) {
-            let begin = span.start;
-            let group = &quads[span];
-            let region = if consider_fog || arm == Adaptive {
-                bounds(group)
-            } else {
-                None
-            };
-            let plain = consider_fog
-                && region.zip(fog).is_some_and(|([lo, hi], f)| {
-                    f.program([lo.to_array(), hi.to_array()]) == dx::FogProgram::Unfogged
-                });
-            if shared
-                && supported
-                && let Some(mut atlas) = coverage.atlas()
-            {
-                atlas.apply(group, offset + begin, plain, linear, s, &mut self.runs);
-                continue;
-            }
-            let consider_alpha = matches!(arm, Empty | Both | Binary)
-                || (arm == Adaptive
-                    && supported
-                    && region.is_some_and(|b| worth_alpha_checks(b, view_projection)));
-            if !plain && !consider_alpha && !measuring {
-                continue;
-            }
-            for (i, q) in group.iter().enumerate() {
-                if !q.iter().all(|v| v.layer == 0 && v.normal[3] == -127) {
-                    continue;
-                }
-                s.eligible += 1;
-                let mut mode = Mode {
-                    plain,
-                    ..Default::default()
-                };
-                if consider_alpha {
-                    let flags = if supported {
-                        s.checked += 1;
-                        coverage.face(q.each_ref().map(|v| v.uv))
-                    } else {
-                        None
-                    };
-                    match flags {
-                        Some((true, _, _)) => {
-                            mode = Mode {
-                                skip: true,
-                                ..Default::default()
-                            };
-                            s.skipped += 1;
+        // The stock path must do no per-vertex profiling work. In particular,
+        // counting eligible faces alone cost 0.46 ms in a pen of 46 cows.
+        if !baseline {
+            let start = measuring.then(Instant::now);
+            for span in groups(self.range.clone(), motion) {
+                let first = offset + span.start;
+                let group = &quads[span];
+                let plain = fog_available
+                    && fog.is_some_and(|f| {
+                        bounds(group).is_some_and(|[lo, hi]| {
+                            f.program([lo.to_array(), hi.to_array()]) == dx::FogProgram::Unfogged
+                        })
+                    });
+                if supported {
+                    coverage.apply(group, first, plain, linear, s, &mut self.runs);
+                } else if plain {
+                    // Samplers without a bounded alpha footprint keep all faces
+                    // and their original blend state. Fog is independent.
+                    for (i, q) in group.iter().enumerate() {
+                        if q.iter().all(|v| v.layer == 0 && v.normal[3] == -127) {
+                            s.eligible += 1;
+                            s.unfogged += 1;
+                            append(
+                                &mut self.runs,
+                                first + i..first + i + 1,
+                                Mode {
+                                    plain: true,
+                                    ..Mode::default()
+                                },
+                            );
                         }
-                        Some((false, binary, opaque)) => {
-                            // Only a fully opaque surviving sample can replace
-                            // SRCALPHA/INVSRCALPHA with an ordinary write. Keep
-                            // alpha testing for the holes. Linear filtering
-                            // between 0 and 255 may produce intermediate alpha.
-                            mode.binary = matches!(arm, Binary | Adaptive)
-                                && (opaque || (!linear && binary))
-                                && q.iter().all(|v| v.color >> 24 == 255);
-                        }
-                        None => s.unknown += 1,
                     }
                 }
-                if mode == Mode::default() {
-                    continue;
-                }
-                s.unfogged += usize::from(mode.plain);
-                s.no_blend += usize::from(mode.binary);
-                let at = offset + begin + i;
-                append(&mut self.runs, at..at + 1, mode);
+            }
+            if let Some(start) = start {
+                s.filter_us = start.elapsed().as_micros() as u64;
             }
         }
-        if let Some(start) = start {
-            s.filter_us = start.elapsed().as_micros() as u64;
-        }
-        // Sample the unmodified input in all arms. The cap only bounds diagnostics.
-        s.projected &= quads.len() <= 2048;
+        // Project only during the isolated queue diagnostics. The larger
+        // diagnostic cap includes the 2,760-quad pen without taxing FPS runs.
+        s.projected &= quads.len() <= 8192;
         if s.projected {
             let start = Instant::now();
             let mut runs = self.runs.iter().peekable();
@@ -525,7 +421,10 @@ mod tests {
                 false,
                 Some(fog(start)),
                 supported,
-                |_| unreachable!(),
+                Atlas {
+                    image: &mut test_image(),
+                    layouts: &mut Layouts::default(),
+                },
             );
             assert_eq!(p.sample.unfogged, expected);
             assert!(!p.measuring());
@@ -542,7 +441,10 @@ mod tests {
                 false,
                 Some(fog(2.)),
                 true,
-                |_| unreachable!(),
+                Atlas {
+                    image: &mut test_image(),
+                    layouts: &mut Layouts::default(),
+                },
             );
             assert_eq!(p.sample.unfogged, 0);
         }
@@ -562,152 +464,171 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_checks_large_models_only() {
-        // A tiny model on each side would make one large combined box.
-        // An empty model shares the same start as its successor.
-        let q = [
-            square(0., 1.),
-            square(-0.9, 0.09),
-            square(0.9, 0.09),
-            square(0., 0.8),
-            square(0., 0.1),
-            square(3., 1.),
-            square(0., 1.),
-        ];
-        let marks = [(0, 0), (4, 1), (8, 2), (8, 3), (12, 4), (20, 5), (24, 0)];
-        let mut p = trial(MobArm::Adaptive, 4..24);
-        let mut calls = 0;
-        p.prepare(
-            q.as_flattened(),
-            &marks,
-            Mat4::IDENTITY,
-            [1024, 600],
-            true,
-            false,
-            Some(fog(12.)),
-            true,
-            |_| {
-                calls += 1;
-                Some((calls == 1, true, false))
-            },
-        );
-        assert_eq!(calls, 2);
-        assert_eq!(p.sample.checked, 2);
-        assert_eq!(
-            (p.sample.unfogged, p.sample.skipped, p.sample.no_blend),
-            (4, 1, 1)
-        );
-        for i in [1, 2, 5] {
-            assert_eq!(
-                p.mode(i),
-                Mode {
-                    plain: true,
-                    ..Default::default()
-                }
-            );
+    fn packed_bounds_cover_each_position_and_reject_nonfinite_inputs() {
+        let mut q = [square(0., 0.125); 60];
+        for (i, v) in q.as_flattened_mut().iter_mut().enumerate() {
+            v.pos = [
+                i as f32 / 7. - 14.,
+                ((i * 13) % 37) as f32,
+                0.625 - (i % 17) as f32,
+            ];
         }
-        assert!(p.mode(3).skip);
-        assert!(p.mode(4).binary);
-        for i in [0, 6] {
-            assert_eq!(p.mode(i), Mode::default());
+        let [lo, hi] = bounds(&q).unwrap();
+        for axis in 0..3 {
+            let values = q.as_flattened().iter().map(|v| v.pos[axis]);
+            assert_eq!(lo[axis], values.clone().fold(f32::INFINITY, f32::min));
+            assert_eq!(hi[axis], values.fold(f32::NEG_INFINITY, f32::max));
+            for invalid in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+                let old = std::mem::replace(&mut q[37][2].pos[axis], invalid);
+                assert!(bounds(&q).is_none());
+                q[37][2].pos[axis] = old;
+            }
         }
     }
 
     #[test]
-    fn adaptive_preserves_real_fog_filtering_and_fractional_alpha() {
-        let q = [square(0., 0.9), square(0., 0.8), square(0., 0.7)];
-        for (linear, supported, binary) in [(false, true, 1), (true, true, 0), (false, false, 0)] {
-            let mut p = trial(MobArm::Adaptive, 0..12);
-            let mut calls = 0;
+    fn groups_keep_empty_marks_out_of_the_mob_stream() {
+        let marks = [
+            (0, 0),
+            (4, 1),
+            (8, 2),
+            (8, 3),
+            (10, 4),
+            (12, 5),
+            (20, 6),
+            (24, 0),
+        ];
+        assert_eq!(
+            groups(4..24, &marks).collect::<Vec<_>>(),
+            [0..1, 1..2, 2..4, 4..5]
+        );
+        assert_eq!(groups(0..0, &marks).count(), 0);
+        assert_eq!(groups(4..24, &[]).collect::<Vec<_>>(), [0..5]);
+    }
+
+    #[test]
+    fn timed_baseline_bypasses_all_geometry_checks_and_leaves_the_cache_cold() {
+        let mut image = test_image();
+        let mut layouts = Layouts::default();
+        let q = [mapped(0); 32];
+        for arm in [MobArm::Baseline, MobArm::Shared] {
+            let mut p = trial(arm, 0..128);
             p.prepare(
                 q.as_flattened(),
                 &[],
                 Mat4::IDENTITY,
                 [1024, 600],
-                supported,
-                linear,
-                Some(fog(-8.)),
                 true,
-                |_| {
-                    calls += 1;
-                    Some((calls == 1, calls == 2, false))
+                false,
+                Some(fog(10.)),
+                true,
+                Atlas {
+                    image: &mut image,
+                    layouts: &mut layouts,
                 },
             );
-            assert_eq!(calls, if supported { 3 } else { 0 });
-            assert_eq!(p.sample.skipped, usize::from(supported));
-            assert_eq!(p.sample.no_blend, binary);
-            assert_eq!(p.sample.unfogged, 0);
-            assert_eq!(p.mode(2), Mode::default());
-        }
-    }
-
-    #[test]
-    fn projected_box_handles_behind_clipped_and_unknown_bounds() {
-        let vp = Mat4::perspective_rh(1., 1., 0.05, 64.);
-        let b = |z: f32| [Vec3::new(-1., -1., z - 1.), Vec3::new(1., 1., z + 1.)];
-        assert!(worth_alpha_checks(b(0.), vp));
-        assert!(worth_alpha_checks(b(-2.), vp));
-        assert!(!worth_alpha_checks(b(-40.), vp));
-        assert!(!worth_alpha_checks(b(3.), vp));
-        assert!(!worth_alpha_checks(b(-2.), Mat4::NAN));
-        assert!(!worth_alpha_checks(
-            [Vec3::splat(2.), Vec3::splat(4.)],
-            Mat4::IDENTITY
-        ));
-    }
-
-    #[test]
-    fn arms_keep_ordinary_limits_partial_alpha_and_special_faces() {
-        use MobArm::*;
-        let mut v = [vertex(); 32];
-        v[8].layer = 1;
-        v[15].normal[3] = 0;
-        v[23].color = 0x80ffffff;
-        for (arm, linear, supported, skip, plain, binary) in [
-            (Baseline, false, true, 0, 0, 0),
-            (Empty, false, true, 1, 0, 0),
-            (Fog, false, true, 0, 4, 0),
-            (Both, false, true, 1, 3, 0),
-            (Binary, false, true, 1, 3, 1),
-            (Binary, true, true, 1, 3, 0),
-            (Binary, false, false, 0, 4, 0),
-        ] {
-            let mut p = trial(arm, 4..28);
-            let mut calls = 0;
-            p.prepare(
-                &v,
-                &[],
-                Mat4::IDENTITY,
-                [100, 100],
-                supported,
-                linear,
-                Some(fog(4.)),
-                true,
-                |_| {
-                    calls += 1;
-                    match calls {
-                        1 => Some((true, true, false)),
-                        2 | 3 => Some((false, true, false)),
-                        _ => None,
-                    }
-                },
-            );
-            assert_eq!(p.sample.eligible, 4);
-            assert_eq!(
-                (p.sample.skipped, p.sample.unfogged, p.sample.no_blend),
-                (skip, plain, binary)
-            );
-            assert_eq!(p.mode(0), Mode::default());
-            assert_eq!(p.mode(7), Mode::default());
-            assert_eq!(p.mode(2), Mode::default());
-            assert!(!p.mode(5).binary);
-            if arm == Binary && supported {
-                assert_eq!(p.sample.unknown, 1);
+            assert_eq!(p.sample.input, 32);
+            assert!(!p.sample.projected);
+            if arm == MobArm::Baseline {
+                assert_eq!(layouts.bytes(), 0);
+                assert!(p.runs.is_empty());
+                assert_eq!(
+                    (p.sample.eligible, p.sample.filter_us, p.sample.probe_us),
+                    (0, 0, 0)
+                );
+            } else {
+                assert_eq!(
+                    (p.sample.checked, p.sample.reused, p.sample.skipped),
+                    (32, 0, 32)
+                );
             }
         }
     }
 
-    // A point-filtered binary patch, a clear patch and a fractional patch.
+    #[test]
+    fn crowd_control_counts_all_faces_and_only_projects_in_diagnostics() {
+        let mut image = test_image();
+        let mut layouts = Layouts::default();
+        let mut q = vec![mapped(1); 46 * 60];
+        let marks: Vec<_> = (0..46).map(|i| (i * 240, u64::from(i) + 1)).collect();
+        let mut projected = None;
+        for diagnostic in [false, true] {
+            for arm in [MobArm::Baseline, MobArm::Shared] {
+                let mut p = Probe::new(
+                    0..q.len() * 4,
+                    Some(MobRequest {
+                        arm,
+                        project: diagnostic,
+                        fence: diagnostic,
+                    }),
+                );
+                p.prepare(
+                    q.as_flattened(),
+                    &marks,
+                    Mat4::IDENTITY,
+                    [1024, 600],
+                    true,
+                    false,
+                    Some(fog(10.)),
+                    true,
+                    Atlas {
+                        image: &mut image,
+                        layouts: &mut layouts,
+                    },
+                );
+                let s = p.sample;
+                assert_eq!((s.input, s.skipped, s.projected), (2760, 0, diagnostic));
+                if diagnostic {
+                    assert!(s.input_px > 0);
+                    assert_eq!(s.input_px, *projected.get_or_insert(s.input_px));
+                } else {
+                    assert_eq!((s.input_px, s.probe_us), (0, 0));
+                }
+                if arm == MobArm::Shared {
+                    assert_eq!(s.layouts, 92);
+                    assert_eq!(
+                        (s.checked, s.reused),
+                        if diagnostic { (0, 2760) } else { (60, 2700) }
+                    );
+                    assert_eq!(p.runs.len(), 1);
+                } else {
+                    assert_eq!((s.layouts, s.checked, s.eligible, s.reused), (0, 0, 0, 0));
+                }
+            }
+            // A pose change must keep the UV cache useful.
+            for v in q.as_flattened_mut() {
+                v.pos[0] += 0.25;
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_sampler_preserves_the_original_faces_and_blending() {
+        let q = [mapped(0), mapped(1), mapped(2)];
+        for start in [0., 10.] {
+            let mut p = Probe::new(0..12, None);
+            p.prepare(
+                q.as_flattened(),
+                &[],
+                Mat4::IDENTITY,
+                [1024, 600],
+                false,
+                true,
+                Some(fog(start)),
+                true,
+                Atlas {
+                    image: &mut test_image(),
+                    layouts: &mut Layouts::default(),
+                },
+            );
+            assert_eq!(
+                (p.sample.checked, p.sample.skipped, p.sample.no_blend),
+                (0, 0, 0)
+            );
+            assert_eq!(p.sample.unfogged, if start == 0. { 0 } else { 3 });
+        }
+    }
+
     fn test_image() -> dx::TileImage {
         let mut pixels = vec![0; 64 * 16 * 4];
         for (i, rgba) in pixels.chunks_exact_mut(4).enumerate() {
@@ -773,7 +694,7 @@ mod tests {
             p
         };
         let p = render(&q, &mut image, false);
-        assert!(p.joining() && !p.measuring());
+        assert!(!p.measuring());
         assert_eq!(
             (
                 p.sample.layouts,
@@ -825,34 +746,38 @@ mod tests {
         for linear in [true, false] {
             for start in [0., 10.] {
                 for count in [1, 31, 32, 33, 64, 65, 128, 159, 160, 161] {
-                    let mut render = |arm| {
-                        let mut p = trial(arm, 0..count * 4);
-                        p.prepare(
-                            q.as_flattened(),
-                            &[],
-                            Mat4::IDENTITY,
-                            [640, 480],
-                            true,
-                            linear,
-                            Some(fog(start)),
-                            true,
-                            Atlas {
-                                image: &mut image,
-                                layouts: &mut layouts,
-                            },
-                        );
-                        p
-                    };
-                    let reference = render(MobArm::Binary);
-                    for arm in [MobArm::Shared, MobArm::Joined] {
-                        let shared = render(arm);
-                        assert_eq!(reference.runs, shared.runs);
-                        assert_eq!(
-                            shared.sample.checked + shared.sample.reused,
-                            reference.sample.eligible
-                        );
-                        assert_eq!(shared.sample.skipped, reference.sample.skipped);
-                        assert_eq!(shared.sample.no_blend, reference.sample.no_blend);
+                    let mut shared = trial(MobArm::Shared, 0..count * 4);
+                    shared.prepare(
+                        q.as_flattened(),
+                        &[],
+                        Mat4::IDENTITY,
+                        [640, 480],
+                        true,
+                        linear,
+                        Some(fog(start)),
+                        true,
+                        Atlas {
+                            image: &mut image,
+                            layouts: &mut layouts,
+                        },
+                    );
+                    assert_eq!(
+                        shared.sample.checked + shared.sample.reused,
+                        shared.sample.eligible
+                    );
+                    for (i, quad) in q[..count].iter().enumerate() {
+                        let mut expected = Mode::default();
+                        if quad.iter().all(|v| v.layer == 0 && v.normal[3] == -127) {
+                            let (empty, binary, opaque) = image
+                                .mob_face_coverage(quad.each_ref().map(|v| v.uv))
+                                .unwrap();
+                            expected.skip = empty;
+                            expected.plain = !empty && start > 0.;
+                            expected.binary = !empty
+                                && (opaque || (!linear && binary))
+                                && quad.iter().all(|v| v.color >> 24 == 255);
+                        }
+                        assert_eq!(shared.mode(i), expected);
                     }
                 }
             }
@@ -861,7 +786,7 @@ mod tests {
 
     #[test]
     fn retained_order_survives_split_sources_style_changes_and_packets() {
-        let mut p = trial(MobArm::Binary, 0..48);
+        let mut p = trial(MobArm::Shared, 0..48);
         let skip = Mode {
             skip: true,
             ..Default::default()

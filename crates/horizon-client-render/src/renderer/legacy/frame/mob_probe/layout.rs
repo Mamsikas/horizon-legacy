@@ -6,7 +6,6 @@ const WIDTH: usize = u32::BITS as usize;
 const SETS: usize = 64;
 type Quad = [Vertex; 4];
 type Uv = [[u32; 2]; 4];
-type Flags = (bool, bool, bool);
 
 #[derive(Clone, Copy, Default)]
 struct Mask {
@@ -44,33 +43,6 @@ impl Layouts {
 pub(in crate::renderer::legacy) struct Atlas<'a> {
     pub image: &'a mut dx::TileImage,
     pub layouts: &'a mut Layouts,
-}
-
-pub(in crate::renderer::legacy::frame) trait Source {
-    fn face(&mut self, uv: [[f32; 2]; 4]) -> Option<Flags>;
-    fn atlas(&mut self) -> Option<Atlas<'_>>;
-}
-
-impl Source for Atlas<'_> {
-    fn face(&mut self, uv: [[f32; 2]; 4]) -> Option<Flags> {
-        self.image.mob_face_coverage(uv)
-    }
-    fn atlas(&mut self) -> Option<Atlas<'_>> {
-        Some(Atlas {
-            image: self.image,
-            layouts: self.layouts,
-        })
-    }
-}
-
-#[cfg(test)]
-impl<F: FnMut([[f32; 2]; 4]) -> Option<Flags>> Source for F {
-    fn face(&mut self, uv: [[f32; 2]; 4]) -> Option<Flags> {
-        self(uv)
-    }
-    fn atlas(&mut self) -> Option<Atlas<'_>> {
-        None
-    }
 }
 
 fn coords(q: &Quad) -> Uv {
@@ -194,6 +166,8 @@ impl Atlas<'_> {
             s.eligible += eligible.count_ones() as usize;
             let mask = self.classify(q, eligible, s);
             let kept = eligible & !mask.empty;
+            // Linear filtering can mix zero and full alpha. In that case only
+            // an entirely opaque padded texture footprint permits a plain write.
             let binary = kept & solid & if linear { mask.opaque } else { mask.binary };
             let unfogged = if plain { kept } else { 0 };
             s.skipped += mask.empty.count_ones() as usize;
