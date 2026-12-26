@@ -17,10 +17,12 @@ pub(super) struct Policy {
     pub grouped_tiles: bool,
     pub sparse_tiles: bool,
     pub fused_solid: bool,
+    pub stream_page: bool,
 }
 impl Policy {
     fn new(mode: ChunkArm) -> Self {
-        let fused_solid = mode == ChunkArm::FusedSolid;
+        let stream_page = mode == ChunkArm::StreamPage;
+        let fused_solid = mode == ChunkArm::FusedSolid || stream_page;
         let sparse_tiles = mode == ChunkArm::SparseTiles || fused_solid;
         let grouped_tiles = mode == ChunkArm::GroupedTiles || sparse_tiles;
         let direct_pages = mode == ChunkArm::DirectPages || grouped_tiles;
@@ -29,6 +31,7 @@ impl Policy {
             grouped_tiles,
             sparse_tiles,
             fused_solid,
+            stream_page,
             limit: if mode == ChunkArm::Roomy || direct_pages {
                 ROOMY_LIMIT
             } else {
@@ -166,7 +169,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 108] { [$(self.$key),+] }
+            fn values(self) -> [u64; 118] { [$(self.$key),+] }
         }
     };
 }
@@ -280,6 +283,16 @@ sample!(
     sync_translucent_n,
     staged_solid_n,
     staged_translucent_n,
+    stream_page_n,
+    stream_page_us,
+    stream_restore_n,
+    stream_strip_n,
+    stream_strip_us,
+    stream_strip_bytes,
+    stream_fallback_n,
+    stream_failure_code,
+    stream_live,
+    stream_staging_bytes,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -318,7 +331,9 @@ impl Renderer {
 
     pub fn dx9_chunks_baseline_ready(&self) -> bool {
         // A queued retention job may reserve storage even after the recording ends.
-        Arc::strong_count(&self.chunks.budget) == 1 && self.chunks.budget.used() == 0
+        Arc::strong_count(&self.chunks.budget) == 1
+            && self.chunks.budget.used() == 0
+            && !self.hud.atlas.streamed_layout()
     }
 
     pub fn set_dx9_chunks(&mut self, arm: Option<ChunkArm>) {
@@ -337,6 +352,7 @@ impl Renderer {
             policy.map(|p| p.direct_pages),
             policy.is_some_and(|p| p.grouped_tiles),
             policy.is_some_and(|p| p.sparse_tiles),
+            policy.is_some_and(|p| p.stream_page),
         );
         self.chunks.latency = Latency::default();
         self.chunks.frame = arm.map(|_| Sample::default());
@@ -368,7 +384,7 @@ impl Renderer {
             None => "off",
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} stream_page={} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -389,14 +405,15 @@ impl Renderer {
             config.grouped_tiles,
             config.sparse_tiles,
             config.fused_solid,
+            config.stream_page,
             self.hud.atlas.live_main_pages(),
             Sample::fields()
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 108] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 118] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 108];
+            return [0; 118];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -481,11 +498,16 @@ mod tests {
         assert!(grouped.direct_pages && grouped.grouped_tiles);
         assert!(!new.grouped_tiles && !old.grouped_tiles);
         assert!(!grouped.sparse_tiles && !grouped.fused_solid);
-        for arm in [ChunkArm::SparseTiles, ChunkArm::FusedSolid] {
+        for arm in [
+            ChunkArm::SparseTiles,
+            ChunkArm::FusedSolid,
+            ChunkArm::StreamPage,
+        ] {
             let p = Policy::new(arm);
             assert_eq!((p.limit, p.batch), (grouped.limit, grouped.batch));
             assert!(p.direct_pages && p.grouped_tiles && p.sparse_tiles);
-            assert_eq!(p.fused_solid, arm == ChunkArm::FusedSolid);
+            assert_eq!(p.fused_solid, arm != ChunkArm::SparseTiles);
+            assert_eq!(p.stream_page, arm == ChunkArm::StreamPage);
         }
     }
 

@@ -167,6 +167,7 @@ fn draw_pixels(
     for b in batches {
         if let Some([origin, height]) = b.beam_v {
             drop(textures);
+            let late = pixels.late_pixels();
             let quad = b.vertices.as_slice().try_into()?;
             let mut strips = Vec::new();
             let mut bands = 0;
@@ -174,18 +175,18 @@ fn draw_pixels(
                 for vertex in poly.iter_mut() {
                     vertex.uv[1] = origin + (vertex.uv[1] - band) * height;
                 }
-                pixels.polygon(poly, |page, p| batch(&mut strips, page, b.state, p, false));
+                late.polygon(poly, |page, p| batch(&mut strips, page, b.state, p, false));
                 bands += 1;
                 if bands == 16 {
                     // Bound scratch space, keeping these strips in the original draw order.
-                    draw_pixels(device, pixels, lightmap, &strips, false)?;
+                    draw_pixels(device, late, lightmap, &strips, false)?;
                     strips.clear();
                     bands = 0;
                 }
                 Ok(())
             })?;
             if !strips.is_empty() {
-                draw_pixels(device, pixels, lightmap, &strips, false)?;
+                draw_pixels(device, late, lightmap, &strips, false)?;
             }
             textures = pixels.draw_textures();
             continue;

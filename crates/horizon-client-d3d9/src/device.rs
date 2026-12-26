@@ -56,6 +56,8 @@ macro_rules! profile_count {
     };
 }
 mod fullscreen;
+mod stream_page;
+pub use stream_page::{StreamPage, stream_error_code};
 #[path = "terrain_device.rs"]
 mod terrain_device;
 use terrain_device::TerrainPipeline;
@@ -146,6 +148,7 @@ struct Inner {
     profile: crate::submit_profile::Profile,
     stream_sequence: Cell<u64>,
     default_meshes: RefCell<Vec<Weak<MeshHandle>>>,
+    stream_pages: stream_page::Registry,
     presentation: RefCell<Option<Presentation>>,
     primary: Cell<D3DPRESENT_PARAMETERS>,
     reset_prepared: Cell<bool>,
@@ -740,6 +743,7 @@ impl Device {
                 profile: crate::submit_profile::Profile::default(),
                 stream_sequence: Cell::new(0),
                 default_meshes: RefCell::new(Vec::new()),
+                stream_pages: Default::default(),
                 presentation: RefCell::new(None),
                 primary: Cell::new(fullscreen::primary(present)),
                 reset_prepared: Cell::new(false),

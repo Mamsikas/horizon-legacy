@@ -411,6 +411,79 @@ Compare conversion time by vertex count, backlog age and frame intervals.
 Compare texture stalls at similar update counts and inspect the same route
 segments. A walk without large compact updates cannot validate H.
 
+## Walk 7 results
+
+One moving interval per arm on the N455 and GMA3150 at two chunks,
+1024x600, exclusive, 16-bit, SWVP, VSync off. Each walk lasted about
+147.5 s. The client weather option was off, the world was dry and the
+weather pass received zero precipitation quads and issued zero draws.
+
+| Moving interval | G | H | I |
+| --- | ---: | ---: | ---: |
+| Distance, blocks | 744.1 | 745.0 | 744.5 |
+| FPS | 19.37 | 20.36 | 20.72 |
+| Mean frame, ms | 51.62 | 49.12 | 48.27 |
+| p95 / p99, ms | 81.19 / 93.55 | 74.28 / 88.39 | 74.10 / 90.03 |
+| Worst frame, ms | 258.75 | 263.77 | 263.00 |
+| Frames above 100 ms / consecutive episodes | 11 / 7 | 6 / 5 | 12 / 5 |
+| Total excess above 100 ms, ms | 353 | 197 | 353 |
+| Staged conversion, ns per output vertex | 519 | 533 | 467 |
+| Staged submission to install, mean ms | 43.49 | 39.58 | 38.66 |
+| Staged ready to install including admission, mean ms | 112.87 | 87.70 | 93.23 |
+| Peak retained capacity, MiB | 33.72 | 32.49 | 32.49 |
+| Peak process RSS over capture, MiB | 719 | 698 | 683 |
+
+I is the next control. Each pass installed 1,975 staged sections with
+about 5.52 million output vertices. I reduced worker conversion time
+per vertex by 12.5% versus H and won 43 of 46 nonempty 16-block intervals.
+This work overlaps rendering. Waiting for admission increased versus H.
+The 48 MiB budget never forced a fallback and the queues drained each time.
+
+Sparse grouping changed two frames in H and one in I. G had one 233 ms
+interval with seven managed updates on an existing compact page. I reduced
+nine runs to five on one frame which also allocated a main page. Keep
+collecting these events. The sample cannot establish the average FPS effect
+of grouping. In I, seven consecutive frames of 106–144 ms near blocks 11–15
+preceded compact page creation and had no texture uploads. Track recurrence
+separately from the first draw.
+
+All three maxima coincided with the first seven cells on a 2048-square
+compact page near blocks 21–27. Allocation and clearing took 14–16 ms.
+The dynamic draw calls took 182, 181 and 80 ms respectively. In I another
+99 ms appeared in the translucent pass. The CPU timers show where the
+thread waited. They cannot identify the driver's internal transfer or
+prove the translucent workload became more expensive.
+
+## Walk 8 procedure
+
+Run I and J on the same build at two chunks on GMA3150. For each command,
+launch the client afresh, start at the same point before visiting the route,
+wait 10 s, walk the usual route for about 150 s, wait 10 s at the finish
+and issue `/profiler stop`. Keep both profiles and logs. After stopping J,
+optionally switch away from exclusive fullscreen and back to check the
+textures of nearby objects. Keep this switch outside the measured walk.
+
+| Command | Compact page |
+| --- | --- |
+| `/profiler start client chunks_i` | Walk 7 control with a managed texture |
+| `/profiler start client chunks_j` | Same layout with a default-pool texture and explicit strip uploads |
+
+J clears the page once with ColorFill. It sends contiguous dirty runs
+through UpdateSurface with a system-memory staging surface bounded by
+512 KiB. Seven 130-square cells transfer 473,200 bytes of pixel data.
+Both arms retain the same 16 MiB texture capacity, filtering, draw order
+and geometry. Main pages still use managed storage. A late beam fallback
+uses the main layout after compact uploads. Device reset releases the
+default-pool page and the next preparation restores every current cell.
+Unsupported creation or upload retries the entire current layout through
+the managed path before the draw. A live streamed layout survives capture
+stop, so restart before crossing arms.
+
+Verify that J actually used a new streamed page and stayed on it. Compare
+the whole first-use frame and its neighbors, subsequent update spikes,
+100 ms episodes, p95, p99, worker and admission times, RSS and the post-walk
+stationary interval. A lower cost in one API call can hide a later stall.
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -431,6 +504,16 @@ that case independently at longer distances on HWVP.
 
 ## Reading the capture
 
+- Version 8 records 41 game fields and 118 renderer fields. `stream_page`
+  identifies the requested policy. `stream_page_n` and `stream_page_us`
+  count and time creation attempts including the clear within `compact_new_*`.
+  `stream_restore_n` counts attempts to restore a previously streamed layout.
+  `stream_strip_n`, `stream_strip_bytes` and `stream_strip_us` measure strip
+  attempts within the patch totals, including the staging copy. The bytes
+  represent source texels. `stream_fallback_n` counts managed retries and
+  `stream_failure_code` reports the unsigned HRESULT if available, else zero.
+  `stream_live` and `stream_staging_bytes` sample residency and logical
+  staging size. A requested J with no creation event cannot test first use.
 - Version 7 records 41 game fields and 108 renderer fields. `weather` in
   both graphics marks is the client option. `rain` and `thunder` remain
   block maxima of world levels. `weather_quads_n` and `weather_draws_n`

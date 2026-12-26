@@ -159,7 +159,8 @@ impl Device {
         if !self.inner.reset_prepared.get() {
             self.release_frame_resources();
             self.detach_presentation();
-            // Textures and static indices use MANAGED. The caller retains
+            self.inner.stream_pages.release_all()?;
+            // Other textures and static indices use MANAGED. The caller retains
             // CPU shadows to restore visible meshes after the mode switch.
             for handle in self.inner.default_meshes.borrow_mut().drain(..) {
                 if let Some(buffer) = handle.upgrade() {

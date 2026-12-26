@@ -299,6 +299,7 @@ pub(super) struct Pixels {
     image: dx::TileImage,
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
+    stream: Option<dx::StreamPage>,
     beams: RefCell<beam::Sprites>,
     pub(super) entity_uv: RefCell<UvCache>,
     pub(in crate::renderer::legacy) entity_faces: RefCell<frame::entity_faces::FaceCache>,
@@ -345,6 +346,14 @@ struct PageFrame {
     sparse_patches: u64,
     sparse_extra_bytes: u64,
     sparse_fallbacks: u64,
+    stream_page_n: u64,
+    stream_page: Duration,
+    stream_restore_n: u64,
+    stream_strip_n: u64,
+    stream_strip: Duration,
+    stream_strip_bytes: u64,
+    stream_fallback_n: u64,
+    stream_failure_code: u64,
     prepare: Duration,
 }
 
@@ -392,6 +401,7 @@ struct CompactSlots {
     frame: u64,
     uploads_left: u32,
     can_recycle: bool,
+    streamed: bool,
     recycled: u64,
     overflow: u64,
 }
@@ -403,19 +413,23 @@ pub(super) struct PixelView<'a> {
     image: &'a dx::TileImage,
     layout: &'a RefCell<PixelPages>,
     compact: Option<&'a RefCell<PixelPages>>,
+    stream: Option<&'a dx::StreamPage>,
     beams: &'a RefCell<beam::Sprites>,
 }
 
 pub(super) struct PixelTextures<'a> {
     main: Ref<'a, [Option<dx::Texture>]>,
     compact: Option<Ref<'a, PixelPages>>,
+    stream: Option<Ref<'a, dx::Texture>>,
     beams: Ref<'a, beam::Sprites>,
 }
 
 impl PixelTextures<'_> {
     pub fn get(&self, page: usize) -> Option<&dx::Texture> {
         if page == ENTITY_PAGE {
-            self.compact.as_ref()?.pages.first()?.as_ref()
+            self.stream
+                .as_deref()
+                .or_else(|| self.compact.as_ref()?.pages.first()?.as_ref())
         } else if beam::Sprites::uses_page(page) {
             self.beams.get(page)
         } else {
@@ -528,6 +542,7 @@ impl CompactSlots {
             frame: 0,
             uploads_left: Self::uploads_per_frame(image.cell()),
             can_recycle: true,
+            streamed: false,
             recycled: 0,
             overflow: 0,
         })
@@ -604,6 +619,17 @@ impl PixelPages {
         self.compact.is_some() || self.walk.as_ref().is_some_and(|walk| walk.direct)
     }
 
+    // After a Reset or a backend failure the entire physical page is
+    // invalid. The current slot owners include clean and recycled cells.
+    fn requeue_compact(&mut self) {
+        let Some(compact) = &self.compact else { return };
+        self.pending.clear();
+        for &id in &compact.tiles {
+            self.dirty[id] = true;
+            self.pending.push(id);
+        }
+    }
+
     fn queue(&mut self, id: usize) {
         if self.locations[id].is_some() && !self.dirty[id] {
             self.pending.push(id);
@@ -669,7 +695,20 @@ impl PixelPages {
 }
 
 impl Pixels {
-    pub(super) fn set_walk_pages(&mut self, direct: Option<bool>, grouped: bool, sparse: bool) {
+    pub(super) fn set_walk_pages(
+        &mut self,
+        direct: Option<bool>,
+        grouped: bool,
+        sparse: bool,
+        stream: bool,
+    ) {
+        // Leave live pages alone on stop, including one that needs a Reset
+        // restore. Changing policy must never invalidate a resident item's UV.
+        if stream {
+            self.stream.get_or_insert_with(Default::default);
+        } else if !self.streamed_layout() {
+            self.stream = None;
+        }
         let walk = direct.map(|direct| {
             Rc::new(WalkPages {
                 direct,
@@ -682,6 +721,12 @@ impl Pixels {
             pages.get_mut().walk = walk.clone();
         }
         self.main.get_mut().walk = walk;
+    }
+
+    pub(super) fn streamed_layout(&self) -> bool {
+        self.entities
+            .as_ref()
+            .is_some_and(|p| p.borrow().compact.as_ref().is_some_and(|c| c.streamed))
     }
 
     pub(super) fn walk_page_stats(&self) -> (u64, u64, u64) {
@@ -707,12 +752,12 @@ impl Pixels {
         out.page_new_n += frame.page_new_n;
         out.page_new_bytes += frame.page_new_bytes;
         out.page_new_us += chunks::us(frame.page_new);
-        out.compact_new_n += frame.compact_new_n;
-        out.compact_new_us += chunks::us(frame.compact_new);
+        out.compact_new_n += frame.compact_new_n + frame.stream_page_n;
+        out.compact_new_us += chunks::us(frame.compact_new + frame.stream_page);
         out.tile_n += frame.tile_n;
         out.tile_bytes += frame.tile_bytes;
         out.tile_decode_us += chunks::us(frame.tile_decode);
-        out.tile_patch_us += chunks::us(frame.tile_patch);
+        out.tile_patch_us += chunks::us(frame.tile_patch + frame.stream_strip);
         out.tile_pack_us += chunks::us(frame.tile_pack);
         out.tile_rect_n += frame.rects;
         out.compact_tile_n += frame.compact_tiles;
@@ -722,6 +767,18 @@ impl Pixels {
         out.sparse_patch_n += frame.sparse_patches;
         out.sparse_extra_bytes += frame.sparse_extra_bytes;
         out.sparse_fallback_n += frame.sparse_fallbacks;
+        out.stream_page_n += frame.stream_page_n;
+        out.stream_page_us += chunks::us(frame.stream_page);
+        out.stream_restore_n += frame.stream_restore_n;
+        out.stream_strip_n += frame.stream_strip_n;
+        out.stream_strip_us += chunks::us(frame.stream_strip);
+        out.stream_strip_bytes += frame.stream_strip_bytes;
+        out.stream_fallback_n += frame.stream_fallback_n;
+        out.stream_failure_code = frame.stream_failure_code;
+        if let Some(stream) = &self.stream {
+            out.stream_live = u64::from(stream.texture().is_some());
+            out.stream_staging_bytes = stream.staging_bytes() as u64;
+        }
         out.main_rect_peak = out.main_rect_peak.max(u64::from(
             frame.main_rects.into_iter().max().unwrap_or_default(),
         ));
@@ -803,6 +860,7 @@ impl Pixels {
             main,
             entities: None,
             beams: Default::default(),
+            stream: None,
             entity_faces: Default::default(),
             entity_uv: Default::default(),
         })
@@ -813,6 +871,7 @@ impl Pixels {
             image: &self.image,
             layout: &self.main,
             compact: None,
+            stream: None,
             beams: &self.beams,
         }
     }
@@ -822,6 +881,7 @@ impl Pixels {
             image: &self.image,
             layout: &self.main,
             compact: Some(self.entities.as_ref()?),
+            stream: self.stream.as_ref(),
             beams: &self.beams,
         })
     }
@@ -845,6 +905,7 @@ impl Pixels {
     }
 
     pub fn drop_entity_page(&mut self) {
+        self.stream = None;
         self.entities = None;
     }
 
@@ -868,6 +929,11 @@ impl Pixels {
 
     pub fn bytes(&self) -> u64 {
         self.main.borrow().bytes()
+            + self
+                .stream
+                .as_ref()
+                .and_then(dx::StreamPage::texture)
+                .map_or(0, |t| t.bytes)
             + self.beams.borrow().bytes()
             + self
                 .entities
@@ -879,6 +945,10 @@ impl Pixels {
         self.image.bytes()
             + self.entity_faces.borrow().bytes()
             + self.entity_uv.borrow().bytes()
+            + self
+                .stream
+                .as_ref()
+                .map_or(0, dx::StreamPage::staging_bytes)
             + self.main.borrow().cpu_bytes()
             + self
                 .entities
@@ -931,6 +1001,7 @@ impl<'a> PixelView<'a> {
         PixelTextures {
             main: self.textures(),
             compact: self.compact.map(RefCell::borrow),
+            stream: self.stream.and_then(dx::StreamPage::texture),
             beams: self.beams.borrow(),
         }
     }
@@ -947,6 +1018,20 @@ impl<'a> PixelView<'a> {
         self.prepare_layout(device, self.layout)
     }
 
+    // The fallback beam creates more geometry after compact uploads.
+    // Keep its late strips on the main page, which draw_pixels prepares.
+    pub fn late_pixels(self) -> Self {
+        if self.stream.is_some() {
+            Self {
+                compact: None,
+                stream: None,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     pub fn prepare_compact(self, device: &mut dx::Device) -> Result<()> {
         if let Some(page) = self.compact {
             self.prepare_layout(device, page)?;
@@ -956,23 +1041,76 @@ impl<'a> PixelView<'a> {
 
     fn prepare_layout(self, device: &mut dx::Device, layout: &RefCell<PixelPages>) -> Result<()> {
         let mut s = layout.borrow_mut();
-        if s.pending.is_empty() {
+        // A compact layout either owns a managed texture in pages[0] or
+        // uses the separate reset-aware stream handle. Main is always managed.
+        let stream = self
+            .stream
+            .filter(|_| s.compact.is_some() && matches!(s.pages.first(), Some(None)));
+        if s.pending.is_empty() && stream.is_none_or(|p| p.texture().is_some()) {
             return Ok(());
         }
-        let Some(walk) = s.walk.clone() else {
-            return self.write_tiles(device, &mut s, None);
+        let walk = s.walk.clone();
+        let mut frame = walk.as_ref().map(|w| w.frame.borrow_mut());
+        let started = frame.as_ref().map(|_| Instant::now());
+        let result = if let Some(page) = stream {
+            self.stream_tiles(device, &mut s, page, frame.as_deref_mut())
+        } else {
+            self.write_tiles(device, &mut s, None, frame.as_deref_mut())
         };
-        let mut frame = walk.frame.borrow_mut();
-        let started = Instant::now();
-        let result = self.write_tiles(device, &mut s, Some(&mut frame));
-        frame.prepare += started.elapsed();
+        if let (Some(mut f), Some(start)) = (frame, started) {
+            f.prepare += start.elapsed();
+        }
         result
+    }
+
+    fn stream_tiles(
+        self,
+        device: &mut dx::Device,
+        s: &mut PixelPages,
+        page: &dx::StreamPage,
+        mut frame: Option<&mut PageFrame>,
+    ) -> Result<()> {
+        let attempt = (|| -> Result<()> {
+            if page.texture().is_none() {
+                let restoring = s.compact.as_ref().unwrap().streamed;
+                s.requeue_compact();
+                let cell = self.image.cell();
+                let width = s.side.min(cell * CompactSlots::uploads_per_frame(cell));
+                let timer = frame.as_deref_mut().map(|f| {
+                    f.stream_page_n += 1;
+                    f.stream_restore_n += u64::from(restoring);
+                    &mut f.stream_page
+                });
+                page_step(timer, || {
+                    device.allocate_stream_page(page, s.side, width, cell)
+                })?;
+                s.compact.as_mut().unwrap().streamed = true;
+            }
+            self.write_tiles(device, s, Some(page), frame.as_deref_mut())
+        })();
+        match attempt {
+            Ok(()) => Ok(()),
+            Err(error) if dx::is_device_lost(error.as_ref()) => Err(error),
+            Err(error) => {
+                // Retry even a partially written page before issuing any draw.
+                // The resulting managed page stays selected for this layout.
+                if let Some(f) = frame.as_deref_mut() {
+                    f.stream_fallback_n += 1;
+                    f.stream_failure_code = dx::stream_error_code(error.as_ref());
+                }
+                page.release();
+                s.compact.as_mut().unwrap().streamed = false;
+                s.requeue_compact();
+                self.write_tiles(device, s, None, frame)
+            }
+        }
     }
 
     fn write_tiles(
         self,
         device: &mut dx::Device,
         s: &mut PixelPages,
+        stream: Option<&dx::StreamPage>,
         mut frame: Option<&mut PageFrame>,
     ) -> Result<()> {
         let mut scratch = Vec::new();
@@ -980,7 +1118,9 @@ impl<'a> PixelView<'a> {
         let cell = self.image.cell();
         let mut strip = Vec::new();
         let mut max_run = 1;
-        if s.pending.len() > 1 && s.walk.as_ref().is_some_and(|walk| walk.grouped) {
+        if s.pending.len() > 1
+            && (stream.is_some() || s.walk.as_ref().is_some_and(|walk| walk.grouped))
+        {
             // Reorder pending writes only. No UV, LRU or draw order changes.
             page_step(frame.as_deref_mut().map(|f| &mut f.tile_pack), || {
                 let locations = &s.locations;
@@ -1024,7 +1164,7 @@ impl<'a> PixelView<'a> {
         while i < s.pending.len() {
             let id = s.pending[i];
             let (page, x, y) = s.locations[id].unwrap();
-            if s.pages[page].is_none() {
+            if stream.is_none() && s.pages[page].is_none() {
                 let bytes = u64::from(side).pow(2) * 4;
                 let compact = s.compact.is_some();
                 let timer = frame.as_deref_mut().map(|f| f.allocation(compact, bytes));
@@ -1071,19 +1211,30 @@ impl<'a> PixelView<'a> {
                 }
             }
             let data = if count == 1 { &scratch } else { &strip };
-            let timer = frame
-                .as_deref_mut()
-                .map(|f| f.patch(s.compact.is_some(), page, count, data.len() as u64));
+            let timer = frame.as_deref_mut().map(|f| {
+                f.patch(s.compact.is_some(), page, count, data.len() as u64);
+                if stream.is_some() {
+                    f.stream_strip_n += 1;
+                    f.stream_strip_bytes += data.len() as u64;
+                    &mut f.stream_strip
+                } else {
+                    &mut f.tile_patch
+                }
+            });
             page_step(timer, || {
-                device.patch(
-                    s.pages[page].as_ref().unwrap(),
-                    0,
-                    x,
-                    y,
-                    cell * count as u32,
-                    cell,
-                    data,
-                )
+                if let Some(dest) = stream {
+                    device.upload_strip(dest, [x, y, cell * count as u32, cell], data)
+                } else {
+                    device.patch(
+                        s.pages[page].as_ref().unwrap(),
+                        0,
+                        x,
+                        y,
+                        cell * count as u32,
+                        cell,
+                        data,
+                    )
+                }
             })?;
             i += count;
         }
@@ -1385,6 +1536,7 @@ mod tests {
                 main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
                 entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
                 beams: Default::default(),
+                stream: None,
                 entity_faces: Default::default(),
                 entity_uv: Default::default(),
                 image,
@@ -1449,6 +1601,27 @@ mod tests {
     }
 
     #[test]
+    fn restoring_compact_page_requeues_current_owners_once() {
+        let mut atlas = Pixels::single_slot_fixture();
+        let page = atlas.entities.as_mut().unwrap().get_mut();
+        page.place(&atlas.image, 0).unwrap();
+        page.pending.clear();
+        page.dirty[0] = false;
+        page.requeue_compact();
+        assert_eq!(page.pending, [0]);
+
+        let cell = atlas.image.cell();
+        for _ in 0..2 {
+            page.compact.as_mut().unwrap().begin_frame(cell);
+        }
+        page.place(&atlas.image, 1).unwrap();
+        page.requeue_compact();
+        page.requeue_compact();
+        assert_eq!(page.pending, [1]);
+        assert!(!page.dirty[0] && page.dirty[1]);
+    }
+
+    #[test]
     fn walk_page_policy_is_local_and_preserves_costs_when_compact_drops() {
         let mut atlas = Pixels::single_slot_fixture();
         let plain = Pixels::single_slot_fixture();
@@ -1459,9 +1632,9 @@ mod tests {
             )
         };
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(false), false, false);
+        atlas.set_walk_pages(Some(false), false, false, false);
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(true), true, false);
+        atlas.set_walk_pages(Some(true), true, false, false);
         assert_eq!(direct(&atlas), (true, true));
         assert_eq!(direct(&plain), (false, true));
         {
@@ -1499,7 +1672,7 @@ mod tests {
         );
         assert_eq!((sample.tile_rect_n, sample.main_rect_peak), (1, 1));
         assert_eq!(sample.pixel_prepare_us, 14);
-        atlas.set_walk_pages(None, false, false);
+        atlas.set_walk_pages(None, false, false, false);
         assert!(!atlas.main.get_mut().direct_init());
     }
 
@@ -1597,6 +1770,7 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: None,
             beams: Default::default(),
+            stream: None,
             entity_faces: Default::default(),
             entity_uv: Default::default(),
             image,
@@ -1806,6 +1980,7 @@ mod tests {
             // One tile fits. A seam uses both the compact and main layout.
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
             beams: Default::default(),
+            stream: None,
             entity_faces: Default::default(),
             entity_uv: Default::default(),
             image,
@@ -1856,6 +2031,7 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
             beams: Default::default(),
+            stream: None,
             entity_faces: Default::default(),
             entity_uv: Default::default(),
             image,
@@ -1909,6 +2085,7 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 16, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 32, true).unwrap())),
             beams: Default::default(),
+            stream: None,
             entity_faces: Default::default(),
             entity_uv: Default::default(),
             image,

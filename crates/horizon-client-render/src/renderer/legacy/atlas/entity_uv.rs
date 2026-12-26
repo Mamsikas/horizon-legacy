@@ -200,6 +200,7 @@ mod tests {
             main: RefCell::new(PixelPages::new(&image, 32, false).unwrap()),
             entities: Some(RefCell::new(PixelPages::new(&image, 16, true).unwrap())),
             beams: Default::default(),
+            stream: None,
             entity_faces: Default::default(),
             entity_uv: Default::default(),
             image,

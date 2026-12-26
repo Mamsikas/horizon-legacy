@@ -16,6 +16,7 @@ pub enum ChunkArm {
     GroupedTiles,
     SparseTiles,
     FusedSolid,
+    StreamPage,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
