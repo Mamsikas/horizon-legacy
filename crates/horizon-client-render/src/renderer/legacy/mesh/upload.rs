@@ -2,8 +2,14 @@
 //! input/results; edits to present/pending sections use the synchronous path.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-const LIMIT: usize = 8 << 20;
-pub(super) const MAX_JOBS: usize = 64;
+// L only changes the aggregate quota. Keep the baseline eligibility of
+// oversized individual meshes and the same number of outstanding jobs.
+const LIMIT: usize = chunks::STAGING_BASE;
+pub(super) const MAX_JOBS: usize = chunks::STAGING_SLOTS;
+
+fn staging_limit(run: Option<&chunks::Run>) -> usize {
+    run.map_or(LIMIT, |r| r.policy.staging_limit)
+}
 pub(super) struct Job {
     key: SectionKey,
     ticket: u64,
@@ -183,19 +189,41 @@ impl Compactor {
             .saturating_add(mesh.block_entities.len() * 64)
             .saturating_add(1024)
     }
-    pub(in super::super) fn upload_room(&self, mesh: &SectionMesh) -> bool {
+    pub(in super::super) fn upload_room(
+        &self,
+        mesh: &SectionMesh,
+        trial: Option<&chunks::Run>,
+        record_stop: bool,
+    ) -> bool {
         // Oversized jobs must still take the synchronous path: waiting for a
         // job that can never fit would deadlock loading. This check needs only
         // lengths; do not rescan every UV each frame while the quota is full.
         let bytes = Self::charge(mesh);
-        (mesh.solid.is_empty() && mesh.translucent.is_empty())
-            || bytes > LIMIT
-            || self.upload_count.load(Ordering::Relaxed) < MAX_JOBS
-                && self
-                    .upload_quota
-                    .load(Ordering::Relaxed)
-                    .saturating_add(bytes)
-                    <= LIMIT
+        if (mesh.solid.is_empty() && mesh.translucent.is_empty()) || bytes > LIMIT {
+            return true;
+        }
+        let slots_full = self.upload_count.load(Ordering::Relaxed) >= MAX_JOBS;
+        let required = self
+            .upload_quota
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes);
+        if !slots_full && required <= staging_limit(trial) {
+            return true;
+        }
+        // Only classify stops in the game backlog. Direct submissions can
+        // probe for space too and must not be counted as admission stalls.
+        if record_stop && let Some(run) = trial {
+            let counters = &run.admission;
+            if slots_full {
+                counters.slots_stops.fetch_add(1, Ordering::Relaxed);
+            } else {
+                counters.bytes_stops.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .required_peak
+                    .fetch_max(required, Ordering::Relaxed);
+            }
+        }
+        false
     }
     pub(in super::super) fn try_upload(
         &self,
@@ -204,7 +232,7 @@ impl Compactor {
         mesh: &SectionMesh,
         trial: Option<&Arc<chunks::Run>>,
     ) -> bool {
-        if !self.upload_room(mesh) || Self::charge(mesh) > LIMIT {
+        if !self.upload_room(mesh, trial.map(Arc::as_ref), false) || Self::charge(mesh) > LIMIT {
             return false;
         }
         let input = SectionMesh {
@@ -241,9 +269,13 @@ impl Compactor {
             return Some(mesh);
         }
         let bytes = Self::charge(&mesh);
+        if bytes > LIMIT {
+            return Some(mesh);
+        }
+        let limit = staging_limit(trial.map(Arc::as_ref));
         let mut used = self.upload_quota.load(Ordering::Relaxed);
         loop {
-            let Some(next) = used.checked_add(bytes).filter(|&n| n <= LIMIT) else {
+            let Some(next) = used.checked_add(bytes).filter(|&n| n <= limit) else {
                 return Some(mesh);
             };
             match self.upload_quota.compare_exchange_weak(
@@ -270,7 +302,7 @@ impl Compactor {
         // Submission is render-thread-only; background permit drops only lower
         // this count. Bound job slots too, so small meshes cannot overflow the
         // channel and spill into synchronous conversion despite spare byte quota.
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        let jobs = self.upload_count.fetch_add(1, Ordering::Relaxed) + 1;
         match self.jobs.try_send(compact::Work::Upload(Job {
             key,
             ticket,
@@ -283,7 +315,12 @@ impl Compactor {
             submitted: Instant::now(),
             recording: crate::spans::recording_here(),
         })) {
-            Ok(()) => None,
+            Ok(()) => {
+                if let Some(run) = trial {
+                    run.admission.jobs_peak.fetch_max(jobs, Ordering::Relaxed);
+                }
+                None
+            }
             Err(
                 std::sync::mpsc::TrySendError::Full(compact::Work::Upload(mut job))
                 | std::sync::mpsc::TrySendError::Disconnected(compact::Work::Upload(mut job)),

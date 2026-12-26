@@ -316,7 +316,11 @@ impl Renderer {
         self.sections.contains_key(&key) || self.pending_sections.contains_key(&key)
     }
     pub fn upload_room(&self, key: SectionKey, mesh: &SectionMesh) -> bool {
-        self.urgent_upload(key) || self.compactor.as_ref().is_none_or(|w| w.upload_room(mesh))
+        self.urgent_upload(key)
+            || self
+                .compactor
+                .as_ref()
+                .is_none_or(|w| w.upload_room(mesh, self.chunks.run.as_deref(), true))
     }
     pub fn upload(&mut self, key: SectionKey, mesh: &SectionMesh) {
         let _span = crate::spans::guard("d3d9_section_upload");
@@ -411,6 +415,7 @@ impl Renderer {
             if let Some(s) = &mut self.chunks.frame {
                 s.staged += 1;
                 s.queue_us += chunks::us(ready.queue);
+                s.staged_queue_max_us = s.staged_queue_max_us.max(chunks::us(ready.queue));
                 s.convert_us += chunks::us(ready.conversion);
                 s.shadow_us += chunks::us(converted.shadow_time);
             }
@@ -437,6 +442,8 @@ impl Renderer {
                     self.chunks.retained.remove(&old.revision);
                 }
                 self.mesh_bytes -= old.bytes;
+                self.chunks.live_encoded_bytes -=
+                    old.vertices.len() as u64 * old.vertices.encoding().stride() as u64;
                 self.decoded_mesh_bytes -=
                     old.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;
             }
@@ -558,6 +565,8 @@ impl Renderer {
                 self.chunks.retained.remove(&old.revision);
             }
             self.mesh_bytes -= old.bytes;
+            self.chunks.live_encoded_bytes -=
+                old.vertices.len() as u64 * old.vertices.encoding().stride() as u64;
             self.decoded_mesh_bytes -= old.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;
         }
         self.revision = self.revision.wrapping_add(1);
@@ -585,6 +594,7 @@ impl Renderer {
         );
         self.mesh_bytes += bytes;
         self.decoded_mesh_bytes += decoded_bytes;
+        self.chunks.live_encoded_bytes += gpu.bytes().len() as u64;
         self.occlusion.set(key, visibility);
         if let Some(sample) = &mut self.chunks.frame {
             self.chunks.latency.installed(key, sample, staged);
@@ -890,6 +900,7 @@ impl Renderer {
         self.solid_cache = solid_cache::SolidCache::default();
         self.decode_scratch.clear();
         self.decoded_mesh_bytes = 0;
+        self.chunks.live_encoded_bytes = 0;
         self.layout = layout;
         self.mesh_bytes = 0;
         self.gpu_mesh_bytes = 0;
@@ -917,6 +928,8 @@ impl Renderer {
                 }
                 removed_block_entities |= !s.blocks.is_empty();
                 self.mesh_bytes -= s.bytes;
+                self.chunks.live_encoded_bytes -=
+                    s.vertices.len() as u64 * s.vertices.encoding().stride() as u64;
                 self.decoded_mesh_bytes -= s.vertices.len() as u64 * size_of::<dx::Vertex>() as u64;
             }
         }

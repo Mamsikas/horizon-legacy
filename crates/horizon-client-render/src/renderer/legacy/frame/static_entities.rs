@@ -307,6 +307,9 @@ impl Renderer {
             } else {
                 clip::visit(groups, frustum, origin, range.first, range.count, draw)?;
             }
+            if let Some(sample) = &mut self.chunks.frame {
+                sample.static_vertices += u64::from(sent);
+            }
             if profile {
                 let stats = &mut self.shelf_buffers.stats;
                 stats.static_ranges += 1;
@@ -320,6 +323,10 @@ impl Renderer {
         }
         let calls = self.device.draws - before;
         self.static_entities.draws += calls;
+        if let Some(sample) = &mut self.chunks.frame {
+            sample.static_draws += calls;
+            sample.static_sections += 1;
+        }
         if profile {
             self.shelf_buffers.stats.static_draws += calls;
         }

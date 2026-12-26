@@ -910,6 +910,7 @@ impl Renderer {
             }
             self.draw_entities(frame, frame.world_primitives.quads, fog, 2)?;
             let static_start = self.entity_timing.as_ref().map(|_| Instant::now());
+            let static_cycles = self.chunks.frame.as_ref().and_then(|_| dx::thread_cycles());
             self.device.profile_pass(dx::SubmitPass::StaticEntities);
             if self.static_entities.enabled() {
                 self.static_entities
@@ -930,6 +931,11 @@ impl Renderer {
                     projection.to_cols_array(),
                 )?;
                 self.draw_static_entity_section(frame, section, fog, &frustum, origin)?;
+            }
+            if let (Some(start), Some(sample)) = (static_cycles, &mut self.chunks.frame)
+                && let Some(end) = dx::thread_cycles()
+            {
+                sample.static_cycles += end.saturating_sub(start);
             }
             if let (Some(start), Some(timing)) = (static_start, &mut self.entity_timing) {
                 timing.block_cpu += start.elapsed();

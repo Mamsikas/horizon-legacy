@@ -71,7 +71,7 @@ impl Compactor {
         let (output, done) = mpsc::sync_channel(1);
         let (uploads, upload_done) = mpsc::sync_channel(2);
         // Every result still owns a job permit until consumed or cancelled.
-        // These slots cover the *same* MAX_JOBS and 8 MiB of admitted work.
+        // These slots drain the same MAX_JOBS permits under either byte limit.
         let (stream, streamed) = mpsc::sync_channel(upload::MAX_JOBS);
         let (shadows, shadow_done) = mpsc::sync_channel(1);
         #[cfg(feature = "legacy-d3d9-dev")]

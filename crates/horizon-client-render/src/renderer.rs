@@ -18,6 +18,7 @@ pub enum ChunkArm {
     FusedSolid,
     StreamPage,
     ReadyCharge,
+    WideStaging,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

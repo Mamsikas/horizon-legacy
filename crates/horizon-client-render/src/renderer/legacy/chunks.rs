@@ -1,7 +1,10 @@
 //! The policy travels with each job. All arms have the same initial input charge,
 //! frustum, geometry and device upload path.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+pub(super) const STAGING_BASE: usize = 8 << 20;
+pub(super) const STAGING_SLOTS: usize = 64;
 
 const LIMIT: usize = 24 << 20;
 const ROOMY_LIMIT: usize = 48 << 20;
@@ -19,11 +22,13 @@ pub(super) struct Policy {
     pub fused_solid: bool,
     pub stream_page: bool,
     pub ready_charge: bool,
+    pub staging_limit: usize,
 }
 impl Policy {
     fn new(mode: ChunkArm) -> Self {
         let ready_charge = mode == ChunkArm::ReadyCharge;
-        let stream_page = mode == ChunkArm::StreamPage || ready_charge;
+        let wide = mode == ChunkArm::WideStaging;
+        let stream_page = mode == ChunkArm::StreamPage || ready_charge || wide;
         let fused_solid = mode == ChunkArm::FusedSolid || stream_page;
         let sparse_tiles = mode == ChunkArm::SparseTiles || fused_solid;
         let grouped_tiles = mode == ChunkArm::GroupedTiles || sparse_tiles;
@@ -35,6 +40,7 @@ impl Policy {
             fused_solid,
             stream_page,
             ready_charge,
+            staging_limit: if wide { 2 * STAGING_BASE } else { STAGING_BASE },
             limit: if mode == ChunkArm::Roomy || direct_pages {
                 ROOMY_LIMIT
             } else {
@@ -59,7 +65,16 @@ pub(super) struct Run {
     pub reads: Arc<dx::ShadowReads>,
     pub budget: Option<Arc<dx::ShadowBudget>>,
     pub send_us: AtomicU64,
-    pub nominal: std::sync::atomic::AtomicUsize,
+    pub nominal: AtomicUsize,
+    pub admission: Admission,
+}
+
+#[derive(Default)]
+pub(super) struct Admission {
+    pub jobs_peak: AtomicUsize,
+    pub bytes_stops: AtomicUsize,
+    pub slots_stops: AtomicUsize,
+    pub required_peak: AtomicUsize,
 }
 
 /// Per-capture timestamps only. A client mesh may supersede a submitted mesh
@@ -113,6 +128,9 @@ impl Latency {
             sample.pipeline_max_us = sample.pipeline_max_us.max(elapsed);
             if staged {
                 sample.staged_pipeline_max_us = sample.staged_pipeline_max_us.max(elapsed);
+                sample.staged_over100_n += u64::from(elapsed > 100_000);
+                sample.staged_over250_n += u64::from(elapsed > 250_000);
+                sample.staged_over500_n += u64::from(elapsed > 500_000);
             } else {
                 sample.sync_pipeline_n += 1;
                 sample.sync_pipeline_us += elapsed;
@@ -152,6 +170,9 @@ pub(super) struct Trial {
     pub retained: BTreeMap<u64, SectionKey>,
     pub run: Option<Arc<Run>>,
     pub frame: Option<Sample>,
+    // Full live terrain at its native stride, including compressed shadows
+    // and sections loaded before the walk. No rescan on a busy frame.
+    pub live_encoded_bytes: u64,
 }
 
 impl Default for Trial {
@@ -162,6 +183,7 @@ impl Default for Trial {
             latency: Latency::default(),
             run: None,
             frame: None,
+            live_encoded_bytes: 0,
         }
     }
 }
@@ -173,7 +195,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 128] { [$(self.$key),+] }
+            fn values(self) -> [u64; 143] { [$(self.$key),+] }
         }
     };
 }
@@ -307,6 +329,21 @@ sample!(
     ready_advanced_n,
     ready_charge_peak,
     ready_nominal_peak,
+    stage_jobs_peak,
+    stage_room_bytes_n,
+    stage_room_slots_n,
+    stage_room_required_peak,
+    waiting_discard_n,
+    waiting_discard_max_us,
+    live_encoded_bytes,
+    staged_over100_n,
+    staged_over250_n,
+    staged_over500_n,
+    staged_queue_max_us,
+    static_sections,
+    static_vertices,
+    static_draws,
+    static_cycles,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -326,12 +363,16 @@ impl Renderer {
         dropped: &[(SectionKey, SectionMesh)],
         fresh: &[(SectionKey, SectionMesh)],
     ) {
-        if self.chunks.frame.is_none() {
+        let Some(sample) = &mut self.chunks.frame else {
             return;
-        }
+        };
         let waiting = &mut self.chunks.latency.waiting;
         for (key, _) in dropped {
-            waiting.remove(key);
+            if let Some(start) = waiting.remove(key) {
+                sample.waiting_discard_n += 1;
+                sample.waiting_discard_max_us =
+                    sample.waiting_discard_max_us.max(us(start.elapsed()));
+            }
         }
         if !fresh.is_empty() {
             let now = Instant::now();
@@ -378,6 +419,7 @@ impl Renderer {
                 budget: (mode != ChunkArm::Main).then(|| Arc::clone(&self.chunks.budget)),
                 send_us: AtomicU64::new(0),
                 nominal: Default::default(),
+                admission: Admission::default(),
             })
         });
     }
@@ -404,7 +446,7 @@ impl Renderer {
             None => "off",
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} stream_page={} ready_charge={} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={} shadow_high={} shadow_batch={} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={} grouped_tiles={} sparse_tiles={} fused_solid={} stream_page={} ready_charge={} staging_limit={} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -427,20 +469,27 @@ impl Renderer {
             config.fused_solid,
             config.stream_page,
             config.ready_charge,
+            config.staging_limit,
             self.hud.atlas.live_main_pages(),
             Sample::fields()
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 128] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 143] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 128];
+            return [0; 143];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
         out.mesh_cpu_bytes = self.mesh_bytes;
         out.gpu_bytes = self.gpu_mesh_bytes;
         out.decoded_mesh_bytes = self.decoded_mesh_bytes;
+        out.live_encoded_bytes = self.chunks.live_encoded_bytes;
+        out.stage_jobs_peak = run.admission.jobs_peak.swap(0, Ordering::Relaxed) as u64;
+        out.stage_room_bytes_n = run.admission.bytes_stops.swap(0, Ordering::Relaxed) as u64;
+        out.stage_room_slots_n = run.admission.slots_stops.swap(0, Ordering::Relaxed) as u64;
+        out.stage_room_required_peak =
+            run.admission.required_peak.swap(0, Ordering::Relaxed) as u64;
         out.budget_used = self.chunks.budget.used() as u64;
         out.pending = self.pending_sections.len() as u64;
         out.reach = u64::from(self.occlusion.reach().is_some());
@@ -524,6 +573,7 @@ mod tests {
             ChunkArm::FusedSolid,
             ChunkArm::StreamPage,
             ChunkArm::ReadyCharge,
+            ChunkArm::WideStaging,
         ] {
             let p = Policy::new(arm);
             assert_eq!((p.limit, p.batch), (grouped.limit, grouped.batch));
@@ -531,9 +581,20 @@ mod tests {
             assert_eq!(p.fused_solid, arm != ChunkArm::SparseTiles);
             assert_eq!(
                 p.stream_page,
-                matches!(arm, ChunkArm::StreamPage | ChunkArm::ReadyCharge)
+                matches!(
+                    arm,
+                    ChunkArm::StreamPage | ChunkArm::ReadyCharge | ChunkArm::WideStaging
+                )
             );
             assert_eq!(p.ready_charge, arm == ChunkArm::ReadyCharge);
+            assert_eq!(
+                p.staging_limit,
+                if arm == ChunkArm::WideStaging {
+                    16 << 20
+                } else {
+                    8 << 20
+                }
+            );
         }
     }
 

@@ -562,6 +562,86 @@ FPS and RSS. Check the stationary tail, upload volumes and queue drain.
 Earlier admission could increase competition on the Atom or produce
 larger installation bursts.
 
+## Walk 9 results
+
+Both GMA3150 captures on 2d1f4d9067 started with no compact texture,
+two chunks at 1024x600, 16-bit exclusive SWVP, dry weather. Both used
+the streamed page through the end without a fallback. First use at
+26.82 / 26.88 blocks took 79.10 / 77.38 ms for the whole frame. Page
+creation took 1.71 / 0.92 ms, of which ColorFill took 0.22 / 0.15 ms.
+The larger allocation time from Walk 8 did not recur.
+
+| Moving interval | J | K |
+| --- | ---: | ---: |
+| Distance, blocks | 742.14 | 745.43 |
+| FPS / mean frame, ms | 19.42 / 51.49 | 19.10 / 52.35 |
+| Median / p95 / p99, ms | 49.91 / 80.52 / 95.03 | 49.89 / 83.56 / 100.55 |
+| Frames above 100 ms / episodes | 13 / 10 | 34 / 13 |
+| Worst frame, ms | 148.80 | 160.36 |
+| Staged installations / synchronous conversions | 1,975 / 272 | 1,974 / 393 |
+| Worker-full stops / frames with no admission at those stops | 87 / 15 | 56 / 0 |
+| Mean staged wait for admission, ms | 53.17 | 40.68 |
+| Mean staged submission to installation, ms | 38.94 | 47.36 |
+| Mean staged backlog to installation, ms | 92.11 | 88.03 |
+| Mean backlog to immediate VB, ms (samples) | 77.99 (1,363) | 70.76 (1,514) |
+| Peak raw storage, MiB | 32.49 | 32.49 |
+| Peak RSS sample, MiB | 716 | 707 |
+| Stationary tail FPS | 17.92 | 18.58 |
+
+K reduced charges for 1,969 of 1,975 consumed results. On 393 admissions
+the original charges of concurrent jobs exceeded 8 MiB, peaking at
+14.10 MiB. Actual reservations stayed below 8 MiB. The frame balance of
+consumed and still-pending results suggests peaks of 22 and 28 jobs.
+K installed one fewer staged result due to a stale ticket. Both queues
+drained. Neither run triggered pressure compression.
+
+Keep J as the control. The shorter admission wait with K was partly
+offset by longer time from submission to installation. Its worst waiting
+age of 856 ms near block 389 coincided with repeated synchronous updates
+consuming the automatic time budget. Waiting age can include replacements
+that will never be installed.
+
+The extra long frames are concentrated between blocks 148 and 180.
+There were 2 versus 23 frames above 100 ms there and 11 each elsewhere.
+From 148 to 160 neither walk had staged or synchronous work or pending
+terrain jobs, yet K had 14 frames above 100 ms. Static entity submission
+and Solid both took longer. Outside 148–180 the p99 values were 93.79
+and 94.22 ms. This post hoc split cannot rule out a regression. Repeat
+both arms and compare static workload and CPU cycles on this segment.
+
+## Walk 10 procedure
+
+The original 8 MiB staging allowance dates to 16ddf30f46. The shared
+64-job limit in 6dd98162dc stops small tasks from exhausting channel
+slots first. The initial charge is 192 bytes per input vertex, 64 bytes
+per block entity and 1,024 bytes per section. It accounts for simultaneous
+input, conversion and output. The separate 48 MiB shadow ceiling comes
+from Walk 3. None of these values is a device limit.
+
+| Command | Aggregate staging allowance | Charge after conversion |
+| --- | ---: | --- |
+| `/profiler start client chunks_j` | 8 MiB | Full |
+| `/profiler start client chunks_k` | 8 MiB | Credit unused bytes on retained results |
+| `/profiler start client chunks_l` | 16 MiB | Full |
+
+Compare K and L independently with J. The larger ceiling in L covers
+the 14.10 MiB concurrent nominal peak observed in K with some headroom.
+It applies only during this experiment. All arms preserve the same
+8 MiB individual job eligibility, 64 slots, immediate edits, time budgets
+and 48 MiB retained storage. Capture admission and publication tails,
+worker competition, total frame intervals, RSS and available memory.
+A lower stop count alone is insufficient to select a policy.
+
+Use the same server route with a fresh launch at the starting point
+for each capture. Check the atlas state and keep settings constant within
+each set. Wait about 10 s after starting, walk the route, wait 10 s and
+use `/profiler stop`. Keep the profiles and logs. Run K, L, J on the GMA
+at two chunks first. For wider HWVP validation use the server's effective
+radius on the GT 310M and HD 4570. Rotate the starting arm between
+machines. Use the same HWVP machine at a second radius to isolate distance.
+Use effective terrain distance in the graphics marks. Testing beyond the
+server's cap needs a world or server that supplies those chunks.
+
 ## Storage policy
 
 A runs main's shadow policy with the same counters as B. B shares the immutable
@@ -582,6 +662,23 @@ that case independently at longer distances on HWVP.
 
 ## Reading the capture
 
+- Version 10 records 41 game and 143 renderer fields. `staging_limit`,
+  `staging_slots` and `staging_single` identify the limits. `stage_jobs_peak`
+  is the largest outstanding count on successful submission in the frame.
+  `stage_room_bytes_n` and `stage_room_slots_n` classify admission stops
+  with slots taking precedence if both limits bind. `stage_room_required_peak`
+  is the highest current reservation plus the next charge on a byte stop.
+  `ready_advanced_n` still uses the common 8 MiB reference even in L.
+- `staged_over100_n`, `staged_over250_n` and `staged_over500_n` count
+  staged CPU installations exceeding those backlog-to-installation delays
+  in milliseconds. `staged_queue_max_us` measures submission to worker
+  start. `waiting_discard_n` and `waiting_discard_max_us` cover tracked
+  meshes removed at backlog merge. `live_encoded_bytes` measures installed
+  vertices using each native stride before compression, excluding padding,
+  spare capacity, metadata and queued results.
+- `static_sections`, `static_vertices` and `static_draws` measure resident
+  static block entity submissions. `static_cycles` covers the entire pass,
+  including setup, builds and fallbacks, when thread cycles are available.
 - Version 9 records 41 game fields and 128 renderer fields. Graphics marks
   include `compact_state`, `compact_slots` and `ready_charge`. Creation,
   ColorFill and staging times for successful page creation are respectively

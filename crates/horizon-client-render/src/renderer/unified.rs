@@ -277,10 +277,10 @@ impl Renderer {
         self.as_d3d9()
             .map_or_else(String::new, legacy::Renderer::dx9_chunk_info)
     }
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 128] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 143] {
         match self {
             Self::D3d9(r) => r.take_dx9_chunk_sample(),
-            _ => [0; 128],
+            _ => [0; 143],
         }
     }
     pub fn urgent_upload(&self, key: SectionKey) -> bool {
