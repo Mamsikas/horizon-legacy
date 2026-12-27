@@ -505,11 +505,15 @@ impl Cache {
             return Ok(());
         }
         // Keep full item precision even on devices that compact terrain.
+        let item_vb = crate::renderer::DX9_WALK_ACTIVE
+            .get()
+            .then(|| crate::spans::guard("dx9_walk_item_vb"));
         let upload = if device.compact_vertices() {
             device.mesh_encoded(&dx::EncodedVertices::new(&self.scratch, false))
         } else {
             device.mesh(&self.scratch)
         };
+        drop(item_vb);
         let mesh = match upload {
             Ok(mesh) => mesh,
             Err(e) if dx::is_device_lost(e.as_ref()) => return Err(e),

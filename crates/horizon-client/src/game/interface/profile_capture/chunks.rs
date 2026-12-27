@@ -13,10 +13,10 @@ pub(super) const COMMANDS: [(&str, ChunkArm); 3] = [
 ];
 
 const BLOCK_S: f64 = 5.0;
-const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
-const COST_COUNT: usize = 22;
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,item_prepare_us,item_vb_n,item_vb_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
+const COST_COUNT: usize = 25;
 const ADMISSION_COUNT: usize = 8;
-const DX_COUNT: usize = 185;
+const DX_COUNT: usize = 211;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
 const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
 
@@ -49,6 +49,11 @@ fn span_costs<'a>(spans: impl IntoIterator<Item = (&'a str, f32)>) -> [u64; COST
             "dx9_walk_hex_lookup" => {
                 costs[20] += 1;
                 21
+            }
+            "d3d9_shelf_buffers" => 22,
+            "dx9_walk_item_vb" => {
+                costs[23] += 1;
+                24
             }
             _ => continue,
         };
@@ -266,7 +271,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=14 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=15 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -459,6 +464,9 @@ mod tests {
             ("dx9_walk_unihex", 332.125),
             ("dx9_walk_hex_lookup", 0.0),
             ("dx9_walk_hex_lookup", 0.007),
+            ("d3d9_shelf_buffers", 0.5),
+            ("dx9_walk_item_vb", 0.125),
+            ("dx9_walk_item_vb", 0.062),
             ("unrelated", 20.0),
         ]);
         w.row([0; 11], costs, [0; DX_COUNT]);
@@ -480,6 +488,9 @@ mod tests {
                 ("unihex_us", "332125"),
                 ("hex_lookup_n", "2"),
                 ("hex_lookup_us", "7"),
+                ("item_prepare_us", "500"),
+                ("item_vb_n", "2"),
+                ("item_vb_us", "187"),
             ]
         );
     }

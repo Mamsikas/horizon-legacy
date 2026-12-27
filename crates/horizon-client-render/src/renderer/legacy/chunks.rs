@@ -243,6 +243,7 @@ pub(super) struct Trial {
     pub latency: Latency,
     pub hidden: HiddenSet,
     discard_failed: bool,
+    pub route_origin: Option<[f64; 3]>,
     budget: Arc<dx::ShadowBudget>,
     // Only live, retained revisions. No independent ownership of mesh payloads.
     pub retained: BTreeMap<u64, SectionKey>,
@@ -261,6 +262,7 @@ impl Default for Trial {
             latency: Latency::default(),
             hidden: HiddenSet::default(),
             discard_failed: false,
+            route_origin: None,
             run: None,
             frame: None,
             live_encoded_bytes: 0,
@@ -275,7 +277,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 185] { [$(self.$key),+] }
+            fn values(self) -> [u64; 211] { [$(self.$key),+] }
         }
     };
 }
@@ -466,7 +468,79 @@ sample!(
     vb_discard_live_bytes,
     vb_discard_fallback_n,
     sync_apply_us,
+    view_n,
+    relative_x_mm,
+    relative_y_mm,
+    relative_z_mm,
+    yaw_mdeg,
+    pitch_mdeg,
+    present_cycles,
+    solid_cycles,
+    translucent_cycles,
+    begin_us,
+    texture_us,
+    sky_us,
+    visibility_us,
+    terrain_cache_us,
+    terrain_plan_us,
+    entity_pass_us,
+    effects_us,
+    resolve_us,
+    gui_us,
+    visible_sections,
+    arena_count,
+    uncached_mesh_bytes,
+    solid_plan_hits,
+    solid_draws,
+    translucent_draws,
+    index_upload_bytes,
 );
+
+impl Sample {
+    pub(super) fn view(
+        &mut self,
+        origin: &mut Option<[f64; 3]>,
+        camera: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    ) {
+        // The walk row is unsigned. Zigzag keeps small offsets compact and
+        // avoids recording the absolute location of the server base.
+        fn signed_milli(value: f64) -> u64 {
+            let n = (value * 1000.).round() as i64;
+            ((n << 1) ^ (n >> 63)) as u64
+        }
+        let [x, y, z] = *origin.get_or_insert(camera);
+        self.view_n += 1;
+        self.relative_x_mm = signed_milli(camera[0] - x);
+        self.relative_y_mm = signed_milli(camera[1] - y);
+        self.relative_z_mm = signed_milli(camera[2] - z);
+        self.yaw_mdeg = signed_milli(f64::from(yaw).rem_euclid(360.));
+        self.pitch_mdeg = signed_milli(f64::from(pitch));
+    }
+
+    // Reuse the disjoint F3 stage stamps. The client already records
+    // translucent_us from the corresponding DX9 lap.
+    pub(super) fn stages(&mut self, timings: &[(&str, f32)]) {
+        for &(name, ms) in timings {
+            let counter = match name {
+                "begin/reset" => &mut self.begin_us,
+                "lightmap" | "sprite animation" | "GUI patches" => &mut self.texture_us,
+                "sky" => &mut self.sky_us,
+                "visibility" => &mut self.visibility_us,
+                "terrain cache" => &mut self.terrain_cache_us,
+                "terrain indices/cold draws" => &mut self.terrain_plan_us,
+                "terrain solid" => &mut self.solid_us,
+                "entities" | "block entities" | "shared entity submit" => &mut self.entity_pass_us,
+                "effects/hand" => &mut self.effects_us,
+                "world resolve" => &mut self.resolve_us,
+                "GUI draw" => &mut self.gui_us,
+                _ => continue,
+            };
+            *counter += (ms * 1000.) as u64;
+        }
+    }
+}
 
 pub(super) fn us(d: Duration) -> u64 {
     d.as_micros() as u64
@@ -541,6 +615,7 @@ impl Renderer {
         self.chunks.latency = Latency::default();
         self.chunks.hidden = HiddenSet::default();
         self.chunks.discard_failed = false;
+        self.chunks.route_origin = None;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
@@ -605,9 +680,9 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 185] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 211] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 185];
+            return [0; 211];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -723,6 +798,48 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_view_is_relative_signed_and_resets_with_the_route() {
+        let mut origin = None;
+        let mut a = Sample::default();
+        a.view(&mut origin, [4500., 64., -800.], -90., -10.);
+        assert_eq!([a.relative_x_mm, a.relative_y_mm, a.relative_z_mm], [0; 3]);
+        assert_eq!((a.view_n, a.yaw_mdeg, a.pitch_mdeg), (1, 540000, 19999));
+        let mut b = Sample::default();
+        b.view(&mut origin, [4485., 64.25, -800.], 270., 0.);
+        assert_eq!(
+            [b.relative_x_mm, b.relative_y_mm, b.relative_z_mm],
+            [29999, 500, 0]
+        );
+        assert_eq!(a.yaw_mdeg, b.yaw_mdeg);
+        origin = None;
+        b.view(&mut origin, [4485., 64.25, -800.], 0., 0.);
+        assert_eq!(b.relative_x_mm, 0);
+    }
+
+    #[test]
+    fn walk_stages_group_split_passes_without_counting_nested_work_again() {
+        let mut s = Sample::default();
+        s.stages(&[
+            ("terrain solid", 1.),
+            ("entities", 1.5),
+            ("block entities", 0.5),
+            ("shared entity submit", 0.25),
+            ("terrain indices/cold draws", 0.5),
+            ("d3d9_shelf_buffers", 1.),
+            ("Present", 5.),
+        ]);
+        assert_eq!(
+            (
+                s.solid_us,
+                s.entity_pass_us,
+                s.terrain_plan_us,
+                s.present_us
+            ),
+            (1000, 2250, 500, 0)
+        );
+    }
 
     #[test]
     fn hidden_sections_do_not_renew_their_own_grace() {

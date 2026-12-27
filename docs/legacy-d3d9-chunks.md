@@ -1,17 +1,15 @@
 # TZ 6 · DX9 server walks
 
-## Walk 14 · Direct HWVP vertex uploads
+## Walk 15 · Matched routes and frame stalls
 
-Use one Windows 7 DX9 build. Run two walks per GPU at nine effective
+The renderer policies are unchanged from Walk 14. Repeat in reverse order
+on each GPU with one Windows 7 DX9 build, hardware VP and nine effective
 chunks. Start a fresh client for each recording.
 
 | GPU | First | Second | Comparison |
 | --- | --- | --- | --- |
-| HD 4570 | `/profiler start client walk_keep` | `/profiler start client walk_base` | Walk 13 repeat in reverse order, pressure vs eight-second retention |
-| GT 310M | `/profiler start client walk_keep` | `/profiler start client walk_discard` | Same pressure policy, static vs first-write DISCARD |
-
-Compare only the two runs within each row. The HD 4570 reference is the
-second capture. The GT 310M reference is the first.
+| HD 4570 | `/profiler start client walk_base` | `/profiler start client walk_keep` | Eight seconds vs pressure alone |
+| GT 310M | `/profiler start client walk_discard` | `/profiler start client walk_keep` | First-write DISCARD vs static under the same pressure policy |
 
 1. Start from the same spot facing the same direction. Keep graphics and audio
    fixed, VSync off and the frame cap nonbinding. Check hardware VP and the
@@ -19,14 +17,17 @@ second capture. The GT 310M reference is the first.
 2. Start recording. Match the initial atlas state across runs (previously
    `absent`). Stand still for 10 s.
 3. Follow the usual route for about 150 s. Keep moving through block 521.
-   Stand still at the end for 10 s, then run `/profiler stop`.
+   Hold the same final view for 15 s with chat closed so late arrivals and
+   the stationary control are both recorded. Then use `/profiler stop`.
 4. Save the matching log and `.hzperf` before restarting the client.
 
-On Radeon compare demand bytes by cause, the hitch around block 521 and
-GPU mesh storage. On GeForce check direct upload counts and bytes, lock
-and create time per call, CPU cycles, release costs, Present and Solid.
-In both comparisons check moving FPS, long frames, p95/p99, section latency,
-stationary controls and memory. Similar views and entity counts matter.
+Compare only runs within each row. Use `walk_keep` as the GeForce reference
+and `walk_base` as the Radeon reference. Check relative position and view
+before comparing local frame costs. Report corrections and late arrivals
+separately from matched motion and steady idle. On Radeon compare Solid and
+Present times and cycles even on frames without terrain transfers. On
+GeForce check direct lock stalls, CPU cost per upload and the largest frames
+outside direct uploads, including item and frame buffer creation.
 
 Only `walk_discard` requests D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY in the
 DEFAULT pool for direct, single-page synchronous HWVP section uploads.
@@ -68,6 +69,46 @@ speculative uploads or changes to drawing, culling or player settings.
 
 Stopping restores normal handling for subsequent submissions and visibility
 checks. Existing work and buffers follow their normal lifetime.
+
+## Walk 14 results
+
+`81ee82c6fe`, hardware VP, nine chunks, exclusive 1366×768, VSync off.
+All four captures started without a compact atlas. Each installed 7,281
+staged sections in total. Compare within GPU only. The Radeon reference
+was recorded second. Frame statistics below cover motion only.
+
+| Metric | 310M keep | 310M discard | 4570 base | 4570 keep |
+| --- | ---: | ---: | ---: | ---: |
+| Distance, blocks | 747.5 | 747.6 | 747.4 | 777.4 |
+| FPS | 109.18 | 108.84 | 74.82 | 71.43 |
+| p95 / p99 / p99.9, ms | 14.93 / 18.87 / 28.01 | 14.85 / 18.46 / 23.96 | 22.77 / 28.22 / 37.08 | 23.80 / 30.12 / 40.59 |
+| Frames over 20 / 33 / 50 ms | 108 / 7 / 2 | 90 / 7 / 5 | 1,131 / 29 / 1 | 1,338 / 63 / 1 |
+| Worst frame, ms | 65.45 | 96.29 | 78.95 | 58.32 |
+| Staged sections installed in motion | 7,281 | 7,281 | 7,281 | 7,138 |
+| Mean staged backlog to CPU install in motion, ms | 14.31 | 14.05 | 26.23 | 24.99 |
+| Reuploads after pruning, MiB | 14.32 | 14.28 | 61.03 | 15.33 |
+| Mean / peak GPU mesh payload, MiB | 150.29 / 183.52 | 150.90 / 193.07 | 135.87 / 173.30 | 150.65 / 186.19 |
+| Peak sampled RSS over capture, MiB | 1,190.5 | 1,190.8 | 1,025.5 | 1,044.6 |
+
+GT 310M had 1,292 / 1,669 direct uploads (438 / 540 MiB). All 1,669
+dynamic writes succeeded with no fallback. Peak live dynamic payload was
+5.26 MiB. Mean direct upload fell from 1.541 to 0.575 ms per call, with
+lock time falling from 1.079 to 0.099 ms. Thread cycles per call rose
+from 552k to 649k. Frames with over 8 ms total direct lock time fell
+from 28 to zero. Among frames with direct uploads, p99 fell from 25.88
+to 21.22 ms. Across all moving frames, VB time fell by 0.053 ms/frame
+and Present rose by 0.060 ms/frame. None of the five discard frames over
+50 ms included a direct upload. The worst contained 85.3 ms of dynamic
+entity conversion, which includes preparing resident item buffers.
+The keep capture had only 1.03 s of valid stationary tail.
+
+On HD 4570 the largest demand burst fell from 53.77 to 28.13 ms near
+distance 521 / 551. The keep run had a 14.99-block step in 35.5 ms and
+its final 143 staged installs occurred 6.7–7.1 s after stopping. The track
+only contains cumulative distance. Even allowing for a 30-block offset,
+the approximate 280–460 / 310–490 interval dropped from 103.76 to 91.64
+FPS. Mean Present grew from 0.37 to 0.95 ms there. A repeat with matching
+views and positions is needed before choosing the retention policy.
 
 ## Walk 13 results
 
@@ -658,6 +699,25 @@ repeated both arms with static workload and CPU cycle counters.
 
 ## Reading the capture
 
+- Version 15 has 44 game and 211 renderer fields. When `view_n` is one,
+  decode `relative_{x,y,z}_mm`, `yaw_mdeg` and `pitch_mdeg` with
+  `(u >> 1) ^ -(u & 1)`. Coordinates are offsets from the first world
+  camera of this capture in thousandths of a block. Angles use thousandths
+  of a degree. Compare yaw modulo 360 degrees. The client still records
+  cumulative eye distance separately.
+- `item_vb_n` counts upload attempts for resident items and frames.
+  `item_vb_us` includes encoding and the mesh call. It nests under
+  `item_prepare_us` inside `dynamic_convert_us`. These times overlap.
+- The renderer reuses F3 stage times inside `encode_us`. `texture_us`
+  groups lightmap, sprite animation and GUI patches. `terrain_cache_us`
+  includes demand uploads. `terrain_plan_us` includes cold draws, also
+  counted in `solid_draws`. `entity_pass_us` combines the entity, block
+  entity and shared submit stages before translucent terrain. Later
+  entity passes fall under effects. `index_upload_bytes` covers the frame.
+  `solid_cycles`, `translucent_cycles` and `present_cycles` are thread
+  cycle deltas around the corresponding passes, zero if unavailable.
+  Compare to elapsed time on the same machine. They do not measure GPU
+  execution or distinguish every source of waiting.
 - Version 14 has 41 game and 185 renderer fields. Check `direct_discard`
   in graphics marks for device eligibility. `vb_direct_*` is a subset of
   arrivals. Calls count logical page uploads. The stage totals and peak

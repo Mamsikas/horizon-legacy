@@ -311,10 +311,11 @@ impl Renderer {
             return Err(error);
         }
         self.last_encode = started.elapsed();
+        let present_cycles = self.chunks.frame.as_ref().and_then(|_| dx::thread_cycles());
         if let Some(s) = &mut self.chunks.frame {
             s.encode_us += chunks::us(self.last_encode);
             s.encode_cycles += cycles
-                .and_then(|begin| dx::thread_cycles()?.checked_sub(begin))
+                .and_then(|begin| present_cycles?.checked_sub(begin))
                 .unwrap_or(0);
         }
         let wait = Instant::now();
@@ -324,6 +325,11 @@ impl Renderer {
         let shown = finished?;
         self.profile_laps.lap("d3d9_present");
         self.last_wait = wait.elapsed();
+        if let (Some(start), Some(s)) = (present_cycles, &mut self.chunks.frame)
+            && let Some(end) = dx::thread_cycles()
+        {
+            s.present_cycles += end.saturating_sub(start);
+        }
         self.uploaded_bytes = std::mem::take(&mut self.device.uploads);
         self.frames += 1;
         // F3 sums these disjoint intervals. last_encode already covers the
@@ -527,12 +533,22 @@ impl Renderer {
             s.present_us += chunks::us(self.last_wait);
             s.upload_us += chunks::us(self.upload_cpu);
             s.draws += self.device.draws;
-            s.solid_us += self
-                .timings
-                .iter()
-                .filter(|(name, _)| *name == "terrain solid")
-                .map(|(_, ms)| (*ms * 1000.) as u64)
-                .sum::<u64>();
+            s.stages(&self.timings);
+            if !frame.title {
+                s.view(
+                    &mut self.chunks.route_origin,
+                    frame.camera.to_array(),
+                    frame.yaw,
+                    frame.pitch,
+                );
+                s.visible_sections = self.drawn_sections as u64;
+                s.arena_count = self.arenas.len() as u64;
+                s.uncached_mesh_bytes = self.uncached_mesh_bytes;
+                s.solid_plan_hits += u64::from(self.solid_reused);
+                s.solid_draws += self.section_draws as u64 - self.translucent_stats[0];
+                s.translucent_draws += self.translucent_stats[0];
+                s.index_upload_bytes += self.device.index_uploads;
+            }
         }
         self.upload_cpu = Duration::ZERO;
         Ok(shown)
@@ -821,6 +837,7 @@ impl Renderer {
             #[cfg(feature = "legacy-d3d9-dev")]
             self.update_visible_pack()?;
             self.stamp("terrain indices/cold draws", &mut clock);
+            let solid_cycles = self.chunks.frame.as_ref().and_then(|_| dx::thread_cycles());
             #[cfg(feature = "legacy-d3d9-dev")]
             let dense = self
                 .device
@@ -903,6 +920,11 @@ impl Renderer {
                 projection.to_cols_array(),
             )?;
             self.stamp("terrain solid", &mut clock);
+            if let (Some(start), Some(s)) = (solid_cycles, &mut self.chunks.frame)
+                && let Some(end) = dx::thread_cycles()
+            {
+                s.solid_cycles += end.saturating_sub(start);
+            }
             self.shelf_buffers.matrices = (view.view, projection);
             self.draw_entities(frame, frame.entities, fog, 0)?;
             if let Some(timing) = &mut self.entity_timing {
@@ -957,6 +979,7 @@ impl Renderer {
             } else {
                 self.stamp("entities", &mut clock);
             }
+            let translucent_cycles = self.chunks.frame.as_ref().and_then(|_| dx::thread_cycles());
             self.device.profile_pass(dx::SubmitPass::Translucent);
             let before_translucent = self.device.draws;
             let before_translucent_binds = self.device.binds;
@@ -1033,6 +1056,11 @@ impl Renderer {
             }
             self.visible = visible;
             self.stamp("terrain translucent", &mut clock);
+            if let (Some(start), Some(s)) = (translucent_cycles, &mut self.chunks.frame)
+                && let Some(end) = dx::thread_cycles()
+            {
+                s.translucent_cycles += end.saturating_sub(start);
+            }
             self.translucent_stats[0] = self.device.draws - before_translucent;
             self.translucent_stats[1] = self.device.binds - before_translucent_binds;
             self.section_draws += (self.device.draws - before_translucent) as usize;
