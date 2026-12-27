@@ -274,8 +274,14 @@ impl Game<'_> {
             self.riding,
             local_entity_id,
         );
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for (m, name, player) in named.chain(players) {
             if !m.alive() {
+                continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(m.position.components()) {
                 continue;
             }
             // EntityAttachment.NAME_TAG: 0.5 above the box of the current pose.
@@ -445,6 +451,10 @@ impl Game<'_> {
             };
             let distance_sqr =
                 glam::DVec3::new(a.position.x, a.position.y, a.position.z).distance_squared(camera);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(a.position.components()) {
+                continue;
+            }
             let position = a.render_position(alpha);
             // Same dimensions and dragon-head growth as armor_stand_geometry.
             let width = if a.marker {
@@ -508,7 +518,7 @@ impl Game<'_> {
             }
             lines.push((shown, lift));
             // The tag rides with the body, between last tick's position and this one's.
-            let at = a.render_position(alpha);
+            let at = position;
             let l = self.world.light(
                 at.x.floor() as i32,
                 (at.y + height).floor() as i32,
@@ -544,6 +554,10 @@ impl Game<'_> {
             }
             let (lo, hi) = frame.bounds();
             let center = glam::DVec3::from_array(std::array::from_fn(|a| (lo[a] + hi[a]) / 2.0));
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(center.to_array()) {
+                continue;
+            }
             if center.distance_squared(camera) < 64.0 * 64.0 {
                 let name_shown =
                     !self.ui.hide_gui && targeted_frame == Some(index) && name.is_some();

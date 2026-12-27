@@ -148,6 +148,8 @@ impl Game<'_> {
     /// (90° about X), at a corner and three eighths of its size, drawn as a
     /// FIXED item seeded by the block's position plus the slot.
     pub(super) fn campfire_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let columns = self.dx9_block_model_columns(camera);
         for (key, entity) in self
             .world
             .block_entities
@@ -157,6 +159,10 @@ impl Game<'_> {
                 continue;
             };
             if c.items.iter().all(Option::is_none) {
+                continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if columns.is_some_and(|visible| !visible([key.0, key.1, key.2])) {
                 continue;
             }
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));

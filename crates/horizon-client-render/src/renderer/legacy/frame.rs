@@ -4,8 +4,26 @@ pub(super) mod entity_faces;
 pub(super) mod entity_output;
 mod flat_faces;
 pub(super) mod gui_cache;
+pub(super) mod mob_faces;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
+
+const SEE_THROUGH_PHASE: u8 = 3;
+
+#[inline]
+fn entity_blend(phase: u8, overlay: u32, binary: bool) -> Blend {
+    if binary {
+        return Blend::Opaque;
+    }
+    match overlay {
+        // Layer 2 also marks unlit celestial sprites. TEXT_SEE_THROUGH
+        // needs source alpha for both faded glyphs and the dark backdrop.
+        2 if phase == SEE_THROUGH_PHASE => Blend::Alpha,
+        2 | 3 | 4 | 37 | 45 => Blend::Additive,
+        11 | 12 => Blend::Cracks,
+        _ => Blend::Alpha,
+    }
+}
 
 // Shared by live quads and the immutable, double-sided frame model.
 #[inline]
@@ -884,6 +902,17 @@ impl Renderer {
             )?;
             self.stamp("terrain solid", &mut clock);
             self.shelf_buffers.matrices = (view.view, projection);
+            if let Some(plan) = &mut self.mob_faces {
+                plan.prepare(
+                    frame.entities,
+                    frame.entity_motion,
+                    self.device.mob_filter_supported(self.linear),
+                    self.linear,
+                    fog,
+                    self.device.mob_unfogged_supported(),
+                    self.hud.atlas.mob_coverage(),
+                );
+            }
             self.draw_entities(frame, frame.entities, fog, 0)?;
             if let Some(timing) = &mut self.entity_timing {
                 timing.finish_dynamic(frame.entities.len() / 4, clock.elapsed());
@@ -1021,8 +1050,13 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Effects);
             self.draw_lightning(frame)?;
             self.draw_entities(frame, frame.additive, None, 2)?;
-            self.draw_entities(frame, frame.see_through, None, 3)?;
-            self.draw_entities(frame, frame.world_primitives.quads_through, None, 3)?;
+            self.draw_entities(frame, frame.see_through, None, SEE_THROUGH_PHASE)?;
+            self.draw_entities(
+                frame,
+                frame.world_primitives.quads_through,
+                None,
+                SEE_THROUGH_PHASE,
+            )?;
             self.draw_weather(frame, fog)?;
             self.draw_lines(frame)?;
             self.device.clear_depth()?;
@@ -1098,7 +1132,13 @@ impl Renderer {
         // A delayed model needs its full live stream only when it has no
         // resident draw. Reuse one expansion buffer across all such misses.
         let mut restored = Vec::new();
-        for (part, range, packet) in self.shelf_buffers.segments(ranges, phase) {
+        let mut segments = self.shelf_buffers.segments(ranges, phase);
+        if phase == 0
+            && let Some(plan) = &self.mob_faces
+        {
+            segments = plan.retained(segments);
+        }
+        for (part, range, packet) in segments {
             if range.is_empty() {
                 continue;
             }
@@ -1112,6 +1152,14 @@ impl Renderer {
                     continue;
                 }
             }
+            let mob_mode = if phase == 0 && packet.is_none() {
+                self.mob_faces
+                    .as_ref()
+                    .map(|plan| plan.mode(range.start))
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
             let category = self.shelf_buffers.category(&range, phase);
             let started = (category.is_some() || timing.is_some()).then(Instant::now);
             let (mut remaining, ordinal_end) = if let Some(index) = packet {
@@ -1144,15 +1192,8 @@ impl Renderer {
                     continue;
                 }
                 let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);
-                let additive = matches!(overlay, 2 | 3 | 4 | 37 | 45);
                 let state = DrawState {
-                    blend: if matches!(overlay, 11 | 12) {
-                        Blend::Cracks
-                    } else if additive {
-                        Blend::Additive
-                    } else {
-                        Blend::Alpha
-                    },
+                    blend: entity_blend(phase, overlay, mob_mode.binary),
                     lightmap: !unlit,
                     hurt_overlay: match overlay {
                         1 | 8 => Some(match frame.pvp.hurt_texel {
@@ -1168,15 +1209,20 @@ impl Renderer {
                         ])),
                         _ => None,
                     },
-                    depth_test: phase != 3,
+                    depth_test: phase != SEE_THROUGH_PHASE,
                     depth_write: !transparent
                         && !matches!(overlay, 2 | 3 | 4 | 11 | 12)
-                        && phase != 3,
+                        && phase != SEE_THROUGH_PHASE,
                     cull: quad[0].normal[3] == 1
                         || quad[0].normal[3] == crate::mesher::SHADED_CULL_W,
                     alpha_test: true,
                     alpha_ref: 25,
                     fog,
+                    fog_program: if mob_mode.plain {
+                        dx::FogProgram::Unfogged
+                    } else {
+                        dx::FogProgram::Dual
+                    },
                     linear: self.linear,
                     mipmaps: false,
                     ..Default::default()
@@ -2094,6 +2140,17 @@ fn beam_bands(
         band = end;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn see_through_text_uses_alpha_without_changing_celestial_sprites_or_mobs() {
+    assert_eq!(entity_blend(SEE_THROUGH_PHASE, 2, false), Blend::Alpha);
+    assert_eq!(entity_blend(2, 2, false), Blend::Additive);
+    assert_eq!(entity_blend(0, 0, false), Blend::Alpha);
+    assert_eq!(entity_blend(0, 0, true), Blend::Opaque);
+    assert_eq!(entity_blend(0, 11, false), Blend::Cracks);
+    assert_eq!(entity_blend(1, 45, false), Blend::Additive);
 }
 
 #[cfg(test)]

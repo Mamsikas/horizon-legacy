@@ -136,6 +136,7 @@ pub struct Renderer {
     entity_timing: Option<EntityTiming>,
     timings: Vec<(&'static str, f32)>,
     profile_laps: crate::spans::Laps,
+    mob_faces: Option<frame::mob_faces::Plan>,
     texture_target_warned: bool,
     cache_warning: bool,
     dropped: bool,
@@ -158,6 +159,9 @@ impl Renderer {
         profile: Option<[Range<usize>; 7]>,
     ) {
         self.shelf_buffers.stage(items, profile);
+    }
+    pub fn stage_dx9_mobs(&mut self, range: Range<usize>) {
+        self.mob_faces = (!range.is_empty()).then(|| frame::mob_faces::Plan::new(range));
     }
     pub fn dx9_item_stats(&self) -> ItemBufferStats {
         self.shelf_buffers.stats
@@ -448,6 +452,7 @@ impl Renderer {
             entity_timing: None,
             timings: Vec::new(),
             profile_laps: crate::spans::laps(),
+            mob_faces: None,
             texture_target_warned: false,
             cache_warning: false,
             dropped: false,

@@ -2129,7 +2129,13 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut shared = (self.carts.len() > 1 && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()))
             .then(dx9::Models::default);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for c in &self.carts {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(c.position.components()) {
+                continue;
+            }
             let Some(model) = self.cart_models.models.get(&c.kind) else {
                 continue;
             };
@@ -2144,7 +2150,7 @@ impl Game<'_> {
                     c.previous.z + (c.position.z - c.previous.z) * alpha,
                 )
             };
-            // LevelExtractor.isEntityVisible: the cart the player rides always draws.
+            // The cart the player rides bypasses distance and frustum checks.
             let mut shown = None;
             let mut sight = super::entity_culling::Sight {
                 camera: true,

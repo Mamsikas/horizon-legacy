@@ -749,12 +749,18 @@ impl Game<'_> {
     /// lit at the rocket's light probe.
     pub(super) fn rocket_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
         let orientation = glam::Mat4::from_quat(self.camera_orientation());
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         // shouldRender: not while attached to an entity (`isAttachedToEntity`).
         for r in self
             .rockets
             .iter()
             .filter(|r| !r.attached && r.attached_to.is_none())
         {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(r.position.components()) {
+                continue;
+            }
             // FireworkRocketEntity.shouldRenderAtSqrDistance: within 64 blocks;
             // EntityRenderer.shouldRender: its 0.25 box in the view.
             if !self.standing_entity_in_view(

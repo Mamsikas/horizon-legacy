@@ -1367,6 +1367,17 @@ impl Device {
         }
         Ok(())
     }
+    /// Keep the regular pipeline when shader creation fell back to fixed function.
+    pub fn mob_unfogged_supported(&self) -> bool {
+        self.fog_shader.is_some()
+            && self.fog_variants[crate::FogProgram::Unfogged as usize - 1].is_some()
+    }
+
+    /// The padded alpha footprint covers point and bilinear sampling only.
+    pub fn mob_filter_supported(&self, linear: bool) -> bool {
+        !linear || self.anisotropy == 1
+    }
+
     pub fn finish(&mut self) -> Result<bool> {
         #[cfg(feature = "dev-diagnostics")]
         let remember_samplers =

@@ -552,6 +552,52 @@ For the original comparisons see the
 and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
 The paired hardware measurements used the identified test revisions.
 
+### Entity distance on DX9
+
+Java 26.3 checks the owner's current block position in
+`LevelExtractor.isEntityVisible`. Use the camera column and the effective
+render distance, capped by the server. The streaming margin and far LODs
+do not extend the entity view. Use the terrain walk's
+`ChunkTrackingView.isInViewDistance` rule, including its diagonal edges.
+Inside build height the column must still be loaded and the section must
+have a resident mesh, including a completed empty section. DX9 has no
+section fade. Outside build height vanilla bypasses the section check.
+
+Keep each type's own distance and frustum tests. Interpolate for drawing
+after selecting the section. An invisible armour stand's equipment,
+name and fire follow its owner. Wall occlusion is independent of this
+test in Off, Sync and Async. Block-owned items, including campfire and
+vault contents and spawner previews, follow the block model column.
+This affects rendering only. Server tracking, simulation and interaction
+are unchanged.
+
+Check both sides of a chunk boundary facing a building. Strafe within
+the same column, turn in place and step across it. Repeat with a larger
+radius and a server cap. A stand in an excluded column must never appear
+on its own. After the column enters view, test its contents through an
+opening and behind a solid wall.
+
+### Close-up mob rendering
+
+Both VP paths reuse texture alpha classifications across ordinary mob
+faces. The atlas caches padded footprints and groups of up to 32 ordered
+quads. Each of 64 sets holds two groups. A hit requires identical UV
+bits and eligible faces. Atlas edits invalidate the affected groups.
+Pose, light and camera movement can change between hits. Vertex opacity,
+filtering and both fog curves are checked on the current frame.
+
+Skip only fully transparent footprints. Constant U or V on a thin part
+still samples the padded area. Disable blending only when every retained
+ordinary face of the model permits it. Fractional alpha, uncertain
+coverage or faded vertices keep blending for the full model. This keeps
+thin fins from splitting adjacent compatible draws. Preserve the alpha
+test, overlays, draw order, source indices and packet boundaries.
+
+Select the unfogged shader only when it exists and both fog curves are
+inactive throughout the model bounds. Verify water, blindness, distance
+fog, atlas edits and resource reloads. Check a villager and a cow close
+to the camera, then a mixed herd and a school of fish.
+
 ## Build, CI and validation
 
 `tools/build_win7_client.sh` pins nightly-2026-11-11, uses rust-src/build-std and the

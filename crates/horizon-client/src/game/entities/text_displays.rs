@@ -303,6 +303,8 @@ impl Game<'_> {
         let angles = self.display_camera_angles();
         let scale = self.view_scale();
         let mut displays = std::mem::take(&mut self.text_displays);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for shows in [Shows::Block, Shows::Item] {
             let kind = if shows == Shows::Block {
                 "minecraft:block_display"
@@ -312,6 +314,10 @@ impl Game<'_> {
             self.mark_entity(out.len(), kind);
             for (id, display) in displays.iter_mut().filter(|(_, d)| d.shows == shows) {
                 display.last_progress = display.progress(partial as f32);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(display.position.to_array()) {
+                    continue;
+                }
                 let d = display.shown.blend(&display.from, display.last_progress);
                 let position = display.previous.lerp(display.position, partial);
                 // An item display out of view has nothing of the ray scene's entity layer.
@@ -391,14 +397,21 @@ impl Game<'_> {
         normal: &mut Vec<Vertex>,
         see_through: &mut Vec<Vertex>,
     ) {
-        self.text_display_vertices = 0;
         self.mark_translucent_entity(normal.len(), "minecraft:text_display");
         let angles = self.display_camera_angles();
         let scale = self.view_scale();
         let background = self.settings.text_background(0.25);
         let mut displays = std::mem::take(&mut self.text_displays);
+        let mut patches = std::mem::take(&mut self.map_patches);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
+        let mut vertices = 0;
         for display in displays.values_mut().filter(|d| d.shows == Shows::Text) {
             display.last_progress = display.progress(partial as f32);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(display.position.to_array()) {
+                continue;
+            }
             let d = display.shown.blend(&display.from, display.last_progress);
             let position = display.previous.lerp(display.position, partial);
             if d.text.is_empty() || !self.display_in_view(camera, position, &display.data, scale) {
@@ -422,7 +435,7 @@ impl Game<'_> {
                 .unwrap_or_else(|| CachedQuads::new(&self.gui.atlas, &d, background));
             // A visited display keeps its geometry even when its transformed
             // bounds miss the frustum; rebuilding just to reject it costs more.
-            self.map_patches.append(&mut cached.batch.patches);
+            patches.append(&mut cached.batch.patches);
             let cached = display.lines.insert(cached);
             let matrix = glam::Mat4::from_translation((position - camera).as_vec3())
                 * d.matrix(rotation, angles)
@@ -467,8 +480,10 @@ impl Game<'_> {
                     });
                 }
             }
-            self.text_display_vertices += batch.vertices.len() / 6 * 4;
+            vertices += batch.vertices.len() / 6 * 4;
         }
+        self.text_display_vertices = vertices;
+        self.map_patches = patches;
         self.text_displays = displays;
     }
 }

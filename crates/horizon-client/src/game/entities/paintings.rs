@@ -469,18 +469,19 @@ impl Game<'_> {
             return;
         };
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let block_model_columns = self.dx9_block_model_columns(camera);
+        let in_terrain = self.dx9_entity_sections(camera);
         for p in &self.paintings {
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if block_model_columns.is_some_and(|keep| !keep(p.pos)) {
-                continue;
-            }
             // EntityRenderer.shouldRender: the default range and its box,
             // measured from the box's centre (HangingEntity's position).
             let (lo, hi) = p.bounds();
             let (lo, hi) = (glam::DVec3::from(lo), glam::DVec3::from(hi));
+            let center = (lo + hi) / 2.0;
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(center.to_array()) {
+                continue;
+            }
             let range = default_range(hi - lo, self.view_scale());
-            let Some(sight) = self.entity_sight(camera, (lo + hi) / 2.0, range, lo, hi) else {
+            let Some(sight) = self.entity_sight(camera, center, range, lo, hi) else {
                 continue;
             };
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(p, 1.0));
@@ -493,12 +494,7 @@ impl Game<'_> {
             let Some(front) = sprites.get(&format!("painting/{}", v.asset)).copied() else {
                 continue;
             };
-            let (lo, hi) = p.bounds();
-            let c = glam::DVec3::new(
-                (lo[0] + hi[0]) / 2.0,
-                (lo[1] + hi[1]) / 2.0,
-                (lo[2] + hi[2]) / 2.0,
-            ) - camera;
+            let c = center - camera;
             let s = p.step().map(f64::from);
             let l = p.left().map(f64::from);
             let out_dir = glam::DVec3::new(s[0], 0.0, s[2]);

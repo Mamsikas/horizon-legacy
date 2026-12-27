@@ -481,7 +481,13 @@ impl Game<'_> {
             glam::DVec3::splat(PrimedTnt::SIZE),
             self.view_scale(),
         );
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for t in &self.tnts {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(t.position.components()) {
+                continue;
+            }
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(t.id) {
                 continue;

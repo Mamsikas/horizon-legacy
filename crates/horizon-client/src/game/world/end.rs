@@ -1301,7 +1301,13 @@ impl Game<'_> {
         };
         let uv = [r.u0, r.v0, r.u1, r.v1];
         let partial = self.clock.fraction() as f32;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for crystal in &self.crystals {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(crystal.position.components()) {
+                continue;
+            }
             let feet = glam::DVec3::new(crystal.position.x, crystal.position.y, crystal.position.z);
             let rel = feet - camera;
             if rel.length_squared() > 256.0 * 256.0 {
@@ -1545,7 +1551,13 @@ impl Game<'_> {
             pitch.cos(),
             yaw.cos() * pitch.sin(),
         ) * 0.25;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for eye in &self.end.eyes {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(eye.position.to_array()) {
+                continue;
+            }
             let p = eye.previous + (eye.position - eye.previous) * alpha - camera;
             out.extend(eye_quad(p.as_vec3(), right, up, r));
         }
