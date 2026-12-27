@@ -8,6 +8,23 @@ pub(super) mod mob_faces;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
 
+const SEE_THROUGH_PHASE: u8 = 3;
+
+#[inline]
+fn entity_blend(phase: u8, overlay: u32, binary: bool) -> Blend {
+    if binary {
+        return Blend::Opaque;
+    }
+    match overlay {
+        // Layer 2 also marks unlit celestial sprites. TEXT_SEE_THROUGH
+        // needs source alpha for both faded glyphs and the dark backdrop.
+        2 if phase == SEE_THROUGH_PHASE => Blend::Alpha,
+        2 | 3 | 4 | 37 | 45 => Blend::Additive,
+        11 | 12 => Blend::Cracks,
+        _ => Blend::Alpha,
+    }
+}
+
 // Shared by live quads and the immutable, double-sided frame model.
 #[inline]
 fn shade_normal(mut color: u32, normal: Vec3, nether: bool) -> u32 {
@@ -1033,8 +1050,13 @@ impl Renderer {
             self.device.profile_pass(dx::SubmitPass::Effects);
             self.draw_lightning(frame)?;
             self.draw_entities(frame, frame.additive, None, 2)?;
-            self.draw_entities(frame, frame.see_through, None, 3)?;
-            self.draw_entities(frame, frame.world_primitives.quads_through, None, 3)?;
+            self.draw_entities(frame, frame.see_through, None, SEE_THROUGH_PHASE)?;
+            self.draw_entities(
+                frame,
+                frame.world_primitives.quads_through,
+                None,
+                SEE_THROUGH_PHASE,
+            )?;
             self.draw_weather(frame, fog)?;
             self.draw_lines(frame)?;
             self.device.clear_depth()?;
@@ -1170,17 +1192,8 @@ impl Renderer {
                     continue;
                 }
                 let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);
-                let additive = matches!(overlay, 2 | 3 | 4 | 37 | 45);
                 let state = DrawState {
-                    blend: if mob_mode.binary {
-                        Blend::Opaque
-                    } else if matches!(overlay, 11 | 12) {
-                        Blend::Cracks
-                    } else if additive {
-                        Blend::Additive
-                    } else {
-                        Blend::Alpha
-                    },
+                    blend: entity_blend(phase, overlay, mob_mode.binary),
                     lightmap: !unlit,
                     hurt_overlay: match overlay {
                         1 | 8 => Some(match frame.pvp.hurt_texel {
@@ -1196,10 +1209,10 @@ impl Renderer {
                         ])),
                         _ => None,
                     },
-                    depth_test: phase != 3,
+                    depth_test: phase != SEE_THROUGH_PHASE,
                     depth_write: !transparent
                         && !matches!(overlay, 2 | 3 | 4 | 11 | 12)
-                        && phase != 3,
+                        && phase != SEE_THROUGH_PHASE,
                     cull: quad[0].normal[3] == 1
                         || quad[0].normal[3] == crate::mesher::SHADED_CULL_W,
                     alpha_test: true,
@@ -2127,6 +2140,17 @@ fn beam_bands(
         band = end;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn see_through_text_uses_alpha_without_changing_celestial_sprites_or_mobs() {
+    assert_eq!(entity_blend(SEE_THROUGH_PHASE, 2, false), Blend::Alpha);
+    assert_eq!(entity_blend(2, 2, false), Blend::Additive);
+    assert_eq!(entity_blend(0, 0, false), Blend::Alpha);
+    assert_eq!(entity_blend(0, 0, true), Blend::Opaque);
+    assert_eq!(entity_blend(0, 11, false), Blend::Cracks);
+    assert_eq!(entity_blend(1, 45, false), Blend::Additive);
 }
 
 #[cfg(test)]
