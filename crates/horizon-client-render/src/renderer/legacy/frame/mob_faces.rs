@@ -1,62 +1,12 @@
 //! DX9-only specialisation of ordinary mob draws. Selection takes place after
 //! gameplay, visibility and outlines. The input mesh and the source ordinals
 //! used by packets and frame history remain unchanged.
-use super::{Mat4, Range, Vec3, Vertex, dx, shelf_buffers::Segments};
-use glam::{Vec3A, Vec4};
+use super::{Range, Vec3, Vertex, dx, shelf_buffers::Segments};
+use glam::Vec3A;
 use smallvec::SmallVec;
-use std::time::Instant;
 
 mod layout;
 pub(in crate::renderer::legacy) use layout::{Atlas, Layouts};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum MobArm {
-    Baseline = 0,
-    // Keep the capture ID stable across schema versions.
-    Shared = 6,
-}
-
-#[derive(Clone, Copy)]
-pub struct MobRequest {
-    pub arm: MobArm,
-    pub project: bool,
-    pub fence: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct MobSample {
-    pub size: [u32; 2],
-    pub input: usize,
-    pub eligible: usize,
-    pub checked: usize,
-    pub layouts: usize,
-    pub layout_hits: usize,
-    pub reused: usize,
-    pub unknown: usize,
-    pub skipped: usize,
-    pub projected: bool,
-    pub input_px: u64,
-    pub skipped_px: u64,
-    pub probe_us: u64,
-    pub filter_us: u64,
-    pub dynamic_us: u64,
-    pub dynamic_draws: u64,
-    pub batch_vertices: usize,
-    pub encode_us: u64,
-    pub times: dx::FinishTimes,
-    pub shown: bool,
-    pub unfogged: usize,
-    pub no_blend: usize,
-    pub plain_px: u64,
-    pub binary_px: u64,
-    pub fog_available: bool,
-    pub fog_start: Option<[f32; 2]>,
-    pub fence_status: u8,
-    pub prior_us: u64,
-    pub empty_us: u64,
-    pub tail_us: u64,
-}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Mode {
@@ -78,11 +28,9 @@ fn append(runs: &mut Runs, range: Range<usize>, mode: Mode) {
     }
 }
 
-pub(in crate::renderer::legacy) struct Probe {
-    pub(in crate::renderer::legacy) request: Option<MobRequest>,
+pub(in crate::renderer::legacy) struct Plan {
     range: Range<usize>,
     runs: Runs,
-    pub(in crate::renderer::legacy) sample: MobSample,
 }
 
 // Positions are camera-relative, just like the input of the Dual shader.
@@ -127,24 +75,12 @@ fn groups(
         })
 }
 
-impl Probe {
-    pub(in crate::renderer::legacy) fn new(
-        range: Range<usize>,
-        request: Option<MobRequest>,
-    ) -> Self {
+impl Plan {
+    pub(in crate::renderer::legacy) fn new(range: Range<usize>) -> Self {
         Self {
-            request,
             range,
             runs: SmallVec::new(),
-            sample: MobSample {
-                projected: request.is_some_and(|r| r.project),
-                ..Default::default()
-            },
         }
-    }
-
-    pub(in crate::renderer::legacy) fn measuring(&self) -> bool {
-        self.request.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -152,103 +88,48 @@ impl Probe {
         &mut self,
         input: &[Vertex],
         motion: &[(u32, u64)],
-        view_projection: Mat4,
-        size: [u32; 2],
         supported: bool,
         linear: bool,
         fog: Option<dx::Fog>,
         fog_available: bool,
         mut coverage: Atlas<'_>,
     ) {
-        let baseline = self.request.is_some_and(|r| r.arm == MobArm::Baseline);
-        let measuring = self.measuring();
-        let s = &mut self.sample;
-        s.size = size;
-        s.fog_available = fog_available;
-        s.fog_start = fog.map(|f| [f.environment[0], f.distance[0]]);
+        self.runs.clear();
         let Some(vertices) = input
             .get(self.range.clone())
             .filter(|v| self.range.start.is_multiple_of(4) && v.len().is_multiple_of(4))
         else {
-            s.projected = false;
             return;
         };
         let quads = vertices.as_chunks::<4>().0;
-        s.input = quads.len();
         let offset = self.range.start / 4;
-        // The stock path must do no per-vertex profiling work. In particular,
-        // counting eligible faces alone cost 0.46 ms in a pen of 46 cows.
-        if !baseline {
-            let start = measuring.then(Instant::now);
-            for span in groups(self.range.clone(), motion) {
-                let first = offset + span.start;
-                let group = &quads[span];
-                let plain = fog_available
-                    && fog.is_some_and(|f| {
-                        bounds(group).is_some_and(|[lo, hi]| {
-                            f.program([lo.to_array(), hi.to_array()]) == dx::FogProgram::Unfogged
-                        })
-                    });
-                if supported {
-                    coverage.apply(group, first, plain, linear, s, &mut self.runs);
-                } else if plain {
-                    // Samplers without a bounded alpha footprint keep all faces
-                    // and their original blend state. Fog is independent.
-                    for (i, q) in group.iter().enumerate() {
-                        if q.iter().all(|v| v.layer == 0 && v.normal[3] == -127) {
-                            s.eligible += 1;
-                            s.unfogged += 1;
-                            append(
-                                &mut self.runs,
-                                first + i..first + i + 1,
-                                Mode {
-                                    plain: true,
-                                    ..Mode::default()
-                                },
-                            );
-                        }
+        for span in groups(self.range.clone(), motion) {
+            let first = offset + span.start;
+            let group = &quads[span];
+            let plain = fog_available
+                && fog.is_some_and(|f| {
+                    bounds(group).is_some_and(|[lo, hi]| {
+                        f.program([lo.to_array(), hi.to_array()]) == dx::FogProgram::Unfogged
+                    })
+                });
+            if supported {
+                coverage.apply(group, first, plain, linear, &mut self.runs);
+            } else if plain {
+                // Samplers without a bounded alpha footprint keep all faces
+                // and their original blend state. Fog is independent.
+                for (i, q) in group.iter().enumerate() {
+                    if q.iter().all(|v| v.layer == 0 && v.normal[3] == -127) {
+                        append(
+                            &mut self.runs,
+                            first + i..first + i + 1,
+                            Mode {
+                                plain: true,
+                                ..Mode::default()
+                            },
+                        );
                     }
                 }
             }
-            if let Some(start) = start {
-                s.filter_us = start.elapsed().as_micros() as u64;
-            }
-        }
-        // Project only during the isolated queue diagnostics. The larger
-        // diagnostic cap includes the 2,760-quad pen without taxing FPS runs.
-        s.projected &= quads.len() <= 8192;
-        if s.projected {
-            let start = Instant::now();
-            let mut runs = self.runs.iter().peekable();
-            let mut areas = [0f64; 4];
-            for (i, q) in quads.iter().enumerate() {
-                let area = screen_fraction(
-                    q.each_ref()
-                        .map(|v| view_projection * Vec3::from_array(v.pos).extend(1.)),
-                );
-                areas[0] += area;
-                let at = i + offset;
-                while runs.peek().is_some_and(|(r, _)| r.end <= at) {
-                    runs.next();
-                }
-                if let Some((r, m)) = runs.peek()
-                    && r.contains(&at)
-                {
-                    if m.skip {
-                        areas[1] += area
-                    }
-                    if m.plain {
-                        areas[2] += area
-                    }
-                    if m.binary {
-                        areas[3] += area
-                    }
-                }
-            }
-            let pixels = f64::from(size[0]) * f64::from(size[1]);
-            [s.input_px, s.skipped_px, s.plain_px, s.binary_px] =
-                areas.map(|a| (a * pixels).round() as u64);
-            s.probe_us = start.elapsed().as_micros() as u64;
         }
     }
 
@@ -300,76 +181,9 @@ impl Probe {
     }
 }
 
-// Clip a convex model face against the actual camera frustum, including when
-// it crosses the near plane. Areas include overlap, before depth/alpha tests.
-// This is a workload estimate, not a count of hardware pixel shader invocations.
-fn screen_fraction(q: [Vec4; 4]) -> f64 {
-    let mut p = [Vec4::ZERO; 16];
-    let mut tmp = p;
-    p[..4].copy_from_slice(&q);
-    let mut count = 4;
-    for plane in [
-        Vec4::Z,
-        Vec4::W - Vec4::Z,
-        Vec4::W + Vec4::X,
-        Vec4::W - Vec4::X,
-        Vec4::W + Vec4::Y,
-        Vec4::W - Vec4::Y,
-    ] {
-        let mut prev = p[count - 1];
-        let mut d = prev.dot(plane);
-        let mut n = 0;
-        for &v in &p[..count] {
-            let next = v.dot(plane);
-            if (next >= 0.) != (d >= 0.) {
-                tmp[n] = prev.lerp(v, d / (d - next));
-                n += 1;
-            }
-            if next >= 0. {
-                tmp[n] = v;
-                n += 1;
-            }
-            prev = v;
-            d = next;
-        }
-        if n < 3 || n > 10 {
-            return 0.;
-        }
-        std::mem::swap(&mut p, &mut tmp);
-        count = n;
-    }
-    let mut prev = p[count - 1];
-    let mut twice_area = 0.0;
-    for &v in &p[..count] {
-        if !(v.w > 0.) {
-            return 0.;
-        }
-        twice_area += (prev.x * v.y - prev.y * v.x) / (prev.w * v.w);
-        prev = v;
-    }
-    if twice_area.is_finite() {
-        f64::from(twice_area.abs().min(8.0)) / 8.0
-    } else {
-        0.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sampled_area_is_clipped_and_double_sided() {
-        let mut q =
-            [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| Vec4::new(x, y, 0.5, 1.));
-        assert_eq!(screen_fraction(q), 1.);
-        assert_eq!(screen_fraction(q.map(|v| v + Vec4::X)), 0.5);
-        assert_eq!(screen_fraction(q.map(|v| v + Vec4::Y * 3.)), 0.);
-        q.reverse();
-        assert_eq!(screen_fraction(q), 1.);
-        assert_eq!(screen_fraction(q.map(|v| v + Vec4::Z * v.x.max(0.))), 0.5);
-        assert_eq!(screen_fraction(q.map(|v| -v)), 0.);
-    }
 
     fn vertex() -> Vertex {
         Vertex {
@@ -389,58 +203,48 @@ mod tests {
             distance: [24., 32.],
         }
     }
-    fn trial(arm: MobArm, r: Range<usize>) -> Probe {
-        Probe::new(
-            r,
-            Some(MobRequest {
-                arm,
-                project: false,
-                fence: false,
-            }),
-        )
-    }
+
     #[test]
-    fn ordinary_play_uses_real_fog_bounds_and_keeps_fog_inside_water_or_blindness() {
+    fn water_and_blindness_keep_fog_when_the_model_reaches_its_start() {
         // Sample an opaque texel so the fog test exercises retained faces.
         let mut vertices = [Vertex {
             uv: [24. / 64., 0.5],
             ..vertex()
         }; 8];
-        for (start, supported, expected) in [
-            (1e9, true, 2),
-            (4., true, 2),
-            (1., true, 0),
-            (1.0001, true, 0),
-            (0., true, 0),
-            (-8., true, 0),
-            (24., false, 0),
+        for (start, fog_available, expected) in [
+            (1e9, true, true),
+            (4., true, true),
+            (1., true, false),
+            (1.0001, true, false),
+            (0., true, false),
+            (-8., true, false),
+            (24., false, false),
         ] {
-            let mut p = Probe::new(0..8, None);
+            let mut p = Plan::new(0..8);
             p.prepare(
                 &vertices,
                 &[],
-                Mat4::IDENTITY,
-                [100, 100],
                 true,
                 false,
                 Some(fog(start)),
-                supported,
+                fog_available,
                 Atlas {
                     image: &mut test_image(),
                     layouts: &mut Layouts::default(),
                 },
             );
-            assert_eq!((p.sample.skipped, p.sample.unfogged), (0, expected));
-            assert!(!p.measuring());
+            for i in 0..2 {
+                let mode = p.mode(i);
+                assert!(mode.binary && !mode.skip);
+                assert_eq!(mode.plain, expected);
+            }
         }
         for z in [2.5, 24., f32::NAN, f32::INFINITY] {
             vertices[7].pos[2] = z;
-            let mut p = Probe::new(0..8, None);
+            let mut p = Plan::new(0..8);
             p.prepare(
                 &vertices,
                 &[],
-                Mat4::IDENTITY,
-                [100, 100],
                 true,
                 false,
                 Some(fog(2.)),
@@ -450,7 +254,10 @@ mod tests {
                     layouts: &mut Layouts::default(),
                 },
             );
-            assert_eq!((p.sample.skipped, p.sample.unfogged), (0, 0));
+            for i in 0..2 {
+                let mode = p.mode(i);
+                assert!(mode.binary && !mode.skip && !mode.plain);
+            }
         }
         vertices[7].pos[2] = 25.;
         let [lo, hi] = bounds(vertices.as_chunks::<4>().0).unwrap();
@@ -511,98 +318,27 @@ mod tests {
     }
 
     #[test]
-    fn timed_baseline_bypasses_all_geometry_checks_and_leaves_the_cache_cold() {
+    fn preparing_again_discards_old_runs_even_if_the_input_is_short() {
+        let mut plan = Plan::new(4..8);
         let mut image = test_image();
         let mut layouts = Layouts::default();
-        let q = [mapped(0); 32];
-        for arm in [MobArm::Baseline, MobArm::Shared] {
-            let mut p = trial(arm, 0..128);
-            p.prepare(
-                q.as_flattened(),
+        for (tile, length) in [(0, 8), (1, 8), (0, 4)] {
+            let faces = [mapped(1), mapped(tile)];
+            plan.prepare(
+                &faces.as_flattened()[..length],
                 &[],
-                Mat4::IDENTITY,
-                [1024, 600],
                 true,
                 false,
-                Some(fog(10.)),
-                true,
+                None,
+                false,
                 Atlas {
                     image: &mut image,
                     layouts: &mut layouts,
                 },
             );
-            assert_eq!(p.sample.input, 32);
-            assert!(!p.sample.projected);
-            if arm == MobArm::Baseline {
-                assert_eq!(layouts.bytes(), 0);
-                assert!(p.runs.is_empty());
-                assert_eq!(
-                    (p.sample.eligible, p.sample.filter_us, p.sample.probe_us),
-                    (0, 0, 0)
-                );
-            } else {
-                assert_eq!(
-                    (p.sample.checked, p.sample.reused, p.sample.skipped),
-                    (32, 0, 32)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn crowd_control_counts_all_faces_and_only_projects_in_diagnostics() {
-        let mut image = test_image();
-        let mut layouts = Layouts::default();
-        let mut q = vec![mapped(1); 46 * 60];
-        let marks: Vec<_> = (0..46).map(|i| (i * 240, u64::from(i) + 1)).collect();
-        let mut projected = None;
-        for diagnostic in [false, true] {
-            for arm in [MobArm::Baseline, MobArm::Shared] {
-                let mut p = Probe::new(
-                    0..q.len() * 4,
-                    Some(MobRequest {
-                        arm,
-                        project: diagnostic,
-                        fence: diagnostic,
-                    }),
-                );
-                p.prepare(
-                    q.as_flattened(),
-                    &marks,
-                    Mat4::IDENTITY,
-                    [1024, 600],
-                    true,
-                    false,
-                    Some(fog(10.)),
-                    true,
-                    Atlas {
-                        image: &mut image,
-                        layouts: &mut layouts,
-                    },
-                );
-                let s = p.sample;
-                assert_eq!((s.input, s.skipped, s.projected), (2760, 0, diagnostic));
-                if diagnostic {
-                    assert!(s.input_px > 0);
-                    assert_eq!(s.input_px, *projected.get_or_insert(s.input_px));
-                } else {
-                    assert_eq!((s.input_px, s.probe_us), (0, 0));
-                }
-                if arm == MobArm::Shared {
-                    assert_eq!(s.layouts, 92);
-                    assert_eq!(
-                        (s.checked, s.reused),
-                        if diagnostic { (0, 2760) } else { (60, 2700) }
-                    );
-                    assert_eq!(p.runs.len(), 1);
-                } else {
-                    assert_eq!((s.layouts, s.checked, s.eligible, s.reused), (0, 0, 0, 0));
-                }
-            }
-            // A pose change must keep the UV cache useful.
-            for v in q.as_flattened_mut() {
-                v.pos[0] += 0.25;
-            }
+            assert_eq!(plan.mode(0), Mode::default());
+            assert_eq!(plan.mode(1).skip, length == 8 && tile == 0);
+            assert_eq!(plan.mode(1).binary, length == 8 && tile == 1);
         }
     }
 
@@ -610,12 +346,10 @@ mod tests {
     fn unknown_sampler_preserves_the_original_faces_and_blending() {
         let q = [mapped(0), mapped(1), mapped(2)];
         for start in [0., 10.] {
-            let mut p = Probe::new(0..12, None);
+            let mut p = Plan::new(0..12);
             p.prepare(
                 q.as_flattened(),
                 &[],
-                Mat4::IDENTITY,
-                [1024, 600],
                 false,
                 true,
                 Some(fog(start)),
@@ -625,11 +359,13 @@ mod tests {
                     layouts: &mut Layouts::default(),
                 },
             );
-            assert_eq!(
-                (p.sample.checked, p.sample.skipped, p.sample.no_blend),
-                (0, 0, 0)
-            );
-            assert_eq!(p.sample.unfogged, if start == 0. { 0 } else { 3 });
+            let expected = Mode {
+                plain: start > 0.,
+                ..Mode::default()
+            };
+            for i in 0..q.len() {
+                assert_eq!(p.mode(i), expected);
+            }
         }
     }
 
@@ -692,12 +428,10 @@ mod tests {
                 marks.push(((q.len() * 4) as u32, (cows + i) as u64));
                 q.extend_from_slice(fish.as_flattened());
             }
-            let mut p = trial(MobArm::Shared, 0..q.len() * 4);
+            let mut p = Plan::new(0..q.len() * 4);
             p.prepare(
                 q.as_flattened(),
                 &marks,
-                Mat4::IDENTITY,
-                [1024, 600],
                 true,
                 false,
                 Some(fog(10.)),
@@ -707,14 +441,12 @@ mod tests {
                     layouts: &mut layouts,
                 },
             );
-            let s = p.sample;
-            assert_eq!((s.skipped, s.unknown, s.no_blend), (0, 0, q.len()));
-            assert_eq!(s.unfogged, q.len());
-            assert_eq!(p.runs.len(), 1);
-            assert_eq!(p.runs[0].0, 0..q.len());
-            if cows == 0 {
-                assert_eq!((s.checked, s.reused), (0, 46 * 48));
-            }
+            let opaque = Mode {
+                skip: false,
+                plain: true,
+                binary: true,
+            };
+            assert_eq!(&p.runs[..], &[(0..q.len(), opaque)]);
         }
     }
 
@@ -740,12 +472,10 @@ mod tests {
                 q[48 + i] = material;
             }
             for start in [0., 10.] {
-                let mut p = trial(MobArm::Shared, 0..q.len() * 4);
+                let mut p = Plan::new(0..q.len() * 4);
                 p.prepare(
                     q.as_flattened(),
                     &[(0, 1), (192, 2), (384, 3)],
-                    Mat4::IDENTITY,
-                    [1024, 600],
                     true,
                     linear,
                     Some(fog(start)),
@@ -755,7 +485,6 @@ mod tests {
                         layouts: &mut layouts,
                     },
                 );
-                assert_eq!((p.sample.no_blend, p.sample.skipped), (96, 1));
                 for i in 0..q.len() {
                     let mode = p.mode(i);
                     assert_eq!(mode.skip, i == 55);
@@ -767,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_play_shares_layouts_across_moving_models_and_invalidates_changed_texels() {
+    fn moving_models_respect_live_opacity_filtering_and_changed_texels() {
         let mut image = test_image();
         let mut layouts = Layouts::default();
         let mut q = [mapped(0); 64];
@@ -783,12 +512,10 @@ mod tests {
             }
         }
         let mut render = |q: &[[Vertex; 4]], image: &mut dx::TileImage, linear| {
-            let mut p = Probe::new(0..q.len() * 4, None);
+            let mut p = Plan::new(0..q.len() * 4);
             p.prepare(
                 q.as_flattened(),
                 &[(0, 8), (128, 17)],
-                Mat4::IDENTITY,
-                [1024, 600],
                 true,
                 linear,
                 Some(fog(5.)),
@@ -801,39 +528,26 @@ mod tests {
             p
         };
         let p = render(&q, &mut image, false);
-        assert!(!p.measuring());
-        assert_eq!(
-            (
-                p.sample.layouts,
-                p.sample.layout_hits,
-                p.sample.checked,
-                p.sample.reused
-            ),
-            (2, 1, 32, 32)
-        );
-        assert_eq!((p.sample.skipped, p.sample.no_blend), (16, 48));
+        for i in 0..q.len() {
+            let mode = p.mode(i);
+            assert_eq!(mode.skip, i % 4 == 0);
+            assert_eq!(mode.binary, !mode.skip);
+            assert_eq!(mode.plain, !mode.skip);
+        }
         q[1][2].color = 0x7f00ff00;
         let p = render(&q, &mut image, true);
-        assert_eq!(
-            (p.sample.checked, p.sample.reused, p.sample.no_blend),
-            (0, 64, 0)
-        );
+        assert!((0..q.len()).all(|i| !p.mode(i).binary));
         assert!(p.mode(0).skip && !p.mode(1).binary && !p.mode(3).binary);
         let p = render(&q, &mut image, false);
-        assert_eq!(p.sample.no_blend, 24);
         assert!(!p.mode(3).binary && p.mode(35).binary);
         q[1][2].color = u32::MAX;
         image.patch(5, 6, 1, 1, &[0, 0, 0, 255]).unwrap();
         let p = render(&q, &mut image, false);
-        assert_eq!(
-            (p.sample.checked, p.sample.reused, p.sample.skipped),
-            (32, 32, 0)
-        );
+        assert!((0..q.len()).all(|i| !p.mode(i).skip && p.mode(i).binary));
         assert!(!p.mode(0).skip && p.mode(0).binary);
         // Same index and eligibility, one changed UV outside the hash input.
         q[4] = mapped(2);
         let p = render(&q, &mut image, false);
-        assert_eq!(p.sample.layout_hits, 1);
         assert!(!p.mode(4).binary && p.mode(36).binary);
         assert!(layouts.bytes() > 0);
     }
@@ -857,12 +571,10 @@ mod tests {
         for linear in [true, false] {
             for start in [0., 10.] {
                 for count in [1, 31, 32, 33, 64, 65, 128, 159, 160, 161] {
-                    let mut shared = trial(MobArm::Shared, 0..count * 4);
+                    let mut shared = Plan::new(0..count * 4);
                     shared.prepare(
                         q.as_flattened(),
                         &[],
-                        Mat4::IDENTITY,
-                        [640, 480],
                         true,
                         linear,
                         Some(fog(start)),
@@ -871,10 +583,6 @@ mod tests {
                             image: &mut image,
                             layouts: &mut layouts,
                         },
-                    );
-                    assert_eq!(
-                        shared.sample.checked + shared.sample.reused,
-                        shared.sample.eligible
                     );
                     let mut expected_modes = Vec::new();
                     let mut all_binary = true;
@@ -904,7 +612,7 @@ mod tests {
 
     #[test]
     fn retained_order_survives_split_sources_style_changes_and_packets() {
-        let mut p = trial(MobArm::Shared, 0..48);
+        let mut p = Plan::new(0..48);
         let skip = Mode {
             skip: true,
             ..Default::default()

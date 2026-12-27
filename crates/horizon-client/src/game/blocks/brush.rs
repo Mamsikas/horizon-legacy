@@ -311,6 +311,8 @@ impl Game<'_> {
     /// `BrushableBlockRenderer`: reveal the item from the first brushed face.
     pub(super) fn brushable_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
         use horizon_assets::item_model::DisplayContext;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let columns = self.dx9_block_model_columns(camera);
         for (key, entity) in self
             .world
             .block_entities
@@ -322,6 +324,10 @@ impl Game<'_> {
             let (Some(item), Some(face)) = (&b.item, b.hit_direction) else {
                 continue;
             };
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if columns.is_some_and(|visible| !visible([key.0, key.1, key.2])) {
+                continue;
+            }
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));
             if at.distance_squared(camera) >= 64.0 * 64.0 {
                 continue;

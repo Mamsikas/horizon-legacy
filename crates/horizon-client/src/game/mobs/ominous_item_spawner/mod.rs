@@ -247,9 +247,15 @@ impl Game<'_> {
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for s in &self.ominous_spawners {
             let at = glam::DVec3::from_array(s.position);
             if at.distance_squared(camera) >= 64.0 * 64.0 {
+                continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(s.position) {
                 continue;
             }
             let state = self.resolve_item(&s.item, DisplayContext::Ground, None, 0);

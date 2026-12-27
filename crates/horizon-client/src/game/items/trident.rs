@@ -1003,10 +1003,16 @@ impl Game<'_> {
                 glam::DVec3::splat(2.0 * HALF),
                 self.view_scale(),
             );
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         let live = self
             .tridents
             .iter()
             .filter_map(|t| {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(t.position.components()) {
+                    return None;
+                }
                 // EntityRenderer.shouldRender; ThrownTridentRenderer grows the box by 1.5. One
                 // only the ray scene's entity layer reaches is its alone (`ray_only`).
                 let sight = self.standing_entity_sight(

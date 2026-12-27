@@ -757,7 +757,12 @@ impl Game<'_> {
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
-        let live = self.dropped.iter().map(|item| {
+        let live = self.dropped.iter();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let live = live.filter(|i| in_terrain(i.position.components()));
+        let live = live.map(|item| {
             let (p, q) = (item.previous, item.position);
             let at = [
                 p.x + (q.x - p.x) * alpha,

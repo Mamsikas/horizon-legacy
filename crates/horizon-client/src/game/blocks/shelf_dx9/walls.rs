@@ -163,7 +163,7 @@ impl Game<'_> {
             probes,
             pass,
             grid,
-            keep: self.dx9_block_model_columns(camera)?,
+            keep: self.dx9_terrain_columns(camera, self.terrain_distance())?,
             camera,
             blocks: SyncOccluder::new(
                 &self.world,

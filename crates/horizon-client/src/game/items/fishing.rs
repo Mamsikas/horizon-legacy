@@ -1349,8 +1349,12 @@ impl Game<'_> {
         self.held().is_some_and(|s| self.is_rod(s))
     }
     /// The hook's position this frame.
-    fn hook_position(&self, alpha: f64) -> Option<glam::DVec3> {
+    fn hook_position(&self, _camera: glam::DVec3, alpha: f64) -> Option<glam::DVec3> {
         let h = self.hook.as_ref()?;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if !self.dx9_entity_sections(_camera)(h.position.components()) {
+            return None;
+        }
         let lerp = |a: f64, b: f64| a + (b - a) * alpha;
         Some(glam::DVec3::new(
             lerp(h.previous.x, h.position.x),
@@ -1362,9 +1366,13 @@ impl Game<'_> {
     /// server tracks), camera-facing half-block quads centred on the hooks.
     pub(super) fn fishing_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
         let hooks: Vec<glam::DVec3> = self
-            .hook_position(alpha)
+            .hook_position(camera, alpha)
             .into_iter()
-            .chain(self.remote_hook_ends(alpha).into_iter().map(|(h, _)| h))
+            .chain(
+                self.remote_hook_ends(camera, alpha)
+                    .into_iter()
+                    .map(|(h, _)| h),
+            )
             .collect();
         if hooks.is_empty() {
             return;
@@ -1411,13 +1419,18 @@ impl Game<'_> {
     /// FishingHookRenderer: each line, 16 black `lines` segments sagging
     /// from a quarter block above the hook to the rod in its owner's hand,
     /// `width` pixels wide (`Window.getAppropriateLineWidth`).
-    pub(super) fn fishing_line(&self, alpha: f64, size: [u32; 2]) -> Vec<Line> {
+    pub(super) fn fishing_line(
+        &self,
+        camera: glam::DVec3,
+        alpha: f64,
+        size: [u32; 2],
+    ) -> Vec<Line> {
         let own = self
-            .hook_position(alpha)
+            .hook_position(camera, alpha)
             .zip(self.rod_hand_position(alpha, size));
         let width = horizon_client::gfx::outline_width(size[0]);
         let mut lines = Vec::new();
-        for (hook, hand) in own.into_iter().chain(self.remote_hook_ends(alpha)) {
+        for (hook, hand) in own.into_iter().chain(self.remote_hook_ends(camera, alpha)) {
             let offset = (hand - (hook + glam::DVec3::new(0.0, 0.25, 0.0))).as_vec3();
             let point = |a: f32| {
                 let y = offset.y * (a * a + a) * 0.5 + 0.25;
@@ -2137,7 +2150,11 @@ impl Game<'_> {
     /// Other players' hooks: the bobber and its line to the owner's hand
     /// (`FishingHookRenderer.getPlayerHandPos` in third person), as
     /// (hook, hand) this frame.
-    fn remote_hook_ends(&self, alpha: f64) -> Vec<(glam::DVec3, glam::DVec3)> {
+    fn remote_hook_ends(
+        &self,
+        _camera: glam::DVec3,
+        alpha: f64,
+    ) -> Vec<(glam::DVec3, glam::DVec3)> {
         let lerp = |a: Vec3, b: Vec3| {
             glam::DVec3::new(
                 a.x + (b.x - a.x) * alpha,
@@ -2145,9 +2162,15 @@ impl Game<'_> {
                 a.z + (b.z - a.z) * alpha,
             )
         };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(_camera);
         self.remote_hooks
             .iter()
             .filter_map(|h| {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(h.position.components()) {
+                    return None;
+                }
                 let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
                 let feet = lerp(owner.previous, owner.position);
                 let body = mod_api::client::camera::lerp(

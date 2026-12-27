@@ -137,20 +137,10 @@ impl Renderer {
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }
-    pub fn stage_dx9_mob_probe(
-        &mut self,
-        range: std::ops::Range<usize>,
-        request: Option<legacy::MobRequest>,
-    ) {
+    pub fn stage_dx9_mobs(&mut self, range: std::ops::Range<usize>) {
         if let Self::D3d9(renderer) = self {
-            renderer.stage_dx9_mob_probe(range, request);
+            renderer.stage_dx9_mobs(range);
         }
-    }
-    pub fn dx9_mob_sample(&self) -> Option<legacy::MobSample> {
-        self.as_d3d9()?.dx9_mob_sample()
-    }
-    pub fn dx9_mob_setup(&self) -> Option<String> {
-        self.as_d3d9()?.dx9_mob_setup()
     }
     pub fn dx9_item_stats(&self) -> legacy::ItemBufferStats {
         self.as_d3d9()

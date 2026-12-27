@@ -1,6 +1,6 @@
 //! Ordered virtual UVs only. One entry can be shared by different entities,
 //! bones, poses, light levels and cameras. A bit represents one source quad.
-use super::{MobSample, Mode, Runs, Vertex, append, dx};
+use super::{Mode, Runs, Vertex, append, dx};
 
 const WIDTH: usize = u32::BITS as usize;
 const SETS: usize = 64;
@@ -64,9 +64,8 @@ fn index(q: &[Quad]) -> usize {
 }
 
 impl Atlas<'_> {
-    fn classify(&mut self, q: &[Quad], eligible: u32, s: &mut MobSample) -> Mask {
+    fn classify(&mut self, q: &[Quad], eligible: u32) -> Mask {
         let cache = &mut *self.layouts;
-        s.layouts += 1;
         if cache.sets.is_empty() && cache.sets.try_reserve_exact(SETS).is_ok() {
             cache.sets.resize_with(SETS, Set::default);
         }
@@ -83,8 +82,6 @@ impl Atlas<'_> {
                         .all(|(quad, key)| coords(quad) == *key)
                 {
                     if self.image.coverage_valid(&mut entry.stamp) {
-                        s.layout_hits += 1;
-                        s.reused += eligible.count_ones() as usize;
                         return entry.mask;
                     }
                     replace = i;
@@ -94,7 +91,7 @@ impl Atlas<'_> {
         }
         let mut stamp = dx::CoverageStamp::default();
         let mut mask = Mask::default();
-        let mut unknown = 0;
+        let mut complete = true;
         for (i, quad) in q.iter().enumerate() {
             let bit = 1 << i;
             if eligible & bit == 0 {
@@ -113,14 +110,10 @@ impl Atlas<'_> {
                         mask.opaque |= bit;
                     }
                 }
-                None => unknown += 1,
+                None => complete = false,
             }
         }
-        s.checked += eligible.count_ones() as usize;
-        s.unknown += unknown;
-        if unknown == 0
-            && let Some(set) = pair
-        {
+        if complete && let Some(set) = pair {
             set.next = replace ^ 1;
             let slot = &mut set.entries[replace];
             if let Some(old) = slot {
@@ -148,7 +141,6 @@ impl Atlas<'_> {
         first: usize,
         plain: bool,
         linear: bool,
-        s: &mut MobSample,
         runs: &mut Runs,
     ) {
         // Disable blending only if every retained ordinary face in this
@@ -183,8 +175,7 @@ impl Atlas<'_> {
                 self.layouts.blocks.push((0, 0));
                 continue;
             }
-            s.eligible += eligible.count_ones() as usize;
-            let mask = self.classify(q, eligible, s);
+            let mask = self.classify(q, eligible);
             let kept = eligible & !mask.empty;
             // Linear filtering can mix zero and full alpha. In that case only
             // an entirely opaque padded texture footprint permits a plain write.
@@ -192,13 +183,6 @@ impl Atlas<'_> {
             no_blend &= kept & !binary == 0;
             retained += kept.count_ones() as usize;
             self.layouts.blocks.push((mask.empty, kept));
-            s.skipped += mask.empty.count_ones() as usize;
-        }
-        if no_blend {
-            s.no_blend += retained;
-        }
-        if plain {
-            s.unfogged += retained;
         }
         let mode = Mode {
             skip: false,

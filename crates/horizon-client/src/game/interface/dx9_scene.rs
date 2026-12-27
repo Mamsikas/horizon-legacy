@@ -1,8 +1,6 @@
 // game-module-cfg: all(windows, feature = "legacy-d3d9")
 //! Counts for a client capture. Geometry counts are after occlusion, before DX9
 //! tile clipping. One-second marks use sums, so a moving scene can be averaged.
-#[path = "dx9_scene/manual.rs"]
-pub(super) mod manual;
 use super::Game;
 use horizon_client::{client_perf::ClientPerf, renderer::ItemBufferStats};
 use std::{collections::HashMap, fmt::Write, ops::Range, sync::Arc};
@@ -190,8 +188,8 @@ metrics!(
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) active: bool,
+    /// Vertex span for the mob face pass, including frames without a capture.
     pub(super) mob_range: Range<usize>,
-    trial: Option<manual::Trial>,
     pub(super) ranges: [Range<usize>; 7],
     pub(super) current: Work,
     sum: Work,
@@ -205,9 +203,6 @@ impl Scene {
         self.active = active;
         self.mob_range = 0..0;
         if active {
-            if let Some(trial) = &mut self.trial {
-                trial.begin_frame();
-            }
             self.ranges = Default::default();
             self.current = Work::default();
         }
@@ -298,12 +293,6 @@ impl Scene {
         self.active = false;
     }
     pub(super) fn flush(&mut self, perf: &mut ClientPerf, now: f64, end: bool) {
-        if let Some(trial) = &mut self.trial {
-            trial.flush(perf, now, end);
-            if end {
-                self.trial = None;
-            }
-        }
         if self.frames > 0 && (end || now - self.last >= 1.) {
             perf.mark(
                 now,
@@ -344,9 +333,6 @@ impl Game<'_> {
             && self.profile.perf.capturing()
             && let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9())
         {
-            if let Some(trial) = &mut s.trial {
-                trial.record(t, &s.current, r.dx9_mob_sample());
-            }
             s.record(r.dx9_item_stats());
             let end = self.profile.perf.window_ends(t);
             s.flush(&mut self.profile.perf, t, end);

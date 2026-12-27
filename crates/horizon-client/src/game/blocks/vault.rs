@@ -243,6 +243,8 @@ impl Game<'_> {
     /// `VaultRenderer`: the display item of every vault near the camera that
     /// shows one, turning above its floor.
     pub(super) fn vault_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let columns = self.dx9_block_model_columns(camera);
         for (key, entity) in self
             .world
             .block_entities
@@ -254,6 +256,10 @@ impl Game<'_> {
             let Some(stack) = &vault.display_item else {
                 continue;
             };
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if columns.is_some_and(|visible| !visible([key.0, key.1, key.2])) {
+                continue;
+            }
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));
             if at.distance_squared(camera) >= 64.0 * 64.0 {
                 continue;

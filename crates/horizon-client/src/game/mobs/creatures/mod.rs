@@ -7903,6 +7903,8 @@ impl Game<'_> {
         let mut mob_walls = None;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let count_mobs = self.dx9_scene.borrow().active;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         // What custom entity model animations read of the frame.
         horizon_client::mobs::cem_anim::set_frame(horizon_client::mobs::cem_anim::Frame {
             time: self.world.game_time as f64 + alpha,
@@ -7957,6 +7959,10 @@ impl Game<'_> {
                     Some(seen) => sight = seen,
                     None => continue,
                 }
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(mob.position.components()) {
+                continue;
             }
             let outline = self.mob_outline(mob).filter(|_| sight.camera);
             // Entity.DATA_SHARED_FLAGS_ID invisible (the flag the invisibility
@@ -8246,13 +8252,8 @@ impl Game<'_> {
             }
             #[cfg(all(windows, feature = "legacy-d3d9"))]
             if count_mobs && mob_input != 0 {
-                let mut scene = self.dx9_scene.borrow_mut();
+                let w = &mut self.dx9_scene.borrow_mut().current;
                 let kept = out.len() - entity_start;
-                if kept != 0 && scene.mob_trial_active() {
-                    let pos = mob.previous.lerp(mob.position, alpha);
-                    scene.note_mob(&mob.kind.id, pos.x - camera.x, pos.z - camera.z);
-                }
-                let w = &mut scene.current;
                 w.mob_cpu_models += 1;
                 w.mob_cpu_vertices += mob_input as u64;
                 if !wall_hidden && kept == 0 {
@@ -8299,7 +8300,10 @@ impl Game<'_> {
         self.mark_motion(out.len(), 0);
         self.elder_apparition_geometry(alpha, out);
         self.spawner_geometry(camera, alpha, out);
-        let live = self.creatures.projectiles.iter().map(|a| {
+        let live = self.creatures.projectiles.iter();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let live = live.filter(|a| in_terrain(a.position.components()));
+        let live = live.map(|a| {
             let at = [
                 a.previous.x + (a.position.x - a.previous.x) * alpha,
                 a.previous.y + (a.position.y - a.previous.y) * alpha,

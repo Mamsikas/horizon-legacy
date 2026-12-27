@@ -5225,23 +5225,6 @@ impl Game<'_> {
         let posed = self.skin_frame.borrow().vertices;
         self.entity_motion_posed.borrow_mut().push(posed);
     }
-    /// ItemEntityRenderer: items bob and spin; blocks render as small cubes.
-    #[cfg(all(windows, feature = "legacy-d3d9"))]
-    fn dx9_block_model_columns(
-        &self,
-        camera: glam::DVec3,
-    ) -> Option<impl Fn([i32; 3]) -> bool + Copy + '_> {
-        if !self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
-            return None;
-        }
-        let near = Renderer::block_model_columns(camera, self.terrain_distance());
-        let chunks = &self.world.chunks;
-        Some(move |pos: [i32; 3]| {
-            let column = (pos[0] >> 4, pos[2] >> 4);
-            near(column.0, column.1) && chunks.contains_key(&column)
-        })
-    }
-
     fn entity_geometry(
         &mut self,
         camera: glam::DVec3,
@@ -5302,12 +5285,18 @@ impl Game<'_> {
             })
         };
         laps.lap("eg_prep");
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for item in &self.dropped {
             if item.fire_ticks > 0
                 && self
                     .stack_can_be_hurt_by(&item.stack, "minecraft:in_fire")
                     .unwrap_or(true)
             {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(item.position.components()) {
+                    continue;
+                }
                 let at = item.previous.lerp(item.position, alpha);
                 if !fire_visible([at.x, at.y, at.z], 0.25, 0.25) {
                     continue;
@@ -5331,6 +5320,10 @@ impl Game<'_> {
         laps.lap("eg_fire_items");
         for stand in &self.armor_stands {
             if stand.fire_ticks > 0 && !stand.marker {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(stand.position.components()) {
+                    continue;
+                }
                 let scale = if stand.small { 0.5 } else { 1.0 };
                 let at = stand.render_position(alpha);
                 if !fire_visible([at.x, at.y, at.z], 0.5 * scale, 1.975 * scale) {
@@ -5383,10 +5376,16 @@ impl Game<'_> {
             self.dx9_scene.get_mut().mob_range = mob_start..out.len();
         }
         self.mark_motion(out.len(), 0);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for m in self.drawn_mobs() {
             // Blaze.isOnFire: a charged blaze burns.
             let blazing = m.species() == horizon_client::mobs::Species::Blaze && m.extra.flag;
             if (m.is_on_fire() || blazing) && !m.removed {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(m.position.components()) {
+                    continue;
+                }
                 let at = m.previous.lerp(m.position, alpha);
                 if !fire_visible([at.x, at.y, at.z], m.width(), m.height()) {
                     continue;
@@ -5486,22 +5485,36 @@ impl Game<'_> {
                     p.z + (q.z - p.z) * a,
                 )
             };
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            let in_terrain = self.dx9_entity_sections(camera);
+            #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+            let in_terrain = |_: [f64; 3]| true;
+            let mobs = self
+                .drawn_mobs()
+                .filter(|m| in_terrain(m.position.components()));
             let mut casters: Vec<(glam::DVec3, f32, f32)> =
-                horizon_client::shadows::mob_casters(self.drawn_mobs(), a).collect();
+                horizon_client::shadows::mob_casters(mobs, a).collect();
             let item = horizon_client::shadows::shadow_params("minecraft:item");
             casters.extend(
                 self.dropped
                     .iter()
+                    .filter(|i| in_terrain(i.position.components()))
                     .map(|i| (lerp(i.previous, i.position), item.0, item.1)),
             );
             let orb = horizon_client::shadows::shadow_params("minecraft:experience_orb");
             casters.extend(
                 self.orbs
                     .iter()
+                    .filter(|o| in_terrain(o.position.components()))
                     .map(|o| (lerp(o.previous, o.position), orb.0, orb.1)),
             );
             // Text, block and item displays (DisplayRenderer's shadow radius).
-            casters.extend(self.text_displays.values().filter_map(|d| d.shadow(a)));
+            casters.extend(
+                self.text_displays
+                    .values()
+                    .filter(|d| in_terrain(d.position().to_array()))
+                    .filter_map(|d| d.shadow(a)),
+            );
             // Packs may move vertices or draw from another view.
             let shadow_view = self
                 .view_frustum
@@ -5792,7 +5805,12 @@ impl Game<'_> {
         let orb_view = billboard_frustum
             .as_ref()
             .filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
-        let live = self.orbs.iter().map(|o| {
+        let live = self.orbs.iter();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let live = live.filter(|o| in_terrain(o.position.components()));
+        let live = live.map(|o| {
             let at = [
                 o.previous.x + (o.position.x - o.previous.x) * alpha,
                 o.previous.y + (o.position.y - o.previous.y) * alpha,
@@ -5813,6 +5831,10 @@ impl Game<'_> {
         let tables = &self.pack.context.tables;
         let falling_forward = self.camera_orientation() * -glam::Vec3::Z;
         for f in &self.falling {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(f.position.components()) {
+                continue;
+            }
             let p = f.model_origin(alpha, |state, x, z| tables.offset(state, x, z)) - camera;
             let o = p.as_vec3();
             // Only rear-origin models pay for the envelope/depth check. The
@@ -6043,7 +6065,7 @@ impl Game<'_> {
         let world = &self.world;
         let particle_mode = self.settings.horizon.particle_culling;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let in_columns = self.dx9_block_model_columns(camera);
+        let in_columns = self.dx9_terrain_columns(camera, self.terrain_distance());
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let keep = |pos| in_columns.is_none_or(|visible| visible(pos));
         #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -8365,7 +8387,7 @@ impl Game<'_> {
         pr.lap("pr_environment");
         // FishingHookRenderer's line, then DebugRenderer: chunk borders and
         // hitboxes (F3+G, F3+B).
-        let mut lines = self.fishing_line(alpha, size);
+        let mut lines = self.fishing_line(camera, alpha, size);
         let mut g = self.debug_gizmos(alpha as f32, camera.to_array());
         self.studio_camera_path(&mut g);
         lines.extend(g.lines);
@@ -8959,7 +8981,7 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 {
                     let scene = self.dx9_scene.get_mut();
-                    renderer.stage_dx9_mob_probe(scene.mob_range.clone(), scene.mob_request());
+                    renderer.stage_dx9_mobs(scene.mob_range.clone());
                     renderer.stage_dx9_shelves(
                         &mut self.dx9_shelves.get_mut().draws,
                         scene.active.then(|| scene.ranges.clone()),

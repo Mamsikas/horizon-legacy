@@ -3546,6 +3546,10 @@ impl Game<'_> {
         let (Some(d), Some(model)) = (self.dragon.as_ref(), self.dragon_model.as_ref()) else {
             return;
         };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if !self.dx9_entity_sections(camera)(d.position.components()) {
+            return;
+        }
         let a = alpha as f32;
         let sprite = |n: &str| {
             self.gui
@@ -3831,12 +3835,18 @@ impl Game<'_> {
         let forward = glam::DVec3::from_array(super::view_vector(self.yaw, self.pitch));
         let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for b in self
             .creatures
             .projectiles
             .iter()
             .filter(|p| p.kind == horizon_client::projectiles::ProjectileKind::DragonFireball)
         {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(b.position.components()) {
+                continue;
+            }
             let p = glam::DVec3::new(
                 b.previous.x + (b.position.x - b.previous.x) * alpha,
                 b.previous.y + (b.position.y - b.previous.y) * alpha,

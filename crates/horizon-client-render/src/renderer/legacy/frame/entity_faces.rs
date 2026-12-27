@@ -10,7 +10,7 @@ const MAX_HISTORY: usize = 4096;
 #[derive(Default)]
 pub(in crate::renderer::legacy) struct FaceCache {
     pub(super) flat: super::flat_faces::Cache,
-    pub(in crate::renderer::legacy) layouts: super::mob_probe::Layouts,
+    pub(in crate::renderer::legacy) layouts: super::mob_faces::Layouts,
     entries: Vec<Option<Face>>,
     history: Vec<Option<Face>>,
 }

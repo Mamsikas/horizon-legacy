@@ -141,7 +141,8 @@ fn bounds(min: f32, max: f32, extent: u32) -> Option<(u32, u32)> {
 }
 
 impl TileImage {
-    pub fn transparent_face(&mut self, uv: [[f32; 2]; 4]) -> Option<bool> {
+    #[cfg(test)]
+    fn transparent_face(&mut self, uv: [[f32; 2]; 4]) -> Option<bool> {
         self.mob_face_coverage(uv).map(|flags| flags.0)
     }
 
@@ -352,7 +353,7 @@ mod tests {
     #[test]
     fn summed_tiles_match_brute_force_through_seams_windows_and_patches() {
         let mut data = vec![0u8; 32 * 32 * 4];
-        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+        for (i, p) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[0] = 255;
             p[3] = if (i / 32) < 16 { 255 } else { 0 };
         }

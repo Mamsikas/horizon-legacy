@@ -1663,7 +1663,8 @@ impl Game<'_> {
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
-        // The stands' models posed on the GPU path (`mobs::skin`), when it runs this frame.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut walls = if self.armor_stands.is_empty() {
             None
@@ -1678,6 +1679,7 @@ impl Game<'_> {
                 horizon_client::spans::guard("eg_armor_stands"),
             )
         });
+        // The stands' models posed on the GPU path (`mobs::skin`), when it runs this frame.
         let skinning = self.skinning();
         for a in self
             .armor_stands
@@ -1713,6 +1715,10 @@ impl Game<'_> {
             ) else {
                 continue;
             };
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(a.position.components()) {
+                continue;
+            }
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(a, alpha));
             if culling.hides_entity() {
                 continue;

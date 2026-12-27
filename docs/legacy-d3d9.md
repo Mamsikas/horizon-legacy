@@ -552,248 +552,51 @@ For the original comparisons see the
 and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
 The paired hardware measurements used the identified test revisions.
 
-### DX9 close-up mob trial
+### Entity distance on DX9
 
-On the GMA3150 the original 23 December capture fell from 58.55 to 22.89
-and recovered to 59.63 FPS with one submitted mob and 960 source vertices
-per frame. Its presentation span included the final EndScene.
+Java 26.3 checks the owner's current block position in
+`LevelExtractor.isEntityVisible`. Use the camera column and the effective
+render distance, capped by the server. The streaming margin and far LODs
+do not extend the entity view. Use the terrain walk's
+`ChunkTrackingView.isInViewDistance` rule, including its diagonal edges.
+Inside build height the column must still be loaded and the section must
+have a resident mesh, including a completed empty section. DX9 has no
+section fade. Outside build height vanilla bypasses the section check.
 
-The 25 December manual runs used `38b1945781`, SWVP, 1024×600 RGB565,
-exclusive immediate presentation, point filtering and two chunks. A drew
-the original model and B skipped faces with a fully transparent texture
-footprint. All 7,292 frames were presented. The same mob was present
-through each run. These are the stable portions of the close views, using
-the common interval from second 10 to second 19. Area is the sum of
-projected quad areas in units of the world render target, before depth and
-alpha tests. It counts overlapping surfaces.
+Keep each type's own distance and frustum tests. Interpolate for drawing
+after selecting the section. An invisible armour stand's equipment,
+name and fire follow its owner. Wall occlusion is independent of this
+test in Off, Sync and Async. Block-owned items, including campfire and
+vault contents and spawner previews, follow the block model column.
+This affects rendering only. Server tracking, simulation and interaction
+are unchanged.
 
-| Model | Arm | Blocks | Source → submitted faces | Area before → after | FPS | Present ms | CPU in Present ms |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Villager | A | 0.986 | 240 → 240 | 5.55 → 5.55 | 31.8 | 19.2 | 0.3 |
-| Villager | B | 0.682 | 240 → 116 | 11.35 → 4.61 | 35.4 | 15.7 | 0.6 |
-| Cow | A | 0.991 | 60 → 60 | 1.78 → 1.78 | 58.0 | 6.5 | 0.3 |
-| Cow | B | 1.108 | 60 → 60 | 1.33 → 1.33 | 64.9 | 3.5 | 0.6 |
+Check both sides of a chunk boundary facing a building. Strafe within
+the same column, turn in place and step across it. Repeat with a larger
+radius and a server cap. A stand in an excluded column must never appear
+on its own. After the column enters view, test its contents through an
+opening and behind a solid wall.
 
-The different distances preclude a direct speedup estimate. EndScene
-averaged under 0.01 ms. Each close view used a single dynamic draw.
-For a villager at 3.443 blocks, A and B averaged 81.2 and 80.3 FPS
-respectively (seconds 23–29 of A and 1–4 of B). In B the alpha check
-cost about 0.21 ms there. Results from one villager do not quantify
-village throughput.
+### Close-up mob rendering
 
-A descriptive fit across the four captures gives about 3.7 ms more
-frame time per additional screen of submitted area. This uses 87
-one-second bins, excluding the first and last full seconds and bins
-where sampled area varied by more than 0.2 screens. These repeated
-observations of a few views point to pixel cost but cannot establish
-hardware execution time or identify a driver wait.
+Both VP paths reuse texture alpha classifications across ordinary mob
+faces. The atlas caches padded footprints and groups of up to 32 ordered
+quads. Each of 64 sets holds two groups. A hit requires identical UV
+bits and eligible faces. Atlas edits invalidate the affected groups.
+Pose, light and camera movement can change between hits. Vertex opacity,
+filtering and both fog curves are checked on the current frame.
 
-#### Fixed-view results on 26 December
+Skip only fully transparent footprints. Constant U or V on a thin part
+still samples the padded area. Disable blending only when every retained
+ordinary face of the model permits it. Fractional alpha, uncertain
+coverage or faded vertices keep blending for the full model. This keeps
+thin fins from splitting adjacent compatible draws. Preserve the alpha
+test, overlays, draw order, source indices and packet boundaries.
 
-Build `0a2efff3aa` on GMA3150, SWVP, 1024×600 RGB565, point filtering,
-fog disabled, immediate presentation. Each row is a separate fixed view.
-The source geometry, horizontal distance to the nearest mob and sampled
-input area were constant within each recording. All 8,874 frames were
-presented. FPS below is 1000 divided by the median of four steady
-window means in milliseconds, omitting the first 300 ms of each
-1.5-second window and the separate five-second queue diagnostic.
-
-| Nearest mob | Mobs | Projected screens | A | B | C | D | E |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Villager 0.677 | 1 | 9.436 | 19.95 | 33.54 | 37.28 | 52.34 | 56.77 |
-| Villager 3.461 | 2 | 0.491 | 81.14 | 83.18 | 82.88 | 81.93 | 82.62 |
-| Cow 0.958 | 1 | 1.044 | 59.95 | 60.27 | 70.80 | 69.05 | 70.59 |
-| Villager 2.544 | 2 | 0.035 | 68.20 | 67.89 | 68.25 | 67.27 | 66.87 |
-
-In the first view E removed 124 of 240 quads, reducing projected area
-from 5,797,222 to 2,731,165 pixels before depth and alpha tests. A and E
-each used one dynamic draw. Mean Present fell from 36.25 to 4.97 ms
-while CPU inside Present averaged 0.33 and 0.46 ms. This is consistent
-with pressure on pixel processing and the presentation queue. The first
-event failed during the prior-work drain in that view. Its status did
-not distinguish a 120 ms timeout from a driver error, so this capture
-cannot supply an isolated GPU duration. The other three captures
-completed 15 event sequences each.
-
-The cow had no empty faces. In the last view the 124 empty faces saved
-zero projected pixels. E still spent 0.17 ms in the filter versus 0.06
-ms for C. One slow E window affected this comparison. The small
-differences need a repeat before drawing conclusions about small models.
-
-#### Follow-up on 26 December
-
-Build `847ade2c86` used the same GMA3150 setup and a frozen world.
-Each capture held one model, distance and sampled input projection
-constant. All 9,702 frames and 48 event sequences completed. The FPS
-statistic is the same as above with four two-second windows per arm.
-The last two columns show the median dynamic pass duration plus event
-tail less the empty control, with three isolated sequences per arm.
-These include driver costs and the other dynamic objects in that draw list.
-
-| Model | Blocks | A | C | E | F | A ms | F ms |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Villager | 0.843 | 25.64 | 44.87 | 67.50 | 67.14 | 31.24 | 5.86 |
-| Cow | 0.964 | 54.04 | 67.06 | 69.38 | 68.52 | 8.61 | 3.47 |
-| Villager | 4.450 | 82.71 | 83.36 | 86.09 | 82.94 | 2.13 | 1.23 |
-| Cow | 5.178 | 72.79 | 71.90 | 72.03 | 71.32 | 0.96 | 0.91 |
-
-F declined the alpha checks on both distant models. E still removed
-124 of 240 villager faces there. For the cow E checked 60 faces and
-removed none. The cow views also contained 240 live block vertices.
-The dynamic pass took one draw in A and two in C, E and F. The small
-FPS deficit in the distant cow view needs a follow-up with shared
-layouts and preserved batching. No real-route conclusion follows
-from these fixed views.
-
-#### Shared layout and draw comparison on 26 December
-
-Build `a299af3fe1`, GMA3150 SWVP, Chell 1.8b, 1024×600 RGB565,
-point filtering, immediate presentation, two chunks, fog disabled.
-All 13,265 frames were presented and all 75 isolated event sequences
-completed. Each 45-second capture alternated A/E/F/G/H for 40 seconds.
-The FPS statistic uses the median of four steady window means in ms
-converted to FPS, excluding the first 300 ms of each two-second
-window and all five seconds of queue diagnostics.
-
-| Arm | Rendering path |
-|---|---|
-| A | Original full mob shader |
-| B | Skip proven empty faces, caching the alpha classification |
-| C | Use the equivalent unfogged shader when both fog contributions are zero |
-| D | B and C together |
-| E | D plus opaque writes for proven binary samples, keeping alpha testing |
-| F | Select the extra alpha checks per model, keeping C's fog proof |
-| G | Share the alpha classification of ordered groups of faces |
-| H | G plus preserve compatible batches across shader and blend changes |
-
-| View | A | E | F | G | H |
-|---|---:|---:|---:|---:|---:|
-| Villager 0.689 blocks | 17.36 | 57.66 | 57.34 | 57.53 | 53.25 |
-| Cow 0.882 blocks | 50.65 | 68.37 | 68.40 | 68.76 | 60.37 |
-| Villager 4.974 blocks | 74.58 | 76.09 | 75.19 | 76.14 | 76.11 |
-| Cow 5.857 blocks plus a panda | 87.28 | 86.81 | 88.97 | 89.00 | 88.26 |
-| Pen, 46 moving cows | 24.36 | 24.45 | 24.65 | 24.58 | 24.41 |
-
-In the first view G removed 124 of 240 villager faces, reducing
-projected area from 6,411,205 to 2,611,808 pixels. Mean Present fell
-from 41.29 to 2.78 ms. Across seconds 10–16 several CPU stages slowed
-down together in H, G and F. G's four windows were 57.3, 39.9, 57.8
-and 57.7 FPS. Pooling all G steady frames gives 53.18 FPS. No
-individual window was discarded.
-
-Keep G as the candidate. E and G sent the same vertex and draw counts in
-these scenes. G reduced the median window cost of the villager
-filter from 145 to 79 microseconds in the close view and from 140
-to 74 in the distant view. F missed the distant villager savings.
-H joined a mob to 240 live block vertices in both close views.
-The shared draw had to allow alpha blending again. One draw cost
-more frame time than two. The fourth view did not reproduce the
-previous distant cow and live block combination.
-
-In the pen G hit all 20,148 layout lookups over its 219 frames, reusing
-604,440 face results. The cache was already warm during ordinary play.
-No cow faces were entirely transparent. The source area in this view was
-unavailable because v4 capped projection at 2,048 quads. Pooling
-steady frames gives 24.36 FPS for A and 24.34 for G. Stock A spent
-0.459 ms per frame counting eligible faces. The mean G filter plus
-dynamic pass cost 5.653 ms versus 5.634 ms for A's dynamic pass
-alone. The earlier pen comparison does not establish a gain or
-rule out a small regression. The v5 control removes the A scan.
-
-#### Pen control and thin model parts
-
-Build `ebc9a80f7b` recorded all 3,130 frames on the same GMA3150.
-In the twelve paired windows A averaged 25.79 FPS and G 25.53.
-The last pair included a system CPU spike and simultaneous slowdowns
-in terrain, GUI and ticks. Excluding that whole pair gives 25.80 and
-25.83 FPS. The pen showed no clear throughput change.
-
-With only the 46 cows, G used one dynamic draw. In all 55 steady G
-frames with one additional salmon, the pass used 20 draws. Of the
-48 additional faces 20 had unknown alpha. The old footprint check
-rejected a constant U or V, splitting the five flat fins between
-blended and unblended runs and preventing reuse of both layout blocks.
-Replaying this pattern with synthetic single-page geometry produced
-20 state runs for one fish and 920 for 46 consecutive fish. The new
-path produces one run in both cases. These are CPU checks of the
-planned runs. Verify actual draws and frame times on hardware.
-
-#### Stock and shared control
-
-Run `/profiler start client mob_compare` for 122 seconds with a fixed
-camera. Use the moving herd to check throughput. Preserve settings
-and leave the FPS limit above the measured rate. Manual `mob_a` and
-`mob_g` commands run until `/profiler stop` without blocking queries.
-Ordinary play on this test branch uses G on SWVP and HWVP.
-
-G has no screen size threshold. It splits the existing entity spans into groups of up to 32 quads, using one bit per face. The two-way
-cache has 64 sets. An index suggests candidates and a hit requires
-the exact UV bits of all corners and the same eligible faces. Reuse
-survives movement and changes to lighting, pose and vertex tint.
-Every draw checks live vertex alpha, texture filtering and both fog
-curves. Each cached entry tracks the original atlas tiles of its padded
-footprints. A patch to any of those tiles forces a fresh classification.
-Replacing the atlas releases its cache. Unknown results use the ordinary
-alpha path and incomplete groups are left uncached.
-
-Constant U or V uses the same padded atlas footprint, including both
-sides of a tile boundary. UV width alone never proves that geometry
-is invisible. G disables blending only if every retained ordinary face
-of the model permits it. A fractional sample, unknown footprint or
-faded vertex keeps blending for that model's ordinary faces, including
-earlier blocks. Empty-face removal and fog selection remain independent.
-This preserves the original order and alpha test. Distinct pages,
-overlays and fog states can still require separate draws.
-
-G uses each model's bounds and the terrain shader's conservative
-margin to prove both fog contributions inactive. The bounds reduction
-now uses packed float min/max and rejects non-finite positions. If a
-fog curve may contribute or the shader is unavailable, the original fog
-program remains active. Check water, blindness and distance fog.
-The batch merging experiment and the projected size threshold are removed.
-
-The first 120 seconds repeat AGGA GAAG three times. Each arm gets
-twelve five-second windows. Compare shown frames with `steady=1`,
-starting 400 ms into each window. The last two seconds isolate the
-queue, first G then A, with up to three event sequences per arm.
-Expect possible brief stalls in this tail. Exclude it from FPS.
-
-The `.hzperf` file contains `DX9 mob start`, `frames` and `stop` marks.
-Version 5 lists all columns in the start mark. Frame rows are
-comma-separated with a semicolon terminator. Arm IDs remain 0 (A)
-and 6 (G). The stop mark maps one-based nearest mob IDs to registry
-names. `submitted` counts submissions by registry ID across recorded
-frames, in dictionary order. Zero is the unknown ID, counted separately
-in `submitted_other`. Distance is horizontal from the camera in
-thousandths of a block.
-
-- `input` counts source quads. A bypasses the eligibility scan, so its
-  `eligible=0` means unmeasured. In G, `eligible` counts ordinary
-  supported faces, `checked` counts individual texture lookups and
-  `reused` counts those avoided. `layouts` and `layout_hits` count
-  requested and reused groups. `unknown` keeps the normal alpha path.
-  `skipped` requires a clear padded footprint. `unfogged` and
-  `no_blend` count retained faces using each specialization.
-  Fog starts are raw f32 bits. `fog_available` checks both shader objects.
-- Only the diagnostic tail requests projection, up to 8,192 source
-  quads. Where `projected=1`, `in_px`, `skip_px`, `plain_px` and
-  `binary_px` sum clipped source, skipped, unfogged and unblended
-  face areas. The last two may overlap. A zero without projection
-  provides no area measurement.
-- `dynamic_us` and draw counts cover the shared dynamic pass. Filter
-  and projection timers precede that pass. `encode_us` includes them.
-- `present_us` measures swap-chain Present separately from `end_scene_us`.
-  Average `present_cpu_us` over many frames because thread CPU accounting
-  is coarse. An unavailable reading is encoded as `u64::MAX`.
-- For `fence_status=5`, `prior_us` drains preceding work, `empty_us`
-  measures an empty event and `tail_us` waits after dynamic submission.
-  Compare the sum of dynamic submission and tail against the empty
-  control. These intervals include driver, scheduling and query costs.
-  Status 0 means no attempt, 1 unavailable, and 2, 3 or 4 an incomplete
-  prior, empty or tail event. API errors stop probing. Status 12, 13 or
-  14 indicates expiration of the shared 240 ms polling deadline at that
-  stage. Record the elapsed wait and skip further events for that arm
-  only. Ordinary play and timed windows do not issue these events.
+Select the unfogged shader only when it exists and both fog curves are
+inactive throughout the model bounds. Verify water, blindness, distance
+fog, atlas edits and resource reloads. Check a villager and a cow close
+to the camera, then a mixed herd and a school of fish.
 
 ## Build, CI and validation
 

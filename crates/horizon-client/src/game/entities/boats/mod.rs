@@ -1667,7 +1667,13 @@ impl Game<'_> {
             glam::DVec3::new(WIDTH, HEIGHT, WIDTH),
             self.view_scale(),
         );
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for b in &self.boats {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(b.position.components()) {
+                continue;
+            }
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(b.id) {
                 continue;
