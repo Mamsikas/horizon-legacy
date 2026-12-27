@@ -12,8 +12,8 @@ pub(super) const SHADOW_BATCH: usize = 1;
 pub(super) const MAX_RECLAIM: usize = 4;
 pub(super) const RECLAIM_BYTES: usize = 256 << 10;
 
-// Walk 11 had visibility changes ~5 s before a large demand burst. Allow
-// several section crossings, but never pin a buffer against normal LRU.
+// Walk 12 used this grace period. Walk 13 keeps the same byte allowance
+// and measures returns beyond the old deadline.
 const HOLD_MS: u64 = 8000;
 
 fn hold_limit(mesh_budget: u64) -> u64 {
@@ -36,6 +36,7 @@ pub(super) enum GpuHistory {
     Fresh,
     Held(Instant),
     Pruned,
+    Expired,
     Evicted,
     Reset,
 }
@@ -50,8 +51,10 @@ impl GpuHistory {
             _ => now,
         };
         if now.duration_since(since) >= Duration::from_millis(HOLD_MS) {
+            *self = Self::Expired;
             s.held_expired_bytes += bytes;
         } else if bytes > *room {
+            *self = Self::Pruned;
             s.held_denied_bytes += bytes;
         } else {
             *room -= bytes;
@@ -60,19 +63,26 @@ impl GpuHistory {
             s.held_bytes += bytes;
             return true;
         }
-        *self = Self::Pruned;
         s.prune_bytes += bytes;
         false
     }
-    pub fn returned(&mut self, bytes: u64, s: &mut Sample) {
-        if matches!(self, Self::Held(_)) {
+    pub fn returned(&mut self, now: Instant, bytes: u64, s: &mut Sample) {
+        if let Self::Held(since) = *self {
+            if now.duration_since(since) >= Duration::from_millis(HOLD_MS) {
+                s.held_late_return_bytes += bytes;
+            }
             s.held_return_bytes += bytes;
             *self = Self::Fresh;
         }
     }
     pub fn demand(self, bytes: u64, s: &mut Sample) {
         match self {
-            Self::Pruned => s.demand_pruned_bytes += bytes,
+            Self::Expired | Self::Pruned => {
+                s.demand_pruned_bytes += bytes;
+                if matches!(self, Self::Expired) {
+                    s.demand_expired_bytes += bytes;
+                }
+            }
             Self::Evicted => s.demand_evicted_bytes += bytes,
             Self::Reset => s.demand_reset_bytes += bytes,
             _ => s.demand_other_bytes += bytes,
@@ -80,7 +90,51 @@ impl GpuHistory {
     }
 }
 
+// Scratch for a single visibility census. Store only keys and weights, never
+// an extra reference to a section, its CPU shadow or the underlying DX9 page.
+#[derive(Default)]
+pub(super) struct HiddenSet {
+    items: Vec<(Instant, SectionKey, u64)>,
+    bytes: u64,
+}
+
+impl HiddenSet {
+    pub fn observe(&mut self, key: SectionKey, mark: &mut GpuHistory, now: Instant, bytes: u64) {
+        let since = match *mark {
+            GpuHistory::Held(start) => start,
+            _ => now,
+        };
+        *mark = GpuHistory::Held(since);
+        self.bytes += bytes;
+        self.items.push((since, key, bytes));
+    }
+
+    // No ordering work when everything fits. Under pressure, reclaim the
+    // oldest hidden intervals first. Ties are independent of dense slot order.
+    pub fn trim(&mut self, room: u64, s: &mut Sample, release: &mut Vec<SectionKey>) {
+        let prior = release.len();
+        if self.bytes > room {
+            s.held_overflow_scans += 1;
+            self.items.sort_unstable();
+            for &(_, key, bytes) in &self.items {
+                if self.bytes <= room {
+                    break;
+                }
+                self.bytes -= bytes;
+                s.held_denied_bytes += bytes;
+                s.prune_bytes += bytes;
+                release.push(key);
+            }
+        }
+        s.held_n += (self.items.len() - (release.len() - prior)) as u64;
+        s.held_bytes += self.bytes;
+        self.bytes = 0;
+        self.items.clear();
+    }
+}
+
 pub(super) struct Run {
+    pub pressure_hold: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -186,6 +240,7 @@ impl Latency {
 
 pub(super) struct Trial {
     pub latency: Latency,
+    pub hidden: HiddenSet,
     budget: Arc<dx::ShadowBudget>,
     // Only live, retained revisions. No independent ownership of mesh payloads.
     pub retained: BTreeMap<u64, SectionKey>,
@@ -202,6 +257,7 @@ impl Default for Trial {
             budget: Arc::new(dx::ShadowBudget::new(SHADOW_LIMIT)),
             retained: BTreeMap::new(),
             latency: Latency::default(),
+            hidden: HiddenSet::default(),
             run: None,
             frame: None,
             live_encoded_bytes: 0,
@@ -216,7 +272,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 167] { [$(self.$key),+] }
+            fn values(self) -> [u64; 171] { [$(self.$key),+] }
         }
     };
 }
@@ -389,6 +445,10 @@ sample!(
     vb_compact_us,
     vb_prefetch_us,
     vb_demand_us,
+    held_late_return_bytes,
+    held_overflow_scans,
+    demand_expired_bytes,
+    prefetch_expired_bytes,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -458,17 +518,15 @@ impl Renderer {
             .atlas
             .set_walk_pages(active.then_some(true), active, active, active);
         self.chunks.latency = Latency::default();
+        self.chunks.hidden = HiddenSet::default();
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
                 // Only the Atom walks showed repeatable latency savings from early credit.
                 // Keep admission identical within each pair.
                 ready_charge: self.device.caps.software_vertices,
-                hold_limit: if mode == ChunkArm::Keep {
-                    hold_limit(self.mesh_budget)
-                } else {
-                    0
-                },
+                hold_limit: hold_limit(self.mesh_budget),
+                pressure_hold: mode == ChunkArm::Keep,
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
@@ -487,13 +545,18 @@ impl Renderer {
         let active = self.chunks.run.is_some();
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
         let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
+        let hold_policy = match self.chunks.run.as_deref() {
+            Some(run) if run.pressure_hold => "pressure",
+            Some(_) => "timed",
+            None => "off",
+        };
         let (delivery, policy) = if active {
             ("stream", "retain")
         } else {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -512,9 +575,9 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 167] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 171] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 167];
+            return [0; 171];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -614,6 +677,59 @@ mod tests {
         assert_eq!((s.held_expired_bytes, s.prune_bytes), (60, 110));
         mark.demand(60, &mut s);
         assert_eq!(s.demand_pruned_bytes, 60);
+        assert_eq!(s.demand_expired_bytes, 60);
+        next.demand(50, &mut s);
+        assert_eq!((s.demand_pruned_bytes, s.demand_expired_bytes), (110, 60));
+    }
+
+    #[test]
+    fn pressure_hold_preserves_age_and_releases_oldest_only_on_overflow() {
+        let t = Instant::now();
+        let late = t + Duration::from_secs(20);
+        let mut set = HiddenSet::default();
+        let mut old = GpuHistory::default();
+        let mut recent = GpuHistory::default();
+        let mut release = vec![(0, 0, 0)]; // another section already exceeded the entire quota
+        let mut s = Sample::default();
+        set.observe((3, 0, 0), &mut old, t, 60);
+        set.trim(60, &mut s, &mut release);
+        assert_eq!((s.held_n, s.held_bytes, s.held_overflow_scans), (1, 60, 0));
+
+        let mut s = Sample::default();
+        set.observe((1, 0, 0), &mut recent, late, 40);
+        set.observe((3, 0, 0), &mut old, late, 60);
+        set.trim(99, &mut s, &mut release);
+        assert_eq!(release, [(0, 0, 0), (3, 0, 0)]);
+        assert_eq!((s.held_n, s.held_bytes, s.held_overflow_scans), (1, 40, 1));
+        assert_eq!(
+            (s.prune_bytes, s.held_denied_bytes, s.held_expired_bytes),
+            (60, 60, 0)
+        );
+        assert!(set.items.is_empty());
+        assert_eq!(set.bytes, 0);
+    }
+
+    #[test]
+    fn pressure_hold_can_return_after_the_old_deadline() {
+        let mut set = HiddenSet::default();
+        let mut s = Sample::default();
+        let mut history = GpuHistory::default();
+        let t = Instant::now();
+        let mut release = Vec::new();
+        for seconds in [0, 8, 30] {
+            set.observe(
+                (0, 0, 1),
+                &mut history,
+                t + Duration::from_secs(seconds),
+                80,
+            );
+            set.trim(100, &mut s, &mut release);
+            assert!(release.is_empty());
+        }
+        history.returned(t + Duration::from_secs(31), 80, &mut s);
+        history.returned(t + Duration::from_secs(32), 80, &mut s);
+        assert_eq!((s.held_late_return_bytes, s.held_return_bytes), (80, 80));
+        assert!(matches!(history, GpuHistory::Fresh));
     }
 
     #[test]
@@ -623,8 +739,8 @@ mod tests {
         let mut s = Sample::default();
         let mut room = 300;
         assert!(mark.keep(t, 100, &mut room, &mut s));
-        mark.returned(100, &mut s);
-        mark.returned(100, &mut s);
+        mark.returned(t, 100, &mut s);
+        mark.returned(t, 100, &mut s);
         assert_eq!(s.held_return_bytes, 100);
         assert!(mark.keep(t + Duration::from_secs(10), 100, &mut room, &mut s));
         GpuHistory::default().demand(50, &mut s);

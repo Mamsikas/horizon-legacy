@@ -7,9 +7,9 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Release hidden terrain at the next visibility census.
+    /// Use the eight-second visibility grace from Walk 12.
     Base,
-    /// Give already uploaded, temporarily hidden sections a bounded grace period.
+    /// Reclaim hidden buffers by age only when the byte allowance is exceeded.
     Keep,
 }
 

@@ -310,10 +310,16 @@ impl Renderer {
             let section = self.sections.get_mut(&key).unwrap();
             if !prepared.resident {
                 if let Some(s) = &mut self.chunks.frame
-                    && matches!(section.history, chunks::GpuHistory::Pruned)
+                    && matches!(
+                        section.history,
+                        chunks::GpuHistory::Pruned | chunks::GpuHistory::Expired
+                    )
                 {
-                    s.prefetch_pruned_bytes +=
-                        source.len() as u64 * prepared.encoded.encoding().stride() as u64;
+                    let bytes = source.len() as u64 * prepared.encoded.encoding().stride() as u64;
+                    s.prefetch_pruned_bytes += bytes;
+                    if matches!(section.history, chunks::GpuHistory::Expired) {
+                        s.prefetch_expired_bytes += bytes;
+                    }
                 }
                 section.history = chunks::GpuHistory::Fresh;
             }

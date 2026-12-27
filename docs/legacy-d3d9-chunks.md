@@ -1,14 +1,14 @@
 # TZ 6 · DX9 server walks
 
-## Walk 12 · Hidden terrain buffers
+## Walk 13 · Reclaiming hidden terrain buffers
 
 Start with two GT 310M walks at nine effective chunks. Use the same Windows 7
 DX9 build and a fresh client for each recording.
 
 | Order | Command | When the visibility graph hides a resident section |
 | --- | --- | --- |
-| 1 | `/profiler start client walk_base` | Release its GPU slices at the usual visibility check. |
-| 2 | `/profiler start client walk_keep` | Allow a short grace period when the mesh budget has room. |
+| 1 | `/profiler start client walk_base` | Keep the eight-second grace from Walk 12 B. |
+| 2 | `/profiler start client walk_keep` | Release the oldest hidden buffers when the same allowance fills. |
 
 1. Start from the same spot facing the same direction. Keep graphics and audio
    fixed, VSync off and the frame cap nonbinding. Check hardware VP and the
@@ -39,16 +39,54 @@ falls back to lossless compression.
 
 The GPU experiment checks already resident sections every 32 frames, using
 the existing portal graph. Unknown visibility leaves residency unchanged.
-In `walk_keep` the first confirmed hidden check starts an eight-second timer.
-At each valid check, the total hidden payload eligible for grace is capped
-at the smaller of 40 MiB and one eighth of the GPU mesh budget. At 75% GPU
-mesh usage or higher the grace allowance is zero. Shared pages may consume
+Both arms track the first confirmed hidden check per revision. In
+`walk_base` a hidden interval expires after eight seconds. In `walk_keep`
+it can last until the loaded section leaves the cache. If eligible payloads
+exceed the allowance, the renderer orders them by time since last visibility
+and drops the oldest first. Scratch entries contain keys, timestamps and
+byte counts only. Either arm can hold at most the smaller of 40 MiB and
+one eighth of the GPU mesh budget at a valid check. At 75% GPU mesh usage
+or higher the allowance is zero. Shared pages may consume
 more than the payload, so monitor actual `gpu_bytes` too. LRU eviction,
 edits, unloads and device reset always take precedence. There are no new
 speculative uploads or changes to drawing, culling or player settings.
 
 Stopping restores normal handling for subsequent submissions and visibility
 checks. Existing work and buffers follow their normal lifetime.
+
+## Walk 12 results
+
+Two dry GT 310M HWVP walks on `f6ada2e167`, nine chunks, exclusive
+1366×768, VSync off. Both covered 747 blocks with zero invalid moving
+frames and drained the queue. A released hidden sections immediately at
+a known census. B used an eight-second grace. One pair can isolate a
+repeated upload but cannot establish a small FPS gain.
+
+| Moving metric | A | B |
+| --- | ---: | ---: |
+| FPS | 107.57 | 108.28 |
+| p95 / p99 / p99.9, ms | 15.38 / 19.60 / 28.07 | 15.30 / 19.28 / 28.75 |
+| Frames over 50 / 100 ms | 10 / 2 | 5 / 0 |
+| Mean staged backlog to CPU install, ms | 14.19 | 12.78 |
+| Staged installations / stale results | 7,281 / 0 | 7,280 / 1 |
+| Reuploads after pruning, demand / prefetch, MiB | 43.46 / 72.86 | 21.13 / 42.71 |
+| Demand work across the walk, ms | 431.30 | 304.86 |
+| Visibility scans including releases, ms | 73.42 | 84.53 |
+| Peak GPU mesh storage, MiB | 177.18 | 179.38 |
+| Peak sampled process RSS over the capture, MiB | 1,125.34 | 1,124.29 |
+
+At block 521, frame time fell from 105.71 to 81.80 ms and demand work
+from 87.11 to 62.39 ms. Previously pruned revisions accounted for 11.88 of
+12.82 MiB in A and 7.42 of 8.76 MiB in B. Neither device resets nor LRU
+eviction explained those uploads. B held 6.61 MiB at the preceding census.
+Over the walk it released 168.89 MiB on timeout and 15.39 MiB for lack of
+room. Walk 13 tests whether later returns justify keeping old intervals.
+
+The worst A frame at block 410 spent 135.03 of 152.84 ms in a VB lock
+during prefetch. Across the walks, 48 and 53 frames spent over 8 ms in
+VB locks. Driver stalls and the two large Present waits per arm need
+separate investigation. A reduction in worst-case time alone cannot
+establish that a residency change caused these stalls to disappear.
 
 ## Walk 11 results
 
@@ -563,6 +601,13 @@ repeated both arms with static workload and CPU cycle counters.
 
 ## Reading the capture
 
+- Version 13 has 41 game and 171 renderer fields. Command names stay
+  unchanged. Check `hold_policy=timed` for A and `hold_policy=pressure` for B.
+  Both use the same `hold_limit`. `reference_hold_ms` gives the 8 s threshold
+  for `held_late_return_bytes`, a subset of renewed graph reachability.
+  `held_overflow_scans` counts pressure scans that required ordering.
+  `demand_expired_bytes` and `prefetch_expired_bytes` are subsets of the
+  corresponding pruned bytes and isolate reuploads after timeout in A.
 - Version 12 has 41 game and 167 renderer fields. `arm` is `walk_base` or
   `walk_keep`. Check `hold_limit`, `hold_ms`, `ready_charge` and `mesh_budget`.
   `prune_scans`, `prune_us` and `prune_bytes` cover the visibility check and
