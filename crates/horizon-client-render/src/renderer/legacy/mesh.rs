@@ -487,7 +487,13 @@ impl Renderer {
             s.sync_us += chunks::us(start.elapsed());
             s.sync_shadow_us += chunks::us(ready.shadow_time);
         }
+        // Include the old revision's release separately from first filling
+        // its replacement. A driver can move the wait between these stages.
+        let apply = self.chunks.run.as_ref().map(|_| Instant::now());
         let gpu = self.apply_converted(key, ready, false);
+        if let (Some(s), Some(t)) = (&mut self.chunks.frame, apply) {
+            s.sync_apply_us += chunks::us(t.elapsed());
+        }
         if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
             return Ok(());
         }

@@ -1,14 +1,17 @@
 # TZ 6 · DX9 server walks
 
-## Walk 13 · Reclaiming hidden terrain buffers
+## Walk 14 · Direct HWVP vertex uploads
 
-Start with two GT 310M walks at nine effective chunks. Use the same Windows 7
-DX9 build and a fresh client for each recording.
+Use one Windows 7 DX9 build. Run two walks per GPU at nine effective
+chunks. Start a fresh client for each recording.
 
-| Order | Command | When the visibility graph hides a resident section |
-| --- | --- | --- |
-| 1 | `/profiler start client walk_base` | Keep the eight-second grace from Walk 12 B. |
-| 2 | `/profiler start client walk_keep` | Release the oldest hidden buffers when the same allowance fills. |
+| GPU | First | Second | Comparison |
+| --- | --- | --- | --- |
+| HD 4570 | `/profiler start client walk_keep` | `/profiler start client walk_base` | Walk 13 repeat in reverse order, pressure vs eight-second retention |
+| GT 310M | `/profiler start client walk_keep` | `/profiler start client walk_discard` | Same pressure policy, static vs first-write DISCARD |
+
+Compare only the two runs within each row. The HD 4570 reference is the
+second capture. The GT 310M reference is the first.
 
 1. Start from the same spot facing the same direction. Keep graphics and audio
    fixed, VSync off and the frame cap nonbinding. Check hardware VP and the
@@ -19,13 +22,25 @@ DX9 build and a fresh client for each recording.
    Stand still at the end for 10 s, then run `/profiler stop`.
 4. Save the matching log and `.hzperf` before restarting the client.
 
-Check demand bytes by cause, worst frames near block 521, VB timings, moving
-FPS, p95/p99, section latency, stationary controls and memory. Confirm any
-win on the HD 4570 at nine chunks in reverse order before generalizing.
+On Radeon compare demand bytes by cause, the hitch around block 521 and
+GPU mesh storage. On GeForce check direct upload counts and bytes, lock
+and create time per call, CPU cycles, release costs, Present and Solid.
+In both comparisons check moving FPS, long frames, p95/p99, section latency,
+stationary controls and memory. Similar views and entity counts matter.
+
+Only `walk_discard` requests D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY in the
+DEFAULT pool for direct, single-page synchronous HWVP section uploads.
+The first lock covers the entire fresh buffer with D3DLOCK_DISCARD. Each
+buffer remains immutable after that write. This tests whether the driver
+can avoid a stall without moving the cost to drawing or presentation.
+A non-loss error retries the ordinary path once and disables further
+dynamic attempts in the capture. Lost devices follow the usual Reset path.
+Split batches, staged uploads, prefetch, compaction, demand loading, SWVP
+and standard gameplay use the existing allocation policy.
 
 ## Storage policy
 
-Both arms use an 8 MiB staging budget and 64 job slots. Each job owns its
+All arms use an 8 MiB staging budget and 64 job slots. Each job owns its
 slot through consumption or discard. The initial charge estimates 192 bytes
 per input vertex, 64 per block entity and 1,024 per section. HWVP holds this
 charge throughout. SWVP can release unused credit after conversion and input
@@ -39,12 +54,12 @@ falls back to lossless compression.
 
 The GPU experiment checks already resident sections every 32 frames, using
 the existing portal graph. Unknown visibility leaves residency unchanged.
-Both arms track the first confirmed hidden check per revision. In
-`walk_base` a hidden interval expires after eight seconds. In `walk_keep`
-it can last until the loaded section leaves the cache. If eligible payloads
+All arms track the first confirmed hidden check per revision. In
+`walk_base` a hidden interval expires after eight seconds. In `walk_keep` and
+`walk_discard` it can last until the loaded section leaves the cache. If eligible payloads
 exceed the allowance, the renderer orders them by time since last visibility
 and drops the oldest first. Scratch entries contain keys, timestamps and
-byte counts only. Either arm can hold at most the smaller of 40 MiB and
+byte counts only. Each arm can hold at most the smaller of 40 MiB and
 one eighth of the GPU mesh budget at a valid check. At 75% GPU mesh usage
 or higher the allowance is zero. Shared pages may consume
 more than the payload, so monitor actual `gpu_bytes` too. LRU eviction,
@@ -53,6 +68,48 @@ speculative uploads or changes to drawing, culling or player settings.
 
 Stopping restores normal handling for subsequent submissions and visibility
 checks. Existing work and buffers follow their normal lifetime.
+
+## Walk 13 results
+
+GT 310M, hardware VP, nine chunks, exclusive 1366×768, VSync off,
+`f070fa18f0`. Both dry walks installed 7,281 staged sections and drained
+the queue. All moving intervals were valid. A used the eight-second
+deadline. B used pressure alone with the same 40 MiB allowance.
+
+| Moving metric | A | B |
+| --- | ---: | ---: |
+| Distance, blocks | 746.6 | 748.1 |
+| FPS | 108.71 | 109.03 |
+| p95 / p99 / p99.9, ms | 15.01 / 18.34 / 25.76 | 14.87 / 18.35 / 24.19 |
+| Frames over 20 / 50 / 100 ms | 92 / 3 / 0 | 76 / 4 / 0 |
+| Worst frame, ms | 78.51 | 80.83 |
+| Mean staged backlog to CPU install, ms | 12.73 | 12.12 |
+| Reuploads after pruning, demand / prefetch, MiB | 21.10 / 40.81 | 8.83 / 6.10 |
+| Demand work across the walk, ms | 293.30 | 202.55 |
+| Visibility scans including releases, ms | 81.49 | 92.86 |
+| Mean / peak GPU mesh bytes, MiB | 136.78 / 180.02 | 150.22 / 184.55 |
+| Peak sampled process RSS over the capture, MiB | 1,199.5 | 1,190.2 |
+
+The largest demand burst occurred at 520.16 / 521.66 blocks. Frame time
+fell from 77.54 to 45.43 ms, of which demand accounted for 59.89 and
+26.65 ms. In A, 7.10 of 7.34 MiB reuploaded after pruning had expired.
+B still reuploaded 3.46 MiB after pruning. No device reset or arena
+eviction contributed. B needed to order hidden intervals on 15 of 502
+scans and recovered graph reachability for 51.65 MiB held at least 8 s.
+
+The reduction in repeated transfers is clear in this pair. B had a lower
+mean frame time in 22 of 46 full 16-block intervals. The four B frames
+over 50 ms were dominated by Present (three) and Solid (one). Mean time
+in vertex uploads fell from 0.408 to 0.350 ms/frame while Present grew
+from 0.338 to 0.404 ms/frame. Neither a general FPS gain nor a causal
+shift in driver waits follows from one pair. Stationary tail FPS was
+106.59 / 96.75 with 216 / 227 entities and 5.20 / 5.89 ms preparation.
+Recheck this with a fixed view and matched workload.
+
+In 41 of 44 (A) and 27 of 31 (B) frames with cumulative terrain VB lock
+time over 8 ms, the only terrain upload source was arrivals, synchronous
+updates were present and staged installations were zero. Walk 14 records
+the direct path explicitly to check this inference.
 
 ## Walk 12 results
 
@@ -601,6 +658,15 @@ repeated both arms with static workload and CPU cycle counters.
 
 ## Reading the capture
 
+- Version 14 has 41 game and 185 renderer fields. Check `direct_discard`
+  in graphics marks for device eligibility. `vb_direct_*` is a subset of
+  arrivals. Calls count logical page uploads. The stage totals and peak
+  lock time per page include a possible retry. `vb_discard_n` and
+  `vb_discard_bytes` count successful dynamic uploads. The gauge
+  `vb_discard_live_bytes` tracks payload held by live mesh objects, not
+  driver allocation size. `vb_discard_fallback_n` counts driver rejections
+  that led to a static retry. `sync_apply_us` covers CPU installation and
+  releasing the previous revision, before the new page upload.
 - Version 13 has 41 game and 171 renderer fields. Command names stay
   unchanged. Check `hold_policy=timed` for A and `hold_policy=pressure` for B.
   Both use the same `hold_limit`. `reference_hold_ms` gives the 8 s threshold

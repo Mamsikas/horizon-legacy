@@ -11,6 +11,8 @@ pub enum ChunkArm {
     Base,
     /// Reclaim hidden buffers by age only when the byte allowance is exceeded.
     Keep,
+    /// Keep the pressure policy and test first-write DISCARD on direct HWVP updates.
+    Discard,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

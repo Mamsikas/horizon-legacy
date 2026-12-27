@@ -31,7 +31,7 @@ impl Renderer {
         ) else {
             return false;
         };
-        self.commit_pages(std::iter::once(page));
+        self.commit_pages(std::iter::once(page), chunks::UploadKind::Direct);
         true
     }
 
@@ -48,11 +48,12 @@ impl Renderer {
         Ok(())
     }
     pub(super) fn commit_arrivals(&mut self, batch: Arrivals) {
-        self.commit_pages(batch.into_pages());
+        self.commit_pages(batch.into_pages(), chunks::UploadKind::Arrival);
     }
     fn commit_pages<V: std::borrow::Borrow<dx::EncodedVertices>>(
         &mut self,
         pages: impl IntoIterator<Item = Page<V>>,
+        kind: chunks::UploadKind,
     ) {
         let mut uploaded = FxHashSet::default();
         for page in pages {
@@ -70,9 +71,7 @@ impl Renderer {
             if parts.is_empty() {
                 continue;
             }
-            let mesh = match self
-                .upload_terrain_page(page.vertices.borrow(), chunks::UploadKind::Arrival)
-            {
+            let mesh = match self.upload_terrain_page(page.vertices.borrow(), kind) {
                 Ok(mesh) => mesh,
                 Err(error) => {
                     if dx::is_device_lost(error.as_ref()) {

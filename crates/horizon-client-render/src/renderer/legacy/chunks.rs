@@ -135,6 +135,7 @@ impl HiddenSet {
 
 pub(super) struct Run {
     pub pressure_hold: bool,
+    pub direct_discard: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -241,6 +242,7 @@ impl Latency {
 pub(super) struct Trial {
     pub latency: Latency,
     pub hidden: HiddenSet,
+    discard_failed: bool,
     budget: Arc<dx::ShadowBudget>,
     // Only live, retained revisions. No independent ownership of mesh payloads.
     pub retained: BTreeMap<u64, SectionKey>,
@@ -258,6 +260,7 @@ impl Default for Trial {
             retained: BTreeMap::new(),
             latency: Latency::default(),
             hidden: HiddenSet::default(),
+            discard_failed: false,
             run: None,
             frame: None,
             live_encoded_bytes: 0,
@@ -272,7 +275,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 171] { [$(self.$key),+] }
+            fn values(self) -> [u64; 185] { [$(self.$key),+] }
         }
     };
 }
@@ -449,13 +452,30 @@ sample!(
     held_overflow_scans,
     demand_expired_bytes,
     prefetch_expired_bytes,
+    vb_direct_calls,
+    vb_direct_bytes,
+    vb_direct_us,
+    vb_direct_cycles,
+    vb_direct_create_us,
+    vb_direct_lock_us,
+    vb_direct_copy_us,
+    vb_direct_unlock_us,
+    vb_direct_lock_peak_us,
+    vb_discard_n,
+    vb_discard_bytes,
+    vb_discard_live_bytes,
+    vb_discard_fallback_n,
+    sync_apply_us,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
     d.as_micros() as u64
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum UploadKind {
+    // Single synchronous HWVP pages are still part of arrival totals.
+    Direct,
     Arrival,
     Demand,
     Compact,
@@ -493,6 +513,7 @@ impl Renderer {
         // A queued retention job may reserve storage even after the recording ends.
         Arc::strong_count(&self.chunks.budget) == 1
             && self.chunks.budget.used() == 0
+            && self.device.discard_mesh_bytes() == 0
             && !self.hud.atlas.streamed_layout()
     }
 
@@ -519,6 +540,7 @@ impl Renderer {
             .set_walk_pages(active.then_some(true), active, active, active);
         self.chunks.latency = Latency::default();
         self.chunks.hidden = HiddenSet::default();
+        self.chunks.discard_failed = false;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
@@ -526,7 +548,10 @@ impl Renderer {
                 // Keep admission identical within each pair.
                 ready_charge: self.device.caps.software_vertices,
                 hold_limit: hold_limit(self.mesh_budget),
-                pressure_hold: mode == ChunkArm::Keep,
+                pressure_hold: mode != ChunkArm::Base,
+                direct_discard: mode == ChunkArm::Discard
+                    && !self.device.caps.software_vertices
+                    && self.device.compact_vertices(),
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
@@ -545,6 +570,11 @@ impl Renderer {
         let active = self.chunks.run.is_some();
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
         let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
+        let direct_discard = self
+            .chunks
+            .run
+            .as_ref()
+            .is_some_and(|run| run.direct_discard);
         let hold_policy = match self.chunks.run.as_deref() {
             Some(run) if run.pressure_hold => "pressure",
             Some(_) => "timed",
@@ -556,7 +586,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} direct_discard={direct_discard} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -575,14 +605,15 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 171] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 185] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 171];
+            return [0; 185];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
         out.mesh_cpu_bytes = self.mesh_bytes;
         out.gpu_bytes = self.gpu_mesh_bytes;
+        out.vb_discard_live_bytes = self.device.discard_mesh_bytes();
         out.decoded_mesh_bytes = self.decoded_mesh_bytes;
         out.live_encoded_bytes = self.chunks.live_encoded_bytes;
         out.stage_jobs_peak = run.admission.jobs_peak.swap(0, Ordering::Relaxed) as u64;
@@ -618,13 +649,50 @@ impl Renderer {
         let Some(frame) = &mut self.chunks.frame else {
             return self.device.mesh_encoded(vertices);
         };
+        let direct = source == UploadKind::Direct;
+        let discard = direct
+            && !self.chunks.discard_failed
+            && self
+                .chunks
+                .run
+                .as_ref()
+                .is_some_and(|run| run.direct_discard);
         let mut times = dx::MeshUploadTimes::default();
         let cycles = dx::thread_cycles();
         let start = Instant::now();
-        let result = self.device.mesh_encoded_timed(vertices, &mut times);
+        let result = self
+            .device
+            .mesh_encoded_timed(vertices, discard, &mut times);
         let elapsed = us(start.elapsed());
         if let (Some(before), Some(after)) = (cycles, dx::thread_cycles()) {
-            frame.vb_cycles += after.saturating_sub(before);
+            let spent = after.saturating_sub(before);
+            frame.vb_cycles += spent;
+            if direct {
+                frame.vb_direct_cycles += spent;
+            }
+        }
+        if direct {
+            frame.vb_direct_calls += 1;
+            frame.vb_direct_us += elapsed;
+            frame.vb_direct_create_us += times.create_us;
+            frame.vb_direct_lock_us += times.lock_us;
+            frame.vb_direct_copy_us += times.copy_us;
+            frame.vb_direct_unlock_us += times.unlock_us;
+            frame.vb_direct_lock_peak_us = frame.vb_direct_lock_peak_us.max(times.lock_us);
+            if times.discard_fallback {
+                // One rejection is enough. Never keep retrying on this driver
+                // during the same capture, even if the static retry succeeded.
+                self.chunks.discard_failed = true;
+                frame.vb_discard_fallback_n += 1;
+            }
+            if result.is_ok() {
+                let bytes = vertices.bytes().len() as u64;
+                frame.vb_direct_bytes += bytes;
+                if discard && !times.discard_fallback {
+                    frame.vb_discard_n += 1;
+                    frame.vb_discard_bytes += bytes;
+                }
+            }
         }
         frame.vb_us += elapsed;
         frame.vb_calls += 1;
@@ -634,7 +702,7 @@ impl Renderer {
         frame.vb_copy_us += times.copy_us;
         frame.vb_unlock_us += times.unlock_us;
         match source {
-            UploadKind::Arrival => frame.vb_arrival_us += elapsed,
+            UploadKind::Direct | UploadKind::Arrival => frame.vb_arrival_us += elapsed,
             UploadKind::Compact => frame.vb_compact_us += elapsed,
             UploadKind::Prefetch => frame.vb_prefetch_us += elapsed,
             UploadKind::Demand => frame.vb_demand_us += elapsed,
@@ -642,7 +710,7 @@ impl Renderer {
         if result.is_ok() {
             let bytes = vertices.bytes().len() as u64;
             match source {
-                UploadKind::Arrival => frame.arrival_bytes += bytes,
+                UploadKind::Direct | UploadKind::Arrival => frame.arrival_bytes += bytes,
                 UploadKind::Compact => frame.compact_bytes += bytes,
                 UploadKind::Prefetch => frame.prefetch_bytes += bytes,
                 UploadKind::Demand => frame.demand_bytes += bytes,
