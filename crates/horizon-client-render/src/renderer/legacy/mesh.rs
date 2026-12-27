@@ -642,14 +642,9 @@ impl Renderer {
             (camera.z.floor() as i32) >> 4,
         );
         let start = self.chunks.run.as_ref().map(|_| Instant::now());
-        let mut room = self.chunks.run.as_ref().map_or(0, |run| {
+        let room = self.chunks.run.as_ref().map_or(0, |run| {
             chunks::hold_room(run.hold_limit, self.gpu_mesh_bytes, self.mesh_budget)
         });
-        let pressure = self
-            .chunks
-            .run
-            .as_ref()
-            .is_some_and(|run| run.pressure_hold);
         let mut hidden = Vec::new();
         for (key, section, _) in self.sections.iter_mut() {
             if section.gpu.is_empty() {
@@ -663,7 +658,7 @@ impl Renderer {
                     section.vertices.len() as u64 * section.vertices.encoding().stride() as u64;
                 if visible {
                     section.history.returned(now, bytes, s);
-                } else if pressure {
+                } else {
                     // An oversized item cannot fit even on its own. Keep it
                     // out of the queue so it never evicts smaller sections.
                     if bytes <= room && room != 0 {
@@ -674,20 +669,18 @@ impl Renderer {
                     }
                     s.prune_bytes += bytes;
                     s.held_denied_bytes += bytes;
-                } else if section.history.keep(now, bytes, &mut room, s) {
-                    continue;
                 }
             }
             if !visible {
                 hidden.push(key);
             }
         }
-        if pressure && let Some(s) = &mut self.chunks.frame {
+        if let Some(s) = &mut self.chunks.frame {
             self.chunks.hidden.trim(room, s, &mut hidden);
         }
         let count = hidden.len();
         for key in hidden {
-            if pressure {
+            if start.is_some() {
                 self.sections.get_mut(&key).unwrap().history = chunks::GpuHistory::Pruned;
             }
             self.release_gpu_section(key);
@@ -781,7 +774,16 @@ impl Renderer {
             if let Some(encoded) = &fallback {
                 arena.vertices.append_range(encoded, first..first + count)?;
             } else {
-                arena.vertices.append_mesh(&shadow)?;
+                if shadow.is_compressed()
+                    && let Some(s) = &mut self.chunks.frame
+                {
+                    s.demand_compressed_bytes += bytes;
+                }
+                if self.chunks.run.as_ref().is_some_and(|run| run.block_decode) {
+                    arena.vertices.append_mesh_blocks(&shadow)?;
+                } else {
+                    arena.vertices.append_mesh(&shadow)?;
+                }
             }
             if arena.sections.last() != Some(&key) {
                 arena.sections.push(key);
@@ -830,6 +832,7 @@ impl Renderer {
             self.schedule_compaction();
             return Ok(());
         }
+        let demand_cycles = self.chunks.frame.as_ref().and_then(|_| dx::thread_cycles());
         let demand = self.chunks.run.as_ref().map(|_| Instant::now());
         let mut stale: Vec<_> = self
             .arenas
@@ -866,6 +869,14 @@ impl Renderer {
                     self.sections.get_mut(&key).unwrap().retry_after = self.frames + 120;
                 }
             }
+        }
+        // One pair of clock reads per demand burst, including page planning
+        // and shadow restoration. Stop before the first native VB upload.
+        if let (Some(s), Some(t)) = (&mut self.chunks.frame, demand) {
+            s.demand_prepare_us += chunks::us(t.elapsed());
+            s.demand_prepare_cycles += demand_cycles
+                .and_then(|start| dx::thread_cycles()?.checked_sub(start))
+                .unwrap_or_default();
         }
         // Upload each new region page once as immutable DEFAULT storage. Dynamic
         // terrain VBs can live in AGP/system RAM on discrete GPUs; static pages

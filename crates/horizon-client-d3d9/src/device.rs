@@ -148,8 +148,6 @@ struct Inner {
     profile: crate::submit_profile::Profile,
     stream_sequence: Cell<u64>,
     default_meshes: RefCell<Vec<Weak<MeshHandle>>>,
-    // Logical payload of live, single-write dynamic terrain buffers.
-    discard_mesh_bytes: Cell<u64>,
     stream_pages: stream_page::Registry,
     presentation: RefCell<Option<Presentation>>,
     primary: Cell<D3DPRESENT_PARAMETERS>,
@@ -184,15 +182,6 @@ pub struct Mesh {
     pub vertices: u32,
     filled: u32,
     encoding: VertexEncoding,
-    discard: bool,
-}
-impl Drop for Mesh {
-    fn drop(&mut self) {
-        if self.discard {
-            let live = &self.owner.discard_mesh_bytes;
-            live.set(live.get() - self.bytes());
-        }
-    }
 }
 /// Immutable visibility indices. CPU/managed storage survives a real device Reset;
 /// the runtime owns the small CPU copy instead of a second application Vec.
@@ -386,7 +375,6 @@ pub struct MeshUploadTimes {
     pub lock_us: u64,
     pub copy_us: u64,
     pub unlock_us: u64,
-    pub discard_fallback: bool,
 }
 
 pub struct Device {
@@ -765,7 +753,6 @@ impl Device {
                 profile: crate::submit_profile::Profile::default(),
                 stream_sequence: Cell::new(0),
                 default_meshes: RefCell::new(Vec::new()),
-                discard_mesh_bytes: Cell::new(0),
                 stream_pages: Default::default(),
                 presentation: RefCell::new(None),
                 primary: Cell::new(fullscreen::primary(present)),
@@ -1769,7 +1756,7 @@ impl Device {
         if self.compact_vertices() {
             return self.mesh_encoded(&EncodedVertices::new(vertices, true));
         }
-        self.mesh_bytes::<false, false>(
+        self.mesh_bytes::<false>(
             bytemuck::cast_slice(vertices),
             vertices.len(),
             VertexEncoding::Full,
@@ -1779,36 +1766,24 @@ impl Device {
     pub fn mesh_encoded(&mut self, vertices: &EncodedVertices) -> Result<Mesh> {
         self.mesh_encoded_range(vertices, 0..vertices.len())
     }
-    pub fn discard_mesh_bytes(&self) -> u64 {
-        self.inner.discard_mesh_bytes.get()
-    }
-
-    /// Walk profiling only. A direct HWVP update may request a fresh
-    /// dynamic allocation. Write it once and never relock it while live.
-    /// Count both attempts if a driver requires the ordinary static path.
+    /// Walk profiling only. Record failed calls as well, leaving stages
+    /// that were never reached at zero.
     pub fn mesh_encoded_timed(
         &mut self,
         vertices: &EncodedVertices,
-        discard: bool,
         times: &mut MeshUploadTimes,
     ) -> Result<Mesh> {
         *times = MeshUploadTimes::default();
-        if discard && !self.caps.software_vertices {
-            match self.upload_range::<true, true>(vertices, 0..vertices.len(), times) {
-                Err(error) if !is_device_lost(error.as_ref()) => times.discard_fallback = true,
-                result => return result,
-            }
-        }
-        self.upload_range::<true, false>(vertices, 0..vertices.len(), times)
+        self.upload_range::<true>(vertices, 0..vertices.len(), times)
     }
     pub fn mesh_encoded_range(
         &mut self,
         vertices: &EncodedVertices,
         range: std::ops::Range<usize>,
     ) -> Result<Mesh> {
-        self.upload_range::<false, false>(vertices, range, &mut MeshUploadTimes::default())
+        self.upload_range::<false>(vertices, range, &mut MeshUploadTimes::default())
     }
-    fn upload_range<const TIMED: bool, const DISCARD: bool>(
+    fn upload_range<const TIMED: bool>(
         &mut self,
         vertices: &EncodedVertices,
         range: std::ops::Range<usize>,
@@ -1825,14 +1800,14 @@ impl Device {
             return Err("D3D9 encoded upload range is outside complete quads".into());
         }
         let stride = vertices.encoding().stride();
-        self.mesh_bytes::<TIMED, DISCARD>(
+        self.mesh_bytes::<TIMED>(
             &vertices.bytes()[range.start * stride..range.end * stride],
             range.len(),
             vertices.encoding(),
             times,
         )
     }
-    fn mesh_bytes<const TIMED: bool, const DISCARD: bool>(
+    fn mesh_bytes<const TIMED: bool>(
         &mut self,
         bytes: &[u8],
         count: usize,
@@ -1848,7 +1823,7 @@ impl Device {
                 let start = TIMED.then(std::time::Instant::now);
                 let result = $call;
                 if let Some(start) = start {
-                    times.$field += start.elapsed().as_micros() as u64;
+                    times.$field = start.elapsed().as_micros() as u64;
                 }
                 result
             }};
@@ -1864,9 +1839,7 @@ impl Device {
                     self.inner.device.CreateVertexBuffer(
                         bytes.len() as u32,
                         D3DUSAGE_WRITEONLY as u32
-                            | if DISCARD {
-                                D3DUSAGE_DYNAMIC as u32
-                            } else if self.caps.software_vertices {
+                            | if self.caps.software_vertices {
                                 D3DUSAGE_SOFTWAREPROCESSING as u32
                             } else {
                                 0
@@ -1893,12 +1866,7 @@ impl Device {
                 profile_call!(
                     self.inner,
                     LockVertex,
-                    raw.Lock(
-                        0,
-                        bytes.len() as u32,
-                        &mut memory,
-                        if DISCARD { D3DLOCK_DISCARD as u32 } else { 0 }
-                    )
+                    raw.Lock(0, bytes.len() as u32, &mut memory, 0)
                 )
             )?;
             if memory.is_null() {
@@ -1925,12 +1893,7 @@ impl Device {
                 handles.retain(|h| h.strong_count() != 0);
             }
             handles.push(Rc::downgrade(&raw));
-            if DISCARD {
-                let live = &self.inner.discard_mesh_bytes;
-                live.set(live.get() + bytes.len() as u64);
-            }
             Ok(Mesh {
-                discard: DISCARD,
                 raw,
                 owner: self.inner.clone(),
                 vertices: count as u32,

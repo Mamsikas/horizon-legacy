@@ -14,6 +14,7 @@ pub(super) struct Job {
     material_runs: Option<Vec<materials::Run>>,
     profile_decode: bool,
     trial: bool,
+    block_decode: bool,
 }
 struct Prepared {
     region: RegionKey,
@@ -22,7 +23,14 @@ struct Prepared {
     encoded: dx::EncodedVertices,
     material_parts: Option<Vec<dx::UploadPart<usize>>>,
     material_decode: Option<Duration>,
-    trial_decode: Option<(Duration, u64)>,
+    trial_decode: Option<WalkDecode>,
+}
+#[derive(Default)]
+struct WalkDecode {
+    wall: Duration,
+    cycles: u64,
+    retained: u64,
+    compressed: u64,
 }
 #[derive(Default)]
 struct DecodeStats {
@@ -151,14 +159,22 @@ impl Compactor {
                         let material_compaction = job.material_runs.is_some();
                         let decode_start =
                             (material_compaction && job.profile_decode).then(Instant::now);
+                        let cycles = job.trial.then(dx::thread_cycles).flatten();
                         let start = job.trial.then(Instant::now);
-                        let mut retained = 0;
+                        let mut stats = WalkDecode::default();
                         for (key, revision, data) in job.sections {
-                            if job.trial && data.retained() {
-                                retained += data.bytes();
+                            if job.trial {
+                                if data.retained() {
+                                    stats.retained += data.bytes();
+                                } else if data.is_compressed() {
+                                    stats.compressed +=
+                                        (data.len() * data.encoding().stride()) as u64;
+                                }
                             }
                             let first = combined.len() as u32;
-                            if material_compaction {
+                            if job.block_decode {
+                                combined.append_mesh_blocks(&data)?;
+                            } else if material_compaction {
                                 combined.append_mesh_for_material_compaction(&data)?;
                             } else {
                                 combined.append_mesh(&data)?;
@@ -166,7 +182,13 @@ impl Compactor {
                             sections.push((key, revision, first..combined.len() as u32));
                         }
                         let material_decode = decode_start.map(|start| start.elapsed());
-                        let trial_decode = start.map(|t| (t.elapsed(), retained));
+                        let trial_decode = start.map(|t| {
+                            stats.wall = t.elapsed();
+                            stats.cycles = cycles
+                                .and_then(|before| dx::thread_cycles()?.checked_sub(before))
+                                .unwrap_or_default();
+                            stats
+                        });
                         let (encoded, material_parts) = match job
                             .material_runs
                             .and_then(|runs| materials::pack(&combined, runs))
@@ -252,11 +274,11 @@ impl Renderer {
                 return Ok(());
             }
         };
-        if let (Some(s), Some((elapsed, retained))) =
-            (&mut self.chunks.frame, prepared.trial_decode)
-        {
-            s.decode_us += chunks::us(elapsed);
-            s.decode_raw_bytes += retained;
+        if let (Some(s), Some(stats)) = (&mut self.chunks.frame, prepared.trial_decode) {
+            s.decode_us += chunks::us(stats.wall);
+            s.decode_raw_bytes += stats.retained;
+            s.worker_compressed_bytes += stats.compressed;
+            s.worker_decode_cycles += stats.cycles;
         }
         if let Some(wall) = prepared.material_decode {
             let stats = &mut worker.material_decode;
@@ -310,16 +332,10 @@ impl Renderer {
             let section = self.sections.get_mut(&key).unwrap();
             if !prepared.resident {
                 if let Some(s) = &mut self.chunks.frame
-                    && matches!(
-                        section.history,
-                        chunks::GpuHistory::Pruned | chunks::GpuHistory::Expired
-                    )
+                    && matches!(section.history, chunks::GpuHistory::Pruned)
                 {
                     let bytes = source.len() as u64 * prepared.encoded.encoding().stride() as u64;
                     s.prefetch_pruned_bytes += bytes;
-                    if matches!(section.history, chunks::GpuHistory::Expired) {
-                        s.prefetch_expired_bytes += bytes;
-                    }
                 }
                 section.history = chunks::GpuHistory::Fresh;
             }
@@ -454,6 +470,7 @@ impl Renderer {
                 material_runs,
                 profile_decode: self.diagnostics,
                 trial: self.chunks.run.is_some(),
+                block_decode: self.chunks.run.as_ref().is_some_and(|run| run.block_decode),
             }))
             .is_ok();
     }
@@ -505,6 +522,7 @@ impl Renderer {
                 material_runs: None,
                 profile_decode: false,
                 trial: self.chunks.run.is_some(),
+                block_decode: self.chunks.run.as_ref().is_some_and(|run| run.block_decode),
             }))
             .is_ok();
         self.prefetch_scan = self.frames + 1;

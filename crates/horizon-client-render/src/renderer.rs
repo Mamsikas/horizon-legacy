@@ -7,12 +7,10 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Use the eight-second visibility grace from Walk 12.
-    Base,
-    /// Reclaim hidden buffers by age only when the byte allowance is exceeded.
+    /// Use the pressure policy from Walk 15 and the existing shadow decoder.
     Keep,
-    /// Keep the pressure policy and test first-write DISCARD on direct HWVP updates.
-    Discard,
+    /// Use the same pressure policy and restore byte planes in four-byte groups.
+    Decode,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

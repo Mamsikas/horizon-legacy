@@ -108,6 +108,19 @@ impl std::ops::Deref for ShadowBytes {
     }
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
+mod restore;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Restore {
+    Standard,
+    Material,
+    Blocks,
+}
+
 pub struct MeshData {
     bytes: ShadowBytes,
     vertices: usize,
@@ -146,6 +159,10 @@ impl MeshData {
         };
         Ok((upload, shadow))
     }
+    pub fn is_compressed(&self) -> bool {
+        self.compressed
+    }
+
     pub fn retained(&self) -> bool {
         self.retained_bytes().is_some()
     }
@@ -253,16 +270,12 @@ impl MeshData {
         out.resize(self.vertices, bytemuck::Zeroable::zeroed());
         let stride = self.encoding.stride();
         let dest = &mut bytemuck::cast_slice_mut::<_, u8>(out)[..self.vertices * stride];
-        self.decode_bytes(dest, false)?;
+        self.decode_bytes(dest, Restore::Standard)?;
         crate::terrain::expand_in_place(self.encoding, out);
         Ok(())
     }
     /// Restore the original GPU layout without expanding/re-encoding its vertices.
-    pub(crate) fn decode_bytes(
-        &self,
-        dest: &mut [u8],
-        material_compaction: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn decode_bytes(&self, dest: &mut [u8], mode: Restore) -> Result<(), String> {
         let stride = self.encoding.stride();
         if self.vertices.checked_mul(stride) != Some(dest.len()) {
             return Err("D3D9 mesh shadow destination length mismatch".into());
@@ -273,12 +286,24 @@ impl MeshData {
             if n != dest.len() {
                 return Err("D3D9 mesh shadow length mismatch".into());
             }
-            if material_compaction && self.encoding == crate::VertexEncoding::Full {
-                restore_full_deltas(dest);
-            } else {
-                shuffle(dest, stride, true);
-                for i in stride..dest.len() {
-                    dest[i] ^= dest[i - stride];
+            match mode {
+                #[cfg(all(
+                    any(target_arch = "x86", target_arch = "x86_64"),
+                    target_feature = "sse2"
+                ))]
+                Restore::Blocks => match self.encoding {
+                    crate::VertexEncoding::Compact => restore::blocks::<20>(dest),
+                    crate::VertexEncoding::Wide => restore::blocks::<28>(dest),
+                    crate::VertexEncoding::Full => restore::blocks::<32>(dest),
+                },
+                Restore::Material if self.encoding == crate::VertexEncoding::Full => {
+                    restore_full_deltas(dest)
+                }
+                _ => {
+                    shuffle(dest, stride, true);
+                    for i in stride..dest.len() {
+                        dest[i] ^= dest[i - stride];
+                    }
                 }
             }
         } else {
@@ -662,6 +687,48 @@ mod tests {
     }
 
     #[test]
+    fn block_restore_matches_all_layouts_across_block_tails_and_appends() {
+        use crate::{EncodedVertices, VertexEncoding};
+        for encoding in [
+            VertexEncoding::Compact,
+            VertexEncoding::Wide,
+            VertexEncoding::Full,
+        ] {
+            let stride = encoding.stride();
+            let mut seed = 0x764a_c19bu32;
+            for n in (0..=51).chain([128, 257, 8193]) {
+                // Random deltas exercise all bit patterns even on inputs that
+                // the normal compressor would choose to store uncompressed.
+                let mut planes = vec![0; n * stride];
+                for byte in &mut planes {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *byte = (seed >> 24) as u8;
+                }
+                let data = MeshData {
+                    bytes: ShadowBytes::Local(lz4_flex::block::compress(&planes)),
+                    vertices: n,
+                    encoding,
+                    compressed: true,
+                    pending: false,
+                };
+                let mut expected = vec![0; n * stride];
+                data.decode_bytes(&mut expected, Restore::Standard).unwrap();
+                let mut padded = vec![0xda; n * stride + 2];
+                data.decode_bytes(&mut padded[1..1 + n * stride], Restore::Blocks)
+                    .unwrap();
+                assert_eq!(&padded[1..1 + n * stride], expected);
+                assert_eq!((padded[0], padded[n * stride + 1]), (0xda, 0xda));
+                if n % 4 == 0 {
+                    let mut page = EncodedVertices::empty(encoding);
+                    page.append_mesh(&data).unwrap();
+                    page.append_mesh_blocks(&data).unwrap();
+                    assert_eq!(page.bytes(), expected.repeat(2));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn retained_compression_restores_all_encodings_and_keeps_old_readers_charged() {
         use crate::{EncodedVertices, ShadowBudget, VertexEncoding};
         use std::sync::Arc;
@@ -721,21 +788,21 @@ mod tests {
         drop((upload, source));
         assert_eq!(budget.used(), 0);
         assert!(first.bytes() < bytes);
-        assert!(first.decode_bytes(&mut [], false).is_err());
+        assert!(first.decode_bytes(&mut [], Restore::Standard).is_err());
         assert_eq!(reads.take(), [0; 4]);
 
-        let decode = |mesh: &MeshData, material| {
+        let decode = |mesh: &MeshData, mode| {
             let mut out = vec![0xff; expected.len()];
-            mesh.decode_bytes(&mut out, material).unwrap();
+            mesh.decode_bytes(&mut out, mode).unwrap();
             assert_eq!(out, expected);
         };
         std::thread::scope(|scope| {
-            scope.spawn(|| decode(&first, true));
-            scope.spawn(|| decode(&first, false));
+            scope.spawn(|| decode(&first, Restore::Material));
+            scope.spawn(|| decode(&first, Restore::Standard));
         });
         assert_eq!(reads.take(), [1, bytes, 2, 2 * bytes]);
-        decode(&first, false);
-        decode(&second, true);
+        decode(&first, Restore::Blocks);
+        decode(&second, Restore::Material);
         assert_eq!(reads.take(), [1, bytes, 2, 2 * bytes]);
         assert_eq!(reads.take(), [0; 4]);
     }
@@ -938,7 +1005,7 @@ mod tests {
             drop(source);
             for image in [second, compressed] {
                 let mut out = vec![0u8; expected.len()];
-                image.decode_bytes(&mut out, false).unwrap();
+                image.decode_bytes(&mut out, Restore::Standard).unwrap();
                 assert_eq!(out, expected);
                 let mut decoded = Vec::new();
                 image.decode(&mut decoded).unwrap();

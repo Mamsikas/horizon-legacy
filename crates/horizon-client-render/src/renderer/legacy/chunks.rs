@@ -36,36 +36,11 @@ pub(super) enum GpuHistory {
     Fresh,
     Held(Instant),
     Pruned,
-    Expired,
     Evicted,
     Reset,
 }
 
 impl GpuHistory {
-    /// Called only for known-hidden, resident sections. Charge the actual
-    /// encoded payload once per census. Page allocation is accounted for by
-    /// gpu_mesh_bytes and the existing shared arena eviction path.
-    pub fn keep(&mut self, now: Instant, bytes: u64, room: &mut u64, s: &mut Sample) -> bool {
-        let since = match *self {
-            Self::Held(start) => start,
-            _ => now,
-        };
-        if now.duration_since(since) >= Duration::from_millis(HOLD_MS) {
-            *self = Self::Expired;
-            s.held_expired_bytes += bytes;
-        } else if bytes > *room {
-            *self = Self::Pruned;
-            s.held_denied_bytes += bytes;
-        } else {
-            *room -= bytes;
-            *self = Self::Held(since);
-            s.held_n += 1;
-            s.held_bytes += bytes;
-            return true;
-        }
-        s.prune_bytes += bytes;
-        false
-    }
     pub fn returned(&mut self, now: Instant, bytes: u64, s: &mut Sample) {
         if let Self::Held(since) = *self {
             if now.duration_since(since) >= Duration::from_millis(HOLD_MS) {
@@ -77,12 +52,7 @@ impl GpuHistory {
     }
     pub fn demand(self, bytes: u64, s: &mut Sample) {
         match self {
-            Self::Expired | Self::Pruned => {
-                s.demand_pruned_bytes += bytes;
-                if matches!(self, Self::Expired) {
-                    s.demand_expired_bytes += bytes;
-                }
-            }
+            Self::Pruned => s.demand_pruned_bytes += bytes,
             Self::Evicted => s.demand_evicted_bytes += bytes,
             Self::Reset => s.demand_reset_bytes += bytes,
             _ => s.demand_other_bytes += bytes,
@@ -134,8 +104,7 @@ impl HiddenSet {
 }
 
 pub(super) struct Run {
-    pub pressure_hold: bool,
-    pub direct_discard: bool,
+    pub block_decode: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -242,7 +211,6 @@ impl Latency {
 pub(super) struct Trial {
     pub latency: Latency,
     pub hidden: HiddenSet,
-    discard_failed: bool,
     pub route_origin: Option<[f64; 3]>,
     budget: Arc<dx::ShadowBudget>,
     // Only live, retained revisions. No independent ownership of mesh payloads.
@@ -261,7 +229,6 @@ impl Default for Trial {
             retained: BTreeMap::new(),
             latency: Latency::default(),
             hidden: HiddenSet::default(),
-            discard_failed: false,
             route_origin: None,
             run: None,
             frame: None,
@@ -277,7 +244,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 211] { [$(self.$key),+] }
+            fn values(self) -> [u64; 209] { [$(self.$key),+] }
         }
     };
 }
@@ -432,7 +399,6 @@ sample!(
     held_n,
     held_bytes,
     held_return_bytes,
-    held_expired_bytes,
     held_denied_bytes,
     demand_pruned_bytes,
     demand_evicted_bytes,
@@ -452,8 +418,6 @@ sample!(
     vb_demand_us,
     held_late_return_bytes,
     held_overflow_scans,
-    demand_expired_bytes,
-    prefetch_expired_bytes,
     vb_direct_calls,
     vb_direct_bytes,
     vb_direct_us,
@@ -463,11 +427,12 @@ sample!(
     vb_direct_copy_us,
     vb_direct_unlock_us,
     vb_direct_lock_peak_us,
-    vb_discard_n,
-    vb_discard_bytes,
-    vb_discard_live_bytes,
-    vb_discard_fallback_n,
     sync_apply_us,
+    demand_prepare_us,
+    demand_prepare_cycles,
+    demand_compressed_bytes,
+    worker_compressed_bytes,
+    worker_decode_cycles,
     view_n,
     relative_x_mm,
     relative_y_mm,
@@ -587,7 +552,6 @@ impl Renderer {
         // A queued retention job may reserve storage even after the recording ends.
         Arc::strong_count(&self.chunks.budget) == 1
             && self.chunks.budget.used() == 0
-            && self.device.discard_mesh_bytes() == 0
             && !self.hud.atlas.streamed_layout()
     }
 
@@ -614,7 +578,6 @@ impl Renderer {
             .set_walk_pages(active.then_some(true), active, active, active);
         self.chunks.latency = Latency::default();
         self.chunks.hidden = HiddenSet::default();
-        self.chunks.discard_failed = false;
         self.chunks.route_origin = None;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
@@ -623,10 +586,7 @@ impl Renderer {
                 // Keep admission identical within each pair.
                 ready_charge: self.device.caps.software_vertices,
                 hold_limit: hold_limit(self.mesh_budget),
-                pressure_hold: mode != ChunkArm::Base,
-                direct_discard: mode == ChunkArm::Discard
-                    && !self.device.caps.software_vertices
-                    && self.device.compact_vertices(),
+                block_decode: mode == ChunkArm::Decode && dx::EncodedVertices::BLOCK_DECODE,
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
@@ -645,23 +605,15 @@ impl Renderer {
         let active = self.chunks.run.is_some();
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
         let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
-        let direct_discard = self
-            .chunks
-            .run
-            .as_ref()
-            .is_some_and(|run| run.direct_discard);
-        let hold_policy = match self.chunks.run.as_deref() {
-            Some(run) if run.pressure_hold => "pressure",
-            Some(_) => "timed",
-            None => "off",
-        };
+        let block_decode = self.chunks.run.as_ref().is_some_and(|run| run.block_decode);
+        let hold_policy = if active { "pressure" } else { "off" };
         let (delivery, policy) = if active {
             ("stream", "retain")
         } else {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} direct_discard={direct_discard} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -680,15 +632,14 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 211] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 209] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 211];
+            return [0; 209];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
         out.mesh_cpu_bytes = self.mesh_bytes;
         out.gpu_bytes = self.gpu_mesh_bytes;
-        out.vb_discard_live_bytes = self.device.discard_mesh_bytes();
         out.decoded_mesh_bytes = self.decoded_mesh_bytes;
         out.live_encoded_bytes = self.chunks.live_encoded_bytes;
         out.stage_jobs_peak = run.admission.jobs_peak.swap(0, Ordering::Relaxed) as u64;
@@ -725,19 +676,10 @@ impl Renderer {
             return self.device.mesh_encoded(vertices);
         };
         let direct = source == UploadKind::Direct;
-        let discard = direct
-            && !self.chunks.discard_failed
-            && self
-                .chunks
-                .run
-                .as_ref()
-                .is_some_and(|run| run.direct_discard);
         let mut times = dx::MeshUploadTimes::default();
         let cycles = dx::thread_cycles();
         let start = Instant::now();
-        let result = self
-            .device
-            .mesh_encoded_timed(vertices, discard, &mut times);
+        let result = self.device.mesh_encoded_timed(vertices, &mut times);
         let elapsed = us(start.elapsed());
         if let (Some(before), Some(after)) = (cycles, dx::thread_cycles()) {
             let spent = after.saturating_sub(before);
@@ -754,19 +696,8 @@ impl Renderer {
             frame.vb_direct_copy_us += times.copy_us;
             frame.vb_direct_unlock_us += times.unlock_us;
             frame.vb_direct_lock_peak_us = frame.vb_direct_lock_peak_us.max(times.lock_us);
-            if times.discard_fallback {
-                // One rejection is enough. Never keep retrying on this driver
-                // during the same capture, even if the static retry succeeded.
-                self.chunks.discard_failed = true;
-                frame.vb_discard_fallback_n += 1;
-            }
             if result.is_ok() {
-                let bytes = vertices.bytes().len() as u64;
-                frame.vb_direct_bytes += bytes;
-                if discard && !times.discard_fallback {
-                    frame.vb_discard_n += 1;
-                    frame.vb_discard_bytes += bytes;
-                }
+                frame.vb_direct_bytes += vertices.bytes().len() as u64;
             }
         }
         frame.vb_us += elapsed;
@@ -842,32 +773,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_sections_do_not_renew_their_own_grace() {
-        let mut mark = GpuHistory::default();
-        let mut s = Sample::default();
-        let t = Instant::now();
-        let mut room = 100;
-        assert!(mark.keep(t, 60, &mut room, &mut s));
-        assert_eq!(room, 40);
-        let mut next = GpuHistory::default();
-        assert!(!next.keep(t, 50, &mut room, &mut s));
-        assert_eq!(room, 40);
-        assert_eq!(s.held_denied_bytes, 50);
-        for ms in [100, 5000, HOLD_MS - 1] {
-            let mut room = 100;
-            assert!(mark.keep(t + Duration::from_millis(ms), 60, &mut room, &mut s));
-        }
-        let mut room = 100;
-        assert!(!mark.keep(t + Duration::from_millis(HOLD_MS), 60, &mut room, &mut s));
-        assert_eq!((s.held_expired_bytes, s.prune_bytes), (60, 110));
-        mark.demand(60, &mut s);
-        assert_eq!(s.demand_pruned_bytes, 60);
-        assert_eq!(s.demand_expired_bytes, 60);
-        next.demand(50, &mut s);
-        assert_eq!((s.demand_pruned_bytes, s.demand_expired_bytes), (110, 60));
-    }
-
-    #[test]
     fn pressure_hold_preserves_age_and_releases_oldest_only_on_overflow() {
         let t = Instant::now();
         let late = t + Duration::from_secs(20);
@@ -886,10 +791,7 @@ mod tests {
         set.trim(99, &mut s, &mut release);
         assert_eq!(release, [(0, 0, 0), (3, 0, 0)]);
         assert_eq!((s.held_n, s.held_bytes, s.held_overflow_scans), (1, 40, 1));
-        assert_eq!(
-            (s.prune_bytes, s.held_denied_bytes, s.held_expired_bytes),
-            (60, 60, 0)
-        );
+        assert_eq!((s.prune_bytes, s.held_denied_bytes), (60, 60));
         assert!(set.items.is_empty());
         assert_eq!(set.bytes, 0);
     }
@@ -922,12 +824,15 @@ mod tests {
         let t = Instant::now();
         let mut mark = GpuHistory::default();
         let mut s = Sample::default();
-        let mut room = 300;
-        assert!(mark.keep(t, 100, &mut room, &mut s));
+        let mut set = HiddenSet::default();
+        set.observe((0, 0, 0), &mut mark, t, 100);
+        set.trim(300, &mut s, &mut Vec::new());
         mark.returned(t, 100, &mut s);
         mark.returned(t, 100, &mut s);
         assert_eq!(s.held_return_bytes, 100);
-        assert!(mark.keep(t + Duration::from_secs(10), 100, &mut room, &mut s));
+        let later = t + Duration::from_secs(10);
+        set.observe((0, 0, 0), &mut mark, later, 100);
+        assert!(matches!(mark, GpuHistory::Held(since) if since == later));
         GpuHistory::default().demand(50, &mut s);
         GpuHistory::Evicted.demand(20, &mut s);
         GpuHistory::Reset.demand(10, &mut s);
@@ -951,10 +856,7 @@ mod tests {
         assert_eq!(hold_room(0, 0, small), 0);
         assert_eq!(hold_room(limit, 0, 0), 0);
         assert_eq!(hold_room(limit, 47 << 20, small), limit);
-        let mut room = hold_room(limit, 48 << 20, small);
-        assert_eq!(room, 0);
-        let mut mark = GpuHistory::Held(Instant::now());
-        assert!(!mark.keep(Instant::now(), 20, &mut room, &mut Sample::default()));
+        assert_eq!(hold_room(limit, 48 << 20, small), 0);
     }
 
     #[test]

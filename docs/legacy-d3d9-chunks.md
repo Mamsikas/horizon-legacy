@@ -1,43 +1,38 @@
 # TZ 6 · DX9 server walks
 
-## Walk 15 · Matched routes and frame stalls
+## Walk 16 · Restoring compressed terrain
 
-The renderer policies are unchanged from Walk 14. Repeat in reverse order
-on each GPU with one Windows 7 DX9 build, hardware VP and nine effective
-chunks. Start a fresh client for each recording.
+Start with HD 4570 at nine chunks. Both arms use pressure-based retention
+and the standard static vertex buffers from Walk 15 keep. The only variable
+is how the renderer restores compressed byte planes on a demand miss and
+on the background compaction and prefetch worker.
 
-| GPU | First | Second | Comparison |
-| --- | --- | --- | --- |
-| HD 4570 | `/profiler start client walk_base` | `/profiler start client walk_keep` | Eight seconds vs pressure alone |
-| GT 310M | `/profiler start client walk_discard` | `/profiler start client walk_keep` | First-write DISCARD vs static under the same pressure policy |
+| Order | Command | Decoder |
+| --- | --- | --- |
+| A | `/profiler start client walk_keep` | Walk 15 reference |
+| B | `/profiler start client walk_decode` | Restore four byte planes together with SSE2 |
 
-1. Start from the same spot facing the same direction. Keep graphics and audio
-   fixed, VSync off and the frame cap nonbinding. Check hardware VP and the
-   effective terrain distance in the graphics marks.
-2. Start recording. Match the initial atlas state across runs (previously
-   `absent`). Stand still for 10 s.
-3. Follow the usual route for about 150 s. Keep moving through block 521.
-   Hold the same final view for 15 s with chat closed so late arrivals and
-   the stationary control are both recorded. Then use `/profiler stop`.
-4. Save the matching log and `.hzperf` before restarting the client.
+1. Start a fresh client per walk. Use the same start, view, graphics and audio.
+   Keep VSync off and the frame cap nonbinding.
+2. Start the capture and stand still for 10 s. Follow the usual route for
+   about 150 s, including the return through block 521.
+3. Hold the same final view for 15 s with chat closed. Use `/profiler stop`
+   and save the log and profile before restarting.
 
-Compare only runs within each row. Use `walk_keep` as the GeForce reference
-and `walk_base` as the Radeon reference. Check relative position and view
-before comparing local frame costs. Report corrections and late arrivals
-separately from matched motion and steady idle. On Radeon compare Solid and
-Present times and cycles even on frames without terrain transfers. On
-GeForce check direct lock stalls, CPU cost per upload and the largest frames
-outside direct uploads, including item and frame buffer creation.
+Compare only within a device and the same effective distance. Check the
+`block_decode` mark, the relative path and view, the per-frame burst near
+521, total worker cost per restored MiB, latency, FPS, long frames and
+memory. Use two chunks for subsequent GMA3150 checks.
 
-Only `walk_discard` requests D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY in the
-DEFAULT pool for direct, single-page synchronous HWVP section uploads.
-The first lock covers the entire fresh buffer with D3DLOCK_DISCARD. Each
-buffer remains immutable after that write. This tests whether the driver
-can avoid a stall without moving the cost to drawing or presentation.
-A non-loss error retries the ordinary path once and disables further
-dynamic attempts in the capture. Lost devices follow the usual Reset path.
-Split batches, staged uploads, prefetch, compaction, demand loading, SWVP
-and standard gameplay use the existing allocation policy.
+The existing LZ4 stream encodes the XOR difference from the previous
+vertex, split into byte planes for each group of sixteen. B interleaves
+four adjacent planes into sixteen 32-bit words, restores the XOR chain
+and writes each word at its final position. A short last group carries the
+last full vertex forward. Every section starts with a fresh zero predictor.
+The 20-, 28- and 32-byte formats, compressed stream, geometry and budget
+are unchanged. Raw copies, expansion for oversized or incompatible meshes,
+ordinary gameplay and software fallback without SSE2 retain their original
+paths. The walk never forces a new VP mode.
 
 ## Storage policy
 
@@ -55,9 +50,8 @@ falls back to lossless compression.
 
 The GPU experiment checks already resident sections every 32 frames, using
 the existing portal graph. Unknown visibility leaves residency unchanged.
-All arms track the first confirmed hidden check per revision. In
-`walk_base` a hidden interval expires after eight seconds. In `walk_keep` and
-`walk_discard` it can last until the loaded section leaves the cache. If eligible payloads
+Both arms track the first confirmed hidden check per revision. A hidden
+interval may last until the section leaves the cache. If eligible payloads
 exceed the allowance, the renderer orders them by time since last visibility
 and drops the oldest first. Scratch entries contain keys, timestamps and
 byte counts only. Each arm can hold at most the smaller of 40 MiB and
@@ -69,6 +63,54 @@ speculative uploads or changes to drawing, culling or player settings.
 
 Stopping restores normal handling for subsequent submissions and visibility
 checks. Existing work and buffers follow their normal lifetime.
+
+## Walk 15 results
+
+`e68ebd761e`, hardware VP, exclusive 1366×768, nine effective chunks,
+VSync off, dry walks. No invalid motion frames. Each installed 7,281
+staged sections during motion. Reference is on the left within each GPU.
+The 310M discard capture ran first. The 4570 base capture ran first.
+
+| Moving metric | 4570 base | 4570 keep | 310M keep | 310M discard |
+| --- | ---: | ---: | ---: | ---: |
+| Distance, blocks | 747.4 | 747.4 | 747.5 | 747.1 |
+| FPS | 75.18 | 74.70 | 107.18 | 108.37 |
+| p95 / p99 / p99.9, ms | 23.04 / 28.64 / 36.29 | 22.68 / 27.59 / 35.31 | 15.38 / 19.78 / 25.68 | 15.00 / 18.92 / 29.15 |
+| Frames over 20 / 33 / 50 ms | 1,225 / 30 / 1 | 1,099 / 27 / 1 | 151 / 6 / 3 | 103 / 13 / 6 |
+| Worst frame, ms | 78.40 | 58.78 | 79.22 | 82.79 |
+| Frame thread cycles/frame, millions | 26.37 | 26.88 | 22.40 | 22.22 |
+| Mean staged backlog to CPU install, ms | 23.32 | 23.18 | 15.48 | 13.73 |
+| Reuploads after pruning, MiB | 61.47 | 14.06 | 13.74 | 14.32 |
+| Mean / peak GPU mesh payload, MiB | 135.55 / 175.81 | 149.14 / 182.77 | 151.18 / 189.98 | 149.39 / 185.93 |
+| Peak sampled process RSS over capture, MiB | 934.6 | 989.9 | 1,109.7 | 1,152.3 |
+
+HD 4570 had identical orientation and under 0.5 block maximum step.
+At equal distance the median relative position difference was about 0.07
+block. Keep won 21 of 46 complete 16-block intervals. Giving each interval
+equal weight, mean frame time grew by 0.005 ms. The raw FPS gap was
+−0.64%. On the 280–460 segment, dynamic vertices/frame rose from 3,008 to
+4,629. Preparation rose by 0.344 ms and the entity pass by 0.234 ms.
+Solid and Present fell by 0.105 and 0.276 ms. Audio activity and initial
+main atlas page counts also differed. The profiles cannot isolate the
+cause of the small aggregate CPU increase.
+
+At 521 the largest demand burst fell from 53.15 to 29.67 ms and from
+6.02 to 3.83 MiB, including 4.86 / 0 MiB of expired revisions. Wall time
+in the native VB upload was 10.51 / 4.91 ms. The worst frame fell by about
+20 ms for the second pair in a row. Keep is the next latency reference
+with the same 40 MiB ceiling. Its average GPU mesh payload cost an extra
+13.6 MiB. There is no established average FPS gain.
+
+On GT 310M direct page count changed from 1,658 to 1,402. Mean cost fell
+from 1.815 to 0.608 ms/call and frames with over 8 ms of direct locks
+fell from 61 to zero. Thread cycles/call rose from 573k to 660k. Mean VB
+time fell by 0.138 ms/frame while Present grew by 0.114 ms. Frame thread
+cycles per second were within 0.5% in both Walk 14 and Walk 15. Both
+pairs saw fewer frames over 20 ms but more over 50 ms. All six long
+discard frames in Walk 15 spent 49–74 ms in Present. The profiles do
+not establish causality. Retire the direct DISCARD variant. In keep at
+177.5 blocks, the resident item buffer call took 48.7 of 65.0 ms.
+This identifies an independent source of stalls.
 
 ## Walk 14 results
 
@@ -699,6 +741,17 @@ repeated both arms with static workload and CPU cycle counters.
 
 ## Reading the capture
 
+- Version 16 has 44 game and 209 renderer fields. Check `hold_policy=pressure`
+  in both arms and `block_decode=false` / `true` in A / B. Timed expiry and
+  direct DISCARD fields were retired. The eight-second mark remains a
+  reference for late returns only.
+- `demand_prepare_us` and `demand_prepare_cycles` cover the synchronous
+  region planning and shadow restoration inside `demand_us`, through page
+  assembly before native VB creation. `worker_decode_cycles` accompanies
+  `decode_us` on completed background page assemblies. Worker work can
+  overlap rendering. `demand_compressed_bytes` and `worker_compressed_bytes`
+  count the **output** bytes restored from compressed shadows on the eligible
+  paths, excluding retained copies. Do not sum nested or concurrent costs.
 - Version 15 has 44 game and 211 renderer fields. When `view_n` is one,
   decode `relative_{x,y,z}_mm`, `yaw_mdeg` and `pitch_mdeg` with
   `(u >> 1) ^ -(u & 1)`. Coordinates are offsets from the first world
