@@ -546,6 +546,7 @@ impl Renderer {
             + self.hud.atlas.bytes()
             + self.panorama.as_ref().map_or(0, Pixels::bytes)
             + self.pictures.values().map(Pixels::bytes).sum::<u64>()
+            + self.clouds.texture_bytes()
             + self.forcefield.bytes
             + self.white.bytes
             + self.lightmap.bytes
@@ -894,13 +895,26 @@ impl Renderer {
                 }
             }
             self.section_draws = (self.device.draws - before) as usize;
-            self.device.profile_pass(dx::SubmitPass::DynamicEntities);
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
                 view.view.to_cols_array(),
                 projection.to_cols_array(),
             )?;
             self.stamp("terrain solid", &mut clock);
+            // Translucent terrain on DX9 reads depth without writing it.
+            // Put clouds behind glass and water before they blend over the sky.
+            if let Some(input) = &frame.clouds {
+                self.device.profile_pass(dx::SubmitPass::Effects);
+                self.clouds.draw(
+                    &mut self.device,
+                    input,
+                    frame.sky.cloud_height,
+                    frame.fog.map_or(2048.0, |f| f.cloud_end),
+                    &frustum,
+                )?;
+                self.stamp("clouds", &mut clock);
+            }
+            self.device.profile_pass(dx::SubmitPass::DynamicEntities);
             self.shelf_buffers.matrices = (view.view, projection);
             if let Some(plan) = &mut self.mob_faces {
                 plan.prepare(

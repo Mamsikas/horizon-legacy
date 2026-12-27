@@ -79,6 +79,7 @@ The DX9 performance work is tracked in TZ 3.
 | Native Windows/D3D9 facade | `crates/horizon-client-d3d9/src/`: COM, pointers, locked memory and Win32 stay here. Device/resources are !Send/!Sync and retain their owner. |
 | Backend selection | `horizon-client-render/src/renderer/unified.rs` runs Horizon's device search before opening the DX9 HAL fallback. The active backend owns its resources through the loading screen and world handoff. |
 | World renderer | `renderer/legacy.rs`, `legacy/frame.rs`, `legacy/compat.rs`: Frame consumption, lighting, state, unsupported capabilities. |
+| Fast and Fancy clouds | `renderer/legacy/clouds.rs` owns the managed mask and draw. `legacy/clouds/geometry.rs` builds the radial sheet and visible walls from `Frame.clouds`. |
 | Shelf and frame items | `game/blocks/shelf_dx9.rs` and `game/entities/frames.rs` share local model templates within each display context. `legacy/frame/shelf_buffers.rs` submits visible shelf ranges in source order with live fallback. See the [shopping centre measurements](legacy-d3d9-perf.md#dx9-shelf-buffers-and-framed-items-in-the-shopping-centre). |
 | Geometry transfer | `legacy/mesh.rs`, `mesh/{convert,upload,arrival,compact,shadows}.rs`, `solid_cache.rs`, `resident.rs`: owned/bounded conversion, immutable arenas, visibility/index plans. |
 | CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `shadow_queue.rs` and `terrain/pack.rs` keep exact vertex layouts, lossless shadows and bounded jobs. |
@@ -161,7 +162,7 @@ The DX9 performance work is tracked in TZ 3.
 
 Terrain/cutouts/basic transparency, models and CPU-skinned entities, held/dropped
 items, armour, enchantment shimmer, HUD/inventory/chat, particles/weather, overlays,
-lightmap, tint/AO, reverse world Z and forward GUI Z are supported. Sky/End effects
+Fast and Fancy clouds, lightmap, tint/AO, reverse world Z and forward GUI Z are supported. Sky/End effects
 are simplified. Verify glint on held items, GUI/inventory models, dropped items and
 armour, including alpha masks, occlusion, scrolling, strength zero and custom tint.
 
@@ -176,7 +177,7 @@ texel and its optional PvP override. Their SM2 programs apply it before the
 lightmap and fog and retain the base alpha. A capable three-stage fixed-function
 device can apply the tint with the existing fixed-function fog approximation.
 
-Clouds/star field, glowing outlines, shader packs/core shaders, PBR, LOD/BlueMap,
+The star field, glowing outlines, shader packs/core shaders, PBR, LOD/BlueMap,
 GPU culling/skinning, HDR, MSAA/TAA/FXAA, advanced upscaling, dynamic resolution,
 frame generation, offscreen video export, improved transparency, custom CIT glint and split-screen
 composition are not implemented. Upstream prepared GPU models fall back to CPU
@@ -193,6 +194,37 @@ requires a supported newer Windows system. The existing
 `HORIZON_GRAPHICS_API=legacy-d3d9` setting explicitly selects DX9.
 VP and color choices persist across starts. The Direct3D 9 page appears
 while that renderer is active.
+
+### Clouds on DX9
+
+Use **Graphics → Quality → Clouds** and **Cloud Distance**. Off skips the draw.
+Both VP modes follow the saved cloud range (2–128 chunks), independent of
+terrain distance. Keep the pack mask, 12-block cell spacing, clock drift,
+environment height and colour. The cloud fade uses spherical distance and
+the current cloud fog end. A low range can put the entire layer outside
+the fade distance, especially at ground level.
+
+Fast samples the point-filtered occupancy mask on one double-sided sheet.
+The ring vertices approximate the smooth alpha fade. The texture defines
+the silhouette. Fancy uses the facing surface of a four-block layer and adds
+exposed side walls, ordered front to back within visible tiles. Close to or
+inside the layer, also keep the inward faces of the nearest 3×3 cells.
+Holes fail the alpha test before writing depth. Draw after solid terrain and
+before translucent geometry because glass and water do not write depth on
+DX9. Keep cloud blending separate from additive sky sprites and terrain fog.
+
+The usual 256×256 mask uses a single repeating managed texture (256 KiB).
+For a non-repeating HAL or a mask that does not tile into that square, a
+512×512 managed window follows long moves without resizing the source cells.
+A resource reload replaces the cache. Both paths use one material with
+caps-limited batches, direct draws where supported on software VP and the
+ordinary transient stream on hardware VP. Highly fragmented packs cost
+more wall vertices in Fancy.
+
+Check both sides of the layer, including the near clip as the camera crosses
+it. Try negative coordinates, F3+T, rain, sunset, stained glass, water and
+a dimension without clouds. In F3 and ordinary profiles, `clouds` measures
+CPU preparation and submission. Compare full frame time and Present too.
 
 ## Profiling and TZ 3 baseline
 

@@ -20,6 +20,7 @@ use std::{
 };
 use winit::window::Window;
 mod atlas;
+mod clouds;
 mod compat;
 mod entity_timing;
 mod frame;
@@ -45,6 +46,7 @@ pub struct Renderer {
     panorama_faces: Arc<panorama::Faces>,
     pictures: HashMap<u64, Pixels>,
     lightning_cache: HashMap<i64, (Vec<Vertex>, [f32; 2])>,
+    clouds: clouds::Cache,
     white: dx::Texture,
     forcefield: dx::Texture,
     pub hud: Hud,
@@ -277,7 +279,7 @@ impl Renderer {
             texture_budget
         );
         log::debug!(
-            "Direct3D9 limitations: SDR; no shader packs, distant LOD, GPU occlusion/skinning, HDR, TAA/FXAA, frame generation, PBR, post chains or fancy clouds. Stored graphics options remain unchanged."
+            "Direct3D9 limitations: SDR; no shader packs, distant LOD, GPU occlusion/skinning, HDR, TAA/FXAA, frame generation, PBR or post chains. Stored graphics options remain unchanged."
         );
         let info = wgpu::AdapterInfo {
             name: format!("Direct3D9 HAL: {}", device.caps.name),
@@ -344,6 +346,7 @@ impl Renderer {
             panorama_faces,
             pictures: HashMap::default(),
             lightning_cache: HashMap::default(),
+            clouds: clouds::Cache::default(),
             white,
             forcefield,
             hud: Hud {

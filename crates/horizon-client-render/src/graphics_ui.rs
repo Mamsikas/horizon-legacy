@@ -1281,9 +1281,7 @@ impl Item {
                         | H::ShadowCache
                         | H::ScreenshotQuality
                         | H::TranslucentBatching
-                ) | Item::Vanilla(
-                    Opt::Clouds | Opt::CloudRange | Opt::ImprovedTransparency | Opt::ChunkFade
-                )
+                ) | Item::Vanilla(Opt::ImprovedTransparency | Opt::ChunkFade)
             )
         {
             return Some("Direct3D 9 does not support this feature.");
@@ -1936,6 +1934,23 @@ mod tests {
         assert_eq!(s.horizon.preset, preset);
         s.resource_packs.push("custom".to_string());
         assert!(item.blocked(&s, &dx9).is_some());
+    }
+
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    #[test]
+    fn dx9_cloud_controls_cycle_and_save_their_own_distance() {
+        let dx9 = EffectiveOutput { d3d9: true, ..NONE };
+        let mut s = Settings::parse("renderClouds:\"false\"\nrenderDistance:2\ncloudRange:16\n");
+        let mode = Item::Vanilla(Opt::Clouds);
+        for expected in ["fast", "true", "false"] {
+            mode.cycle(&mut s, false, [854, 480], &dx9);
+            assert_eq!(s.clouds, expected);
+        }
+        mode.cycle(&mut s, true, [854, 480], &dx9);
+        Item::Vanilla(Opt::CloudRange).set_slider(&mut s, 1.0, &dx9);
+        let saved = Settings::parse(&s.serialize());
+        assert_eq!(saved.clouds, "true");
+        assert_eq!((saved.cloud_range, saved.render_distance), (128, 2));
     }
 
     #[cfg(all(windows, feature = "legacy-d3d9"))]
