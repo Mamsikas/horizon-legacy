@@ -12,8 +12,77 @@ pub(super) const SHADOW_BATCH: usize = 1;
 pub(super) const MAX_RECLAIM: usize = 4;
 pub(super) const RECLAIM_BYTES: usize = 256 << 10;
 
+// Walk 11 had visibility changes ~5 s before a large demand burst. Allow
+// several section crossings, but never pin a buffer against normal LRU.
+const HOLD_MS: u64 = 8000;
+
+fn hold_limit(mesh_budget: u64) -> u64 {
+    (mesh_budget / 8).min(40 << 20)
+}
+
+pub(super) fn hold_room(limit: u64, used: u64, budget: u64) -> u64 {
+    if used >= budget - budget / 4 {
+        0
+    } else {
+        limit
+    }
+}
+
+// Stored on the revision itself. A new revision starts fresh. Compaction
+// moves an unchanged section between pages without restarting its timer.
+#[derive(Default, Clone, Copy)]
+pub(super) enum GpuHistory {
+    #[default]
+    Fresh,
+    Held(Instant),
+    Pruned,
+    Evicted,
+    Reset,
+}
+
+impl GpuHistory {
+    /// Called only for known-hidden, resident sections. Charge the actual
+    /// encoded payload once per census. Page allocation is accounted for by
+    /// gpu_mesh_bytes and the existing shared arena eviction path.
+    pub fn keep(&mut self, now: Instant, bytes: u64, room: &mut u64, s: &mut Sample) -> bool {
+        let since = match *self {
+            Self::Held(start) => start,
+            _ => now,
+        };
+        if now.duration_since(since) >= Duration::from_millis(HOLD_MS) {
+            s.held_expired_bytes += bytes;
+        } else if bytes > *room {
+            s.held_denied_bytes += bytes;
+        } else {
+            *room -= bytes;
+            *self = Self::Held(since);
+            s.held_n += 1;
+            s.held_bytes += bytes;
+            return true;
+        }
+        *self = Self::Pruned;
+        s.prune_bytes += bytes;
+        false
+    }
+    pub fn returned(&mut self, bytes: u64, s: &mut Sample) {
+        if matches!(self, Self::Held(_)) {
+            s.held_return_bytes += bytes;
+            *self = Self::Fresh;
+        }
+    }
+    pub fn demand(self, bytes: u64, s: &mut Sample) {
+        match self {
+            Self::Pruned => s.demand_pruned_bytes += bytes,
+            Self::Evicted => s.demand_evicted_bytes += bytes,
+            Self::Reset => s.demand_reset_bytes += bytes,
+            _ => s.demand_other_bytes += bytes,
+        }
+    }
+}
+
 pub(super) struct Run {
     pub ready_charge: bool,
+    pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
     pub budget: Arc<dx::ShadowBudget>,
     pub send_us: AtomicU64,
@@ -147,7 +216,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 143] { [$(self.$key),+] }
+            fn values(self) -> [u64; 167] { [$(self.$key),+] }
         }
     };
 }
@@ -296,6 +365,30 @@ sample!(
     static_vertices,
     static_draws,
     static_cycles,
+    prune_scans,
+    prune_us,
+    prune_bytes,
+    held_n,
+    held_bytes,
+    held_return_bytes,
+    held_expired_bytes,
+    held_denied_bytes,
+    demand_pruned_bytes,
+    demand_evicted_bytes,
+    demand_reset_bytes,
+    demand_other_bytes,
+    prefetch_pruned_bytes,
+    vb_calls,
+    vb_peak_us,
+    vb_create_us,
+    vb_lock_us,
+    vb_copy_us,
+    vb_unlock_us,
+    vb_cycles,
+    vb_arrival_us,
+    vb_compact_us,
+    vb_prefetch_us,
+    vb_demand_us,
 );
 
 pub(super) fn us(d: Duration) -> u64 {
@@ -353,6 +446,12 @@ impl Renderer {
             }
             self.chunks.budget = Arc::new(dx::ShadowBudget::new(SHADOW_LIMIT));
         }
+        // Drop the timing marks. Resident buffers still follow normal pruning and LRU.
+        if !active && self.chunks.run.is_some() {
+            for section in self.sections.values_mut() {
+                section.history = GpuHistory::default();
+            }
+        }
         crate::renderer::DX9_WALK_ACTIVE.set(active);
         self.device.walk_submit = None;
         self.hud
@@ -362,7 +461,14 @@ impl Renderer {
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
-                ready_charge: mode == ChunkArm::Reuse,
+                // Only the Atom walks showed repeatable latency savings from early credit.
+                // Keep admission identical within each pair.
+                ready_charge: self.device.caps.software_vertices,
+                hold_limit: if mode == ChunkArm::Keep {
+                    hold_limit(self.mesh_budget)
+                } else {
+                    0
+                },
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
@@ -380,13 +486,14 @@ impl Renderer {
         let (compact_state, compact_slots) = self.hud.atlas.compact_state();
         let active = self.chunks.run.is_some();
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
+        let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
         let (delivery, policy) = if active {
             ("stream", "retain")
         } else {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -405,9 +512,9 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 143] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 167] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 143];
+            return [0; 167];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -448,9 +555,27 @@ impl Renderer {
         let Some(frame) = &mut self.chunks.frame else {
             return self.device.mesh_encoded(vertices);
         };
+        let mut times = dx::MeshUploadTimes::default();
+        let cycles = dx::thread_cycles();
         let start = Instant::now();
-        let result = self.device.mesh_encoded(vertices);
-        frame.vb_us += us(start.elapsed());
+        let result = self.device.mesh_encoded_timed(vertices, &mut times);
+        let elapsed = us(start.elapsed());
+        if let (Some(before), Some(after)) = (cycles, dx::thread_cycles()) {
+            frame.vb_cycles += after.saturating_sub(before);
+        }
+        frame.vb_us += elapsed;
+        frame.vb_calls += 1;
+        frame.vb_peak_us = frame.vb_peak_us.max(elapsed);
+        frame.vb_create_us += times.create_us;
+        frame.vb_lock_us += times.lock_us;
+        frame.vb_copy_us += times.copy_us;
+        frame.vb_unlock_us += times.unlock_us;
+        match source {
+            UploadKind::Arrival => frame.vb_arrival_us += elapsed,
+            UploadKind::Compact => frame.vb_compact_us += elapsed,
+            UploadKind::Prefetch => frame.vb_prefetch_us += elapsed,
+            UploadKind::Demand => frame.vb_demand_us += elapsed,
+        }
         if result.is_ok() {
             let bytes = vertices.bytes().len() as u64;
             match source {
@@ -467,6 +592,69 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_sections_do_not_renew_their_own_grace() {
+        let mut mark = GpuHistory::default();
+        let mut s = Sample::default();
+        let t = Instant::now();
+        let mut room = 100;
+        assert!(mark.keep(t, 60, &mut room, &mut s));
+        assert_eq!(room, 40);
+        let mut next = GpuHistory::default();
+        assert!(!next.keep(t, 50, &mut room, &mut s));
+        assert_eq!(room, 40);
+        assert_eq!(s.held_denied_bytes, 50);
+        for ms in [100, 5000, HOLD_MS - 1] {
+            let mut room = 100;
+            assert!(mark.keep(t + Duration::from_millis(ms), 60, &mut room, &mut s));
+        }
+        let mut room = 100;
+        assert!(!mark.keep(t + Duration::from_millis(HOLD_MS), 60, &mut room, &mut s));
+        assert_eq!((s.held_expired_bytes, s.prune_bytes), (60, 110));
+        mark.demand(60, &mut s);
+        assert_eq!(s.demand_pruned_bytes, 60);
+    }
+
+    #[test]
+    fn return_and_replacement_start_new_visibility_intervals() {
+        let t = Instant::now();
+        let mut mark = GpuHistory::default();
+        let mut s = Sample::default();
+        let mut room = 300;
+        assert!(mark.keep(t, 100, &mut room, &mut s));
+        mark.returned(100, &mut s);
+        mark.returned(100, &mut s);
+        assert_eq!(s.held_return_bytes, 100);
+        assert!(mark.keep(t + Duration::from_secs(10), 100, &mut room, &mut s));
+        GpuHistory::default().demand(50, &mut s);
+        GpuHistory::Evicted.demand(20, &mut s);
+        GpuHistory::Reset.demand(10, &mut s);
+        assert_eq!(s.demand_pruned_bytes, 0);
+        assert_eq!(
+            (
+                s.demand_other_bytes,
+                s.demand_evicted_bytes,
+                s.demand_reset_bytes
+            ),
+            (50, 20, 10)
+        );
+    }
+
+    #[test]
+    fn hidden_payload_yields_to_mesh_pressure_and_the_control() {
+        let small = 64 << 20;
+        let limit = hold_limit(small);
+        assert_eq!(limit, 8 << 20);
+        assert_eq!(hold_limit(1 << 30), 40 << 20);
+        assert_eq!(hold_room(0, 0, small), 0);
+        assert_eq!(hold_room(limit, 0, 0), 0);
+        assert_eq!(hold_room(limit, 47 << 20, small), limit);
+        let mut room = hold_room(limit, 48 << 20, small);
+        assert_eq!(room, 0);
+        let mut mark = GpuHistory::Held(Instant::now());
+        assert!(!mark.keep(Instant::now(), 20, &mut room, &mut Sample::default()));
+    }
 
     #[test]
     fn separate_queue_timers_and_forget_repeated_edits_on_unload() {

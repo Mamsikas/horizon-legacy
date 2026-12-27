@@ -1,57 +1,88 @@
 # TZ 6 · DX9 server walks
 
-## Walk 11 · HWVP queue comparison
+## Walk 12 · Hidden terrain buffers
 
-Use the Windows 7 DX9 client. Only these two walk commands are active.
+Start with two GT 310M walks at nine effective chunks. Use the same Windows 7
+DX9 build and a fresh client for each recording.
 
-| Command | Staging reservation |
-| --- | --- |
-| `/profiler start client walk_base` | Keep the full charge until the result leaves the queue. |
-| `/profiler start client walk_reuse` | Release unused bytes once the worker has converted the mesh and recycled the input. |
+| Order | Command | When the visibility graph hides a resident section |
+| --- | --- | --- |
+| 1 | `/profiler start client walk_base` | Release its GPU slices at the usual visibility check. |
+| 2 | `/profiler start client walk_keep` | Allow a short grace period when the mesh budget has room. |
 
-Run both commands on each row, one capture per launch.
+1. Start from the same spot facing the same direction. Keep graphics and audio
+   fixed, VSync off and the frame cap nonbinding. Check hardware VP and the
+   effective terrain distance in the graphics marks.
+2. Start recording. Match the initial atlas state across runs (previously
+   `absent`). Stand still for 10 s.
+3. Follow the usual route for about 150 s. Keep moving through block 521.
+   Stand still at the end for 10 s, then run `/profiler stop`.
+4. Save the matching log and `.hzperf` before restarting the client.
 
-| GPU | Effective terrain distance | First | Second |
-| --- | ---: | --- | --- |
-| GT 310M | 9 chunks | `walk_base` | `walk_reuse` |
-| GT 310M | 2 chunks | `walk_reuse` | `walk_base` |
-| HD 4570 | 9 chunks | `walk_reuse` | `walk_base` |
-
-1. Launch a fresh client at the same starting point. Keep graphics and audio
-   settings fixed within each pair, VSync off and the FPS limit nonbinding.
-2. Start the capture. Note the atlas state in chat and aim for the same
-   state in both runs. A managed atlas in both runs allows a queue comparison.
-3. Stand still for 10 s, walk the usual route in the same direction for
-   about 150 s, stand still for 10 s and run `/profiler stop`.
-4. Save each `.hzperf` and matching log before restarting. Reconnecting
-   alone can leave the atlas warm.
-
-Check hardware VP and the effective terrain distance in the graphics marks.
-Compare variants on the same GPU and radius first. Use the two GT 310M
-pairs to check how the result changes with distance. A server capped at
-nine chunks cannot validate a larger radius. Report moving FPS, p95, p99,
-long frames, section latency, queue drain, memory and stationary FPS.
+Check demand bytes by cause, worst frames near block 521, VB timings, moving
+FPS, p95/p99, section latency, stationary controls and memory. Confirm any
+win on the HD 4570 at nine chunks in reverse order before generalizing.
 
 ## Storage policy
 
-Both walks share an 8 MiB staging budget (`16ddf30f46`) and 64 job slots
-(`6dd98162dc`). The initial reservation estimates 192 bytes per input
-vertex, 64 per block entity and 1,024 per section. Each job owns its slot
-through consumption or discard. In `walk_reuse`, the remaining charge
-covers shared vertex capacity, packets, bounds, alpha data and metadata.
-Untracked allocations, failed conversions and estimates above the initial
-charge keep the full reservation.
+Both arms use an 8 MiB staging budget and 64 job slots. Each job owns its
+slot through consumption or discard. The initial charge estimates 192 bytes
+per input vertex, 64 per block entity and 1,024 per section. HWVP holds this
+charge throughout. SWVP can release unused credit after conversion and input
+recycling. Untracked allocations, failed conversions and estimates above the
+initial charge keep the full reservation.
 
-The renderer allocates shared vertex buffers on demand. The 48 MiB cap
-counts their capacity and metadata until their last owner releases them.
-Above 44 MiB the worker can compress old revisions between bursts.
-Staging, deferred edits and compaction take priority. Full storage falls
-back to lossless compression. Check fallback traffic and system headroom
-at each radius.
+CPU shadows share a separate 48 MiB budget for retained vertex capacity
+and metadata. Above 44 MiB the worker can compress old revisions between
+bursts. Staging, deferred edits and compaction take priority. Full storage
+falls back to lossless compression.
 
-The test applies to new submissions. Stopping restores the previous
-policy for new work. Live buffers expire naturally. Both walks preserve
-player settings, geometry, visibility and immediate block edits.
+The GPU experiment checks already resident sections every 32 frames, using
+the existing portal graph. Unknown visibility leaves residency unchanged.
+In `walk_keep` the first confirmed hidden check starts an eight-second timer.
+At each valid check, the total hidden payload eligible for grace is capped
+at the smaller of 40 MiB and one eighth of the GPU mesh budget. At 75% GPU
+mesh usage or higher the grace allowance is zero. Shared pages may consume
+more than the payload, so monitor actual `gpu_bytes` too. LRU eviction,
+edits, unloads and device reset always take precedence. There are no new
+speculative uploads or changes to drawing, culling or player settings.
+
+Stopping restores normal handling for subsequent submissions and visibility
+checks. Existing work and buffers follow their normal lifetime.
+
+## Walk 11 results
+
+Six dry HWVP walks on `c899271342` covered 747–748 blocks each at
+1366×768, exclusive fullscreen, VSync off. The left value keeps the full
+queue reservation and the right releases unused credit early. Each pair
+installed the same number of staged sections (7,281 at nine chunks and
+1,975 at two). Latency covers backlog entry to CPU installation.
+
+| GPU / chunks | Moving FPS | p95, ms | p99, ms | Worst, ms | Mean staged latency, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GT 310M / 9 | 108.81 → 109.02 | 15.31 → 14.94 | 19.34 → 18.90 | 96.14 → 100.97 | 13.36 → 13.72 |
+| GT 310M / 2 | 201.07 → 203.67 | 7.37 → 7.09 | 9.90 → 9.31 | 85.24 → 86.37 | 20.57 → 19.61 |
+| HD 4570 / 9 | 75.76 → 75.09 | 22.87 → 22.79 | 28.29 → 28.77 | 111.07 → 117.11 | 22.64 → 23.06 |
+
+Byte stops fell in all three pairs. No walk exhausted the 64 slots.
+The GT 310M two-chunk candidate had 32 staged installations beyond 100 ms
+versus zero in the control. One pair per configuration gives no consistent
+HWVP latency benefit. Both nine-chunk pairs filled the 48 MiB CPU retention
+budget with up to 213 MiB of live geometry at native stride. At two chunks
+retained capacity peaked at 31.53 MiB.
+
+GT 310M nine-chunk FPS fell from 121 to 105 and 112 to 105 between the
+last two stationary seconds and the first eight blocks. Armor stand
+preparation grew by 0.66 and 0.49 ms per frame. The first staged sections
+installed around block 13.5. View and entity counts changed during motion.
+
+All four nine-chunk maxima fell between blocks 520.7 and 521.6. Demand
+work consumed 79–95 ms including 15–32 ms of VB uploads for 10–13 MiB.
+There were no arrival uploads in those frames. Visibility pruning preceded
+the bursts by several seconds. Walk 11 could not distinguish reuploads
+from first uploads. The eight-second probe covers those intervals and the
+40 MiB payload allowance includes margin over the observed 34–36 MiB
+net drop in GPU buffers across pruning frames. These are trial settings.
 
 ## Walk 10 results
 
@@ -532,6 +563,22 @@ repeated both arms with static workload and CPU cycle counters.
 
 ## Reading the capture
 
+- Version 12 has 41 game and 167 renderer fields. `arm` is `walk_base` or
+  `walk_keep`. Check `hold_limit`, `hold_ms`, `ready_charge` and `mesh_budget`.
+  `prune_scans`, `prune_us` and `prune_bytes` cover the visibility check and
+  releases. `held_n` and `held_bytes` are snapshots on scan frames only.
+  `held_return_bytes` counts renewed graph reachability, which does not
+  guarantee a draw. `held_expired_bytes` and `held_denied_bytes` distinguish
+  expiry from lack of room. The control has zero allowance.
+- `demand_pruned_bytes`, `demand_evicted_bytes`, `demand_reset_bytes` and
+  `demand_other_bytes` classify successful demand uploads by recorded history
+  of the current section revision. Other includes first or unknown uploads.
+  `prefetch_pruned_bytes` tracks background recovery after a prune.
+- `vb_calls`, `vb_peak_us` and `vb_cycles` cover terrain upload attempts.
+  `vb_create_us`, `vb_lock_us`, `vb_copy_us` and `vb_unlock_us` split time
+  inside an upload. `vb_arrival_us`, `vb_compact_us`, `vb_prefetch_us` and
+  `vb_demand_us` split the same work by source. Driver calls can include
+  waiting. `demand_us` already includes `vb_demand_us`.
 - Version 11 identifies the command as `arm=walk_base` or `arm=walk_reuse`
   throughout the capture. The frame fields are unchanged from version 10.
 - Version 10 records 41 game and 143 renderer fields. `staging_limit`,

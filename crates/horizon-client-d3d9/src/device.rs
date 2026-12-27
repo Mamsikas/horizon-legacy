@@ -367,6 +367,16 @@ pub struct WalkSubmit {
     pub up_calls: u64,
 }
 
+/// Render-thread wall times for one immutable terrain upload. A slow driver
+/// call may include waiting for previously submitted work.
+#[derive(Default)]
+pub struct MeshUploadTimes {
+    pub create_us: u64,
+    pub lock_us: u64,
+    pub copy_us: u64,
+    pub unlock_us: u64,
+}
+
 pub struct Device {
     inner: Rc<Inner>,
     pub caps: Caps,
@@ -1746,19 +1756,38 @@ impl Device {
         if self.compact_vertices() {
             return self.mesh_encoded(&EncodedVertices::new(vertices, true));
         }
-        self.mesh_bytes(
+        self.mesh_bytes::<false>(
             bytemuck::cast_slice(vertices),
             vertices.len(),
             VertexEncoding::Full,
+            &mut MeshUploadTimes::default(),
         )
     }
     pub fn mesh_encoded(&mut self, vertices: &EncodedVertices) -> Result<Mesh> {
         self.mesh_encoded_range(vertices, 0..vertices.len())
     }
+    /// Walk profiling only. Record failed calls as well, leaving stages
+    /// that were never reached at zero.
+    pub fn mesh_encoded_timed(
+        &mut self,
+        vertices: &EncodedVertices,
+        times: &mut MeshUploadTimes,
+    ) -> Result<Mesh> {
+        *times = MeshUploadTimes::default();
+        self.upload_range::<true>(vertices, 0..vertices.len(), times)
+    }
     pub fn mesh_encoded_range(
         &mut self,
         vertices: &EncodedVertices,
         range: std::ops::Range<usize>,
+    ) -> Result<Mesh> {
+        self.upload_range::<false>(vertices, range, &mut MeshUploadTimes::default())
+    }
+    fn upload_range<const TIMED: bool>(
+        &mut self,
+        vertices: &EncodedVertices,
+        range: std::ops::Range<usize>,
+        times: &mut MeshUploadTimes,
     ) -> Result<Mesh> {
         if vertices.encoding() != VertexEncoding::Full && !self.compact_vertices() {
             return Err("D3D9 compact upload requires supported hardware vertex processing".into());
@@ -1771,53 +1800,83 @@ impl Device {
             return Err("D3D9 encoded upload range is outside complete quads".into());
         }
         let stride = vertices.encoding().stride();
-        self.mesh_bytes(
+        self.mesh_bytes::<TIMED>(
             &vertices.bytes()[range.start * stride..range.end * stride],
             range.len(),
             vertices.encoding(),
+            times,
         )
     }
-    fn mesh_bytes(&mut self, bytes: &[u8], count: usize, encoding: VertexEncoding) -> Result<Mesh> {
+    fn mesh_bytes<const TIMED: bool>(
+        &mut self,
+        bytes: &[u8],
+        count: usize,
+        encoding: VertexEncoding,
+        times: &mut MeshUploadTimes,
+    ) -> Result<Mesh> {
         if count == 0 || count > self.max_vertices() || count % 4 != 0 {
             return Err("D3D9 mesh must contain complete quads within the caps/index limit".into());
+        }
+        // Specialize out all clock reads and counter writes for ordinary uploads.
+        macro_rules! stage {
+            ($field:ident, $call:expr) => {{
+                let start = TIMED.then(std::time::Instant::now);
+                let result = $call;
+                if let Some(start) = start {
+                    times.$field = start.elapsed().as_micros() as u64;
+                }
+                result
+            }};
         }
         let mut raw = None;
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
         unsafe {
-            profile_call!(
-                self.inner,
-                CreateVertexBuffer,
-                self.inner.device.CreateVertexBuffer(
-                    bytes.len() as u32,
-                    D3DUSAGE_WRITEONLY as u32
-                        | if self.caps.software_vertices {
-                            D3DUSAGE_SOFTWAREPROCESSING as u32
+            stage!(
+                create_us,
+                profile_call!(
+                    self.inner,
+                    CreateVertexBuffer,
+                    self.inner.device.CreateVertexBuffer(
+                        bytes.len() as u32,
+                        D3DUSAGE_WRITEONLY as u32
+                            | if self.caps.software_vertices {
+                                D3DUSAGE_SOFTWAREPROCESSING as u32
+                            } else {
+                                0
+                            },
+                        if encoding == VertexEncoding::Full {
+                            FVF
                         } else {
                             0
                         },
-                    if encoding == VertexEncoding::Full {
-                        FVF
-                    } else {
-                        0
-                    },
-                    if self.caps.software_vertices {
-                        D3DPOOL_SYSTEMMEM
-                    } else {
-                        D3DPOOL_DEFAULT
-                    },
-                    &mut raw,
-                    ptr::null_mut(),
+                        if self.caps.software_vertices {
+                            D3DPOOL_SYSTEMMEM
+                        } else {
+                            D3DPOOL_DEFAULT
+                        },
+                        &mut raw,
+                        ptr::null_mut(),
+                    )
                 )
             )?;
             let raw = raw.ok_or("D3D9 vertex buffer missing")?;
             let mut memory = ptr::null_mut();
-            profile_call!(
-                self.inner,
-                LockVertex,
-                raw.Lock(0, bytes.len() as u32, &mut memory, 0)
+            stage!(
+                lock_us,
+                profile_call!(
+                    self.inner,
+                    LockVertex,
+                    raw.Lock(0, bytes.len() as u32, &mut memory, 0)
+                )
             )?;
-            ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            profile_call!(self.inner, UnlockVertex, raw.Unlock())?;
+            stage!(
+                copy_us,
+                ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len())
+            );
+            stage!(
+                unlock_us,
+                profile_call!(self.inner, UnlockVertex, raw.Unlock())
+            )?;
             self.uploads += bytes.len() as u64;
             self.mesh_uploads += bytes.len() as u64;
             profile_count!(self.inner, |c| c.upload_bytes[0] += bytes.len() as u64);

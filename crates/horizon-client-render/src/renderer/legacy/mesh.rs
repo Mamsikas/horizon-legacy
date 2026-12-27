@@ -42,6 +42,7 @@ pub(super) struct Section {
     pub vertices: Arc<dx::MeshData>,
     pub gpu: Vec<GpuSlice>,
     pub retry_after: u64,
+    pub history: chunks::GpuHistory,
     pub sides: crate::mesher::Sides,
     pub blocks: Vec<([i32; 3], u32)>,
     pub revision: u64,
@@ -584,6 +585,7 @@ impl Renderer {
                 vertices: shadow,
                 gpu: Vec::new(),
                 retry_after: 0,
+                history: Default::default(),
                 sides,
                 blocks,
                 revision: self.revision,
@@ -633,20 +635,39 @@ impl Renderer {
             (camera.y.floor() as i32 - self.layout.min_y()) >> 4,
             (camera.z.floor() as i32) >> 4,
         );
-        let hidden: Vec<_> = self
-            .sections
-            .iter()
-            .filter_map(|(key, section)| {
-                (!section.gpu.is_empty()
-                    && self.occlusion.visible_for_camera(key, from) == Some(false))
-                .then_some(key)
-            })
-            .collect();
-        if let Some(s) = &mut self.chunks.frame {
-            s.pruned += hidden.len() as u64;
+        let start = self.chunks.run.as_ref().map(|_| Instant::now());
+        let mut room = self.chunks.run.as_ref().map_or(0, |run| {
+            chunks::hold_room(run.hold_limit, self.gpu_mesh_bytes, self.mesh_budget)
+        });
+        let mut hidden = Vec::new();
+        for (key, section, _) in self.sections.iter_mut() {
+            if section.gpu.is_empty() {
+                continue;
+            }
+            let Some(visible) = self.occlusion.visible_for_camera(key, from) else {
+                continue;
+            };
+            if let (Some(now), Some(s)) = (start, &mut self.chunks.frame) {
+                let bytes =
+                    section.vertices.len() as u64 * section.vertices.encoding().stride() as u64;
+                if visible {
+                    section.history.returned(bytes, s);
+                } else if section.history.keep(now, bytes, &mut room, s) {
+                    continue;
+                }
+            }
+            if !visible {
+                hidden.push(key);
+            }
         }
+        let count = hidden.len();
         for key in hidden {
             self.release_gpu_section(key);
+        }
+        if let (Some(t), Some(s)) = (start, &mut self.chunks.frame) {
+            s.prune_scans += 1;
+            s.pruned += count as u64;
+            s.prune_us += chunks::us(t.elapsed());
         }
     }
     fn evict_arena(&mut self, id: u64) {
@@ -659,6 +680,9 @@ impl Renderer {
                     .is_some_and(|s| s.gpu.iter().any(|slice| slice.arena == id))
                 {
                     self.release_gpu_section(key);
+                    if self.chunks.frame.is_some() {
+                        self.sections.get_mut(&key).unwrap().history = chunks::GpuHistory::Evicted;
+                    }
                 }
             }
         }
@@ -756,6 +780,9 @@ impl Renderer {
             self.arenas.clear();
             self.gpu_mesh_bytes = 0;
             for section in self.sections.values_mut() {
+                if !section.gpu.is_empty() {
+                    section.history = chunks::GpuHistory::Reset;
+                }
                 section.gpu.clear();
                 section.retry_after = 0;
             }
@@ -833,6 +860,20 @@ impl Renderer {
             }
             match self.upload_terrain_page(&page.vertices, chunks::UploadKind::Demand) {
                 Ok(mesh) => {
+                    if let Some(s) = &mut self.chunks.frame {
+                        for key in &page.sections {
+                            let section = &self.sections[key];
+                            let count: u64 = section
+                                .gpu
+                                .iter()
+                                .filter(|slice| slice.arena == id)
+                                .map(|slice| slice.source.len() as u64)
+                                .sum();
+                            section
+                                .history
+                                .demand(count * page.encoding.stride() as u64, s);
+                        }
+                    }
                     self.gpu_mesh_bytes += mesh.bytes();
                     self.arenas.insert(
                         id,
@@ -1155,6 +1196,7 @@ mod tests {
             vertices: Arc::new(dx::MeshData::new(&[])),
             gpu: Vec::new(),
             retry_after: 0,
+            history: Default::default(),
             sides: Default::default(),
             blocks: vec![(moved, 20), neighbour],
             revision: 41,

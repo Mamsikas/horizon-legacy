@@ -307,7 +307,17 @@ impl Renderer {
         let material_packed = parts.is_some();
         for (slot, (key, _, source)) in prepared.sections.into_iter().enumerate() {
             self.release_gpu_section(key);
-            let gpu = &mut self.sections.get_mut(&key).unwrap().gpu;
+            let section = self.sections.get_mut(&key).unwrap();
+            if !prepared.resident {
+                if let Some(s) = &mut self.chunks.frame
+                    && matches!(section.history, chunks::GpuHistory::Pruned)
+                {
+                    s.prefetch_pruned_bytes +=
+                        source.len() as u64 * prepared.encoded.encoding().stride() as u64;
+                }
+                section.history = chunks::GpuHistory::Fresh;
+            }
+            let gpu = &mut section.gpu;
             if let Some(parts) = &mut parts {
                 while let Some(part) = parts.next_if(|p| p.key == slot) {
                     gpu.push(GpuSlice {

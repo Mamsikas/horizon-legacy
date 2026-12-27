@@ -1415,11 +1415,21 @@ mod tests {
                 .is_ok_and(|(_, command)| command == horizon_client::command::PROFILER_COMMAND)
         };
         let reg = Registries::default();
+        for line in ["/profiler start ", "/profiler start c", "/profiler stop "] {
+            let parsed = tree.parse_at(line, 1, &reg);
+            let (_, choices, ask_server) =
+                tree.client_suggestions_asking(&parsed, line.len(), &reg);
+            assert!(!ask_server);
+            assert!(choices.iter().any(|s| s.text == "client"), "{line:?}");
+        }
+        assert!(accepts("profiler start client"));
+        assert!(accepts("profiler stop client"));
+        assert!(!accepts("profiler start client walk_reuse"));
         let line = "profiler start client walk_";
         let (_, suggestions) = tree.client_suggestions(&tree.parse(line, &reg), line.len(), &reg);
         let names: Vec<_> = suggestions.into_iter().map(|s| s.text).collect();
-        assert_eq!(names, ["walk_base", "walk_reuse"]);
-        for mode in ["walk_base", "walk_reuse", "gpu_detail"] {
+        assert_eq!(names, ["walk_base", "walk_keep"]);
+        for mode in ["walk_base", "walk_keep", "gpu_detail"] {
             assert!(accepts(&format!("profiler start client {mode}")));
         }
         for suffix in 'a'..='l' {

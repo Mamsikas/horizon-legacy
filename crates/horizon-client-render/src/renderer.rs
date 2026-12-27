@@ -7,10 +7,10 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Hold the initial reservation through installation.
+    /// Release hidden terrain at the next visibility census.
     Base,
-    /// Return the surplus after conversion and source recycling.
-    Reuse,
+    /// Give already uploaded, temporarily hidden sections a bounded grace period.
+    Keep,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
