@@ -7,10 +7,10 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Use the pressure policy from Walk 15 and the existing shadow decoder.
-    Keep,
-    /// Use the same pressure policy and restore byte planes in four-byte groups.
+    /// Walk 16 shadow decoder and persistent Solid index buffers.
     Decode,
+    /// Same decoder, streaming only changing hardware VP index ranges.
+    Indices,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

@@ -149,6 +149,7 @@ impl Device {
         self.transient_serial = 0;
         self.screen = gui_device::Stream::default();
         self.dynamic_indices = None;
+        self.clear_walk_indices();
         self.index_ring.reset();
     }
 

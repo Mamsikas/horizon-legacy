@@ -44,7 +44,8 @@ impl Renderer {
                 self.solid_batches
                     .values()
                     .map(mesh::DrawBatch::gpu_bytes)
-                    .sum::<u64>(),
+                    .sum::<u64>()
+                    + self.device.walk_index_bytes(),
             ),
             (
                 "D3D9 sprite pages (managed)",

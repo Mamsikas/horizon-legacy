@@ -228,6 +228,17 @@ impl DrawBatch {
         self.ranges.clear();
         self.dense_attempted = false;
     }
+    pub fn retire_indices(&mut self, sample: Option<&mut chunks::Sample>) {
+        if self.indices.is_some()
+            && let Some(s) = sample
+        {
+            let start = Instant::now();
+            self.release_indices();
+            s.ib_release_ns += start.elapsed().as_nanos() as u64;
+        } else {
+            self.release_indices();
+        }
+    }
     fn prepare_dense_indices(
         &mut self,
         device: &mut dx::Device,
@@ -266,17 +277,11 @@ impl DrawBatch {
         scratch: &mut dx::IndexBatch,
         unchanged: bool,
         dense_byte_limit: Option<u64>,
+        stream: bool,
+        sample: Option<&mut chunks::Sample>,
     ) -> Result<()> {
         if self.next.is_empty() {
             return Ok(());
-        }
-        if unchanged && !device.caps.software_vertices {
-            if let [(first, count)] = self.next.as_slice() {
-                return device.draw(mesh, *first, *count);
-            }
-            if let Some(indices) = &self.indices {
-                return device.draw_cached(mesh, indices);
-            }
         }
         if device.caps.software_vertices {
             if let Some(limit) = dense_byte_limit {
@@ -293,21 +298,75 @@ impl DrawBatch {
             self.profile_gaps(device);
             return Ok(());
         }
-        if self.next.len() == 1 {
-            self.indices = None;
-            self.ranges.clear();
-            let (first, count) = self.next[0];
+        if let [(first, count)] = self.next.as_slice() {
+            let (first, count) = (*first, *count);
+            if !unchanged {
+                self.retire_indices(sample);
+            }
             return device.draw(mesh, first, count);
         }
-        if self.ranges != self.next || self.indices.is_none() {
-            scratch.clear();
-            for &(first, count) in &self.next {
-                scratch.append(first, count)?;
+        // Plan hits skip range comparison, never the generation check. Even
+        // an earlier batch in this draw loop may have recycled our page.
+        let same = unchanged || self.ranges == self.next;
+        if same
+            && let Some(indices) = &self.indices
+            && indices.resident()
+        {
+            if indices.streamed()
+                && let Some(s) = sample
+            {
+                s.ib_reuse_n += 1;
             }
-            self.indices = Some(device.cache_indices(scratch)?);
-            self.ranges.clone_from(&self.next);
+            return device.draw_cached(mesh, indices);
         }
-        device.draw_cached(mesh, self.indices.as_ref().unwrap())
+        // A failed append or upload must never leave an old IB eligible for
+        // an unchanged-plan fast path. Keep it alive only until replacement.
+        let old = self.indices.take();
+        let build = sample.as_ref().map(|_| Instant::now());
+        scratch.clear();
+        for &(first, count) in &self.next {
+            scratch.append(first, count)?;
+        }
+        let (Some(s), Some(build)) = (sample, build) else {
+            self.indices = Some(device.cache_indices(scratch)?);
+            drop(old);
+            self.ranges.clone_from(&self.next);
+            return device.draw_cached(mesh, self.indices.as_ref().unwrap());
+        };
+        s.ib_build_ns += build.elapsed().as_nanos() as u64;
+        // Promote ranges that outlive the page once, instead of re-streaming
+        // a large stable working set on every lap of the ring.
+        let promotion = same && old.as_ref().is_some_and(dx::Indices::streamed);
+        let mut times = dx::IndexUploadTimes::default();
+        let indices = device.cache_walk_indices(scratch, stream && !promotion, &mut times)?;
+        let bytes = std::mem::size_of_val(scratch.indices()) as u64;
+        s.ib_create_ns += times.create_ns;
+        s.ib_lock_ns += times.lock_ns;
+        s.ib_copy_ns += times.copy_ns;
+        s.ib_unlock_ns += times.unlock_ns;
+        s.ib_discard_n += u64::from(times.discarded);
+        s.ib_fallback_n += u64::from(times.fallback);
+        if indices.streamed() {
+            s.ib_stream_n += 1;
+            s.ib_stream_bytes += bytes;
+        } else {
+            s.ib_managed_n += 1;
+            if promotion {
+                s.ib_promote_n += 1;
+                s.ib_promote_bytes += bytes;
+            }
+        }
+        self.indices = Some(indices);
+        if old.is_some() {
+            let start = Instant::now();
+            drop(old);
+            s.ib_release_ns += start.elapsed().as_nanos() as u64;
+        }
+        self.ranges.clone_from(&self.next);
+        let start = Instant::now();
+        let result = device.draw_cached(mesh, self.indices.as_ref().unwrap());
+        s.ib_first_draw_ns += start.elapsed().as_nanos() as u64;
+        result
     }
 }
 impl Renderer {

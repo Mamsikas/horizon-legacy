@@ -1,38 +1,76 @@
 # TZ 6 · DX9 server walks
 
-## Walk 16 · Restoring compressed terrain
+## Walk 17 · Solid index updates on hardware VP
 
-Start with HD 4570 at nine chunks. Both arms use pressure-based retention
-and the standard static vertex buffers from Walk 15 keep. The only variable
-is how the renderer restores compressed byte planes on a demand miss and
-on the background compaction and prefetch worker.
+Start with the HD 4570, nine effective chunks, exclusive 1366×768, VSync
+off and the same nonbinding frame cap. Keep the same start, view, graphics
+and audio. Both arms use Walk 16 Decode with pressure-based retention.
 
-| Order | Command | Decoder |
+| Order | Command | Changed Solid ranges |
 | --- | --- | --- |
-| A | `/profiler start client walk_keep` | Walk 15 reference |
-| B | `/profiler start client walk_decode` | Restore four byte planes together with SSE2 |
+| A | `/profiler start client walk_decode` | Existing managed index buffers |
+| B | `/profiler start client walk_indices` | Append to dynamic pages on hardware VP |
 
-1. Start a fresh client per walk. Use the same start, view, graphics and audio.
-   Keep VSync off and the frame cap nonbinding.
-2. Start the capture and stand still for 10 s. Follow the usual route for
-   about 150 s, including the return through block 521.
-3. Hold the same final view for 15 s with chat closed. Use `/profiler stop`
-   and save the log and profile before restarting.
+1. Use a fresh client for each walk. Start the capture and stand still for 10 s.
+2. Walk the usual route for about 150 s including the return through block 521.
+3. Hold the final view for 15 s with chat closed. Run `/profiler stop`
+   and save the profile and log before restarting.
 
-Compare only within a device and the same effective distance. Check the
-`block_decode` mark, the relative path and view, the per-frame burst near
-521, total worker cost per restored MiB, latency, FPS, long frames and
-memory. Use two chunks for subsequent GMA3150 checks.
+The same canonical ranges, quad indices, triangle order, draw counts and
+culling rules apply to identical input. Single ranges still use the shared
+quad buffer. B appends new multi-range indices to four lazy 256 KiB DEFAULT
+pages. NOOVERWRITE appends within a page. DISCARD starts a generation.
+Only the device retains a page. Recycling, Reset and capture stop invalidate
+weak handles. A batch whose ranges survive a full rotation moves to a
+persistent buffer once on its next use. A change of range makes it eligible
+to stream again. A stream upload error retires the pages before managed
+fallback or device recovery. Software VP keeps its existing path.
 
-The existing LZ4 stream encodes the XOR difference from the previous
-vertex, split into byte planes for each group of sixteen. B interleaves
-four adjacent planes into sixteen 32-bit words, restores the XOR chain
-and writes each word at its final position. A short last group carries the
-last full vertex forward. Every section starts with a fresh zero predictor.
-The 20-, 28- and 32-byte formats, compressed stream, geometry and budget
-are unchanged. Raw copies, expansion for oversized or incompatible meshes,
-ordinary gameplay and software fallback without SSE2 retain their original
-paths. The walk never forces a new VP mode.
+Check the graphics marks for `block_decode` and `stream_indices`. Compare
+whole frames, CPU cycles, Solid plus Present, frames over 33 ms and section
+latency, especially on blocks 280–460. Check parity of the route and
+visible workload. Compare page capacity, promotion and fallback counters,
+index bytes, and process RSS. A shorter Solid wait can move to Present.
+The `ib_*_ns` fields are nested CPU wall times summed per frame, stored in
+nanoseconds to retain small calls. First draw includes binding. Release
+covers replacements and inactive or single-range batches in the Solid
+loop. Removing dead arenas during planning is outside this timer.
+These counters do not measure GPU execution time.
+
+## Walk 16 results
+
+`3446211599`, HD 4570 hardware VP, nine effective chunks, same display
+settings as above. Dry walks, no invalid motion frames. First pair ran
+Keep then Decode. The repeat ran Decode then Keep. Values below use just
+the moving part of each trace.
+
+| Moving metric | Keep 1 | Decode 1 | Keep 2 | Decode 2 |
+| --- | ---: | ---: | ---: | ---: |
+| FPS | 75.46 | 72.88 | 75.64 | 77.01 |
+| p95 / p99, ms | 22.60 / 27.47 | 23.20 / 28.80 | 22.32 / 27.75 | 22.51 / 27.68 |
+| Frames over 33 ms | 10 | 32 | 18 | 18 |
+| Worst frame, ms | 58.45 | 45.35 | 56.29 | 48.60 |
+| Frame thread cycles/frame, millions | 26.35 | 26.47 | 26.26 | 25.79 |
+| Staged sections | 7,281 | 7,124 | 7,137 | 7,281 |
+| Mean staged backlog to CPU install, ms | 24.25 | 22.36 | 24.38 | 22.29 |
+| Staged sections over 100 ms | 39 | 19 | 19 | 9 |
+| Worker decode, ms/MiB excluding mixed raw copies | 7.63 | 5.04 | 8.06 | 5.34 |
+| Demand preparation near 521, ms | 21.96 | 14.18 | 23.29 | 14.17 |
+| Solid passes over 16 ms | 17 | 74 | 25 | 39 |
+
+The decoder restores four XOR byte planes together with SSE2 for the
+20-, 28- and 32-byte layouts. LZ4 data, predictor, partial groups and raw
+copies keep their original format. Near 521 the four bursts restored
+3,217,040–3,218,080 bytes of compressed geometry. Demand preparation
+includes CPU work before vertex upload. Worker costs overlap frame work.
+The repeat confirms faster restoration. FPS changed direction, staged
+counts differed and the second route differed by up to about 1.25 blocks
+at equal distance. No general FPS win is established.
+
+All 155 Solid passes over 16 ms had an index upload on a plan miss.
+125 had no vertex buffer upload. This association motivates Walk 17.
+The first Decode run also had much longer Present waits on blocks
+280–460. Keep the comparison within the same build and device.
 
 ## Storage policy
 

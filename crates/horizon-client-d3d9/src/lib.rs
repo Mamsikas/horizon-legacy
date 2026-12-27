@@ -11,6 +11,8 @@ pub mod benchmark;
 mod menu_blur_program;
 #[cfg(any(windows, test))]
 mod stream_cache;
+#[cfg(any(windows, test))]
+mod index_pages;
 // Pass markers compile to empty inline methods in ordinary Windows builds.
 #[cfg(any(windows, all(test, feature = "submit-profile")))]
 mod submit_profile;

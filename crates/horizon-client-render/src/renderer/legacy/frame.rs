@@ -302,6 +302,9 @@ impl Renderer {
         self.profile_laps.lap("d3d9_begin");
         self.device.mesh_uploads += std::mem::take(&mut self.pending_mesh_uploads);
         if let Err(error) = self.draw_frame(frame) {
+            // A partially submitted plan can still contain the previous
+            // frame's index ranges, even if recovery needs no device Reset.
+            self.solid_cache.invalidate();
             self.device.cancel_frame();
             self.device.profile_end_frame(false);
             if dx::is_device_lost(error.as_ref()) {
@@ -548,6 +551,7 @@ impl Renderer {
                 s.solid_draws += self.section_draws as u64 - self.translucent_stats[0];
                 s.translucent_draws += self.translucent_stats[0];
                 s.index_upload_bytes += self.device.index_uploads;
+                s.ib_live_bytes = self.device.walk_index_bytes();
             }
         }
         self.upload_cpu = Duration::ZERO;
@@ -860,6 +864,7 @@ impl Renderer {
                 self.device
                     .profile_solid_plan(self.solid_reused, packed.is_some());
             }
+            let stream_indices = self.chunks.run.as_ref().is_some_and(|r| r.stream_indices);
             for (&(page, cutout, id, fog_program), batch) in &mut self.solid_batches {
                 if dense {
                     cached_bytes -= batch.cached_bytes();
@@ -868,7 +873,7 @@ impl Renderer {
                     // A changed fog class must not retain another copy of the
                     // old visible index plan in each inactive program bucket.
                     // Keep small CPU vectors reusable.
-                    batch.release_indices();
+                    batch.retire_indices(self.chunks.frame.as_mut());
                     continue;
                 }
                 let arena = &self.arenas[&id];
@@ -907,6 +912,8 @@ impl Renderer {
                     &mut self.index_scratch,
                     self.solid_reused,
                     dense.then(|| index_budget.saturating_sub(cached_bytes)),
+                    stream_indices,
+                    self.chunks.frame.as_mut(),
                 )?;
                 if dense {
                     cached_bytes += batch.cached_bytes();

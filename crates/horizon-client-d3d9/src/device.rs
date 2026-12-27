@@ -183,17 +183,36 @@ pub struct Mesh {
     filled: u32,
     encoding: VertexEncoding,
 }
-/// Immutable visibility indices. CPU/managed storage survives a real device Reset;
-/// the runtime owns the small CPU copy instead of a second application Vec.
+enum IndexStorage {
+    Persistent(IDirect3DIndexBuffer9),
+    // The page owns the only durable strong reference. No DEFAULT resource
+    // survives Reset or a change of page generation through this handle.
+    Streamed(Weak<IDirect3DIndexBuffer9>),
+}
+
 pub struct Indices {
-    raw: IDirect3DIndexBuffer9,
+    raw: IndexStorage,
     owner: Rc<Inner>,
     windows: Vec<crate::geometry::IndexWindow>,
     count: u32,
 }
 impl Indices {
+    pub fn resident(&self) -> bool {
+        match &self.raw {
+            IndexStorage::Persistent(_) => true,
+            IndexStorage::Streamed(page) => page.strong_count() != 0,
+        }
+    }
+    pub fn streamed(&self) -> bool {
+        matches!(self.raw, IndexStorage::Streamed(_))
+    }
     pub fn bytes(&self) -> u64 {
-        u64::from(self.count) * 2
+        // The shared pages are accounted for once on the device.
+        if self.streamed() {
+            0
+        } else {
+            u64::from(self.count) * 2
+        }
     }
     pub fn cpu_bytes(&self) -> usize {
         self.windows.capacity() * size_of::<crate::geometry::IndexWindow>()
@@ -377,6 +396,16 @@ pub struct MeshUploadTimes {
     pub unlock_us: u64,
 }
 
+#[derive(Default)]
+pub struct IndexUploadTimes {
+    pub create_ns: u64,
+    pub lock_ns: u64,
+    pub copy_ns: u64,
+    pub unlock_ns: u64,
+    pub discarded: bool,
+    pub fallback: bool,
+}
+
 pub struct Device {
     inner: Rc<Inner>,
     pub caps: Caps,
@@ -392,6 +421,8 @@ pub struct Device {
     screen_active: bool,
     dynamic_indices: Option<IDirect3DIndexBuffer9>,
     index_ring: Ring,
+    walk_pages: crate::index_pages::Pages<IDirect3DIndexBuffer9>,
+    walk_pages_failed: bool,
     using_dynamic_indices: bool,
     reset_pending: bool,
     surface_pending: bool,
@@ -776,6 +807,8 @@ impl Device {
             screen_active: false,
             dynamic_indices: None,
             index_ring: Ring::default(),
+            walk_pages: Default::default(),
+            walk_pages_failed: false,
             using_dynamic_indices: false,
             reset_pending: false,
             surface_pending: true,
@@ -951,6 +984,8 @@ impl Device {
             screen_active: false,
             dynamic_indices: None,
             index_ring: Ring::default(),
+            walk_pages: Default::default(),
+            walk_pages_failed: false,
             using_dynamic_indices: false,
             reset_pending: self.reset_pending,
             surface_pending: true,
@@ -2029,14 +2064,67 @@ impl Device {
         self.record_draw();
         Ok(())
     }
+    pub fn clear_walk_indices(&mut self) {
+        self.walk_pages = Default::default();
+        self.walk_pages_failed = false;
+    }
+    pub fn walk_index_bytes(&self) -> u64 {
+        self.walk_pages.bytes()
+    }
     pub fn cache_indices(&mut self, batch: &IndexBatch) -> Result<Indices> {
+        self.upload_indices::<false>(batch, false, &mut IndexUploadTimes::default())
+    }
+    pub fn cache_walk_indices(
+        &mut self,
+        batch: &IndexBatch,
+        stream: bool,
+        times: &mut IndexUploadTimes,
+    ) -> Result<Indices> {
+        if stream
+            && !self.caps.software_vertices
+            && !self.walk_pages_failed
+            && std::mem::size_of_val(batch.indices()) <= crate::index_pages::PAGE_BYTES
+        {
+            match self.upload_indices::<true>(batch, true, times) {
+                Ok(indices) => return Ok(indices),
+                Err(e) => {
+                    // No draw has been submitted. Retire even a partially
+                    // locked page before recovery or managed fallback.
+                    self.walk_pages = Default::default();
+                    if is_device_lost(e.as_ref()) {
+                        return Err(e);
+                    }
+                    self.walk_pages_failed = true;
+                    times.fallback = true;
+                }
+            }
+        }
+        self.upload_indices::<true>(batch, false, times)
+    }
+    fn upload_indices<const TIMED: bool>(
+        &mut self,
+        batch: &IndexBatch,
+        stream: bool,
+        times: &mut IndexUploadTimes,
+    ) -> Result<Indices> {
+        use crate::index_pages::PAGE_BYTES;
+        macro_rules! stage {
+            ($field:ident, $call:expr) => {{
+                let start = TIMED.then(std::time::Instant::now);
+                let result = $call;
+                if let Some(start) = start {
+                    times.$field += start.elapsed().as_nanos() as u64;
+                }
+                result
+            }};
+        }
         if batch.indices().is_empty()
             || !batch.groups_complete()
             || batch.indices().len() > u32::MAX as usize / 2
         {
             return Err("D3D9 cached index batch exceeds caps".into());
         }
-        let windows = if batch.windows().is_empty() {
+        let mut windows = if batch.windows().is_empty() {
             vec![crate::geometry::IndexWindow {
                 first: 0,
                 count: batch.indices().len() as u32,
@@ -2053,45 +2141,87 @@ impl Device {
             return Err("D3D9 cached draw group exceeds primitive caps".into());
         }
         let bytes = bytemuck::cast_slice::<_, u8>(batch.indices());
-        let mut raw = None;
-        // SAFETY: complete validated quad indices and exact lock/copy sizes.
+        let inner = &self.inner;
+        let (usage, pool, capacity) = if stream {
+            (D3DUSAGE_DYNAMIC, D3DPOOL_DEFAULT, PAGE_BYTES)
+        } else if self.caps.software_vertices {
+            (D3DUSAGE_SOFTWAREPROCESSING, D3DPOOL_SYSTEMMEM, bytes.len())
+        } else {
+            (0, D3DPOOL_MANAGED, bytes.len())
+        };
+        // SAFETY: both paths validate the same complete quad indices. Each
+        // aligned lock covers the exact byte range reserved for this upload.
         unsafe {
-            profile_call!(
-                self.inner,
-                CreateIndexBuffer,
-                self.inner.device.CreateIndexBuffer(
-                    bytes.len() as u32,
-                    D3DUSAGE_WRITEONLY as u32
-                        | if self.caps.software_vertices {
-                            D3DUSAGE_SOFTWAREPROCESSING as u32
-                        } else {
-                            0
-                        },
-                    D3DFMT_INDEX16,
-                    if self.caps.software_vertices {
-                        D3DPOOL_SYSTEMMEM
-                    } else {
-                        D3DPOOL_MANAGED
-                    },
-                    &mut raw,
-                    ptr::null_mut(),
+            let mut create = || -> Result<IDirect3DIndexBuffer9> {
+                let mut raw = None;
+                stage!(
+                    create_ns,
+                    profile_call!(
+                        inner,
+                        CreateIndexBuffer,
+                        inner.device.CreateIndexBuffer(
+                            capacity as u32,
+                            (D3DUSAGE_WRITEONLY | usage) as u32,
+                            D3DFMT_INDEX16,
+                            pool,
+                            &mut raw,
+                            ptr::null_mut(),
+                        )
+                    )
+                )?;
+                raw.ok_or_else(|| "D3D9 cached index buffer missing".into())
+            };
+            let persistent;
+            let (raw, offset, flags, page) = if stream {
+                persistent = None;
+                let (page, offset) = self.walk_pages.reserve(bytes.len(), create)?;
+                times.discarded = offset == 0;
+                let flags = if offset == 0 {
+                    D3DLOCK_DISCARD
+                } else {
+                    D3DLOCK_NOOVERWRITE
+                };
+                for window in &mut windows {
+                    window.first += (offset / 2) as u32;
+                }
+                (
+                    page.as_ref(),
+                    offset,
+                    flags as u32,
+                    Some(Rc::downgrade(page)),
+                )
+            } else {
+                persistent = Some(create()?);
+                (persistent.as_ref().unwrap(), 0, 0, None)
+            };
+            let mut memory = ptr::null_mut();
+            stage!(
+                lock_ns,
+                profile_call!(
+                    inner,
+                    LockIndex,
+                    raw.Lock(offset as u32, bytes.len() as u32, &mut memory, flags)
                 )
             )?;
-            let raw = raw.ok_or("D3D9 cached index buffer missing")?;
-            let mut memory = ptr::null_mut();
-            profile_call!(
-                self.inner,
-                LockIndex,
-                raw.Lock(0, bytes.len() as u32, &mut memory, 0)
-            )?;
-            ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len());
-            profile_call!(self.inner, UnlockIndex, raw.Unlock())?;
+            if memory.is_null() {
+                profile_call!(inner, UnlockIndex, raw.Unlock())?;
+                return Err("D3D9 empty index lock".into());
+            }
+            stage!(
+                copy_ns,
+                ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast::<u8>(), bytes.len())
+            );
+            stage!(unlock_ns, profile_call!(inner, UnlockIndex, raw.Unlock()))?;
+            let raw = match page {
+                Some(page) => IndexStorage::Streamed(page),
+                None => IndexStorage::Persistent(persistent.unwrap()),
+            };
             self.uploads += bytes.len() as u64;
             self.index_uploads += bytes.len() as u64;
-            profile_count!(self.inner, |c| c.upload_bytes[2] += bytes.len() as u64);
+            profile_count!(inner, |c| c.upload_bytes[2] += bytes.len() as u64);
             Ok(Indices {
                 raw,
-                owner: self.inner.clone(),
+                owner: inner.clone(),
                 windows,
                 count: batch.indices().len() as u32,
             })
@@ -2138,12 +2268,20 @@ impl Device {
         self.vertex_pipeline(mesh.encoding)?;
         let raw = mesh.raw.borrow();
         let raw = raw.as_ref().ok_or("D3D9 arena requires re-upload")?;
+        let page;
+        let buffer = match &indices.raw {
+            IndexStorage::Persistent(raw) => raw,
+            IndexStorage::Streamed(handle) => {
+                page = handle.upgrade().ok_or("D3D9 index page expired")?;
+                page.as_ref()
+            }
+        };
         // SAFETY: index/vertex ranges were validated against this device and mesh.
         unsafe {
             profile_call!(
                 self.inner,
                 SetIndices,
-                self.inner.device.SetIndices(&indices.raw)
+                self.inner.device.SetIndices(buffer)
             )?;
             self.using_dynamic_indices = true;
             self.state_cache.bind_stream(

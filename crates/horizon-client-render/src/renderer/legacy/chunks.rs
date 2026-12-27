@@ -105,6 +105,7 @@ impl HiddenSet {
 
 pub(super) struct Run {
     pub block_decode: bool,
+    pub stream_indices: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -244,7 +245,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 209] { [$(self.$key),+] }
+            fn values(self) -> [u64; 225] { [$(self.$key),+] }
         }
     };
 }
@@ -459,6 +460,22 @@ sample!(
     solid_draws,
     translucent_draws,
     index_upload_bytes,
+    ib_build_ns,
+    ib_create_ns,
+    ib_lock_ns,
+    ib_copy_ns,
+    ib_unlock_ns,
+    ib_release_ns,
+    ib_first_draw_ns,
+    ib_managed_n,
+    ib_stream_n,
+    ib_stream_bytes,
+    ib_reuse_n,
+    ib_promote_n,
+    ib_promote_bytes,
+    ib_discard_n,
+    ib_fallback_n,
+    ib_live_bytes,
 );
 
 impl Sample {
@@ -567,6 +584,9 @@ impl Renderer {
         }
         // Drop the timing marks. Resident buffers still follow normal pruning and LRU.
         if !active && self.chunks.run.is_some() {
+            // Weak page handles expire here. A surviving range lazily rebuilds
+            // its managed IB even if the visibility plan is still a hit.
+            self.device.clear_walk_indices();
             for section in self.sections.values_mut() {
                 section.history = GpuHistory::default();
             }
@@ -586,7 +606,8 @@ impl Renderer {
                 // Keep admission identical within each pair.
                 ready_charge: self.device.caps.software_vertices,
                 hold_limit: hold_limit(self.mesh_budget),
-                block_decode: mode == ChunkArm::Decode && dx::EncodedVertices::BLOCK_DECODE,
+                block_decode: dx::EncodedVertices::BLOCK_DECODE,
+                stream_indices: mode == ChunkArm::Indices && !self.device.caps.software_vertices,
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
@@ -606,6 +627,7 @@ impl Renderer {
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
         let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
         let block_decode = self.chunks.run.as_ref().is_some_and(|run| run.block_decode);
+        let stream_indices = self.chunks.run.as_ref().is_some_and(|r| r.stream_indices);
         let hold_policy = if active { "pressure" } else { "off" };
         let (delivery, policy) = if active {
             ("stream", "retain")
@@ -613,7 +635,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -632,9 +654,9 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 209] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 225] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 209];
+            return [0; 225];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);

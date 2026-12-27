@@ -42,7 +42,6 @@ pub(super) struct SolidCache {
     generation: Option<(u64, u64)>,
 }
 impl SolidCache {
-    #[cfg(any(test, feature = "legacy-d3d9-dev"))]
     pub fn invalidate(&mut self) {
         self.generation = None;
         self.direct = false;
