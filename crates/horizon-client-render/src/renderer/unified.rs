@@ -242,10 +242,24 @@ impl Renderer {
         self.as_d3d9()
             .map_or_else(Vec::new, legacy::Renderer::cpu_pass_times)
     }
+    pub fn set_f3_cpu_timing(&mut self, enabled: bool) {
+        if let Self::D3d9(renderer) = self {
+            renderer.set_f3_cpu_timing(enabled);
+        }
+    }
+    pub fn f3_cpu_pass_times(&self) -> Vec<(String, f32)> {
+        self.as_d3d9()
+            .map_or_else(Vec::new, legacy::Renderer::f3_cpu_pass_times)
+    }
     pub fn lod_detail_columns(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
         self.as_wgpu()
             .into_iter()
             .flat_map(|r| r.lod_detail_columns())
+    }
+    pub fn set_dx9_color_depth(&mut self, color: horizon_client_d3d9::ColorDepth) {
+        if let Self::D3d9(r) = self {
+            r.set_color_depth(color);
+        }
     }
     pub fn set_dx9_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
         if let Self::D3d9(r) = self {

@@ -50,9 +50,15 @@ The DX9 performance work is tracked in TZ 3.
   requests RGB565 with a checked 32-bit fallback. D24 depth takes priority over that
   request. Textures and alpha remain 32-bit.
 - VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
-  Graphics. They persist and require restart. A developer environment VP override
-  takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
-  Graphics API offers Direct3D 9 as an explicit restart choice in the combined build.
+  Graphics. Both preferences persist. VP requires a restart because device creation
+  fixes vertex processing and buffer placement. A developer environment VP override
+  takes precedence. Graphics API also requires a restart in the combined build.
+- Color Depth applies at a frame boundary in menus and in game. The driver must
+  support the back buffer and depth surface together. If a live change fails,
+  retry the previous pair for the same display mode. A saved 16-bit preference
+  can therefore show RGB32 in F3. F3 reports the active VP and swap chain format.
+  Check 32 → 16 → 32 in a window and in exclusive fullscreen, then F11, Alt+Tab,
+  resizing, VSync and a resource reload on each VP path.
 - DX9 defaults the Exclusive Fullscreen checkbox to on when the key is
   missing, including automatic fallback to DX9. The initial window stays
   windowed. Existing `exclusiveFullscreen:false` in `options.txt` is respected.
@@ -527,7 +533,10 @@ See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swv
 Use the standard client profiler above. Entity counts and timing marks
 are collected during a capture. F3 separates entities and block entities,
 and charges shared submission time once. All rows compete for the same
-eight positions in the timing list.
+eight positions in the timing list. While this group is visible, the D3D9 CPU
+rows and total use the same exponential average over displayed frames (120 ms
+time constant). Hiding the group or pausing for 600 ms clears the history.
+The profiler and control interface keep their raw measurements.
 
 The distribution uses the optimized Entity path on both VP modes. The
 comparison commands, 0.1 control path, test camera and temporary GPU

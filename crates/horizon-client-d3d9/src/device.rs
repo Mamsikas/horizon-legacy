@@ -560,7 +560,7 @@ impl Device {
         vsync: bool,
         options: crate::Preferences,
     ) -> Result<Self> {
-        match Self::create(window.clone(), vsync, options) {
+        match Self::create(window.clone(), vsync, options, options.color_depth) {
             Err(error)
                 if options.color_depth == crate::ColorDepth::Bits16
                     && error.downcast_ref::<windows::core::Error>().is_some() =>
@@ -571,19 +571,19 @@ impl Device {
                 log::warn!(
                     "D3D9 16-bit device/surface creation failed: {error}; retrying 32-bit color"
                 );
-                Self::create(
-                    window,
-                    vsync,
-                    crate::Preferences {
-                        color_depth: crate::ColorDepth::Bits32,
-                        ..options
-                    },
-                )
+                // Remember the original preference even when the device must
+                // start in RGB32. Replaying settings must not retry the change.
+                Self::create(window, vsync, options, crate::ColorDepth::Bits32)
             }
             result => result,
         }
     }
-    fn create(window: Arc<Window>, vsync: bool, options: crate::Preferences) -> Result<Self> {
+    fn create(
+        window: Arc<Window>,
+        vsync: bool,
+        options: crate::Preferences,
+        windowed_color: crate::ColorDepth,
+    ) -> Result<Self> {
         let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
             return Err("Direct3D9 requires a Win32 HWND".into());
         };
@@ -622,8 +622,7 @@ impl Device {
         {
             return Err(format!("D3D9 HAL {name}: missing two texture stages, MODULATE, alpha test or alpha blend; caps={raw:?}").into());
         }
-        let (backbuffer, depth) =
-            presentation_formats::choose(&d3d, mode.Format, options.color_depth)?;
+        let (backbuffer, depth) = presentation_formats::choose(&d3d, mode.Format, windowed_color)?;
         // SAFETY: read-only capability probes on the adapter's desktop format.
         unsafe {
             d3d.CheckDeviceFormat(
@@ -645,7 +644,7 @@ impl Device {
         let software_vertices =
             vp.software(raw.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT as u32 != 0)?;
         let color_bits = if backbuffer == D3DFMT_R5G6B5 { 16 } else { 32 };
-        if options.color_depth == crate::ColorDepth::Bits16 && color_bits != 16 {
+        if windowed_color == crate::ColorDepth::Bits16 && color_bits != 16 {
             log::warn!(
                 "D3D9: RGB565 has no native windowed conversion with the preferred depth format; using 32-bit color"
             );
@@ -724,6 +723,15 @@ impl Device {
             depth,
             available_texture_bytes
         );
+        let mut display = fullscreen::Display::new(present, mode, options.color_depth);
+        // The 1x1 implicit chain can succeed while the first real RGB565
+        // surface fails. Keep a native fallback until the first windowed bind.
+        if backbuffer == D3DFMT_R5G6B5
+            && let Ok(pair) =
+                presentation_formats::choose(&d3d, mode.Format, crate::ColorDepth::Bits32)
+        {
+            display.windowed_fallback = pair;
+        }
         let mut result = Self {
             inner: Rc::new(Inner {
                 #[cfg(feature = "submit-profile")]
@@ -741,7 +749,7 @@ impl Device {
             }),
             caps,
             present,
-            display: fullscreen::Display::new(present, mode, options.color_depth),
+            display,
             indices: None,
             user_quad_indices: None,
             transient: None,
@@ -1172,13 +1180,20 @@ impl Device {
                 interval: self.present.PresentationInterval,
             });
         }
+        self.display.accept(self.present);
+        self.caps.color_bits = if params.BackBufferFormat == D3DFMT_R5G6B5 {
+            16
+        } else {
+            32
+        };
         self.surface_pending = false;
         log::info!(
-            "D3D9 presentation {}x{} recreated, exclusive={} hz={}",
+            "D3D9 presentation {}x{} recreated, exclusive={} hz={} rgb={}",
             params.BackBufferWidth,
             params.BackBufferHeight,
             !params.Windowed.as_bool(),
             params.FullScreen_RefreshRateInHz,
+            self.caps.color_bits,
         );
         Ok(())
     }
@@ -1221,10 +1236,12 @@ impl Device {
                 self.lost = true;
                 return Ok(false);
             }
-            if self.present.Windowed.as_bool() {
-                return Err(error);
+            if !self.retry_color(&error) {
+                if self.present.Windowed.as_bool() {
+                    return Err(error);
+                }
+                self.reject_exclusive(&error);
             }
-            self.reject_exclusive(&error);
             // Drop references to the failed target before the next Reset.
             self.reset_pending = true;
             return Ok(false);

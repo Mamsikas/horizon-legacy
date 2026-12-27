@@ -1,4 +1,4 @@
-//! Device choices persisted by the client; both apply when the device is created.
+//! Vertex processing is fixed at device creation. Color depth can change between frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VertexProcessing {
     #[default]

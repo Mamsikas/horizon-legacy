@@ -68,7 +68,7 @@ impl Page {
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
             #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
             Page::D3d9 => {
-                "Vertex processing and color depth require a restart. Culling changes apply immediately."
+                "Only vertex processing requires a restart. Color depth and culling apply immediately."
             }
             Page::Hdr => "Brighter-than-white output on an HDR display.",
         }
@@ -611,7 +611,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                     h(
                         H::D3d9ColorDepth,
                         None,
-                        "16-bit saves bandwidth but may band. Falls back to 32-bit. Restart required.",
+                        "16-bit saves bandwidth but may band. Falls back to 32-bit. Check F3.",
                     ),
                     h(
                         H::D3d9AsyncMotionCulling,

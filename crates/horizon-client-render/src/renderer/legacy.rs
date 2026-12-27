@@ -22,6 +22,7 @@ use winit::window::Window;
 mod atlas;
 mod compat;
 mod entity_timing;
+mod f3_times;
 mod frame;
 pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
@@ -150,8 +151,19 @@ pub struct Renderer {
     profile_window: (u64, f64, f64),
     worst_stages: Vec<(&'static str, f32)>,
     stage_times: Vec<(&'static str, f32)>,
+    f3_times: Option<f3_times::PassTimes>,
     shader_refusal: Option<(i32, String, Instant)>,
 }
+
+fn driver_info(caps: &dx::Caps) -> String {
+    let vp = if caps.software_vertices {
+        "software"
+    } else {
+        "hardware"
+    };
+    format!("VP={vp} RGB{}", caps.color_bits)
+}
+
 impl Renderer {
     pub fn stage_dx9_shelves(
         &mut self,
@@ -285,15 +297,7 @@ impl Renderer {
             device: device.caps.device,
             device_type: wgpu::DeviceType::Other,
             driver: "Direct3D9 HAL".into(),
-            driver_info: format!(
-                "VP={} RGB{}",
-                if device.caps.software_vertices {
-                    "software"
-                } else {
-                    "hardware"
-                },
-                device.caps.color_bits
-            ),
+            driver_info: driver_info(&device.caps),
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Noop)
         };
         let diagnostics = dx::log_stats_enabled();
@@ -466,6 +470,7 @@ impl Renderer {
             profile_window: (0, 0.0, 0.0),
             worst_stages: Vec::new(),
             stage_times: Vec::new(),
+            f3_times: None,
             shader_refusal: None,
         })
     }

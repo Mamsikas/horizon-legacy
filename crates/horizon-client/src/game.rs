@@ -8981,6 +8981,7 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 {
                     let scene = self.dx9_scene.get_mut();
+                    renderer.set_f3_cpu_timing(debug_passes);
                     renderer.stage_dx9_mobs(scene.mob_range.clone());
                     renderer.stage_dx9_shelves(
                         &mut self.dx9_shelves.get_mut().draws,
