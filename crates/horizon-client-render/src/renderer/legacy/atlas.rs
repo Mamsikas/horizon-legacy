@@ -495,6 +495,38 @@ impl PixelPages {
     }
 }
 
+// Rect.w/h are logical GUI dimensions, which can differ from a pack's texel size.
+fn sprite_region(rect: &Rect, width: u32, height: u32) -> [u32; 4] {
+    let x = (rect.u0 * width as f32).round() as u32;
+    let y = (rect.v0 * height as f32).round() as u32;
+    let (w, h) = rect.texels((width, height));
+    [x, y, w, h]
+}
+
+impl Hud {
+    pub(super) fn animate(&mut self, ticks: u64) -> Result<()> {
+        for (rect, animation, previous) in &mut self.sprite_animations {
+            let blend = animation.blend(ticks);
+            let state = (blend.frame, blend.next, blend.millis);
+            if state == *previous {
+                continue;
+            }
+            let [x, y, w, h] = sprite_region(rect, self.atlas.width, self.atlas.height);
+            let mut pixels = animation.resized_pixels(blend.frame, w, h);
+            if blend.millis != 0 {
+                let next = animation.resized_pixels(blend.next, w, h);
+                let t = blend.millis;
+                for (a, b) in pixels.iter_mut().zip(next) {
+                    *a = ((u32::from(*a) * (1000 - t) + u32::from(b) * t + 500) / 1000) as u8;
+                }
+            }
+            self.atlas.patch(x, y, w, h, &pixels)?;
+            *previous = state;
+        }
+        Ok(())
+    }
+}
+
 impl Pixels {
     pub fn new(
         device: &mut dx::Device,
@@ -524,9 +556,7 @@ impl Pixels {
                 {
                     continue;
                 }
-                let x = (rect.u0 * width as f32).round() as u32;
-                let y = (rect.v0 * height as f32).round() as u32;
-                let (w, h) = rect.texels((width, height));
+                let [x, y, w, h] = sprite_region(rect, width, height);
                 // Large pack textures keep native resolution. Register windows
                 // in model UV space for each portion that fits one hardware tile.
                 for dy in (0..h).step_by(tile as usize) {
@@ -1018,6 +1048,33 @@ mod tests {
                 image,
             }
         }
+    }
+
+    #[test]
+    fn animated_sprite_uses_atlas_origin_and_physical_size() {
+        let sprite = Rect {
+            u0: 0.75,
+            v0: 0.25,
+            u1: 0.875,
+            v1: 0.75,
+            w: 2,
+            h: 2,
+        };
+        let clip = crate::sprites::test_clip(4, 0, r#"{"frametime":2,"interpolate":true}"#);
+        let mut hud = Hud {
+            atlas: Pixels::single_slot_fixture(),
+            sprite_animations: vec![(sprite, clip, (usize::MAX, 0, 0))],
+        };
+        hud.animate(1).unwrap();
+        let pixel = |x, y| hud.atlas.image.copy_rect([x, y, 1, 1]).unwrap();
+        assert_eq!(pixel(24, 2), [0, 0, 50, 255]);
+        assert_eq!(pixel(27, 5), [3, 3, 50, 255]);
+        assert_eq!(pixel(4, 4), [255; 4]);
+        hud.animate(2).unwrap();
+        assert_eq!(
+            hud.atlas.image.copy_rect([24, 2, 1, 1]).unwrap(),
+            [0, 0, 99, 255]
+        );
     }
 
     #[test]

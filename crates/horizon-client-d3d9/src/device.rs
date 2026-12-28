@@ -96,6 +96,7 @@ pub struct DrawState {
     /// Entity overlay texel in RGBA byte order. Alpha is the retained base colour.
     pub hurt_overlay: Option<u32>,
     pub equal_depth: bool,
+    pub shadow_bias: bool,
     pub fog: Option<Fog>,
     pub fog_program: crate::FogProgram,
     pub scissor: Option<[u32; 4]>,
@@ -118,6 +119,7 @@ impl Default for DrawState {
             glint: 0,
             hurt_overlay: None,
             equal_depth: false,
+            shadow_bias: false,
             fog: None,
             fog_program: crate::FogProgram::Dual,
             scissor: None,
@@ -125,6 +127,33 @@ impl Default for DrawState {
             mipmaps: true,
             wrap: false,
             wrap_v: false,
+        }
+    }
+}
+impl DrawState {
+    /// Same block-projected shadow pass as the modern renderer. The vertex
+    /// alpha already contains the light, height and distance falloff.
+    pub fn entity_shadow(fog: Option<Fog>, linear: bool) -> Self {
+        Self {
+            blend: Blend::Alpha,
+            depth_write: false,
+            shadow_bias: true,
+            alpha_test: false,
+            fog,
+            linear,
+            mipmaps: false,
+            ..Self::default()
+        }
+    }
+
+    fn depth_bias(self) -> (f32, f32) {
+        if self.shadow_bias {
+            // Positive for reverse Z. D3D9 takes a normalized depth offset,
+            // not the floating-point ULP count used by the modern renderer.
+            // Keep it to one D24 step plus the matching slope term.
+            (1.0 / 16_777_216.0, 0.015)
+        } else {
+            (0.0, 0.0)
         }
     }
 }
@@ -1384,6 +1413,11 @@ impl Device {
         }
         Ok(())
     }
+    pub fn shadow_bias_supported(&self) -> bool {
+        const MASK: u32 = (D3DPRASTERCAPS_DEPTHBIAS | D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS) as u32;
+        self.caps.raw.RasterCaps & MASK == MASK
+    }
+
     /// Keep the regular pipeline when shader creation fell back to fixed function.
     pub fn mob_unfogged_supported(&self) -> bool {
         self.fog_shader.is_some()
@@ -2132,6 +2166,8 @@ impl Device {
                 && self.caps.raw.MaxTextureBlendStages >= 3
                 && self.caps.raw.TextureOpCaps & D3DTEXOPCAPS_BLENDFACTORALPHA as u32 != 0
         });
+        let set_bias = previous.is_none_or(|(old, _, _)| old.shadow_bias != state.shadow_bias)
+            && self.shadow_bias_supported();
         // SAFETY: validated resource ownership and documented D3D9 state constants.
         unsafe {
             let d = &self.inner.device;
@@ -2282,6 +2318,11 @@ impl Device {
                 }
                 .0 as u32,
             )?;
+            if set_bias {
+                let (constant, slope) = state.depth_bias();
+                cache.render(&self.inner, D3DRS_DEPTHBIAS, constant.to_bits())?;
+                cache.render(&self.inner, D3DRS_SLOPESCALEDEPTHBIAS, slope.to_bits())?;
+            }
             cache.render(
                 &self.inner,
                 D3DRS_ALPHATESTENABLE,
@@ -2993,7 +3034,25 @@ unsafe fn zero_texture_rows(dest: *mut u8, row_bytes: usize, pitch: usize, heigh
 
 #[cfg(test)]
 mod tests {
-    use super::zero_texture_rows;
+    use super::{Blend, DrawState, Fog, zero_texture_rows};
+
+    #[test]
+    fn entity_shadow_preserves_faint_alpha_and_only_reads_world_depth() {
+        let fog = Fog {
+            color: [0.1, 0.2, 0.3, 1.0],
+            environment: [0.0, 8.0],
+            distance: [16.0, 32.0],
+        };
+        let state = DrawState::entity_shadow(Some(fog), true);
+        assert_eq!(state.blend, Blend::Alpha);
+        assert!(!state.alpha_test && !state.depth_write);
+        assert!(state.depth_test && state.reverse_z && !state.equal_depth && state.cull);
+        assert!(state.lightmap && state.linear && !state.mipmaps);
+        assert_eq!(state.fog, Some(fog));
+        let (constant, slope) = state.depth_bias();
+        assert!(constant > 0.0 && slope > 0.0);
+        assert_eq!(DrawState::default().depth_bias(), (0.0, 0.0));
+    }
 
     #[test]
     fn transparent_clear_keeps_pitch_padding_and_surrounding_bytes() {

@@ -573,15 +573,8 @@ impl Renderer {
                 .atlas
                 .patch(patch.x, patch.y, patch.width, patch.height, &patch.rgba)?;
         }
-        for (rect, animation, old) in &mut self.hud.sprite_animations {
-            let selected = animation.frame(frame.ticks);
-            if old.0 == selected {
-                continue;
-            }
-            let (x, y) = rect.texels((self.hud.atlas.width, self.hud.atlas.height));
-            let pixels = animation.resized_pixels(selected, rect.w, rect.h);
-            self.hud.atlas.patch(x, y, rect.w, rect.h, &pixels)?;
-            *old = (selected, 0, 0);
+        if self.animated_textures {
+            self.hud.animate(frame.ticks)?;
         }
         let mut texture_bytes = self.texture_bytes();
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
@@ -1208,8 +1201,26 @@ impl Renderer {
                 // entityTranslucent (including the player's skin) still writes Z.
                 // Translucent items/fluid also precede translucent terrain and write
                 // depth; only shadows/particles/energy are late, read-only overlays.
-                let transparent = matches!(overlay, 14 | 15 | 34 | 45);
+                let shadow = overlay == crate::gfx::SHADOW_OVERLAY;
+                let transparent = shadow || matches!(overlay, 15 | 34 | 45);
                 if (phase == 0 && transparent) || (phase == 1 && !transparent) {
+                    continue;
+                }
+                if shadow {
+                    let state = DrawState::entity_shadow(fog, self.linear);
+                    let mut vertices = quad.each_ref().map(vertex);
+                    if !self.device.shadow_bias_supported() {
+                        // Old HALs without polygon offset: move along the eye ray,
+                        // by less than 0.0005 at the vanilla 16-block fade radius.
+                        for v in &mut vertices {
+                            v.pos = v.pos.map(|p| p * (1.0 - 1.0 / 32768.0));
+                        }
+                    }
+                    if let Some((_, uv)) = &mut caches {
+                        uv.polygon(pixels, &vertices, |page, p, _| batches.quad(page, state, p));
+                    } else {
+                        pixels.polygon(&vertices, |page, p| batches.quad(page, state, p));
+                    }
                     continue;
                 }
                 let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);

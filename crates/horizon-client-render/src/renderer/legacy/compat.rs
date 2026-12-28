@@ -218,7 +218,8 @@ impl Renderer {
         (false, false)
     }
     pub fn pack_entity_shadows(&self) -> bool {
-        true
+        // No shader pack replaces the ordinary block-projected entity shadows.
+        false
     }
     pub fn start_occlusion(&mut self, camera: DVec3, distance: f32) {
         self.occlusion.update(camera, (distance / 16.0) as i32 + 2);
