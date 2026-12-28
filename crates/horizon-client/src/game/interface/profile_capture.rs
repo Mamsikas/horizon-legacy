@@ -1424,12 +1424,12 @@ mod tests {
         }
         assert!(accepts("profiler start client"));
         assert!(accepts("profiler stop client"));
-        assert!(!accepts("profiler start client walk_indices"));
+        assert!(!accepts("profiler start client walk_decode"));
         let line = "profiler start client walk_";
         let (_, suggestions) = tree.client_suggestions(&tree.parse(line, &reg), line.len(), &reg);
         let names: Vec<_> = suggestions.into_iter().map(|s| s.text).collect();
-        assert_eq!(names, ["walk_decode", "walk_pages"]);
-        for mode in ["walk_decode", "walk_pages", "gpu_detail"] {
+        assert_eq!(names, ["walk_pages", "walk_reuse"]);
+        for mode in ["walk_pages", "walk_reuse", "gpu_detail"] {
             assert!(accepts(&format!("profiler start client {mode}")));
         }
         for suffix in 'a'..='l' {

@@ -18,6 +18,14 @@ pub(crate) struct Pages<T> {
     bytes: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct Spill {
+    pub reusable_bytes: u64,
+    pub largest_bytes: u64,
+    pub free_pages: u64,
+    pub fragmented: bool,
+}
+
 impl<T> Default for Pages<T> {
     fn default() -> Self {
         Self {
@@ -30,6 +38,27 @@ impl<T> Default for Pages<T> {
 impl<T> Pages<T> {
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes as u64
+    }
+
+    // Inspect allocated pages only after a miss. One surviving handle pins
+    // the entire written prefix, even if earlier slices have been released.
+    // A recyclable page contributes its full size exactly once.
+    pub(crate) fn spill(&self, len: usize) -> Spill {
+        let mut stats = Spill::default();
+        for page in &self.buffers {
+            let span = if Rc::weak_count(&page.raw) == 0 {
+                stats.free_pages += 1;
+                page.capacity
+            } else {
+                page.capacity - page.used
+            } as u64;
+            stats.reusable_bytes += span;
+            stats.largest_bytes = stats.largest_bytes.max(span);
+        }
+        stats.fragmented = len <= MAX_BATCH
+            && stats.largest_bytes < len as u64
+            && len as u64 <= stats.reusable_bytes;
+        stats
     }
 
     // A zero offset requires DISCARD, including on a freshly created page.
@@ -125,6 +154,45 @@ mod tests {
         pages = Pages::default();
         assert!(handle.upgrade().is_none());
         assert_eq!(pages.bytes(), 0);
+    }
+
+    #[test]
+    fn spill_distinguishes_pinned_prefixes_from_disjoint_free_spans() {
+        let mut pages = Pages::default();
+        let limit = 2 * PAGE;
+        let (first, _) = upload(&mut pages, 7 * PAGE / 8, limit).unwrap();
+        let (second, _) = upload(&mut pages, 3 * PAGE / 4, limit).unwrap();
+        assert!(upload(&mut pages, 3 * PAGE / 8, limit).is_none());
+        let split = pages.spill(3 * PAGE / 8);
+        assert_eq!(split.free_pages, 0);
+        assert_eq!(split.largest_bytes, (PAGE / 4) as u64);
+        assert_eq!(split.reusable_bytes, (3 * PAGE / 8) as u64);
+        assert!(split.fragmented);
+        assert!(!pages.spill(PAGE).fragmented);
+
+        drop(first);
+        let recycled = pages.spill(PAGE + 8);
+        assert_eq!(recycled.free_pages, 1);
+        assert_eq!(recycled.largest_bytes, PAGE as u64);
+        assert_eq!(recycled.reusable_bytes, (5 * PAGE / 4) as u64);
+        assert!(recycled.fragmented);
+        // Sampling must not consume the remaining tail or retire live ranges.
+        let (tail, at) = upload(&mut pages, PAGE / 4, limit).unwrap();
+        assert!(second.ptr_eq(&tail));
+        assert_eq!(at, 3 * PAGE / 4);
+    }
+
+    #[test]
+    fn unsupported_sizes_are_not_fragmentation() {
+        let mut pages = Pages::default();
+        let limit = 4 * PAGE;
+        let first = upload(&mut pages, MAX_BATCH, limit).unwrap();
+        let second = upload(&mut pages, PAGE, limit).unwrap();
+        drop((first, second));
+        assert!(upload(&mut pages, MAX_BATCH + 12, limit).is_none());
+        let spill = pages.spill(MAX_BATCH + 12);
+        assert_eq!(spill.reusable_bytes, limit as u64);
+        assert!(!spill.fragmented);
     }
 
     #[test]

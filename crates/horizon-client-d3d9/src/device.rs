@@ -408,6 +408,11 @@ pub struct IndexUploadTimes {
     pub pool_ns: u64,
     pub allocated: bool,
     pub overflow: bool,
+    // Per-spill snapshots of reusable page space, not cumulative payload.
+    pub overflow_reusable_bytes: u64,
+    pub overflow_largest_bytes: u64,
+    pub overflow_free_pages: u64,
+    pub overflow_fragmented: bool,
     pub discarded: bool,
     pub fallback: bool,
 }
@@ -2208,6 +2213,13 @@ impl Device {
                     Some(Rc::downgrade(page)),
                 )
             } else {
+                if TIMED && limit != 0 {
+                    let spill = stage!(pool_ns, self.walk_pages.spill(bytes.len()));
+                    times.overflow_reusable_bytes = spill.reusable_bytes;
+                    times.overflow_largest_bytes = spill.largest_bytes;
+                    times.overflow_free_pages = spill.free_pages;
+                    times.overflow_fragmented = spill.fragmented;
+                }
                 persistent = Some(create(bytes.len(), false)?);
                 (persistent.as_ref().unwrap(), 0, 0, None)
             };

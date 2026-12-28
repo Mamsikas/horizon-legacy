@@ -1,23 +1,90 @@
 # TZ 6 · DX9 server walks
 
-## Walk 18 · Keep live index ranges on hardware VP
+## Walk 19 · Reuse unchanged resident vertex buffers
 
-Start with HD 4570, nine effective chunks, exclusive 1366×768, VSync off
-and the same nonbinding frame cap. Both arms use Walk 16 Decode with
-pressure-based retention. Keep the same start, view, graphics and audio.
+Compare on GT 310M first. Use nine effective chunks, exclusive 1366×768,
+VSync off and the same nonbinding cap. Keep the start, view, turn, graphics
+and audio settings the same. The same pair supports GMA3150 at two chunks.
 
-| Order | Command | Changed Solid ranges |
+| Arm | Command | Synchronous replacements |
 | --- | --- | --- |
-| A | `/profiler start client walk_decode` | Existing managed index buffers |
-| B | `/profiler start client walk_pages` | Share dynamic index pages while ranges are live |
+| A | `/profiler start client walk_pages` | Walk 18 Pages |
+| B | `/profiler start client walk_reuse` | Keep complete resident slices on an exact vertex match |
 
-1. Start a fresh client for each walk. Start the capture and stand still for 10 s.
-2. Walk the usual route for about 150 s. Turn at the same point and use
-   the same pause on both walks.
-3. Hold the final view for 15 s with chat closed. Run `/profiler stop`
-   and save the profile and log before restarting.
+1. Launch a fresh client for each walk. Start the capture and stand still for 10 s.
+2. Walk the usual route for about 150 s, keeping the same pause at the turn.
+3. Hold the final view for 15 s with chat closed. Run `/profiler stop`.
+   Save the profile and log before restarting.
 
-B appends multi-range indices with NOOVERWRITE into the smallest remaining
+Both arms use the same retention, decoder and memory budgets. HWVP uses
+live index pages in both arms. SWVP keeps its own index submission path.
+Only B checks the previous uncompressed CPU shadow of a synchronous
+replacement. All encoded vertex bytes, vertex count and format must match.
+The complete source must still be resident in live arenas of the same
+region and layout. Device loss, reset, incomplete coverage, hidden
+sections, compressed shadows and changed data use the normal update path.
+A hit transfers the existing slices without adding a GPU reference or
+delaying an edit. Both arms install the new section revision, CPU shadow,
+visibility, bounds, face data, translucent plan and block entities.
+
+Use `vb_sync_*` for all synchronous VB calls including split and SWVP
+batches. `vb_direct_*` remains the single-page HWVP subset. Both are
+included in total VB and arrival counters. Compare actual uploads against
+`sync_bytes` and `sync_repeat_n` to control for changing server activity.
+`vb_check_*` counts resident candidates, including compressed, layout and
+size exclusions. `vb_match_*` counts exact hits and their payload. A match
+does not imply the baseline had budget to upload the same page.
+`vb_probe_*` measures complete matching quad prefixes and suffixes on
+every sixteenth raw mismatch in the same format. This only estimates the
+scope for partial updates. The probe is nested inside `vb_check_ns`, which
+is inside `sync_apply_us`. All work counts towards the observed frame.
+
+### Memory diagnostics
+
+`driver_memory_at_init` is the D3D9 advisory value in bytes and can include
+shared memory. Compare mesh budget, actual GPU payload, evictions,
+transient draws, shadow pressure and the five-second RAM, commit and
+address-space samples. When an index request spills, record the sum of
+reusable space, largest contiguous span and number of recyclable pages.
+Average these counters over `ib_overflow_n`. Free pages contribute their
+whole capacity, pinned pages only their unwritten tails. A fragmented
+spill would fit the aggregate reusable space but no individual span.
+Pinned dead prefixes remain unavailable until the last handle expires.
+No readback, extra allocation or budget increase is needed for the probe.
+Test large radii with that many actual loaded columns. A nine-chunk server
+cannot establish residency at 32 chunks.
+
+## Walk 18 results
+
+`66333c0c5f`, exclusive 1366×768, HWVP, nine effective chunks, VSync off.
+Dry routes with valid motion frames. Each machine ran Decode then Pages
+and reversed the order in pair 2. Decode is the Walk 16 reference.
+Pages keeps live index ranges until their last reference expires.
+
+| Moving metric | 4570 A1 → B1 | 4570 A2 → B2 | 310M A1 → B1 | 310M A2 → B2 |
+| --- | ---: | ---: | ---: | ---: |
+| FPS | 73.94 → 79.93 | 74.45 → 78.98 | 108.41 → 109.54 | 109.54 → 111.53 |
+| p99, ms | 28.30 → 25.12 | 27.81 → 24.81 | 19.16 → 19.21 | 19.06 → 19.06 |
+| Frames over 33 ms | 24 → 6 | 17 → 4 | 5 → 9 | 4 → 5 |
+| Frames over 50 ms | 2 → 0 | 0 → 0 | 3 → 6 | 2 → 2 |
+| Solid, ms/frame | 1.900 → 0.977 | 1.840 → 1.013 | 1.137 → 0.671 | 1.126 → 0.653 |
+| Present, ms/frame | 0.150 → 0.244 | 0.127 → 0.185 | 0.437 → 0.585 | 0.482 → 0.566 |
+| Frame thread cycles/frame, millions | 26.72 → 25.21 | 26.68 → 25.76 | 22.15 → 21.66 | 21.83 → 21.38 |
+| Staged backlog to CPU install, ms | 26.77 → 20.39 | 24.30 → 22.20 | 13.31 → 14.28 | 14.82 → 14.23 |
+
+HD 4570 gained 8.1% and 6.1% FPS. Solid passes over 16 ms fell from
+40 to zero across the two walks. On GT 310M Solid got cheaper in all
+44 matched 16-block intervals per pair. Direct VB locks averaged
+1.27 → 2.05 and 0.92 → 1.88 ms/call. Frames with over 5 ms in those
+locks rose from 172 → 373 and 144 → 371. Direct payloads grew from
+456 → 549 and 503 → 591 MiB. In the second pair, 14 segments within
+20% of the reference repeat count had 723 → 712 calls and still saw
+0.97 → 1.55 ms/call. Lock and Present are CPU wall times. The traces
+cannot identify the underlying GPU work or prove a queue stall.
+The extra long-frame risk remains open on NVIDIA. Retain Pages as
+the next experimental reference and isolate synchronous vertex traffic.
+
+Walk 18 Pages appends multi-range indices with NOOVERWRITE into the smallest remaining
 tail that fits. A batch keeps a weak handle while its ranges remain valid.
 Only pages without any remaining handles can restart with DISCARD. The
 runtime can then retire earlier GPU reads. Even a long-lived batch keeps

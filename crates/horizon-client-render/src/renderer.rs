@@ -7,11 +7,14 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Walk 16 shadow decoder and persistent Solid index buffers.
-    Decode,
     /// Hardware VP appends changed Solid ranges to pages with live-slice tracking.
     Pages,
+    /// Pages plus exact synchronous vertex reuse on both vertex paths.
+    Reuse,
 }
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub const DX9_CHUNK_FIELDS: usize = 252;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

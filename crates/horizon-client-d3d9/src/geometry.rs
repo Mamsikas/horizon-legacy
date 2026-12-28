@@ -163,6 +163,42 @@ impl MeshData {
         self.compressed
     }
 
+    /// A resident range can survive a section update only on an exact match.
+    /// Reading an uncompressed CPU shadow never waits for the GPU or expands LZ4.
+    pub fn matches_upload(&self, next: &crate::EncodedVertices) -> bool {
+        !self.compressed
+            && self.encoding == next.encoding()
+            && self.vertices == next.len()
+            && *self.bytes == *next.bytes()
+    }
+
+    /// Sample changed uploads to estimate the scope for a future partial
+    /// update. Only count disjoint, complete quads. Never used for drawing.
+    pub fn matching_edge_bytes(&self, next: &crate::EncodedVertices) -> usize {
+        if self.compressed || self.encoding != next.encoding() {
+            return 0;
+        }
+        let quad = self.encoding.stride() * 4;
+        let old = &*self.bytes;
+        let new = next.bytes();
+        if !old.len().is_multiple_of(quad) || !new.len().is_multiple_of(quad) {
+            return 0;
+        }
+        let prefix = old
+            .chunks_exact(quad)
+            .zip(new.chunks_exact(quad))
+            .take_while(|(a, b)| a == b)
+            .count()
+            * quad;
+        let suffix = old[prefix..]
+            .rchunks_exact(quad)
+            .zip(new[prefix..].rchunks_exact(quad))
+            .take_while(|(a, b)| a == b)
+            .count()
+            * quad;
+        prefix + suffix
+    }
+
     pub fn retained(&self) -> bool {
         self.retained_bytes().is_some()
     }
@@ -683,6 +719,67 @@ mod tests {
             assert!(budget.used() > expected.len());
             drop(data);
             assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn replacement_checks_raw_bytes_across_layouts_and_shadow_owners() {
+        use crate::{EncodedVertices, ShadowBudget};
+        for (x, hardware) in [(1., true), (0.12345, true), (1., false)] {
+            let v = Vertex {
+                pos: [x, 0., 0.],
+                color: 0xff208080,
+                uv: [0.5, 0.],
+                light: [0., 0.],
+            };
+            let vertices = [v; 256];
+            let pack = |src: &[Vertex]| EncodedVertices::new(src, hardware);
+            let gpu = pack(&vertices);
+            let (shared, retained) =
+                MeshData::try_retain(pack(&vertices), &ShadowBudget::new(1 << 20))
+                    .ok()
+                    .unwrap();
+            let compressed = MeshData::from_encoded(&gpu, &mut Vec::new());
+            assert!(compressed.is_compressed());
+            assert!(!compressed.matches_upload(&gpu));
+            for old in [
+                retained,
+                MeshData::pending(&gpu),
+                MeshData::pending_shared(shared),
+            ] {
+                assert!(old.matches_upload(&gpu));
+                assert!(!old.matches_upload(&EncodedVertices::new(&vertices, !hardware)));
+                let short = pack(&vertices[..252]);
+                assert!(!old.matches_upload(&short));
+                assert_eq!(old.matching_edge_bytes(&short), short.bytes().len());
+                for changed in [
+                    Vertex {
+                        light: [0.5, 0.],
+                        ..v
+                    },
+                    Vertex {
+                        uv: [0.25, 0.],
+                        ..v
+                    },
+                    Vertex {
+                        color: v.color ^ 1,
+                        ..v
+                    },
+                    Vertex {
+                        pos: [x, 1., 0.],
+                        ..v
+                    },
+                ] {
+                    let mut replacement = vertices;
+                    replacement[130] = changed;
+                    let next = pack(&replacement);
+                    assert!(!old.matches_upload(&next));
+                    assert_eq!(old.matching_edge_bytes(&next), short.bytes().len());
+                }
+                let mut last = vertices;
+                last[255].color ^= 1;
+                assert!(!old.matches_upload(&pack(&last)));
+            }
         }
     }
 

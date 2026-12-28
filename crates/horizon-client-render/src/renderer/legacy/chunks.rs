@@ -106,6 +106,7 @@ impl HiddenSet {
 pub(super) struct Run {
     pub block_decode: bool,
     pub index_limit: usize,
+    pub reuse_vertices: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -187,11 +188,19 @@ impl Latency {
     }
 
     pub fn finish(&mut self, resident: &FxHashSet<SectionKey>, sample: &mut Sample) {
-        // Only completely uploaded arrivals count. Hidden, partial and failed
+        self.finish_matching(|key| resident.contains(key), sample);
+    }
+
+    pub fn finish_reused(&mut self, reused: SectionKey, sample: &mut Sample) {
+        self.finish_matching(|key| *key == reused, sample);
+    }
+
+    fn finish_matching(&mut self, resident: impl Fn(&SectionKey) -> bool, sample: &mut Sample) {
+        // Only completely resident arrivals count. Hidden, partial and failed
         // uploads are excluded, even if a later demand upload succeeds.
         let end = Instant::now();
         for (key, start) in self.applied.drain(..) {
-            if resident.contains(&key) {
+            if resident(&key) {
                 let elapsed = us(end.duration_since(start));
                 sample.resident_n += 1;
                 sample.resident_us += elapsed;
@@ -213,6 +222,7 @@ pub(super) struct Trial {
     pub latency: Latency,
     pub hidden: HiddenSet,
     pub route_origin: Option<[f64; 3]>,
+    pub changed_meshes: u64,
     budget: Arc<dx::ShadowBudget>,
     // Only live, retained revisions. No independent ownership of mesh payloads.
     pub retained: BTreeMap<u64, SectionKey>,
@@ -231,6 +241,7 @@ impl Default for Trial {
             latency: Latency::default(),
             hidden: HiddenSet::default(),
             route_origin: None,
+            changed_meshes: 0,
             run: None,
             frame: None,
             live_encoded_bytes: 0,
@@ -245,7 +256,7 @@ macro_rules! sample {
         pub(super) struct Sample { $(pub $key: u64),+ }
         impl Sample {
             fn fields() -> String { [$(stringify!($key)),+].join(",") }
-            fn values(self) -> [u64; 229] { [$(self.$key),+] }
+            fn values(self) -> [u64; crate::renderer::DX9_CHUNK_FIELDS] { [$(self.$key),+] }
         }
     };
 }
@@ -480,6 +491,29 @@ sample!(
     ib_discard_n,
     ib_fallback_n,
     ib_live_bytes,
+    ib_overflow_reusable_bytes,
+    ib_overflow_largest_bytes,
+    ib_overflow_free_pages,
+    ib_overflow_fragmented_n,
+    ib_overflow_fragmented_bytes,
+    vb_sync_calls,
+    vb_sync_bytes,
+    vb_sync_us,
+    vb_sync_lock_us,
+    vb_sync_cycles,
+    vb_check_n,
+    vb_check_bytes,
+    vb_check_ns,
+    vb_check_compressed_n,
+    vb_check_compressed_bytes,
+    vb_check_layout_n,
+    vb_check_size_n,
+    vb_match_n,
+    vb_match_bytes,
+    vb_probe_n,
+    vb_probe_bytes,
+    vb_probe_equal_edges_bytes,
+    vb_probe_ns,
 );
 
 impl Sample {
@@ -536,6 +570,8 @@ pub(super) fn us(d: Duration) -> u64 {
 pub(super) enum UploadKind {
     // Single synchronous HWVP pages are still part of arrival totals.
     Direct,
+    // SWVP and multi-page synchronous uploads use the ordinary batch path.
+    SyncBatch,
     Arrival,
     Demand,
     Compact,
@@ -603,6 +639,7 @@ impl Renderer {
         self.chunks.latency = Latency::default();
         self.chunks.hidden = HiddenSet::default();
         self.chunks.route_origin = None;
+        self.chunks.changed_meshes = 0;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             Arc::new(Run {
@@ -611,7 +648,8 @@ impl Renderer {
                 ready_charge: self.device.caps.software_vertices,
                 hold_limit: hold_limit(self.mesh_budget),
                 block_decode: dx::EncodedVertices::BLOCK_DECODE,
-                index_limit: if mode == ChunkArm::Pages && !self.device.caps.software_vertices {
+                reuse_vertices: mode == ChunkArm::Reuse,
+                index_limit: if !self.device.caps.software_vertices {
                     // Lazy, separate from the VB budget. Round down to whole allocation units.
                     ((self.mesh_budget / 64).min(8 << 20) as usize / 65536) * 65536
                 } else {
@@ -638,6 +676,8 @@ impl Renderer {
         let block_decode = self.chunks.run.as_ref().is_some_and(|run| run.block_decode);
         let index_limit = self.chunks.run.as_ref().map_or(0, |r| r.index_limit);
         let stream_indices = index_limit != 0;
+        let reuse_vertices = self.chunks.run.as_ref().is_some_and(|r| r.reuse_vertices);
+        let driver_memory_at_init = self.device.caps.available_texture_bytes;
         let hold_policy = if active { "pressure" } else { "off" };
         let (delivery, policy) = if active {
             ("stream", "retain")
@@ -645,7 +685,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} reuse_vertices={reuse_vertices} driver_memory_at_init={driver_memory_at_init} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -664,9 +704,9 @@ impl Renderer {
         )
     }
 
-    pub fn take_dx9_chunk_sample(&mut self) -> [u64; 229] {
+    pub fn take_dx9_chunk_sample(&mut self) -> [u64; crate::renderer::DX9_CHUNK_FIELDS] {
         let (Some(run), Some(frame)) = (&self.chunks.run, &mut self.chunks.frame) else {
-            return [0; 229];
+            return [0; crate::renderer::DX9_CHUNK_FIELDS];
         };
         self.device.walk_submit = None;
         let mut out = std::mem::take(frame);
@@ -708,6 +748,7 @@ impl Renderer {
             return self.device.mesh_encoded(vertices);
         };
         let direct = source == UploadKind::Direct;
+        let sync = direct || source == UploadKind::SyncBatch;
         let mut times = dx::MeshUploadTimes::default();
         let cycles = dx::thread_cycles();
         let start = Instant::now();
@@ -716,6 +757,9 @@ impl Renderer {
         if let (Some(before), Some(after)) = (cycles, dx::thread_cycles()) {
             let spent = after.saturating_sub(before);
             frame.vb_cycles += spent;
+            if sync {
+                frame.vb_sync_cycles += spent;
+            }
             if direct {
                 frame.vb_direct_cycles += spent;
             }
@@ -732,6 +776,14 @@ impl Renderer {
                 frame.vb_direct_bytes += vertices.bytes().len() as u64;
             }
         }
+        if sync {
+            frame.vb_sync_calls += 1;
+            frame.vb_sync_us += elapsed;
+            frame.vb_sync_lock_us += times.lock_us;
+            if result.is_ok() {
+                frame.vb_sync_bytes += vertices.bytes().len() as u64;
+            }
+        }
         frame.vb_us += elapsed;
         frame.vb_calls += 1;
         frame.vb_peak_us = frame.vb_peak_us.max(elapsed);
@@ -740,7 +792,9 @@ impl Renderer {
         frame.vb_copy_us += times.copy_us;
         frame.vb_unlock_us += times.unlock_us;
         match source {
-            UploadKind::Direct | UploadKind::Arrival => frame.vb_arrival_us += elapsed,
+            UploadKind::Direct | UploadKind::SyncBatch | UploadKind::Arrival => {
+                frame.vb_arrival_us += elapsed
+            }
             UploadKind::Compact => frame.vb_compact_us += elapsed,
             UploadKind::Prefetch => frame.vb_prefetch_us += elapsed,
             UploadKind::Demand => frame.vb_demand_us += elapsed,
@@ -748,7 +802,9 @@ impl Renderer {
         if result.is_ok() {
             let bytes = vertices.bytes().len() as u64;
             match source {
-                UploadKind::Direct | UploadKind::Arrival => frame.arrival_bytes += bytes,
+                UploadKind::Direct | UploadKind::SyncBatch | UploadKind::Arrival => {
+                    frame.arrival_bytes += bytes
+                }
                 UploadKind::Compact => frame.compact_bytes += bytes,
                 UploadKind::Prefetch => frame.prefetch_bytes += bytes,
                 UploadKind::Demand => frame.demand_bytes += bytes,

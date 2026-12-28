@@ -50,6 +50,9 @@ impl Renderer {
     pub(super) fn commit_arrivals(&mut self, batch: Arrivals) {
         self.commit_pages(batch.into_pages(), chunks::UploadKind::Arrival);
     }
+    pub(super) fn commit_sync(&mut self, batch: Arrivals) {
+        self.commit_pages(batch.into_pages(), chunks::UploadKind::SyncBatch);
+    }
     fn commit_pages<V: std::borrow::Borrow<dx::EncodedVertices>>(
         &mut self,
         pages: impl IntoIterator<Item = Page<V>>,
