@@ -8,14 +8,14 @@ use std::fmt::Write;
 // Registration, dispatch and the recorded name all use this list.
 pub(super) const COMMANDS: [(&str, ChunkArm); 2] = [
     ("walk_decode", ChunkArm::Decode),
-    ("walk_indices", ChunkArm::Indices),
+    ("walk_pages", ChunkArm::Pages),
 ];
 
 const BLOCK_S: f64 = 5.0;
 const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,item_prepare_us,item_vb_n,item_vb_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
 const COST_COUNT: usize = 25;
 const ADMISSION_COUNT: usize = 8;
-const DX_COUNT: usize = 225;
+const DX_COUNT: usize = 229;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
 const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
 
@@ -270,7 +270,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=17 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=18 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -439,7 +439,7 @@ mod tests {
         for (part, data) in parts.iter().enumerate() {
             assert!(data.len() < 64 * 1024);
             let (header, rows) = data.split_once(" samples=").unwrap();
-            assert!(header.starts_with("DX9 chunks frames arm=walk_indices "));
+            assert!(header.starts_with("DX9 chunks frames arm=walk_pages "));
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {

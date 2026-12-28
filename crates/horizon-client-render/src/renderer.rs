@@ -9,8 +9,8 @@ mod legacy;
 pub enum ChunkArm {
     /// Walk 16 shadow decoder and persistent Solid index buffers.
     Decode,
-    /// Same decoder, streaming only changing hardware VP index ranges.
-    Indices,
+    /// Hardware VP appends changed Solid ranges to pages with live-slice tracking.
+    Pages,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]

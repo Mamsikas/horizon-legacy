@@ -277,7 +277,7 @@ impl DrawBatch {
         scratch: &mut dx::IndexBatch,
         unchanged: bool,
         dense_byte_limit: Option<u64>,
-        stream: bool,
+        index_limit: usize,
         sample: Option<&mut chunks::Sample>,
     ) -> Result<()> {
         if self.next.is_empty() {
@@ -305,17 +305,20 @@ impl DrawBatch {
             }
             return device.draw(mesh, first, count);
         }
-        // Plan hits skip range comparison, never the generation check. Even
-        // an earlier batch in this draw loop may have recycled our page.
+        // A plan hit can survive a device reset or the end of a capture.
+        // Verify the backing buffer even when the ranges are unchanged.
         let same = unchanged || self.ranges == self.next;
         if same
             && let Some(indices) = &self.indices
             && indices.resident()
         {
-            if indices.streamed()
-                && let Some(s) = sample
-            {
-                s.ib_reuse_n += 1;
+            if let Some(s) = sample {
+                if indices.streamed() {
+                    s.ib_reuse_n += 1;
+                    s.ib_stream_visible_bytes += indices.payload_bytes();
+                } else {
+                    s.ib_managed_visible_bytes += indices.payload_bytes();
+                }
             }
             return device.draw_cached(mesh, indices);
         }
@@ -334,12 +337,19 @@ impl DrawBatch {
             return device.draw_cached(mesh, self.indices.as_ref().unwrap());
         };
         s.ib_build_ns += build.elapsed().as_nanos() as u64;
-        // Promote ranges that outlive the page once, instead of re-streaming
-        // a large stable working set on every lap of the ring.
-        let promotion = same && old.as_ref().is_some_and(dx::Indices::streamed);
+        // An old streamed handle can be the last live range of its page.
+        // Release it before searching for space. Static IBs keep A's lifetime.
+        let mut old = old;
+        if old.as_ref().is_some_and(dx::Indices::streamed) {
+            let start = Instant::now();
+            drop(old.take());
+            s.ib_release_ns += start.elapsed().as_nanos() as u64;
+        }
         let mut times = dx::IndexUploadTimes::default();
-        let indices = device.cache_walk_indices(scratch, stream && !promotion, &mut times)?;
+        let indices = device.cache_walk_indices(scratch, index_limit, &mut times)?;
         let bytes = std::mem::size_of_val(scratch.indices()) as u64;
+        s.ib_pool_ns += times.pool_ns;
+        s.ib_alloc_n += u64::from(times.allocated);
         s.ib_create_ns += times.create_ns;
         s.ib_lock_ns += times.lock_ns;
         s.ib_copy_ns += times.copy_ns;
@@ -349,11 +359,13 @@ impl DrawBatch {
         if indices.streamed() {
             s.ib_stream_n += 1;
             s.ib_stream_bytes += bytes;
+            s.ib_stream_visible_bytes += bytes;
         } else {
             s.ib_managed_n += 1;
-            if promotion {
-                s.ib_promote_n += 1;
-                s.ib_promote_bytes += bytes;
+            s.ib_managed_visible_bytes += bytes;
+            if times.overflow {
+                s.ib_overflow_n += 1;
+                s.ib_overflow_bytes += bytes;
             }
         }
         self.indices = Some(indices);

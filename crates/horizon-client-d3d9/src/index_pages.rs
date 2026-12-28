@@ -1,95 +1,158 @@
-//! A page is append-only until its next DISCARD. A batch holds only a Weak
-//! reference to that generation, so it cannot pin a DEFAULT resource at Reset.
+//! Append-only HWVP index pages. Only the device holds strong references.
+//! A batch's Weak reference pins its slice against DISCARD, but never pins a
+//! DEFAULT resource across Reset. No frame age or guessed GPU latency is used.
 use std::rc::Rc;
 
-// One complete INDEX16 quad batch fits (65,536 vertices, 192 KiB).
-// Split a 1 MiB budget to avoid expiring every active batch on one frame.
-pub(crate) const PAGE_BYTES: usize = 256 << 10;
-const COUNT: usize = 4;
+const PAGE: usize = 64 << 10;
+// A full INDEX16 quad batch (65,536 vertices) needs three units.
+const MAX_BATCH: usize = 3 * PAGE;
+
+struct Page<T> {
+    raw: Rc<T>,
+    capacity: usize,
+    used: usize,
+}
 
 pub(crate) struct Pages<T> {
-    buffers: [Option<Rc<T>>; COUNT],
-    active: usize,
-    used: usize,
+    buffers: Vec<Page<T>>,
+    bytes: usize,
 }
 
 impl<T> Default for Pages<T> {
     fn default() -> Self {
         Self {
-            buffers: Default::default(),
-            active: 0,
-            used: 0,
+            buffers: Vec::new(),
+            bytes: 0,
         }
     }
 }
 
-impl<T: Clone> Pages<T> {
+impl<T> Pages<T> {
     pub(crate) fn bytes(&self) -> u64 {
-        (self.buffers.iter().flatten().count() * PAGE_BYTES) as u64
+        self.bytes as u64
     }
 
-    // The caller retires all pages after a failed upload. Never issue a
-    // NOOVERWRITE lock after a failed page transition.
+    // A zero offset requires DISCARD, including on a freshly created page.
+    // Any other offset points at previously unwritten space for NOOVERWRITE.
+    // A full pool only spills this request. A driver error is handled separately.
     pub(crate) fn reserve<E>(
         &mut self,
         len: usize,
-        create: impl FnOnce() -> Result<T, E>,
-    ) -> Result<(&Rc<T>, usize), E> {
-        assert!((1..=PAGE_BYTES).contains(&len));
-        let rotate = self.used + len > PAGE_BYTES;
-        let slot = if rotate {
-            (self.active + 1) % COUNT
+        limit: usize,
+        create: impl FnOnce(usize) -> Result<T, E>,
+    ) -> Result<Option<(&Rc<T>, usize)>, E> {
+        if len == 0 || len > MAX_BATCH {
+            return Ok(None);
+        }
+        let mut tail = None;
+        let mut free = None;
+        let mut best_tail = usize::MAX;
+        let mut best_free = usize::MAX;
+        // Prefer an exact or small tail to avoid splitting the free space.
+        // Keep whole free pages available for large, contiguous batches.
+        for (i, page) in self.buffers.iter().enumerate() {
+            let remaining = page.capacity - page.used;
+            if remaining >= len && remaining < best_tail {
+                tail = Some(i);
+                best_tail = remaining;
+                if remaining == len {
+                    break;
+                }
+            } else if page.capacity >= len
+                && page.capacity < best_free
+                && Rc::weak_count(&page.raw) == 0
+            {
+                free = Some(i);
+                best_free = page.capacity;
+            }
+        }
+        let i = if let Some(i) = tail {
+            i
+        } else if let Some(i) = free {
+            // All CPU references are gone. DISCARD lets D3D9 keep any
+            // outstanding GPU reads alive while we reuse the buffer.
+            self.buffers[i].used = 0;
+            i
         } else {
-            self.active
+            let capacity = len.next_multiple_of(PAGE);
+            if capacity > limit.saturating_sub(self.bytes) {
+                return Ok(None);
+            }
+            let raw = Rc::new(create(capacity)?);
+            self.buffers.push(Page {
+                raw,
+                capacity,
+                used: 0,
+            });
+            self.bytes += capacity;
+            self.buffers.len() - 1
         };
-        let offset = if rotate { 0 } else { self.used };
-        let buffer = &mut self.buffers[slot];
-        if buffer.is_none() {
-            *buffer = Some(Rc::new(create()?));
-        }
-        let buffer = buffer.as_mut().unwrap();
-        if offset == 0 {
-            // Disconnect all outstanding Weak handles *before* the driver
-            // can rename the storage, even if its next Lock fails.
-            Rc::make_mut(buffer);
-        }
-        self.active = slot;
-        self.used = offset + len;
-        Ok((buffer, offset))
+        let page = &mut self.buffers[i];
+        let offset = page.used;
+        page.used += len;
+        Ok(Some((&page.raw, offset)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Weak;
+
+    fn upload(pages: &mut Pages<usize>, len: usize, limit: usize) -> Option<(Weak<usize>, usize)> {
+        pages
+            .reserve(len, limit, Ok::<_, ()>)
+            .unwrap()
+            .map(|(p, offset)| (Rc::downgrade(p), offset))
+    }
 
     #[test]
-    fn append_wrap_and_reset_never_revalidate_old_ranges() {
+    fn live_slices_survive_pressure_until_last_batch_is_released() {
         let mut pages = Pages::default();
-        let (p, at) = pages.reserve(12, || Ok::<_, ()>(0)).unwrap();
+        let (first, at) = upload(&mut pages, 12, PAGE).unwrap();
         assert_eq!(at, 0);
-        let old = Rc::downgrade(p);
-        let (p, at) = pages.reserve(PAGE_BYTES - 12, || Err(())).unwrap();
+        let (last, at) = upload(&mut pages, PAGE - 12, PAGE).unwrap();
         assert_eq!(at, 12);
-        assert!(old.ptr_eq(&Rc::downgrade(p)));
-        assert!(pages.reserve(12, || Err(())).is_err());
-        assert_eq!(pages.bytes(), PAGE_BYTES as u64);
-        let mut others = Vec::new();
-        for i in 1..COUNT {
-            let (p, at) = pages.reserve(PAGE_BYTES, || Ok::<_, ()>(i)).unwrap();
-            assert_eq!(at, 0);
-            others.push(Rc::downgrade(p));
-        }
-        assert!(old.upgrade().is_some());
-        let (p, at) = pages.reserve(12, || Err(())).unwrap();
-        assert_eq!((**p, at), (0, 0));
-        let current = Rc::downgrade(p);
-        assert!(old.upgrade().is_none());
-        assert!(others.iter().all(|p| p.upgrade().is_some()));
-        assert_eq!(pages.bytes(), (COUNT * PAGE_BYTES) as u64);
+        assert!(first.ptr_eq(&last));
+        drop(first);
+        assert!(upload(&mut pages, 12, PAGE).is_none());
+        assert!(last.upgrade().is_some());
+        drop(last);
+        let (page, at) = pages.reserve(12, PAGE, |_| Err(())).unwrap().unwrap();
+        assert_eq!(at, 0);
+        let handle = Rc::downgrade(page);
+        assert_eq!(pages.bytes(), PAGE as u64);
         pages = Pages::default();
+        assert!(handle.upgrade().is_none());
         assert_eq!(pages.bytes(), 0);
-        assert!(current.upgrade().is_none());
-        assert!(others.iter().all(|p| p.upgrade().is_none()));
+    }
+
+    #[test]
+    fn best_fit_preserves_large_tails_and_creation_failures_leave_no_charge() {
+        let mut pages = Pages::default();
+        let limit = 3 * PAGE;
+        assert!(pages.reserve(12, limit, |_| Err(())).is_err());
+        assert_eq!(pages.bytes(), 0);
+        let (large, _) = upload(&mut pages, PAGE + 8, limit).unwrap();
+        let (small, _) = upload(&mut pages, PAGE - 4, limit).unwrap();
+        let (exact, offset) = upload(&mut pages, 4, limit).unwrap();
+        assert!(small.ptr_eq(&exact));
+        assert_eq!(offset, PAGE - 4);
+        let (tail, offset) = upload(&mut pages, PAGE - 8, limit).unwrap();
+        assert!(large.ptr_eq(&tail));
+        assert_eq!(offset, PAGE + 8);
+        assert_eq!(pages.bytes(), limit as u64);
+        assert!(upload(&mut pages, 0, limit).is_none());
+        assert!(upload(&mut pages, MAX_BATCH + 1, limit).is_none());
+        let mut empty = Pages::default();
+        assert!(upload(&mut empty, MAX_BATCH, limit - 1).is_none());
+        assert_eq!(
+            *upload(&mut empty, MAX_BATCH, limit)
+                .unwrap()
+                .0
+                .upgrade()
+                .unwrap(),
+            limit
+        );
     }
 }

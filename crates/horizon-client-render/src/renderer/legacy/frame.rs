@@ -864,7 +864,7 @@ impl Renderer {
                 self.device
                     .profile_solid_plan(self.solid_reused, packed.is_some());
             }
-            let stream_indices = self.chunks.run.as_ref().is_some_and(|r| r.stream_indices);
+            let index_limit = self.chunks.run.as_ref().map_or(0, |r| r.index_limit);
             for (&(page, cutout, id, fog_program), batch) in &mut self.solid_batches {
                 if dense {
                     cached_bytes -= batch.cached_bytes();
@@ -912,7 +912,7 @@ impl Renderer {
                     &mut self.index_scratch,
                     self.solid_reused,
                     dense.then(|| index_budget.saturating_sub(cached_bytes)),
-                    stream_indices,
+                    index_limit,
                     self.chunks.frame.as_mut(),
                 )?;
                 if dense {

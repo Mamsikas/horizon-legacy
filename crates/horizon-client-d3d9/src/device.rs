@@ -203,6 +203,9 @@ impl Indices {
             IndexStorage::Streamed(page) => page.strong_count() != 0,
         }
     }
+    pub fn payload_bytes(&self) -> u64 {
+        u64::from(self.count) * 2
+    }
     pub fn streamed(&self) -> bool {
         matches!(self.raw, IndexStorage::Streamed(_))
     }
@@ -211,7 +214,7 @@ impl Indices {
         if self.streamed() {
             0
         } else {
-            u64::from(self.count) * 2
+            self.payload_bytes()
         }
     }
     pub fn cpu_bytes(&self) -> usize {
@@ -402,6 +405,9 @@ pub struct IndexUploadTimes {
     pub lock_ns: u64,
     pub copy_ns: u64,
     pub unlock_ns: u64,
+    pub pool_ns: u64,
+    pub allocated: bool,
+    pub overflow: bool,
     pub discarded: bool,
     pub fallback: bool,
 }
@@ -2072,21 +2078,19 @@ impl Device {
         self.walk_pages.bytes()
     }
     pub fn cache_indices(&mut self, batch: &IndexBatch) -> Result<Indices> {
-        self.upload_indices::<false>(batch, false, &mut IndexUploadTimes::default())
+        self.upload_indices::<false>(batch, 0, &mut IndexUploadTimes::default())
     }
     pub fn cache_walk_indices(
         &mut self,
         batch: &IndexBatch,
-        stream: bool,
+        limit: usize,
         times: &mut IndexUploadTimes,
     ) -> Result<Indices> {
-        if stream
-            && !self.caps.software_vertices
-            && !self.walk_pages_failed
-            && std::mem::size_of_val(batch.indices()) <= crate::index_pages::PAGE_BYTES
-        {
-            match self.upload_indices::<true>(batch, true, times) {
+        if limit != 0 && !self.caps.software_vertices && !self.walk_pages_failed {
+            match self.upload_indices::<true>(batch, limit, times) {
                 Ok(indices) => return Ok(indices),
+                // Overflow already tried a managed upload. Do not retry it.
+                Err(e) if times.overflow => return Err(e),
                 Err(e) => {
                     // No draw has been submitted. Retire even a partially
                     // locked page before recovery or managed fallback.
@@ -2099,15 +2103,14 @@ impl Device {
                 }
             }
         }
-        self.upload_indices::<true>(batch, false, times)
+        self.upload_indices::<true>(batch, 0, times)
     }
     fn upload_indices<const TIMED: bool>(
         &mut self,
         batch: &IndexBatch,
-        stream: bool,
+        limit: usize,
         times: &mut IndexUploadTimes,
     ) -> Result<Indices> {
-        use crate::index_pages::PAGE_BYTES;
         macro_rules! stage {
             ($field:ident, $call:expr) => {{
                 let start = TIMED.then(std::time::Instant::now);
@@ -2142,17 +2145,17 @@ impl Device {
         }
         let bytes = bytemuck::cast_slice::<_, u8>(batch.indices());
         let inner = &self.inner;
-        let (usage, pool, capacity) = if stream {
-            (D3DUSAGE_DYNAMIC, D3DPOOL_DEFAULT, PAGE_BYTES)
-        } else if self.caps.software_vertices {
-            (D3DUSAGE_SOFTWAREPROCESSING, D3DPOOL_SYSTEMMEM, bytes.len())
-        } else {
-            (0, D3DPOOL_MANAGED, bytes.len())
-        };
         // SAFETY: both paths validate the same complete quad indices. Each
         // aligned lock covers the exact byte range reserved for this upload.
         unsafe {
-            let mut create = || -> Result<IDirect3DIndexBuffer9> {
+            let mut create = |capacity: usize, stream: bool| -> Result<IDirect3DIndexBuffer9> {
+                let (usage, pool) = if stream {
+                    (D3DUSAGE_DYNAMIC, D3DPOOL_DEFAULT)
+                } else if self.caps.software_vertices {
+                    (D3DUSAGE_SOFTWAREPROCESSING, D3DPOOL_SYSTEMMEM)
+                } else {
+                    (0, D3DPOOL_MANAGED)
+                };
                 let mut raw = None;
                 stage!(
                     create_ns,
@@ -2171,10 +2174,24 @@ impl Device {
                 )?;
                 raw.ok_or_else(|| "D3D9 cached index buffer missing".into())
             };
+            let slot = if limit != 0 {
+                let start = std::time::Instant::now();
+                let reservation =
+                    self.walk_pages
+                        .reserve(bytes.len(), limit, |capacity| -> Result<_> {
+                            let page = create(capacity, true)?;
+                            times.allocated = true;
+                            Ok(page)
+                        })?;
+                times.pool_ns = start.elapsed().as_nanos() as u64;
+                times.overflow = reservation.is_none();
+                reservation
+            } else {
+                None
+            };
             let persistent;
-            let (raw, offset, flags, page) = if stream {
+            let (raw, offset, flags, page) = if let Some((page, offset)) = slot {
                 persistent = None;
-                let (page, offset) = self.walk_pages.reserve(bytes.len(), create)?;
                 times.discarded = offset == 0;
                 let flags = if offset == 0 {
                     D3DLOCK_DISCARD
@@ -2191,8 +2208,13 @@ impl Device {
                     Some(Rc::downgrade(page)),
                 )
             } else {
-                persistent = Some(create()?);
+                persistent = Some(create(bytes.len(), false)?);
                 (persistent.as_ref().unwrap(), 0, 0, None)
+            };
+            if TIMED && limit != 0 && times.allocated {
+                // Page creation is nested in reserve. A spill's managed
+                // allocation happens afterwards, outside that timer.
+                times.pool_ns = times.pool_ns.saturating_sub(times.create_ns);
             };
             let mut memory = ptr::null_mut();
             stage!(
@@ -2278,11 +2300,7 @@ impl Device {
         };
         // SAFETY: index/vertex ranges were validated against this device and mesh.
         unsafe {
-            profile_call!(
-                self.inner,
-                SetIndices,
-                self.inner.device.SetIndices(buffer)
-            )?;
+            profile_call!(self.inner, SetIndices, self.inner.device.SetIndices(buffer))?;
             self.using_dynamic_indices = true;
             self.state_cache.bind_stream(
                 &self.inner,

@@ -1,41 +1,80 @@
 # TZ 6 · DX9 server walks
 
-## Walk 17 · Solid index updates on hardware VP
+## Walk 18 · Keep live index ranges on hardware VP
 
-Start with the HD 4570, nine effective chunks, exclusive 1366×768, VSync
-off and the same nonbinding frame cap. Keep the same start, view, graphics
-and audio. Both arms use Walk 16 Decode with pressure-based retention.
+Start with HD 4570, nine effective chunks, exclusive 1366×768, VSync off
+and the same nonbinding frame cap. Both arms use Walk 16 Decode with
+pressure-based retention. Keep the same start, view, graphics and audio.
 
 | Order | Command | Changed Solid ranges |
 | --- | --- | --- |
 | A | `/profiler start client walk_decode` | Existing managed index buffers |
-| B | `/profiler start client walk_indices` | Append to dynamic pages on hardware VP |
+| B | `/profiler start client walk_pages` | Share dynamic index pages while ranges are live |
 
-1. Use a fresh client for each walk. Start the capture and stand still for 10 s.
-2. Walk the usual route for about 150 s including the return through block 521.
+1. Start a fresh client for each walk. Start the capture and stand still for 10 s.
+2. Walk the usual route for about 150 s. Turn at the same point and use
+   the same pause on both walks.
 3. Hold the final view for 15 s with chat closed. Run `/profiler stop`
    and save the profile and log before restarting.
 
-The same canonical ranges, quad indices, triangle order, draw counts and
-culling rules apply to identical input. Single ranges still use the shared
-quad buffer. B appends new multi-range indices to four lazy 256 KiB DEFAULT
-pages. NOOVERWRITE appends within a page. DISCARD starts a generation.
-Only the device retains a page. Recycling, Reset and capture stop invalidate
-weak handles. A batch whose ranges survive a full rotation moves to a
-persistent buffer once on its next use. A change of range makes it eligible
-to stream again. A stream upload error retires the pages before managed
-fallback or device recovery. Software VP keeps its existing path.
+B appends multi-range indices with NOOVERWRITE into the smallest remaining
+tail that fits. A batch keeps a weak handle while its ranges remain valid.
+Only pages without any remaining handles can restart with DISCARD. The
+runtime can then retire earlier GPU reads. Even a long-lived batch keeps
+its indices without a forced copy into a persistent buffer. Reset and
+capture stop expire the handles. Single ranges keep the shared quad buffer.
+No changes to software VP, geometry, visibility, draw order or normal play.
 
-Check the graphics marks for `block_decode` and `stream_indices`. Compare
-whole frames, CPU cycles, Solid plus Present, frames over 33 ms and section
-latency, especially on blocks 280–460. Check parity of the route and
-visible workload. Compare page capacity, promotion and fallback counters,
-index bytes, and process RSS. A shorter Solid wait can move to Present.
-The `ib_*_ns` fields are nested CPU wall times summed per frame, stored in
-nanoseconds to retain small calls. First draw includes binding. Release
-covers replacements and inactive or single-range batches in the Solid
-loop. Removing dead arenas during planning is outside this timer.
-These counters do not measure GPU execution time.
+Pages allocate lazily in 64 KiB units up to 192 KiB for a complete INDEX16
+batch. The experimental pool is capped at the smaller of 8 MiB and 1/64
+of the mesh budget, rounded down to whole units. This cap is separate
+from the vertex budget. When no page fits, only that upload uses a managed
+buffer. A failed stream upload retires the pool before device recovery
+or managed fallback. The client never drops geometry to meet this limit.
+
+Check `block_decode`, `stream_indices` and `index_limit`. Compare frame
+tails, CPU cycles, Solid plus Present, section latency, uploaded bytes
+and RSS. `ib_live_bytes` measures allocated page capacity. The two
+`ib_*_visible_bytes` counters measure submitted payload in each storage
+type. Track actual capacity misses with `ib_overflow_n` and
+`ib_overflow_bytes`, driver fallback with `ib_fallback_n` and page creations
+with `ib_alloc_n`. The `ib_*_ns` fields are nested CPU wall times, summed
+per frame. Pool lookup excludes creation. First draw includes binding.
+Release covers replacements and retired ranges inside the Solid loop.
+Dead arena removal is part of planning. Waits can shift to Present.
+These timings do not measure GPU execution.
+
+## Walk 17 results
+
+`a361e79c71`, HD 4570, same settings as above. The first pair ran A then B,
+the repeat B then A. A used managed buffers. B appended to four rotating
+256 KiB pages, promoting surviving ranges to managed buffers on reuse.
+All four walks were dry and had no invalid motion frames.
+
+| Metric | A1 | B1 | A2 | B2 |
+| --- | ---: | ---: | ---: | ---: |
+| Full walk FPS | 74.23 | 72.71 | 74.16 | 77.11 |
+| Full walk frames over 33 ms | 23 | 40 | 29 | 12 |
+| Full walk index uploads, MiB | 238.74 | 381.09 | 246.32 | 387.89 |
+| Promotions to managed buffers | 0 | 15,257 | 0 | 15,261 |
+| Promoted payload, MiB | 0 | 138.81 | 0 | 142.41 |
+| Common route FPS | 73.10 | 71.93 | 71.93 | 75.74 |
+| Common route p99, ms | 28.37 | 28.88 | 29.41 | 26.41 |
+| Common route frames over 33 ms | 22 | 33 | 28 | 11 |
+| Common route Solid cycles/frame, millions | 3.047 | 2.719 | 3.144 | 2.638 |
+| Common route staged sections | 7,124 | 7,124 | 6,981 | 7,124 |
+| Common route synchronous updates | 1,689 | 1,612 | 2,112 | 1,577 |
+
+A2 turned 7.68 blocks farther along the X axis than B2 and skipped the
+pause. Compare outbound and return separately using camera position.
+The common route excludes the entire turn from all four walks at 352
+blocks of relative X displacement. On 16-block intervals, B reduced
+Solid cycles/frame in 42/44 and 44/44 intervals. Total FPS and tail
+direction changed between pairs. Synchronous work also differed.
+
+61/65 and 29/30 full-walk B passes with Solid over 16 ms coincided with
+promotions. This correlation motivates removing the forced transfers.
+Keep A as the reference until whole-frame results also support a change.
 
 ## Walk 16 results
 
