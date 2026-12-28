@@ -115,10 +115,20 @@ impl Sprites {
             mipmap_option: None,
         })
     }
-    pub fn animate(&mut self, device: &mut dx::Device, ticks: u64) -> Result<()> {
-        self.update_animations(device, Some(ticks))
+    pub fn animate(
+        &mut self,
+        device: &mut dx::Device,
+        ticks: u64,
+        stats: Option<&mut EffectStats>,
+    ) -> Result<()> {
+        self.update_animations(device, Some(ticks), stats)
     }
-    fn update_animations(&mut self, device: &mut dx::Device, ticks: Option<u64>) -> Result<()> {
+    fn update_animations(
+        &mut self,
+        device: &mut dx::Device,
+        ticks: Option<u64>,
+        mut stats: Option<&mut EffectStats>,
+    ) -> Result<()> {
         for (animation, previous) in &mut self.animations {
             let frame = match ticks {
                 Some(ticks) => animation.frame(ticks),
@@ -168,6 +178,9 @@ impl Sprites {
                 at += len;
             }
             *previous = frame;
+            if let Some(stats) = &mut stats {
+                stats.terrain_anim_updates += 1;
+            }
         }
         Ok(())
     }
@@ -202,7 +215,7 @@ impl Sprites {
             Ok(())
         })();
         // Restore currently displayed frames, including when Animated Textures is Off.
-        let refreshed = self.update_animations(device, None);
+        let refreshed = self.update_animations(device, None, None);
         changed?;
         refreshed?;
         log::info!(
@@ -504,7 +517,11 @@ fn sprite_region(rect: &Rect, width: u32, height: u32) -> [u32; 4] {
 }
 
 impl Hud {
-    pub(super) fn animate(&mut self, ticks: u64) -> Result<()> {
+    pub(super) fn animate(
+        &mut self,
+        ticks: u64,
+        mut stats: Option<&mut EffectStats>,
+    ) -> Result<()> {
         for (rect, animation, previous) in &mut self.sprite_animations {
             let blend = animation.blend(ticks);
             let state = (blend.frame, blend.next, blend.millis);
@@ -522,6 +539,9 @@ impl Hud {
             }
             self.atlas.patch(x, y, w, h, &pixels)?;
             *previous = state;
+            if let Some(stats) = &mut stats {
+                stats.hud_anim_updates += 1;
+            }
         }
         Ok(())
     }
@@ -1065,12 +1085,15 @@ mod tests {
             atlas: Pixels::single_slot_fixture(),
             sprite_animations: vec![(sprite, clip, (usize::MAX, 0, 0))],
         };
-        hud.animate(1).unwrap();
+        let mut stats = EffectStats::default();
+        hud.animate(1, Some(&mut stats)).unwrap();
+        hud.animate(1, Some(&mut stats)).unwrap();
+        assert_eq!(stats.hud_anim_updates, 1);
         let pixel = |x, y| hud.atlas.image.copy_rect([x, y, 1, 1]).unwrap();
         assert_eq!(pixel(24, 2), [0, 0, 50, 255]);
         assert_eq!(pixel(27, 5), [3, 3, 50, 255]);
         assert_eq!(pixel(4, 4), [255; 4]);
-        hud.animate(2).unwrap();
+        hud.animate(2, None).unwrap();
         assert_eq!(
             hud.atlas.image.copy_rect([24, 2, 1, 1]).unwrap(),
             [0, 0, 99, 255]

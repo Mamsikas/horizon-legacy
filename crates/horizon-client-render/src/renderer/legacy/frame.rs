@@ -548,6 +548,24 @@ impl Renderer {
             .push((name, clock.elapsed().as_secs_f32() * 1000.0));
         *clock = Instant::now();
     }
+    fn begin_effect(&self) -> Option<(Instant, u64)> {
+        self.effect_stats
+            .as_ref()
+            .map(|_| (Instant::now(), self.device.draws))
+    }
+    fn end_effect(
+        &mut self,
+        start: Option<(Instant, u64)>,
+        record: impl FnOnce(&mut EffectStats, u64, u64),
+    ) {
+        if let (Some((start, draws)), Some(stats)) = (start, &mut self.effect_stats) {
+            record(
+                stats,
+                start.elapsed().as_micros() as u64,
+                self.device.draws - draws,
+            );
+        }
+    }
     fn texture_bytes(&self) -> u64 {
         self.sprites.pages.iter().map(|p| p.bytes).sum::<u64>()
             + self.hud.atlas.bytes()
@@ -564,8 +582,12 @@ impl Renderer {
         let mut clock = Instant::now();
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
-        if self.animated_textures {
-            self.sprites.animate(&mut self.device, frame.ticks)?;
+        let animate = self.animated_textures && !self.skip_animations;
+        if animate {
+            let start = self.begin_effect();
+            self.sprites
+                .animate(&mut self.device, frame.ticks, self.effect_stats.as_mut())?;
+            self.end_effect(start, |stats, us, _| stats.anim_us += us);
         }
         self.stamp("sprite animation", &mut clock);
         for patch in &frame.hud.patches {
@@ -573,8 +595,10 @@ impl Renderer {
                 .atlas
                 .patch(patch.x, patch.y, patch.width, patch.height, &patch.rgba)?;
         }
-        if self.animated_textures {
-            self.hud.animate(frame.ticks)?;
+        if animate {
+            let start = self.begin_effect();
+            self.hud.animate(frame.ticks, self.effect_stats.as_mut())?;
+            self.end_effect(start, |stats, us, _| stats.anim_us += us);
         }
         let mut texture_bytes = self.texture_bytes();
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
@@ -614,6 +638,7 @@ impl Renderer {
             self.draw_panorama(frame)?;
         } else {
             self.panorama = None;
+            let sky_start = self.begin_effect();
             self.draw_sky(frame)?;
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
@@ -622,6 +647,7 @@ impl Renderer {
             )?;
             self.draw_end_sky(frame)?;
             self.draw_entities(frame, frame.celestial, None, 2)?;
+            self.end_effect(sky_start, |stats, us, _| stats.sky_us = us);
             let fog = Some(
                 frame
                     .fog
@@ -905,6 +931,7 @@ impl Renderer {
             // Put clouds behind glass and water before they blend over the sky.
             if let Some(input) = &frame.clouds {
                 self.device.profile_pass(dx::SubmitPass::Effects);
+                let start = self.begin_effect();
                 self.clouds.draw(
                     &mut self.device,
                     input,
@@ -912,6 +939,10 @@ impl Renderer {
                     frame.fog.map_or(2048.0, |f| f.cloud_end),
                     &frustum,
                 )?;
+                self.end_effect(start, |stats, us, draws| {
+                    stats.clouds_us = us;
+                    stats.cloud_draws = draws;
+                });
                 self.stamp("clouds", &mut clock);
             }
             self.device.profile_pass(dx::SubmitPass::DynamicEntities);
@@ -1095,7 +1126,19 @@ impl Renderer {
             self.stamp("world resolve", &mut clock);
         }
         self.device.profile_pass(dx::SubmitPass::Gui);
-        self.draw_gui(frame)?;
+        if self.skip_gui {
+            self.gui_stats = [0; 4];
+        } else {
+            let start = self.begin_effect();
+            self.draw_gui(frame)?;
+            self.end_effect(start, |stats, us, draws| {
+                stats.gui_us = us;
+                stats.gui_draws = draws;
+            });
+        }
+        if let Some(stats) = &mut self.effect_stats {
+            stats.fog_draws = self.device.fog_draws;
+        }
         self.stamp("GUI draw", &mut clock);
         self.save_screenshot();
         if self.capture.take().is_some() {
@@ -2302,9 +2345,21 @@ impl Renderer {
 }
 impl Renderer {
     fn draw_weather(&mut self, frame: &Frame, fog: Option<dx::Fog>) -> Result<()> {
+        // Keep unrelated atlas uploads outside weather statistics on clear frames.
+        if frame.weather.is_empty() {
+            return self.hud.atlas.prepare(&mut self.device);
+        }
+        let start = self.begin_effect();
         let mut batches = Vec::new();
         let time = frame.weather_time.values;
         for quad in frame.weather.chunks_exact(4) {
+            if let Some(stats) = &mut self.effect_stats {
+                if quad[0].snow == 0 {
+                    stats.rain += 1;
+                } else {
+                    stats.snow += 1;
+                }
+            }
             let input: [dx::Vertex; 4] = std::array::from_fn(|i| {
                 let v = &quad[i];
                 let a = v.animation;
@@ -2341,13 +2396,27 @@ impl Renderer {
                 })
             });
         }
+        self.end_effect(start, |stats, us, _| {
+            stats.weather_build_us = us;
+            stats.weather_vertices = batches.iter().map(|b| b.vertices.len() as u64).sum();
+        });
+        if self.skip_weather_submit {
+            // The shared atlas still needs its pending patches, as in draw_pixels.
+            return self.hud.atlas.prepare(&mut self.device);
+        }
+        let start = self.begin_effect();
         draw_pixels(
             &mut self.device,
             self.hud.atlas.view(),
             &self.lightmap,
             &batches,
             false,
-        )
+        )?;
+        self.end_effect(start, |stats, us, draws| {
+            stats.weather_submit_us = us;
+            stats.weather_draws = draws;
+        });
+        Ok(())
     }
     fn draw_lines(&mut self, frame: &Frame) -> Result<()> {
         let mut vertices = Vec::new();

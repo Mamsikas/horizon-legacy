@@ -151,12 +151,17 @@ impl Dx9BenchmarkMode {
     }
 }
 
-#[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+#[cfg(all(windows, feature = "legacy-d3d9"))]
 pub(super) fn with_dx9_route_commands(mut tree: Dispatcher) -> Dispatcher {
     if tree.has_horizon_profiler() {
         let profiler = tree.find("profiler").unwrap();
         let start = tree.literal(profiler, "start");
         let client = tree.literal(start, "client");
+        for mode in super::dx9_scene::schedule::Mode::ALL {
+            let node = tree.literal(client, mode.command());
+            tree.executes(node, horizon_client::command::PROFILER_COMMAND);
+        }
+        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         for command in RouteArm::ARMS
             .map(RouteArm::command)
             .into_iter()
@@ -871,6 +876,27 @@ impl Game<'_> {
         }
     }
 
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    fn start_effect_trial(&mut self, mode: super::dx9_scene::schedule::Mode) {
+        if self.profile_busy() {
+            self.profiler_status();
+            return;
+        }
+        let options = StartOptions {
+            seconds: Some(mode.seconds()),
+            samples: false,
+            ..StartOptions::default()
+        };
+        match self.start_profile(Some(ProfileSide::Client), &options, Trigger::Command) {
+            Ok(_) => {
+                self.begin_dx9_effects(mode);
+                self.notify(lines::started(Some(ProfileSide::Client)));
+                self.notify(lines::marked(mode.command()));
+            }
+            Err(error) => self.notify(lines::error(&error.to_string())),
+        }
+    }
+
     /// The pass timings the running capture asked for, as the renderer shows them now.
     fn gpu_readout(&self) -> Option<horizon_client::gfx::pack_timing::GpuReadout> {
         gpu_readout(self.profile.gpu, self.renderer.as_ref())
@@ -880,7 +906,7 @@ impl Game<'_> {
     pub(super) fn profiler_chat(&mut self, args: &str) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
-        #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
         let tree = if self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             with_dx9_route_commands(tree)
         } else {
@@ -901,6 +927,16 @@ impl Game<'_> {
             ),
             Err(e) => return self.syntax_failure(&e, &line),
         };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if let [_, action, side, name] = literals.as_slice()
+            && action == "start"
+            && side == "client"
+            && let Some(mode) = super::dx9_scene::schedule::Mode::ALL
+                .into_iter()
+                .find(|m| m.command() == name)
+        {
+            return self.start_effect_trial(mode);
+        }
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if let [_, action, side, mode] = literals.as_slice()
             && action == "start"
@@ -1195,9 +1231,10 @@ impl Game<'_> {
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.profile.perf.set_connection(connection);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.record_dx9_scene(t);
+        self.record_dx9_scene(t, wall_ms, cpu_ms, frame_spans);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if self.profile.perf.window_ends(t) {
+            self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
             self.stage_dx9_world();
         }
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());

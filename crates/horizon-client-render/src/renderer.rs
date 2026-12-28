@@ -8,7 +8,7 @@ pub use crate::gfx::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 pub use horizon_client_d3d9::benchmark as dx9_benchmark;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks};
+pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks, thread_cpu_time};
 #[cfg(all(
     windows,
     feature = "legacy-d3d9",
@@ -16,7 +16,29 @@ pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks};
 ))]
 pub use legacy::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use legacy::{ItemBufferStats, ShelfDraw, ShelfTemplate};
+pub use legacy::{EffectStats, ItemBufferStats, ShelfDraw, ShelfTemplate};
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+impl legacy::Renderer {
+    pub fn stage_effects(
+        &mut self,
+        skip_gui: bool,
+        skip_animations: bool,
+        skip_weather_submit: bool,
+    ) {
+        self.effect_stats = Some(EffectStats::default());
+        self.skip_gui = skip_gui;
+        self.skip_animations = skip_animations;
+        self.skip_weather_submit = skip_weather_submit;
+    }
+
+    pub fn finish_effects(&mut self) -> EffectStats {
+        self.skip_gui = false;
+        self.skip_animations = false;
+        self.skip_weather_submit = false;
+        self.effect_stats.take().unwrap_or_default()
+    }
+}
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
 mod unified;
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]

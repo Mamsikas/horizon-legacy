@@ -1,0 +1,254 @@
+//! DX9-only temporary diagnostic. A capture never writes options or changes
+//! simulation. The only durable output is a sequence of marks in the .hzperf.
+use super::{
+    Game, Work,
+    schedule::{Arm, LEAD_MS, Mode, SETTLE_MS, SLOT_MS, Window},
+};
+use horizon_client::{
+    client_perf::ClientPerf,
+    renderer::{EffectStats, thread_cpu_time},
+    spans::Span,
+};
+use std::fmt::Write;
+
+#[derive(Default)]
+pub(in crate::game) struct Frame {
+    pub dx9: EffectStats,
+    pub rain_level: u64,
+    pub weather_columns: u64,
+    pub particles: u64,
+    pub particle_vertices: u64,
+    pub particle_build_us: u64,
+    pub shadow_vertices: u64,
+    pub hud_vertices: u64,
+    pub f3_vertices: u64,
+    pub inventory_vertices: u64,
+    pub f3: bool,
+    pub inventory: bool,
+    pub moved: bool,
+}
+
+// Define the header and row together. Spans are nested and some (ticks,
+// submissions) occur multiple times per frame. Do not add parent and child.
+macro_rules! timings {
+    ($($field:ident => $span:literal),+ $(,)?) => {
+        const TIME_NAMES: &str = concat!($( ",", stringify!($field) ),+);
+        fn write_times(row: &mut String, spans: &[Span]) {
+            $(let mut $field = 0.0f32;)+
+            for span in spans {
+                match span.name {
+                    $($span => $field += span.ms,)+
+                    _ => {}
+                }
+            }
+            $(let _ = write!(row, ",{}", us($field));)+
+        }
+    };
+}
+
+timings! {
+    weather_source_us => "weather", particle_tick_us => "tp_engine",
+    rain_tick_us => "tp_rain_campfire", shadow_build_us => "eg_shadows",
+    hud_us => "pr_hud", gui_prepare_us => "d3d9_gui_prepare",
+    gui_submit_us => "d3d9_gui_submit", gui_patches_us => "GUI patches",
+    solid_us => "terrain solid", translucent_us => "terrain translucent",
+    entities_us => "entities", effects_hand_us => "effects/hand",
+    tick_us => "tick", renderer_us => "renderer", prepare_us => "prepare",
+}
+
+const FIELDS: &str = concat!(
+    "slot,age_us,steady,arm,shown,gap_us,wall_us,cpu_us,present_us,rain,snow,",
+    "weather_vertices,weather_draws,weather_build_us,weather_submit_us,",
+    "sky_us,clouds_us,cloud_draws,gui_us,gui_draws,anim_us,hud_anim_updates,terrain_anim_updates,",
+    "fog_dual,fog_env,fog_distance,fog_off,fog_full,rain_permille,weather_columns,",
+    "particles,particle_vertices,particle_build_us,shadow_vertices,hud_vertices,",
+    "f3_vertices,inventory_vertices,f3,inventory,moved,mobs,static_models,work_us,cpu_valid"
+);
+
+fn us(ms: f32) -> u64 {
+    (ms * 1000.).round() as u64
+}
+
+pub(in crate::game) struct Trial {
+    mode: Mode,
+    start: f64,
+    last: f64,
+    thread: Option<std::time::Duration>,
+    window: Option<Window>,
+    previous_frames: u32,
+    frames: u64,
+    sent: u64,
+    batch: String,
+    camera: Option<[f64; 5]>,
+    pub frame: Frame,
+}
+
+impl Trial {
+    pub(super) fn begin_frame(&mut self) {
+        let next = self
+            .mode
+            .window(((self.last - self.start) * 1e6).round() as u64);
+        if self.window.map(|w| w.slot) != next.map(|w| w.slot) {
+            self.previous_frames = 0;
+        }
+        self.window = next;
+        self.frame = Frame::default();
+    }
+
+    pub fn view(&mut self, camera: [f64; 5]) {
+        self.frame.moved = self.camera.replace(camera).is_some_and(|old| old != camera);
+    }
+
+    pub fn arm(&self) -> Arm {
+        self.window.map_or(Arm::All, |w| w.arm)
+    }
+
+    pub(super) fn record(
+        &mut self,
+        now: f64,
+        shown: bool,
+        wall: f32,
+        cpu: f32,
+        spans: &[Span],
+        work: &Work,
+    ) {
+        // On Windows the client calls elapsed time minus Present "CPU". Keep
+        // that as work_us and measure actual thread execution separately.
+        // GetThreadTimes is coarse on Win7. Compare sums over whole windows.
+        let current = thread_cpu_time();
+        let executed = current
+            .zip(self.thread)
+            .and_then(|(new, old)| new.checked_sub(old));
+        self.thread = current;
+        let gap = ((now - self.last) * 1e6).round() as u64;
+        self.last = now;
+        let Some(w) = self.window else { return };
+        let steady = w.steady(self.previous_frames);
+        self.previous_frames += 1;
+        let f = &self.frame;
+        let d = f.dx9;
+        let present: f32 = spans
+            .iter()
+            .filter(|s| s.name == "d3d9_present")
+            .map(|s| s.ms)
+            .sum();
+        let _ = write!(
+            self.batch,
+            "{},{},{},{},{}",
+            w.slot,
+            w.age_us,
+            u8::from(steady),
+            w.name(),
+            u8::from(shown)
+        );
+        for value in [
+            gap,
+            us(wall),
+            executed.map_or(0, |d| d.as_micros() as u64),
+            us(present),
+            d.rain,
+            d.snow,
+            d.weather_vertices,
+            d.weather_draws,
+            d.weather_build_us,
+            d.weather_submit_us,
+            d.sky_us,
+            d.clouds_us,
+            d.cloud_draws,
+            d.gui_us,
+            d.gui_draws,
+            d.anim_us,
+            d.hud_anim_updates,
+            d.terrain_anim_updates,
+            d.fog_draws[0],
+            d.fog_draws[1],
+            d.fog_draws[2],
+            d.fog_draws[3],
+            d.fog_draws[4],
+            f.rain_level,
+            f.weather_columns,
+            f.particles,
+            f.particle_vertices,
+            f.particle_build_us,
+            f.shadow_vertices,
+            f.hud_vertices,
+            f.f3_vertices,
+            f.inventory_vertices,
+            f.f3 as u64,
+            f.inventory as u64,
+            f.moved as u64,
+            work.mob_sent,
+            work.static_models,
+            us(cpu),
+            u64::from(executed.is_some()),
+        ] {
+            let _ = write!(self.batch, ",{value}");
+        }
+        write_times(&mut self.batch, spans);
+        self.batch.push(';');
+        self.frames += 1;
+    }
+
+    pub(super) fn flush(&mut self, perf: &mut ClientPerf, now: f64, end: bool) {
+        if !self.batch.is_empty() && (end || self.frames - self.sent >= 32) {
+            perf.mark(
+                now,
+                &format!(
+                    "DX9 fx frames v=1 first={} samples={}",
+                    self.sent, self.batch
+                ),
+            );
+            self.batch.clear();
+            self.sent = self.frames;
+        }
+        if end {
+            let complete = perf.window_ends(now)
+                && self.window.is_some_and(|w| w.slot + 1 == self.mode.slots());
+            perf.mark(
+                now,
+                &format!(
+                    "DX9 fx stop v=1 complete={} frames={}",
+                    u8::from(complete),
+                    self.frames
+                ),
+            );
+        }
+    }
+}
+
+impl Game<'_> {
+    pub(in crate::game) fn begin_dx9_effects(&mut self, mode: Mode) {
+        let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
+            return;
+        };
+        let perf = &mut self.profile.perf;
+        let now = perf.now();
+        let start = now - perf.status(now).map_or(0., |s| s.elapsed_s);
+        let s = &self.settings;
+        let g = &s.horizon;
+        let adapter = r.info();
+        perf.mark(now, &format!(concat!(
+            "DX9 fx start v=1 mode={} slots={} lead_ms={} slot_ms={} settle_ms={} ",
+            "sha={} vendor={} device={} driver={} width={} height={} distance={} fov={} max_fps={} vsync={} ",
+            "clouds={} cloud_range={} sky={} fog={} weather={} radius={} particles={} shadows={} animations={} fields={}{}"
+        ), mode.command(), mode.slots(), LEAD_MS, SLOT_MS, SETTLE_MS,
+            option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"), adapter.vendor, adapter.device,
+            adapter.driver_info.replace(' ', "_"), r.config().width, r.config().height,
+            s.render_distance, s.fov, s.max_fps, s.vsync, s.clouds, s.cloud_range,
+            g.sky, g.fog, g.weather, s.weather_radius, s.particles, s.entity_shadows,
+            g.animated_textures, FIELDS, TIME_NAMES));
+        self.dx9_scene.get_mut().trial = Some(Trial {
+            mode,
+            start,
+            last: start,
+            thread: None,
+            window: None,
+            previous_frames: 0,
+            frames: 0,
+            sent: 0,
+            batch: String::with_capacity(8192),
+            camera: None,
+            frame: Frame::default(),
+        });
+    }
+}

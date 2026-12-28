@@ -1,8 +1,13 @@
 // game-module-cfg: all(windows, feature = "legacy-d3d9")
 //! Counts for a client capture. Geometry counts are after occlusion, before DX9
 //! tile clipping. One-second marks use sums, so a moving scene can be averaged.
+#[path = "dx9_scene/effects.rs"]
+mod effects;
+#[path = "dx9_scene/schedule.rs"]
+pub(super) mod schedule;
 use super::Game;
 use horizon_client::{client_perf::ClientPerf, renderer::ItemBufferStats};
+use schedule::Arm;
 use std::{collections::HashMap, fmt::Write, ops::Range, sync::Arc};
 
 macro_rules! metrics {
@@ -188,6 +193,7 @@ metrics!(
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) active: bool,
+    pub(super) trial: Option<effects::Trial>,
     /// Vertex span for the mob face pass, including frames without a capture.
     pub(super) mob_range: Range<usize>,
     pub(super) ranges: [Range<usize>; 7],
@@ -199,10 +205,19 @@ pub(super) struct Scene {
     overflow: u64,
 }
 impl Scene {
+    pub(super) fn arm(&self) -> Arm {
+        self.experiment().map_or(Arm::All, |t| t.arm())
+    }
+    pub(super) fn experiment(&self) -> Option<&effects::Trial> {
+        self.trial.as_ref().filter(|_| self.active)
+    }
     pub(super) fn begin_frame(&mut self, active: bool) {
         self.active = active;
         self.mob_range = 0..0;
         if active {
+            if let Some(t) = &mut self.trial {
+                t.begin_frame();
+            }
             self.ranges = Default::default();
             self.current = Work::default();
         }
@@ -293,6 +308,12 @@ impl Scene {
         self.active = false;
     }
     pub(super) fn flush(&mut self, perf: &mut ClientPerf, now: f64, end: bool) {
+        if let Some(t) = &mut self.trial {
+            t.flush(perf, now, end);
+            if end {
+                self.trial = None;
+            }
+        }
         if self.frames > 0 && (end || now - self.last >= 1.) {
             perf.mark(
                 now,
@@ -327,15 +348,28 @@ impl Scene {
     }
 }
 impl Game<'_> {
-    pub(super) fn record_dx9_scene(&mut self, t: f64) {
+    pub(super) fn record_dx9_scene(
+        &mut self,
+        t: f64,
+        wall_ms: f32,
+        cpu_ms: f32,
+        spans: &[horizon_client::spans::Span],
+    ) {
         let s = self.dx9_scene.get_mut();
         if s.active
             && self.profile.perf.capturing()
             && let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9())
         {
             s.record(r.dx9_item_stats());
+            if let Some(trial) = &mut s.trial {
+                trial.record(t, self.frame_drawn, wall_ms, cpu_ms, spans, &s.current);
+            }
             let end = self.profile.perf.window_ends(t);
             s.flush(&mut self.profile.perf, t, end);
+        } else if s.trial.is_some() {
+            // A world was unloaded or the backend changed. Do not resume an
+            // arm in the next world or silently compare across the gap.
+            s.flush(&mut self.profile.perf, t, true);
         }
     }
 }

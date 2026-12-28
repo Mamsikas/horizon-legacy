@@ -34,6 +34,26 @@ use atlas::{Pixels, Sprites};
 use entity_timing::EntityTiming;
 use mesh::{Arena, Section};
 
+/// Optional per-frame counts and render-thread times for the effects profiler.
+#[derive(Default, Clone, Copy)]
+pub struct EffectStats {
+    pub rain: u64,
+    pub snow: u64,
+    pub weather_vertices: u64,
+    pub weather_draws: u64,
+    pub weather_build_us: u64,
+    pub weather_submit_us: u64,
+    pub sky_us: u64,
+    pub clouds_us: u64,
+    pub cloud_draws: u64,
+    pub gui_us: u64,
+    pub gui_draws: u64,
+    pub anim_us: u64,
+    pub hud_anim_updates: u64,
+    pub terrain_anim_updates: u64,
+    pub fog_draws: [u64; 5],
+}
+
 pub struct Hud {
     pub sprite_animations: Vec<(Rect, SpriteAnimation, (usize, usize, u32))>,
     atlas: Pixels,
@@ -75,6 +95,10 @@ pub struct Renderer {
     pub fullbright: bool,
     pub improved_transparency: bool,
     pub animated_textures: bool,
+    pub effect_stats: Option<EffectStats>,
+    pub skip_gui: bool,
+    pub skip_animations: bool,
+    pub skip_weather_submit: bool,
     pub capture: Option<capture::Request>,
     pub capture_result: Option<std::result::Result<serde_json::Value, String>>,
     sections: resident::Sections,
@@ -391,6 +415,10 @@ impl Renderer {
             fullbright: false,
             improved_transparency: false,
             animated_textures: true,
+            effect_stats: None,
+            skip_gui: false,
+            skip_animations: false,
+            skip_weather_submit: false,
             capture: None,
             capture_result: None,
             sections: resident::Sections::default(),

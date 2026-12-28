@@ -137,6 +137,22 @@ impl Renderer {
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }
+    pub fn stage_effects(
+        &mut self,
+        skip_gui: bool,
+        skip_animations: bool,
+        skip_weather_submit: bool,
+    ) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_effects(skip_gui, skip_animations, skip_weather_submit);
+        }
+    }
+    pub fn finish_effects(&mut self) -> legacy::EffectStats {
+        match self {
+            Self::D3d9(renderer) => renderer.finish_effects(),
+            _ => Default::default(),
+        }
+    }
     pub fn stage_dx9_mobs(&mut self, range: std::ops::Range<usize>) {
         if let Self::D3d9(renderer) = self {
             renderer.stage_dx9_mobs(range);
