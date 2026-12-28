@@ -686,6 +686,12 @@ impl Renderer {
                 &mut visible,
             );
             self.stamp("visibility", &mut clock);
+            if self.chunks.run.as_ref().is_some_and(|run| run.coalesce) {
+                self.chunks.upload_view = frame.cave_culling.then_some(mesh::UploadView {
+                    camera: frame.camera,
+                    frustum,
+                });
+            }
             self.prepare_sections(&visible)?;
             self.stamp("terrain cache", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Solid);

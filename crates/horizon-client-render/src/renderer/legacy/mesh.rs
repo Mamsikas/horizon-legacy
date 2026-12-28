@@ -1,8 +1,9 @@
 use super::*;
 mod arrival;
+mod coalesce;
 mod compact;
 pub(super) mod convert;
-mod reuse;
+pub(super) use coalesce::{GUARD_BLOCKS, QUIET, UploadView};
 mod shadows;
 mod upload;
 #[cfg(feature = "legacy-d3d9-dev")]
@@ -395,13 +396,6 @@ impl DrawBatch {
         result
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Install {
-    Staged,
-    Sync,
-    Reuse,
-}
-
 impl Renderer {
     /// Keep edits responsive while bulk arrivals wait in the game's existing
     /// bounded upload backlog instead of overflowing onto the render thread.
@@ -512,7 +506,7 @@ impl Renderer {
                 s.convert_us += chunks::us(ready.conversion);
                 s.shadow_us += chunks::us(converted.shadow_time);
             }
-            let gpu = self.apply_converted(ready.key, converted, Install::Staged);
+            let gpu = self.apply_converted(ready.key, converted, true);
             if let Some(s) = &mut self.chunks.frame {
                 let elapsed = chunks::us(ready.submitted.elapsed());
                 s.install_us += elapsed;
@@ -531,6 +525,7 @@ impl Renderer {
         if mesh.solid.is_empty() && mesh.translucent.is_empty() && mesh.block_entities.is_empty() {
             self.release_gpu_section(key);
             if let Some(old) = self.sections.remove(&key) {
+                self.record_superseded(&old);
                 if old.vertices.retained() {
                     self.chunks.retained.remove(&old.revision);
                 }
@@ -582,22 +577,18 @@ impl Renderer {
         // Include the old revision's release separately from first filling
         // its replacement. A driver can move the wait between these stages.
         let apply = self.chunks.run.as_ref().map(|_| Instant::now());
-        let install = if replace
-            && self.chunks.run.as_ref().is_some_and(|r| r.reuse_vertices)
-            && self.reuse_vertices(key, &ready.gpu)
-        {
-            Install::Reuse
-        } else {
-            Install::Sync
-        };
-        let gpu = self.apply_converted(key, ready, install);
+        let candidate = replace
+            && self.chunks.upload_view.is_some()
+            && self
+                .sections
+                .get(&key)
+                .is_some_and(|old| !old.vertices.is_empty());
+        let bounds = ready.bounds;
+        let gpu = self.apply_converted(key, ready, false);
         if let (Some(s), Some(t)) = (&mut self.chunks.frame, apply) {
             s.sync_apply_us += chunks::us(t.elapsed());
         }
-        if install == Install::Reuse {
-            if let Some(s) = &mut self.chunks.frame {
-                self.chunks.latency.finish_reused(key, s);
-            }
+        if candidate && self.defer_offscreen(key, &gpu, bounds) {
             return Ok(());
         }
         if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
@@ -612,9 +603,8 @@ impl Renderer {
         &mut self,
         key: SectionKey,
         mut ready: convert::Converted,
-        install: Install,
+        staged: bool,
     ) -> convert::Upload {
-        let staged = install == Install::Staged;
         let defer = self.compactor.as_mut().is_some_and(|worker| {
             worker.shadow_queue.cancel(key);
             ready.shadow.compression_pending()
@@ -673,14 +663,9 @@ impl Renderer {
             + size_of_val(solid_clusters.as_ref()) as u64
             + edge_boxes.bytes() as u64;
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;
-        // Transfer ownership of the same live slices without changing arena
-        // accounting. All CPU metadata and the revision are still replaced.
-        let mut slices = Vec::new();
-        if install != Install::Reuse {
-            self.release_gpu_section(key);
-        }
+        self.release_gpu_section(key);
         if let Some(old) = self.sections.remove(&key) {
-            slices = old.gpu;
+            self.record_superseded(&old);
             if old.vertices.retained() {
                 self.chunks.retained.remove(&old.revision);
             }
@@ -702,7 +687,7 @@ impl Renderer {
                 edge_boxes,
                 translucent,
                 vertices: shadow,
-                gpu: slices,
+                gpu: Vec::new(),
                 retry_after: 0,
                 history: Default::default(),
                 sides,
@@ -1014,16 +999,22 @@ impl Renderer {
                 Ok(mesh) => {
                     if let Some(s) = &mut self.chunks.frame {
                         for key in &page.sections {
-                            let section = &self.sections[key];
+                            let section = self.sections.get_mut(key).unwrap();
                             let count: u64 = section
                                 .gpu
                                 .iter()
                                 .filter(|slice| slice.arena == id)
                                 .map(|slice| slice.source.len() as u64)
                                 .sum();
-                            section
-                                .history
-                                .demand(count * page.encoding.stride() as u64, s);
+                            let bytes = count * page.encoding.stride() as u64;
+                            section.history.demand(bytes, s);
+                            if let chunks::GpuHistory::Deferred(since) = section.history {
+                                s.vb_return_demand_n += 1;
+                                s.vb_return_demand_bytes += bytes;
+                                s.vb_return_demand_peak_us =
+                                    s.vb_return_demand_peak_us.max(chunks::us(since.elapsed()));
+                                section.history = chunks::GpuHistory::Fresh;
+                            }
                         }
                     }
                     self.gpu_mesh_bytes += mesh.bytes();
@@ -1078,6 +1069,7 @@ impl Renderer {
             worker.shadow_queue.clear();
         }
         self.chunks.latency = Default::default();
+        self.chunks.upload_view = None;
         self.chunks.retained.clear();
         self.sections.clear();
         self.sections.set_min_y(layout.min_y());
@@ -1116,6 +1108,12 @@ impl Renderer {
         for key in keys {
             self.release_gpu_section(key);
             if let Some(s) = self.sections.remove(&key) {
+                if matches!(s.history, chunks::GpuHistory::Deferred(_))
+                    && let Some(sample) = &mut self.chunks.frame
+                {
+                    sample.vb_unloaded_bytes +=
+                        s.vertices.len() as u64 * s.vertices.encoding().stride() as u64;
+                }
                 if s.vertices.retained() {
                     self.chunks.retained.remove(&s.revision);
                 }

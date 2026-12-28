@@ -7,16 +7,14 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Hardware VP appends changed Solid ranges to pages with live-slice tracking.
-    Pages,
-    /// Pages plus exact synchronous vertex reuse on both vertex paths.
-    Reuse,
-    /// Pages with room for additional index buffers on hardware VP.
+    /// Walk 20 index capacity on hardware VP, ordinary synchronous replacements.
     Pool,
+    /// Same policy, coalesce offscreen vertex uploads across edits.
+    Coalesce,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub const DX9_CHUNK_FIELDS: usize = 260;
+pub const DX9_CHUNK_FIELDS: usize = 258;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

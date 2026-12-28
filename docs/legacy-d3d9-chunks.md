@@ -1,5 +1,90 @@
 # TZ 6 · DX9 server walks
 
+## Walk 21 · Coalesce offscreen replacements
+
+| Command | Synchronous updates |
+| --- | --- |
+| `/profiler start client walk_pool` | Walk 20 Pool |
+| `/profiler start client walk_coalesce` | Pool with offscreen VB coalescing |
+
+Use a fresh client per walk. Start on GT 310M at nine effective chunks
+(Pool then Coalesce) and GMA3150 at two (Coalesce then Pool). Keep cave
+culling on. Check the worker, capture settings, yaw and effective radius.
+Hold for 10 s, walk the same route and pause at the same landmark. On
+reaching the finish, immediately turn around in place, hold for 2 s,
+turn back and hold for 10 s before `/profiler stop`. Analyze the turn
+separately using relative position and yaw. Save the log for each run.
+Leave HD 4570 for confirmation if the change helps.
+
+Both arms use the Walk 20 Pool rule on HWVP. SWVP has no index pages.
+Both install the current section, block entities, visibility and CPU mesh
+immediately and release the old GPU slices. B tests the previous camera
+only to predict whether to defer a single-page replacement that could
+otherwise upload now. This requires an existing nonempty section, a
+worker and a portal graph. The protected volume includes the entire
+section, extended mesh bounds and one extra section in each direction.
+No extra copy or queue is kept. Edits can supersede unuploaded versions.
+
+A distant deferred revision becomes eligible for idle prefetch after
+250 ms without another edit. The current view can make it eligible
+sooner. Five game ticks and the one-section margin are trial values.
+Visible demand bypasses both checks, including on a turn in the same
+frame. Ordinary pressure limits and transient drawing still apply.
+
+Schema 21 retires Reuse and its byte comparison probes. Compare total VB
+bytes across all sources, locks, frame tails, Present, section delivery,
+thread cycles and RSS. Count uploads avoided through replacement
+(`vb_superseded_bytes`) and unload (`vb_unloaded_bytes`) separately.
+`vb_deferred_bytes` includes versions later uploaded by demand or prefetch.
+The two `vb_return_*_peak_us` counters measure revision age at successful
+upload, including time out of view. Use `demand_us` and frame time to
+check actual turn stalls. Demand returns also count toward
+`demand_other_bytes`. Outstanding versions can remain at capture end.
+`vb_defer_test_ns` measures the eligibility check after CPU installation.
+
+## Walk 20 results
+
+`86d5936b73`, HWVP, nine chunks, exclusive 1366×768, dry. The five walks
+covered 747.06–747.80 blocks and installed 7,281 staged sections each.
+Use the Walk 19 paired background filter below. Each comparison has its
+own shared clean distances, hence different Pages values for HD 4570.
+Run order was Pages, Pool on NVIDIA and Pool, Pages, Reuse on AMD.
+
+| Moving metric | 310M Pages → Pool | 4570 Pages → Pool | 4570 Pages → Reuse |
+| --- | ---: | ---: | ---: |
+| Comparable blocks | 719 | 559 | 561 |
+| FPS | 111.90 → 111.59 | 81.68 → 82.71 | 79.73 → 76.23 |
+| p95 frame, ms | 14.56 → 14.29 | 19.66 → 19.40 | 20.56 → 20.95 |
+| p99 frame, ms | 18.25 → 18.21 | 24.88 → 23.90 | 25.09 → 25.51 |
+| Frames over 50 ms | 3 → 4 | 0 → 0 | 0 → 3 |
+| Solid, ms/frame | 0.676 → 0.586 | 0.973 → 0.877 | 0.986 → 0.994 |
+| Present, ms/frame | 0.569 → 0.502 | 0.250 → 0.288 | 0.232 → 0.507 |
+| Thread cycles/frame, millions | 21.42 → 21.63 | 24.73 → 24.44 | 25.41 → 25.82 |
+| Index capacity misses | 3,826 → 20 | 1,297 → 0 | 1,248 → 1,221 |
+| Synchronous updates | 2,241 → 2,589 | 1,800 → 1,425 | 1,848 → 1,618 |
+| Synchronous VB, MiB | 520.53 → 560.30 | 360.61 → 353.70 | 378.22 → 161.50 |
+| Mean staged delivery, ms | 14.68 → 14.16 | 23.09 → 23.48 | 23.58 → 22.23 |
+| Staged over 100 ms | 0 → 0 | 5 → 2 | 8 → 37 |
+
+Pool reduced Solid in 38/44 and 26/29 complete 16-block intervals.
+Peak allocated IB capacity grew from 8 to 14.56 MiB on 310M and 7.94
+to 13.94 MiB on 4570. Peak sampled RSS across the captures grew by
+22 and 20 MiB. No managed fallback due to driver failure. The first
+NVIDIA capacity miss moved from block 25 to 552. The two long direct
+VB locks took 77.9 and 76.2 ms at 206 and 374. Two further stalls were
+in Present. One pair with unequal synchronous work cannot establish an
+FPS or stall reduction. Before motion, 310M got 119 versus 111 FPS while
+both arms were below 0.3 MiB of IB capacity. After motion it got 101
+versus 99. Keep Pool as a working reference and check idle again.
+
+On Radeon, Reuse matched 640/1,255 candidates. Synchronous VB cycles
+fell from 897 to 511 million, but checking cost 408 million. Three long
+frames and 36 of 37 delayed sections clustered at blocks 10–17. Even on
+the 518 blocks common to all three AMD runs, excluding these events,
+Pages, Pool and Reuse got 82.15, 83.18 and 78.56 FPS. Present took
+0.244, 0.297 and 0.528 ms/frame. The causal contribution of the check
+to the FPS loss remains uncertain. Retire Reuse from this experiment.
+
 ## Walk 20 · HWVP index pool capacity
 
 Use the same dry server route and graphics settings. Compare Pages and

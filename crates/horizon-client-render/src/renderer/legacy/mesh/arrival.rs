@@ -6,7 +6,12 @@ type Arrivals = dx::UploadBatch<(SectionKey, u64), RegionKey>;
 type Page<V> = dx::UploadPage<(SectionKey, u64), RegionKey, V>;
 
 impl Renderer {
-    fn can_upload(&self, key: SectionKey, gpu: &dx::EncodedVertices, queued: u64) -> bool {
+    pub(super) fn can_upload(
+        &self,
+        key: SectionKey,
+        gpu: &dx::EncodedVertices,
+        queued: u64,
+    ) -> bool {
         !gpu.is_empty()
             && !self.device.lost()
             && (self.occlusion.reach().is_none() || self.occlusion.contains(key))

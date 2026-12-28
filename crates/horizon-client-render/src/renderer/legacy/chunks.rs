@@ -34,6 +34,8 @@ pub(super) fn hold_room(limit: u64, used: u64, budget: u64) -> u64 {
 pub(super) enum GpuHistory {
     #[default]
     Fresh,
+    // Only the eager VB upload was skipped. The CPU revision is current.
+    Deferred(Instant),
     Held(Instant),
     Pruned,
     Evicted,
@@ -107,7 +109,7 @@ pub(super) struct Run {
     pub block_decode: bool,
     pub index_limit: usize,
     pub index_basis: u64,
-    pub reuse_vertices: bool,
+    pub coalesce: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -189,19 +191,11 @@ impl Latency {
     }
 
     pub fn finish(&mut self, resident: &FxHashSet<SectionKey>, sample: &mut Sample) {
-        self.finish_matching(|key| resident.contains(key), sample);
-    }
-
-    pub fn finish_reused(&mut self, reused: SectionKey, sample: &mut Sample) {
-        self.finish_matching(|key| *key == reused, sample);
-    }
-
-    fn finish_matching(&mut self, resident: impl Fn(&SectionKey) -> bool, sample: &mut Sample) {
         // Only completely resident arrivals count. Hidden, partial and failed
         // uploads are excluded, even if a later demand upload succeeds.
         let end = Instant::now();
         for (key, start) in self.applied.drain(..) {
-            if resident(&key) {
+            if resident.contains(&key) {
                 let elapsed = us(end.duration_since(start));
                 sample.resident_n += 1;
                 sample.resident_us += elapsed;
@@ -223,7 +217,7 @@ pub(super) struct Trial {
     pub latency: Latency,
     pub hidden: HiddenSet,
     pub route_origin: Option<[f64; 3]>,
-    pub changed_meshes: u64,
+    pub upload_view: Option<mesh::UploadView>,
     budget: Arc<dx::ShadowBudget>,
     // Only live, retained revisions. No independent ownership of mesh payloads.
     pub retained: BTreeMap<u64, SectionKey>,
@@ -242,7 +236,7 @@ impl Default for Trial {
             latency: Latency::default(),
             hidden: HiddenSet::default(),
             route_origin: None,
-            changed_meshes: 0,
+            upload_view: None,
             run: None,
             frame: None,
             live_encoded_bytes: 0,
@@ -502,20 +496,6 @@ sample!(
     vb_sync_us,
     vb_sync_lock_us,
     vb_sync_cycles,
-    vb_check_n,
-    vb_check_bytes,
-    vb_check_ns,
-    vb_check_compressed_n,
-    vb_check_compressed_bytes,
-    vb_check_layout_n,
-    vb_check_size_n,
-    vb_match_n,
-    vb_match_bytes,
-    vb_probe_n,
-    vb_probe_bytes,
-    vb_probe_equal_edges_bytes,
-    vb_probe_ns,
-    vb_check_cycles,
     vb_lock_peak_us,
     vb_lock_peak_kind,
     vb_lock_peak_bytes,
@@ -523,6 +503,18 @@ sample!(
     ib_overflow_lock_ns,
     ib_overflow_first_draw_ns,
     texture_live_bytes,
+    vb_deferred_n,
+    vb_deferred_bytes,
+    vb_superseded_n,
+    vb_superseded_bytes,
+    vb_unloaded_bytes,
+    vb_return_demand_n,
+    vb_return_demand_bytes,
+    vb_return_prefetch_n,
+    vb_return_prefetch_bytes,
+    vb_return_demand_peak_us,
+    vb_return_prefetch_peak_us,
+    vb_defer_test_ns,
 );
 
 impl Sample {
@@ -649,7 +641,7 @@ impl Renderer {
         self.chunks.latency = Latency::default();
         self.chunks.hidden = HiddenSet::default();
         self.chunks.route_origin = None;
-        self.chunks.changed_meshes = 0;
+        self.chunks.upload_view = None;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
             // Sample once, before the walk. No memory queries in the draw loop.
@@ -663,16 +655,12 @@ impl Renderer {
                 ready_charge: self.device.caps.software_vertices,
                 hold_limit: hold_limit(self.mesh_budget),
                 block_decode: dx::EncodedVertices::BLOCK_DECODE,
-                reuse_vertices: mode == ChunkArm::Reuse,
+                coalesce: mode == ChunkArm::Coalesce,
                 index_basis,
                 index_limit: dx::walk_index_limit(
                     caps.software_vertices,
                     self.mesh_budget,
-                    if mode == ChunkArm::Pool {
-                        index_basis
-                    } else {
-                        0
-                    },
+                    index_basis,
                 ),
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
@@ -696,7 +684,9 @@ impl Renderer {
         let index_limit = self.chunks.run.as_ref().map_or(0, |r| r.index_limit);
         let stream_indices = index_limit != 0;
         let index_basis = self.chunks.run.as_ref().map_or(0, |r| r.index_basis);
-        let reuse_vertices = self.chunks.run.as_ref().is_some_and(|r| r.reuse_vertices);
+        let coalesce = self.chunks.run.as_ref().is_some_and(|r| r.coalesce);
+        let quiet_ms = mesh::QUIET.as_millis();
+        let guard_blocks = mesh::GUARD_BLOCKS;
         let driver_memory_at_init = self.device.caps.available_texture_bytes;
         let adapter_memory = self.device.caps.adapter_memory;
         let hold_policy = if active { "pressure" } else { "off" };
@@ -706,7 +696,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} reuse_vertices={reuse_vertices} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,

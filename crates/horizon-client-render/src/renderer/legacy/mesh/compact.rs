@@ -337,6 +337,16 @@ impl Renderer {
                     let bytes = source.len() as u64 * prepared.encoded.encoding().stride() as u64;
                     s.prefetch_pruned_bytes += bytes;
                 }
+                if let Some(s) = &mut self.chunks.frame
+                    && let chunks::GpuHistory::Deferred(since) = section.history
+                {
+                    s.vb_return_prefetch_n += 1;
+                    s.vb_return_prefetch_bytes +=
+                        source.len() as u64 * prepared.encoded.encoding().stride() as u64;
+                    s.vb_return_prefetch_peak_us = s
+                        .vb_return_prefetch_peak_us
+                        .max(chunks::us(since.elapsed()));
+                }
                 section.history = chunks::GpuHistory::Fresh;
             }
             let gpu = &mut section.gpu;
@@ -483,12 +493,14 @@ impl Renderer {
             (self.mesh_budget.saturating_sub(self.gpu_mesh_bytes) / size_of::<dx::Vertex>() as u64)
                 as usize,
         );
+        let now = self.chunks.upload_view.as_ref().map(|_| Instant::now());
         let ready = |key: SectionKey, s: &Section| {
             s.gpu.is_empty()
                 && !s.vertices.is_empty()
                 && s.vertices.len() <= limit
                 && self.frames >= s.retry_after
                 && self.occlusion.contains(key)
+                && self.prefetch_ready(key, s.history, now)
         };
         let Some((key, _)) = self.sections.iter().find(|(k, s)| ready(*k, s)) else {
             return false;
