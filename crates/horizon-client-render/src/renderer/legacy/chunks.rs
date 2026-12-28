@@ -678,6 +678,7 @@ impl Renderer {
         let stream_indices = index_limit != 0;
         let reuse_vertices = self.chunks.run.as_ref().is_some_and(|r| r.reuse_vertices);
         let driver_memory_at_init = self.device.caps.available_texture_bytes;
+        let adapter_memory = self.device.caps.adapter_memory;
         let hold_policy = if active { "pressure" } else { "off" };
         let (delivery, policy) = if active {
             ("stream", "retain")
@@ -685,7 +686,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} reuse_vertices={reuse_vertices} driver_memory_at_init={driver_memory_at_init} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} reuse_vertices={reuse_vertices} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,

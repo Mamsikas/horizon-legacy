@@ -8,16 +8,20 @@ const SOLID_GAP_VERTICES: u32 = 512;
 #[cfg(feature = "dev-diagnostics")]
 pub mod benchmark;
 #[cfg(any(windows, test))]
+mod index_pages;
+#[cfg(any(windows, test))]
 mod menu_blur_program;
 #[cfg(any(windows, test))]
 mod stream_cache;
-#[cfg(any(windows, test))]
-mod index_pages;
 // Pass markers compile to empty inline methods in ordinary Windows builds.
 #[cfg(any(windows, all(test, feature = "submit-profile")))]
 mod submit_profile;
 #[cfg(windows)]
 pub use submit_profile::SubmitPass;
+#[cfg(any(windows, test))]
+mod adapter_memory;
+#[cfg(windows)]
+pub use adapter_memory::AdapterMemory;
 #[cfg(windows)]
 mod device;
 #[cfg(any(windows, test))]

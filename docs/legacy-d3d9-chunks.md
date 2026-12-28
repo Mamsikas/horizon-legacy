@@ -2,9 +2,10 @@
 
 ## Walk 19 · Reuse unchanged resident vertex buffers
 
-Compare on GT 310M first. Use nine effective chunks, exclusive 1366×768,
-VSync off and the same nonbinding cap. Keep the start, view, turn, graphics
-and audio settings the same. The same pair supports GMA3150 at two chunks.
+Repeat B then A on GT 310M at nine effective chunks, exclusive 1366×768,
+VSync off and the same nonbinding cap. Use A then B on GMA3150 at two
+chunks. Keep the start, view, turn, graphics and audio settings the same.
+A startup log alone suffices to check adapter memory on HD 4570.
 
 | Arm | Command | Synchronous replacements |
 | --- | --- | --- |
@@ -41,8 +42,21 @@ is inside `sync_apply_us`. All work counts towards the observed frame.
 
 ### Memory diagnostics
 
-`driver_memory_at_init` is the D3D9 advisory value in bytes and can include
-shared memory. Compare mesh budget, actual GPU payload, evictions,
+The startup log and Walk metadata record separate memory sources in bytes.
+`available_bytes` in the log and `driver_memory_at_init` in the profile
+are the same D3D9 estimate for textures. It can include system memory.
+A single optional DXGI 1.1 probe reports `dedicated_video_bytes`,
+`dedicated_system_bytes` (reserved RAM) and `shared_system_bytes`
+(potentially shared RAM). These describe capacity. They cannot establish
+available VRAM, actual residency or whether a GPU has separate memory chips.
+
+`vram_source=dxgi_luid` matches the HAL via the D3D9Ex enumeration
+interface and vendor/device IDs. If Ex is unavailable, `dxgi_pci` requires
+a unique match including subsystem and revision. An ambiguous or failed
+probe reports `unknown`. Zero is a valid reported capacity. The probe
+does not create an Ex device or change allocation limits in either arm.
+
+Compare mesh budget, actual GPU payload, evictions,
 transient draws, shadow pressure and the five-second RAM, commit and
 address-space samples. When an index request spills, record the sum of
 reusable space, largest contiguous span and number of recyclable pages.
@@ -53,6 +67,32 @@ Pinned dead prefixes remain unavailable until the last handle expires.
 No readback, extra allocation or budget increase is needed for the probe.
 Test large radii with that many actual loaded columns. A nine-chunk server
 cannot establish residency at 32 chunks.
+
+### First GT 310M pair
+
+`a060927448`, nine effective chunks, A then B, 747.0 / 747.3 blocks.
+All timings below cover motion only.
+
+| Metric | Pages | Reuse |
+| --- | ---: | ---: |
+| FPS | 110.23 | 111.02 |
+| p95 / p99 frame (ms) | 14.86 / 18.83 | 14.33 / 18.21 |
+| Frames over 20 / 50 ms | 115 / 4 | 88 / 6 |
+| Synchronous replacements | 1,779 | 1,998 |
+| Synchronous VB uploads | 1,452 | 541 |
+| Synchronous VB payload (MiB) | 464.94 | 157.15 |
+| Synchronous VB lock time (ms) | 2,673 | 737 |
+| Frames with over 5 ms in those locks | 273 | 63 |
+| Peak GPU mesh payload (MiB) | 186.50 | 187.07 |
+
+Reuse matched 891 of 1,432 candidates (335.68 MiB). Checks including the
+mismatch probe cost 93.54 ms in total. Both runs delivered 7,281 staged
+sections with none over 100 ms. Five of B's six frames over 50 ms spent
+most of their time in Present. Both runs stalled on item geometry at
+block 178. Sampled process RSS peaked 137 MiB higher in B, with a gap
+already visible before motion. Repeat in reverse order before drawing
+conclusions about FPS, stalls or RAM. About 42% of index page spills in
+each walk had enough aggregate reusable space but no contiguous span.
 
 ## Walk 18 results
 

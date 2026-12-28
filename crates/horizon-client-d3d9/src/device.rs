@@ -138,6 +138,7 @@ pub struct Caps {
     pub max_texture: u32,
     pub max_primitive_count: u32,
     pub available_texture_bytes: u32,
+    pub adapter_memory: crate::AdapterMemory,
     pub software_vertices: bool,
     pub color_bits: u8,
     pub raw: D3DCAPS9,
@@ -764,12 +765,13 @@ impl Device {
             max_texture: raw.MaxTextureWidth.min(raw.MaxTextureHeight),
             max_primitive_count: raw.MaxPrimitiveCount,
             available_texture_bytes,
+            adapter_memory: crate::adapter_memory::query(&d3d, &id),
             software_vertices,
             color_bits,
             raw,
         };
         log::info!(
-            "D3D9 HAL adapter={} vendor={:#06x} device={:#06x} PS={:#x} VS={:#x} DevCaps={:#x} texture={}x{} samplers={} stages={} VP={} backbuffer={:?} depth={:?} available_bytes={}",
+            "D3D9 HAL adapter={} vendor={:#06x} device={:#06x} PS={:#x} VS={:#x} DevCaps={:#x} texture={}x{} samplers={} stages={} VP={} backbuffer={:?} depth={:?} available_bytes={} {}",
             caps.name,
             caps.vendor,
             caps.device,
@@ -787,7 +789,8 @@ impl Device {
             },
             backbuffer,
             depth,
-            available_texture_bytes
+            available_texture_bytes,
+            caps.adapter_memory
         );
         let mut result = Self {
             inner: Rc::new(Inner {
