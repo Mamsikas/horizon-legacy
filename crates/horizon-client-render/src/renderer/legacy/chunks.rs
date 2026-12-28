@@ -106,6 +106,7 @@ impl HiddenSet {
 pub(super) struct Run {
     pub block_decode: bool,
     pub index_limit: usize,
+    pub index_basis: u64,
     pub reuse_vertices: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
@@ -514,6 +515,14 @@ sample!(
     vb_probe_bytes,
     vb_probe_equal_edges_bytes,
     vb_probe_ns,
+    vb_check_cycles,
+    vb_lock_peak_us,
+    vb_lock_peak_kind,
+    vb_lock_peak_bytes,
+    ib_overflow_create_ns,
+    ib_overflow_lock_ns,
+    ib_overflow_first_draw_ns,
+    texture_live_bytes,
 );
 
 impl Sample {
@@ -567,9 +576,10 @@ pub(super) fn us(d: Duration) -> u64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(super) enum UploadKind {
     // Single synchronous HWVP pages are still part of arrival totals.
-    Direct,
+    Direct = 1,
     // SWVP and multi-page synchronous uploads use the ordinary batch path.
     SyncBatch,
     Arrival,
@@ -642,6 +652,11 @@ impl Renderer {
         self.chunks.changed_meshes = 0;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.run = arm.map(|mode| {
+            // Sample once, before the walk. No memory queries in the draw loop.
+            let caps = &self.device.caps;
+            let index_basis = caps
+                .adapter_memory
+                .index_growth_basis(dx::memory_headroom());
             Arc::new(Run {
                 // Only the Atom walks showed repeatable latency savings from early credit.
                 // Keep admission identical within each pair.
@@ -649,12 +664,16 @@ impl Renderer {
                 hold_limit: hold_limit(self.mesh_budget),
                 block_decode: dx::EncodedVertices::BLOCK_DECODE,
                 reuse_vertices: mode == ChunkArm::Reuse,
-                index_limit: if !self.device.caps.software_vertices {
-                    // Lazy, separate from the VB budget. Round down to whole allocation units.
-                    ((self.mesh_budget / 64).min(8 << 20) as usize / 65536) * 65536
-                } else {
-                    0
-                },
+                index_basis,
+                index_limit: dx::walk_index_limit(
+                    caps.software_vertices,
+                    self.mesh_budget,
+                    if mode == ChunkArm::Pool {
+                        index_basis
+                    } else {
+                        0
+                    },
+                ),
                 reads: Arc::default(),
                 budget: Arc::clone(&self.chunks.budget),
                 send_us: AtomicU64::new(0),
@@ -676,6 +695,7 @@ impl Renderer {
         let block_decode = self.chunks.run.as_ref().is_some_and(|run| run.block_decode);
         let index_limit = self.chunks.run.as_ref().map_or(0, |r| r.index_limit);
         let stream_indices = index_limit != 0;
+        let index_basis = self.chunks.run.as_ref().map_or(0, |r| r.index_basis);
         let reuse_vertices = self.chunks.run.as_ref().is_some_and(|r| r.reuse_vertices);
         let driver_memory_at_init = self.device.caps.available_texture_bytes;
         let adapter_memory = self.device.caps.adapter_memory;
@@ -686,7 +706,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} reuse_vertices={reuse_vertices} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} reuse_vertices={reuse_vertices} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -790,6 +810,11 @@ impl Renderer {
         frame.vb_peak_us = frame.vb_peak_us.max(elapsed);
         frame.vb_create_us += times.create_us;
         frame.vb_lock_us += times.lock_us;
+        if times.lock_us > frame.vb_lock_peak_us {
+            frame.vb_lock_peak_us = times.lock_us;
+            frame.vb_lock_peak_kind = source as u64;
+            frame.vb_lock_peak_bytes = vertices.bytes().len() as u64;
+        }
         frame.vb_copy_us += times.copy_us;
         frame.vb_unlock_us += times.unlock_us;
         match source {

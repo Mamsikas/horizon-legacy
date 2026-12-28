@@ -6,9 +6,10 @@ use horizon_client::streaming::job_stats;
 use std::fmt::Write;
 
 // Registration, dispatch and the recorded name all use this list.
-pub(super) const COMMANDS: [(&str, ChunkArm); 2] = [
+pub(super) const COMMANDS: [(&str, ChunkArm); 3] = [
     ("walk_pages", ChunkArm::Pages),
     ("walk_reuse", ChunkArm::Reuse),
+    ("walk_pool", ChunkArm::Pool),
 ];
 
 const BLOCK_S: f64 = 5.0;
@@ -270,7 +271,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=19 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=20 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();

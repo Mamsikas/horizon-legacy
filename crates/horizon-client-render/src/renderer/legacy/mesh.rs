@@ -367,6 +367,8 @@ impl DrawBatch {
             if times.overflow {
                 s.ib_overflow_n += 1;
                 s.ib_overflow_bytes += bytes;
+                s.ib_overflow_create_ns += times.create_ns;
+                s.ib_overflow_lock_ns += times.lock_ns;
                 s.ib_overflow_reusable_bytes += times.overflow_reusable_bytes;
                 s.ib_overflow_largest_bytes += times.overflow_largest_bytes;
                 s.ib_overflow_free_pages += times.overflow_free_pages;
@@ -385,7 +387,11 @@ impl DrawBatch {
         self.ranges.clone_from(&self.next);
         let start = Instant::now();
         let result = device.draw_cached(mesh, self.indices.as_ref().unwrap());
-        s.ib_first_draw_ns += start.elapsed().as_nanos() as u64;
+        let draw_ns = start.elapsed().as_nanos() as u64;
+        s.ib_first_draw_ns += draw_ns;
+        if times.overflow {
+            s.ib_overflow_first_draw_ns += draw_ns;
+        }
         result
     }
 }

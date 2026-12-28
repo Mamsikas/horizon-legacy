@@ -1,5 +1,91 @@
 # TZ 6 · DX9 server walks
 
+## Walk 20 · HWVP index pool capacity
+
+Use the same dry server route and graphics settings. Compare Pages and
+Pool on GT 310M, then Pool, Pages and Reuse on HD 4570. Each run starts
+in a fresh client. At nine effective chunks, start capture, hold the view
+for 10 s, walk the same route with the same turn, hold for 15 s and run
+`/profiler stop`. Save the profile and startup log. SWVP has no index pool.
+
+| Command after `/profiler start client` | Index policy | Reuse exact VB matches |
+| --- | --- | --- |
+| `walk_pages` | Control | Off |
+| `walk_pool` | Allow extra pages on demand | Off |
+| `walk_reuse` | Control | On |
+
+Compare each change independently against Pages. Pool keeps the same
+best-fit search, page size, batch order, resource lifetime, driver failure
+handling and managed spill path. No extra pages are reserved at start.
+The control allows min(8 MiB, mesh budget / 64). Pool tests twice the
+fraction of the mesh budget and drops the fixed 8 MiB upper bound only
+when memory allows it. The trial share is 1/32 of the smaller of the
+mesh budget and `index_basis`, rounded down to 64 KiB pages. The control
+is the floor. The factor of two is an experimental step, not an estimate
+of an optimal allocation.
+
+`index_basis` is the smallest of DXGI dedicated video capacity, available
+physical RAM, remaining commit and address space sampled at capture start.
+Missing data or zero dedicated memory leaves the control unchanged.
+`index_limit` is the resulting ceiling. On our samples it can reach 14.5625
+MiB on GT 310M and 15.75 MiB on HD 4570. The Radeon control is 7.9375 MiB
+after rounding. Check actual `ib_live_bytes`, managed spill frequency,
+`ib_pool_ns`, first draws, frame tails, CPU cycles, RSS and section latency.
+More space can cost extra search time or increase driver paging. A lower
+spill count alone is insufficient. Nine loaded chunks cannot establish
+residency at 32 chunks.
+
+Schema 20 adds eight fields to the end of each DX9 sample. The three
+`ib_overflow_*_ns` timers are subsets of the existing create, lock and
+first draw timings. `vb_check_cycles` includes the comparison and the
+mismatch probe. `vb_lock_peak_us`, `vb_lock_peak_bytes` and
+`vb_lock_peak_kind` describe the slowest single terrain lock of the frame.
+Kinds 1–6 are direct, synchronous batch, arrival, demand, compaction and
+prefetch. Zero means no measured lock above timer resolution.
+`texture_live_bytes` samples the existing texture budget counter before
+entity drawing. It excludes render targets and driver allocations.
+
+### Walk 19 · paired motion with background load filtered
+
+The second GT 310M pair ran B then A. GMA3150 ran A then B at two chunks.
+The new captures used `5301dbbbb4`. All five startup logs matched via
+LUID. The two cards with nominal 512 MiB reported 466.44 and 505 MiB
+dedicated. GMA reported zero dedicated video, 64 MiB reserved system
+and 192 MiB shared system memory.
+
+For each pair, discard stationary ends and truncate to the shorter
+whole-block distance. Exclude any health interval with system CPU minus
+process CPU at least 0.45 logical cores, with a one-second margin on
+each side. Round the affected distances out to whole blocks and apply their
+union to both runs. This is an analysis heuristic. It may also capture
+system driver work. Never filter on latency, FPS, a lock or Present alone.
+
+| Moving metric, Pages → Reuse | 310M first | 310M reverse | GMA3150 |
+| --- | ---: | ---: | ---: |
+| Excluded blocks, upper end exclusive | 220–239, 393–420, 677–691 | 171–185 | 440–462, 534–end |
+| FPS | 110.10 → 110.44 | 111.55 → 110.66 | 20.84 → 21.33 |
+| p95 frame, ms | 14.93 → 14.43 | 14.56 → 14.59 | 77.33 → 72.23 |
+| p99 frame, ms | 18.78 → 18.24 | 18.05 → 18.59 | 93.58 → 89.86 |
+| Frames over 50 ms (GMA over 100 ms) | 4 → 5 | 3 → 7 | 16 → 6 |
+| Staged sections | 6,696 → 6,696 | 7,118 → 7,118 | 1,303 → 1,316 |
+| Mean staged delivery, ms | 14.54 → 14.27 | 13.85 → 14.88 | 87.45 → 79.83 |
+| Synchronous VB uploads, MiB | 437.76 → 143.31 | 471.72 → 183.06 | 70.12 → 20.38 |
+| Synchronous VB lock time, ms | 2,225 → 649 | 2,361 → 1,865 | 0.7 → 0.3 |
+| Frame thread cycles/frame, millions | 21.82 → 21.78 | 21.39 → 21.58 | 74.73 → 73.34 |
+
+GMA covered 512 comparable blocks. Reuse skipped 21.1 MiB on 61 exact
+matches. The sum of VB wall time and check time fell by 62 ms over roughly
+103 s. Input bytes and entity counts differed, so attributing the entire
+FPS gain to the check would overstate the result. Late in B the system
+used both logical CPUs while the process used about 1.05.
+
+On GT 310M the traffic reduction held in both orders. FPS did not improve
+consistently. Five of seven long frames in the reverse Reuse walk spent
+56–81 ms in VB locks, two in Present. Nine staged sections exceeded 100 ms
+near blocks 359 and 374. Peak RSS was 48 MiB higher but already 44 MiB
+higher at the first sample. Treat Reuse as experimental. About 40–44% of
+capacity misses had disjoint spare space in the filtered runs.
+
 ## Walk 19 · Reuse unchanged resident vertex buffers
 
 Repeat B then A on GT 310M at nine effective chunks, exclusive 1366×768,
@@ -68,7 +154,7 @@ No readback, extra allocation or budget increase is needed for the probe.
 Test large radii with that many actual loaded columns. A nine-chunk server
 cannot establish residency at 32 chunks.
 
-### First GT 310M pair
+### First GT 310M pair before background filtering
 
 `a060927448`, nine effective chunks, A then B, 747.0 / 747.3 blocks.
 All timings below cover motion only.

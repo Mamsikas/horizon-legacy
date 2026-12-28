@@ -13,6 +13,17 @@ pub struct AdapterMemory {
     shared: Option<usize>,
 }
 
+impl AdapterMemory {
+    /// Conservative input to the Walk pool experiment. Shared RAM and
+    /// reserved system memory must never count as dedicated video memory.
+    pub fn index_growth_basis(self, headroom: Option<[u64; 3]>) -> u64 {
+        let (Some(video), Some([physical, commit, address])) = (self.video, headroom) else {
+            return 0;
+        };
+        (video as u64).min(physical).min(commit).min(address)
+    }
+}
+
 impl fmt::Display for AdapterMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "vram_source={}", self.source.unwrap_or("unknown"))?;
@@ -190,6 +201,13 @@ mod tests {
         assert!(select([1, 2, 3, 4], Some((1, 2)), &pair).is_none());
         let m = select(PCI, Some((2, 2)), &pair).unwrap();
         assert_eq!(m.video, Some(512 << 20));
+        assert_eq!(m.index_growth_basis(Some([1 << 30; 3])), 512 << 20);
+        for i in 0..3 {
+            let mut ram = [1 << 30; 3];
+            ram[i] = 200 << 20;
+            assert_eq!(m.index_growth_basis(Some(ram)), 200 << 20);
+        }
+        assert_eq!(m.index_growth_basis(None), 0);
         assert_eq!(m.shared, Some(3 << 30));
         assert_eq!(m.source, Some("dxgi_luid"));
     }
@@ -210,6 +228,11 @@ mod tests {
             .is_none()
         );
         let m = select(PCI, None, &[card]).unwrap();
+        assert_eq!(m.index_growth_basis(Some([1 << 30; 3])), 0);
+        assert_eq!(
+            AdapterMemory::default().index_growth_basis(Some([1 << 30; 3])),
+            0
+        );
         assert_eq!(
             m.to_string(),
             "vram_source=dxgi_pci dedicated_video_bytes=0 dedicated_system_bytes=67108864 shared_system_bytes=unknown"

@@ -11,10 +11,12 @@ pub enum ChunkArm {
     Pages,
     /// Pages plus exact synchronous vertex reuse on both vertex paths.
     Reuse,
+    /// Pages with room for additional index buffers on hardware VP.
+    Pool,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub const DX9_CHUNK_FIELDS: usize = 252;
+pub const DX9_CHUNK_FIELDS: usize = 260;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

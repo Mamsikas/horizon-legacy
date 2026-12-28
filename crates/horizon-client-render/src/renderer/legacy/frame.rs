@@ -606,6 +606,9 @@ impl Renderer {
                 log::info!("D3D9 dynamic entity page released to stay within the texture budget");
             }
         }
+        if let Some(s) = &mut self.chunks.frame {
+            s.texture_live_bytes = texture_bytes;
+        }
         if texture_bytes > self.texture_budget && !self.texture_target_warned {
             log::warn!(
                 "D3D9 textures exceed the advisory residency target: {} / {} MiB; continuing with managed paging",

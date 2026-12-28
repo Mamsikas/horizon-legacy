@@ -7,6 +7,19 @@ const PAGE: usize = 64 << 10;
 // A full INDEX16 quad batch (65,536 vertices) needs three units.
 const MAX_BATCH: usize = 3 * PAGE;
 
+/// Keep the Pages ceiling as the control, including custom mesh budgets.
+/// Only Walk Pool supplies a nonzero growth basis. Doubling the 1/64
+/// share tests a second tier without reserving it or changing page layout.
+pub fn walk_index_limit(software: bool, mesh_budget: u64, growth_basis: u64) -> usize {
+    if software {
+        return 0;
+    }
+    let control = (mesh_budget / 64).min(8 << 20);
+    let trial = mesh_budget.min(growth_basis) / 32;
+    let ceiling = control.max(trial).min(usize::MAX as u64);
+    ceiling as usize / PAGE * PAGE
+}
+
 struct Page<T> {
     raw: Rc<T>,
     capacity: usize,
@@ -133,6 +146,40 @@ mod tests {
             .reserve(len, limit, Ok::<_, ()>)
             .unwrap()
             .map(|(p, offset)| (Rc::downgrade(p), offset))
+    }
+
+    #[test]
+    fn growth_is_optional_and_limited_by_each_budget() {
+        let mib = 1 << 20;
+        assert_eq!(walk_index_limit(true, 1024 * mib, 512 * mib), 0);
+        assert_eq!(walk_index_limit(false, 1024 * mib, 0), 8 << 20);
+        assert_eq!(
+            walk_index_limit(false, 512 * mib - 1, 0),
+            8 * 1024 * 1024 - PAGE
+        );
+        assert_eq!(walk_index_limit(false, 1024 * mib, 64 * mib), 8 << 20);
+        assert_eq!(walk_index_limit(false, 1024 * mib, 489095168), 233 * PAGE);
+        assert_eq!(walk_index_limit(false, 512 * mib, 529534976), 252 * PAGE);
+        assert_eq!(walk_index_limit(false, 128 * mib, 512 * mib), 4 << 20);
+        assert_eq!(walk_index_limit(false, 1024 * mib, 2048 * mib), 32 << 20);
+    }
+
+    #[test]
+    fn growth_happens_only_on_a_miss_and_never_replaces_a_live_page() {
+        let mut pool = Pages::default();
+        let control = walk_index_limit(false, 4 << 20, 0);
+        let trial = walk_index_limit(false, 4 << 20, 1 << 30);
+        let (first, _) = upload(&mut pool, PAGE - 12, trial).unwrap();
+        assert_eq!(pool.bytes(), PAGE as u64);
+        assert!(upload(&mut pool, 24, control).is_none());
+        let (second, _) = upload(&mut pool, 24, trial).unwrap();
+        assert!(!first.ptr_eq(&second));
+        assert!(first.upgrade().is_some());
+        assert_eq!(pool.bytes(), trial as u64);
+        assert!(upload(&mut pool, PAGE, trial).is_none());
+        drop(first);
+        assert_eq!(upload(&mut pool, PAGE, trial).unwrap().1, 0);
+        assert!(second.upgrade().is_some());
     }
 
     #[test]

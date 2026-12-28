@@ -41,6 +41,7 @@ impl Renderer {
             return false;
         }
 
+        let cycles = dx::thread_cycles();
         let start = Instant::now();
         let bytes = next.bytes().len() as u64;
         let shadow = &old.vertices;
@@ -76,6 +77,9 @@ impl Renderer {
             })
         };
         s.vb_check_ns += start.elapsed().as_nanos() as u64;
+        if let (Some(before), Some(after)) = (cycles, dx::thread_cycles()) {
+            s.vb_check_cycles += after.saturating_sub(before);
+        }
         if matched {
             s.vb_match_n += 1;
             s.vb_match_bytes += bytes;

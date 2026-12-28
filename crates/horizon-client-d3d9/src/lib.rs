@@ -9,6 +9,8 @@ const SOLID_GAP_VERTICES: u32 = 512;
 pub mod benchmark;
 #[cfg(any(windows, test))]
 mod index_pages;
+#[cfg(windows)]
+pub use index_pages::walk_index_limit;
 #[cfg(any(windows, test))]
 mod menu_blur_program;
 #[cfg(any(windows, test))]
