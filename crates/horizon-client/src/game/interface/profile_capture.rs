@@ -882,6 +882,19 @@ impl Game<'_> {
             self.profiler_status();
             return;
         }
+        if mode == super::dx9_scene::schedule::Mode::Auto {
+            if self.integrated.is_none()
+                || !self.creative
+                || self.screen != super::Screen::Playing
+                || self.ui.hide_gui
+            {
+                self.notify(lines::error(
+                    "effects_auto requires local Creative mode with the HUD visible (F1)",
+                ));
+                return;
+            }
+            self.refresh_creative_tabs();
+        }
         let options = StartOptions {
             seconds: Some(mode.seconds()),
             samples: false,

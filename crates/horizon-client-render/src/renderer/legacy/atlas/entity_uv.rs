@@ -85,7 +85,7 @@ impl UvCache {
         }
         let mut main = pixels.layout.borrow_mut();
         let mut compact = pixels.compact.map(RefCell::borrow_mut);
-        let mut place = |id| place_tile(image, id, &mut main, compact.as_deref_mut());
+        let mut place = |id| place_tile(image, id, quad, &mut main, compact.as_deref_mut());
         match plan {
             Plan::Whole { id, local } => {
                 if image.present(*id) {

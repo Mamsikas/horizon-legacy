@@ -62,7 +62,9 @@ const FIELDS: &str = concat!(
     "sky_us,clouds_us,cloud_draws,gui_us,gui_draws,anim_us,hud_anim_updates,terrain_anim_updates,",
     "fog_dual,fog_env,fog_distance,fog_off,fog_full,rain_permille,weather_columns,",
     "particles,particle_vertices,particle_build_us,shadow_vertices,hud_vertices,",
-    "f3_vertices,inventory_vertices,f3,inventory,moved,mobs,static_models,work_us,cpu_valid"
+    "f3_vertices,inventory_vertices,f3,inventory,moved,mobs,static_models,work_us,cpu_valid,",
+    "optimized,synthetic,menu,snow_scene,hud_uploads,hud_bytes,compact_uploads,compact_bytes,",
+    "deferred,partial,atlas_upload_us,terrain_anim_us,hud_anim_us,terrain_bytes"
 );
 
 fn us(ms: f32) -> u64 {
@@ -93,6 +95,44 @@ impl Trial {
         }
         self.window = next;
         self.frame = Frame::default();
+    }
+
+    pub fn synthetic(&self) -> Option<bool> {
+        (self.mode == Mode::Auto).then(|| self.window.is_some_and(Window::snow))
+    }
+
+    pub fn with_menu(&self) -> bool {
+        self.mode == Mode::Auto && self.window.is_none_or(Window::menu)
+    }
+
+    // Both halves replay the same 3.5 s interval at normal speed. This affects
+    // visual inputs only, including when the level's tick clock is frozen.
+    fn visual_us(&self) -> u64 {
+        self.window
+            .map_or_else(|| ((self.last - self.start) * 1e6) as u64, |w| w.age_us)
+    }
+
+    pub fn animation_ticks(&self) -> u64 {
+        self.visual_us() / 50_000
+    }
+
+    pub fn weather_time(&self) -> horizon_client::weather::Time {
+        horizon_client::weather::Time::new(
+            self.animation_ticks() as i64,
+            (self.visual_us() % 50_000) as f32 / 50_000.,
+        )
+    }
+
+    pub fn optimized(&self) -> bool {
+        self.window.is_some_and(Window::optimized)
+    }
+
+    pub fn skip_hud_animations(&self) -> bool {
+        self.arm() == Arm::NoHudAnimations
+    }
+
+    pub fn skip_terrain_animations(&self) -> bool {
+        self.arm() == Arm::NoTerrainAnimations
     }
 
     pub fn view(&mut self, camera: [f64; 5]) {
@@ -181,6 +221,20 @@ impl Trial {
             work.static_models,
             us(cpu),
             u64::from(executed.is_some()),
+            self.optimized() as u64,
+            self.synthetic().is_some() as u64,
+            self.with_menu() as u64,
+            self.synthetic().unwrap_or(false) as u64,
+            d.hud_uploads,
+            d.hud_bytes,
+            d.compact_uploads,
+            d.compact_bytes,
+            d.deferred,
+            d.partial,
+            d.atlas_upload_us,
+            d.terrain_anim_us,
+            d.hud_anim_us,
+            d.terrain_bytes,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

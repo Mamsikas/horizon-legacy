@@ -1,6 +1,10 @@
 use super::*;
 use std::cell::{Ref, RefCell};
 mod beam;
+mod changes;
+mod usage;
+use changes::Region;
+use usage::Usage;
 mod entity_uv;
 pub(super) use entity_uv::UvCache;
 
@@ -315,6 +319,15 @@ pub(super) struct Pixels {
     pub(super) entity_uv: RefCell<UvCache>,
     pub(in crate::renderer::legacy) entity_faces: RefCell<frame::entity_faces::FaceCache>,
 }
+#[derive(Default)]
+struct UploadStats {
+    writes: u64,
+    bytes: u64,
+    partial: u64,
+    deferred: u64,
+    us: u64,
+}
+
 struct PixelPages {
     side: u32,
     inverse_side: f32,
@@ -324,6 +337,10 @@ struct PixelPages {
     slots: u32,
     pending: Vec<usize>,
     dirty: Vec<bool>,
+    // None on a dirty tile means a full write, including new/recycled slots.
+    region: Vec<Option<Region>>,
+    usage: Vec<Option<Box<Usage>>>,
+    stats: Option<UploadStats>,
 }
 
 struct CompactSlots {
@@ -441,13 +458,77 @@ impl PixelPages {
             slots: 0,
             pending,
             dirty,
+            region: vec![None; image.len()],
+            usage: (0..image.len()).map(|_| None).collect(),
+            stats: None,
         })
     }
 
     fn queue(&mut self, id: usize) {
+        self.region[id] = None;
+        if let Some(usage) = &mut self.usage[id] {
+            usage.refreshed();
+        }
         if self.locations[id].is_some() && !self.dirty[id] {
             self.pending.push(id);
             self.dirty[id] = true;
+        }
+    }
+
+    fn animation(&mut self, id: usize, change: Option<Region>, narrow: bool) {
+        // Discover animated tiles before placement, also in reference windows.
+        // Unknown history (already resident) must always be treated as visible.
+        if self.locations[id].is_none() {
+            if change.is_some() {
+                self.usage[id].get_or_insert_with(Default::default);
+            }
+            return;
+        }
+        let Some(change) = change.filter(|_| narrow) else {
+            self.queue(id);
+            return;
+        };
+        if self.dirty[id] && self.region[id].is_none() {
+            return;
+        }
+        if let Some(usage) = &mut self.usage[id]
+            && !usage.changed(change)
+        {
+            if let Some(stats) = &mut self.stats {
+                stats.deferred += 1;
+            }
+            return;
+        }
+        if !self.dirty[id] {
+            self.pending.push(id);
+            self.dirty[id] = true;
+        }
+        self.region[id] = Some(self.region[id].map_or(change, |r| r.union(change)));
+    }
+
+    fn observe(&mut self, image: &dx::TileImage, id: usize, input: &[dx::Vertex]) {
+        let Some(usage) = &mut self.usage[id] else {
+            return;
+        };
+        let x = id as u32 % image.columns;
+        let y = id as u32 / image.columns;
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for v in input {
+            let local = local_uv(image, x, y, v.uv);
+            for k in 0..2 {
+                let p = local[k] + image.padding as f32;
+                if !p.is_finite() {
+                    self.usage[id] = None;
+                    self.queue(id);
+                    return;
+                }
+                min[k] = min[k].min(p);
+                max[k] = max[k].max(p);
+            }
+        }
+        if usage.sample(min, max, image.cell()) {
+            self.queue(id);
         }
     }
 
@@ -500,6 +581,9 @@ impl PixelPages {
         self.locations.capacity() * size_of::<Option<(usize, u32, u32)>>()
             + self.pending.capacity() * size_of::<usize>()
             + self.dirty.capacity()
+            + self.region.capacity() * size_of::<Option<Region>>()
+            + self.usage.capacity() * size_of::<Option<Box<Usage>>>()
+            + self.usage.iter().flatten().count() * size_of::<Usage>()
             + self.pages.capacity() * size_of::<Option<dx::Texture>>()
             + self.compact.as_ref().map_or(0, |compact| {
                 compact.tiles.capacity() * size_of::<usize>()
@@ -521,6 +605,7 @@ impl Hud {
         &mut self,
         ticks: u64,
         mut stats: Option<&mut EffectStats>,
+        narrow: bool,
     ) -> Result<()> {
         for (rect, animation, previous) in &mut self.sprite_animations {
             let blend = animation.blend(ticks);
@@ -537,7 +622,7 @@ impl Hud {
                     *a = ((u32::from(*a) * (1000 - t) + u32::from(b) * t + 500) / 1000) as u8;
                 }
             }
-            self.atlas.patch(x, y, w, h, &pixels)?;
+            self.atlas.patch_sprite([x, y, w, h], &pixels, narrow)?;
             *previous = state;
             if let Some(stats) = &mut stats {
                 stats.hud_anim_updates += 1;
@@ -652,11 +737,13 @@ impl Pixels {
     }
 
     pub fn enable_entity_page(&mut self) -> Result<()> {
-        self.entities = Some(RefCell::new(PixelPages::new(
-            &self.image,
-            ENTITY_PAGE_SIDE,
-            true,
-        )?));
+        let mut pages = PixelPages::new(&self.image, ENTITY_PAGE_SIDE, true)?;
+        for (id, usage) in self.main.get_mut().usage.iter().enumerate() {
+            if usage.is_some() {
+                pages.usage[id] = Some(Box::default());
+            }
+        }
+        self.entities = Some(RefCell::new(pages));
         Ok(())
     }
 
@@ -718,6 +805,55 @@ impl Pixels {
             }
         }
         self.beams.get_mut().dirty([x, y, width, height]);
+        Ok(())
+    }
+
+    pub(super) fn start_upload_stats(&mut self, active: bool) {
+        self.main.get_mut().stats = active.then(UploadStats::default);
+        if let Some(p) = &mut self.entities {
+            p.get_mut().stats = active.then(UploadStats::default);
+        }
+    }
+
+    pub(super) fn finish_upload_stats(&mut self, out: &mut EffectStats) {
+        let a = self.main.get_mut().stats.take().unwrap_or_default();
+        let b = self
+            .entities
+            .as_mut()
+            .and_then(|p| p.get_mut().stats.take())
+            .unwrap_or_default();
+        out.hud_uploads = a.writes;
+        out.hud_bytes = a.bytes;
+        out.compact_uploads = b.writes;
+        out.compact_bytes = b.bytes;
+        out.partial = a.partial + b.partial;
+        out.deferred = a.deferred + b.deferred;
+        out.atlas_upload_us = a.us + b.us;
+    }
+
+    fn patch_sprite(&mut self, rect: [u32; 4], rgba: &[u8], narrow: bool) -> Result<()> {
+        let [x, y, w, h] = rect;
+        // CPU image, alpha coverage, beams and virtual model windows all
+        // continue seeing the exact same texels as a full update.
+        for id in self.image.patch(x, y, w, h, rgba)? {
+            let image = &self.image;
+            let change = (image.cell() <= 130)
+                .then(|| {
+                    Region::changed(
+                        id,
+                        image.tile,
+                        image.padding,
+                        [image.width, image.height],
+                        rect,
+                    )
+                })
+                .flatten();
+            self.main.get_mut().animation(id, change, narrow);
+            if let Some(pages) = &mut self.entities {
+                pages.get_mut().animation(id, change, narrow);
+            }
+        }
+        self.beams.get_mut().dirty(rect);
         Ok(())
     }
 
@@ -784,6 +920,7 @@ impl<'a> PixelView<'a> {
         }
         let mut scratch = Vec::new();
         let side = s.side;
+        let start = s.stats.as_ref().map(|_| std::time::Instant::now());
         // Remove only after all writes succeed; device-loss recovery may retry.
         for i in 0..s.pending.len() {
             let id = s.pending[i];
@@ -803,17 +940,31 @@ impl<'a> PixelView<'a> {
             }
             self.image.decode(id, &mut scratch)?;
             let cell = self.image.cell();
+            let (area, data) = match s.region[id] {
+                Some(r) => (r.xywh(), r.pack(cell, &mut scratch)),
+                None => ([0, 0, cell, cell], scratch.as_slice()),
+            };
+            let [left, top, width, height] = area;
             device.patch(
                 s.pages[page].as_ref().unwrap(),
                 0,
-                x,
-                y,
-                cell,
-                cell,
-                &scratch,
+                x + left,
+                y + top,
+                width,
+                height,
+                data,
             )?;
+            if let Some(stats) = &mut s.stats {
+                stats.writes += 1;
+                stats.bytes += data.len() as u64;
+                stats.partial += u64::from(width < cell || height < cell);
+            }
+        }
+        if let (Some(stats), Some(start)) = (&mut s.stats, start) {
+            stats.us += start.elapsed().as_micros() as u64;
         }
         while let Some(id) = s.pending.pop() {
+            s.region[id] = None;
             s.dirty[id] = false;
         }
         Ok(())
@@ -918,7 +1069,8 @@ impl<'a> PixelView<'a> {
         if start != end
             && let Some((id, origin)) = model_window(image, start, input)
         {
-            let (placement, scale) = place_tile(image, id, &mut main, compact.as_deref_mut());
+            let (placement, scale) =
+                place_tile(image, id, input, &mut main, compact.as_deref_mut());
             let mut polygon = smallvec::SmallVec::<[dx::Vertex; 8]>::from_slice(input);
             for v in &mut polygon {
                 v.uv = placement.map_uv(window_uv(image, origin, v.uv), image.padding, scale);
@@ -933,7 +1085,7 @@ impl<'a> PixelView<'a> {
                     continue;
                 }
                 let (placement, inverse_side) =
-                    place_tile(image, id, &mut main, compact.as_deref_mut());
+                    place_tile(image, id, input, &mut main, compact.as_deref_mut());
                 let mut polygon: smallvec::SmallVec<[dx::Vertex; 8]> = if start == end {
                     smallvec::SmallVec::from_slice(input)
                 } else {
@@ -1026,16 +1178,19 @@ fn local_uv(image: &dx::TileImage, x: u32, y: u32, uv: [f32; 2]) -> [f32; 2] {
 fn place_tile(
     image: &dx::TileImage,
     id: usize,
+    input: &[dx::Vertex],
     main: &mut PixelPages,
     compact: Option<&mut PixelPages>,
 ) -> (FaceTile, f32) {
     let (page, x, y, inverse_side) = compact
         .and_then(|s| {
-            s.place(image, id)
-                .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.inverse_side))
+            let (_, x, y) = s.place(image, id)?;
+            s.observe(image, id, input);
+            Some((ENTITY_PAGE, x, y, s.inverse_side))
         })
         .unwrap_or_else(|| {
             let (page, x, y) = main.place(image, id).unwrap();
+            main.observe(image, id, input);
             (page, x, y, main.inverse_side)
         });
     (FaceTile { id, page, x, y }, inverse_side)
@@ -1071,6 +1226,50 @@ mod tests {
     }
 
     #[test]
+    fn animation_deferred_until_first_reference_then_patched_even_with_cached_geometry() {
+        let image = dx::TileImage::new(&vec![255; 128 * 128 * 4], 128, 128, 128, 1).unwrap();
+        let region = Region::changed(0, 128, 1, [128, 128], [64, 64, 16, 16]).unwrap();
+        for compact in [false, true] {
+            let mut p = PixelPages::new(&image, 256, compact).unwrap();
+            if let Some(slots) = &mut p.compact {
+                slots.begin_frame(image.cell());
+            }
+            p.animation(0, Some(region), false);
+            assert!(p.place(&image, 0).is_some());
+            let at = |x: f32| dx::Vertex {
+                uv: [x / 128.; 2],
+                pos: [0.; 3],
+                color: 0,
+                light: [0.; 2],
+            };
+            p.observe(&image, 0, &[at(0.), at(16.)]);
+            let uploaded = |p: &mut PixelPages| {
+                assert_eq!(p.pending.as_slice(), &[0]);
+                p.pending.clear();
+                p.region[0] = None;
+                p.dirty[0] = false;
+            };
+            uploaded(&mut p);
+            p.animation(0, Some(region), true);
+            assert!(p.pending.is_empty());
+            p.observe(&image, 0, &[at(70.)]);
+            assert!(p.region[0].is_none());
+            uploaded(&mut p);
+            p.animation(0, Some(region), true);
+            assert_eq!(p.region[0].unwrap().xywh(), [65, 65, 16, 16]);
+            uploaded(&mut p);
+            // Cached UVs can be drawn again without calling observe().
+            p.animation(0, Some(region), true);
+            assert_eq!(p.region[0], Some(region));
+            // A normal patch or a new slot always supersedes narrow writes.
+            p.queue(0);
+            p.animation(0, Some(region), true);
+            assert!(p.region[0].is_none());
+            uploaded(&mut p);
+        }
+    }
+
+    #[test]
     fn animated_sprite_uses_atlas_origin_and_physical_size() {
         let sprite = Rect {
             u0: 0.75,
@@ -1086,14 +1285,14 @@ mod tests {
             sprite_animations: vec![(sprite, clip, (usize::MAX, 0, 0))],
         };
         let mut stats = EffectStats::default();
-        hud.animate(1, Some(&mut stats)).unwrap();
-        hud.animate(1, Some(&mut stats)).unwrap();
+        hud.animate(1, Some(&mut stats), true).unwrap();
+        hud.animate(1, Some(&mut stats), true).unwrap();
         assert_eq!(stats.hud_anim_updates, 1);
         let pixel = |x, y| hud.atlas.image.copy_rect([x, y, 1, 1]).unwrap();
         assert_eq!(pixel(24, 2), [0, 0, 50, 255]);
         assert_eq!(pixel(27, 5), [3, 3, 50, 255]);
         assert_eq!(pixel(4, 4), [255; 4]);
-        hud.animate(2, None).unwrap();
+        hud.animate(2, None, true).unwrap();
         assert_eq!(
             hud.atlas.image.copy_rect([24, 2, 1, 1]).unwrap(),
             [0, 0, 99, 255]

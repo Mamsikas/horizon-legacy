@@ -206,7 +206,10 @@ pub(super) struct Scene {
 }
 impl Scene {
     pub(super) fn arm(&self) -> Arm {
-        self.experiment().map_or(Arm::All, |t| t.arm())
+        match self.experiment().map_or(Arm::All, |t| t.arm()) {
+            Arm::ClearRain | Arm::ClearSnow => Arm::NoWeather,
+            arm => arm,
+        }
     }
     pub(super) fn experiment(&self) -> Option<&effects::Trial> {
         self.trial.as_ref().filter(|_| self.active)

@@ -23,6 +23,14 @@ pub enum Arm {
     NoShadows,
     NoFog,
     NoAnimations,
+    NoHudAnimations,
+    NoTerrainAnimations,
+    PatchRain,
+    PatchSnow,
+    PatchMenu,
+    PatchLive,
+    ClearRain,
+    ClearSnow,
 }
 
 impl Arm {
@@ -43,6 +51,14 @@ impl Arm {
             Self::NoShadows => "no_shadows",
             Self::NoFog => "no_fog",
             Self::NoAnimations => "no_animations",
+            Self::NoHudAnimations => "no_hud_animations",
+            Self::NoTerrainAnimations => "no_terrain_animations",
+            Self::PatchRain => "patch_rain",
+            Self::PatchSnow => "patch_snow",
+            Self::PatchMenu => "patch_menu",
+            Self::PatchLive => "patch_live",
+            Self::ClearRain => "clear_rain",
+            Self::ClearSnow => "clear_snow",
         }
     }
 }
@@ -64,19 +80,42 @@ const ARMS: &[Arm] = &[
     Arm::NoAnimations,
 ];
 
-#[derive(Clone, Copy)]
+// Both halves of a pair use the same scene. The clear controls use the
+// candidate upload path throughout, so they isolate precipitation alone.
+const LOCAL: &[Arm] = &[
+    Arm::Control,
+    Arm::PatchMenu,
+    Arm::PatchRain,
+    Arm::PatchSnow,
+    Arm::ClearRain,
+    Arm::ClearSnow,
+    Arm::NoHudAnimations,
+    Arm::NoTerrainAnimations,
+];
+const LIVE: &[Arm] = &[
+    Arm::Control,
+    Arm::PatchLive,
+    Arm::NoHudAnimations,
+    Arm::NoTerrainAnimations,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Effects,
     Weather,
+    Auto,
+    Live,
 }
 
 impl Mode {
-    pub const ALL: [Self; 2] = [Self::Effects, Self::Weather];
+    pub const ALL: [Self; 4] = [Self::Effects, Self::Weather, Self::Auto, Self::Live];
 
     pub fn command(self) -> &'static str {
         match self {
             Self::Effects => "effects",
             Self::Weather => "effects_weather",
+            Self::Auto => "effects_auto",
+            Self::Live => "effects_ab",
         }
     }
 
@@ -84,6 +123,8 @@ impl Mode {
         match self {
             Self::Effects => ARMS,
             Self::Weather => &ARMS[..4],
+            Self::Auto => LOCAL,
+            Self::Live => LIVE,
         }
     }
 
@@ -118,6 +159,7 @@ impl Mode {
             slot,
             age_us: us % (SLOT_MS * 1000),
             arm,
+            comparison: self.arms()[index],
         })
     }
 }
@@ -127,9 +169,25 @@ pub struct Window {
     pub slot: usize,
     pub age_us: u64,
     pub arm: Arm,
+    pub comparison: Arm,
 }
 
 impl Window {
+    pub fn menu(self) -> bool {
+        !matches!(
+            self.comparison,
+            Arm::PatchRain | Arm::PatchSnow | Arm::ClearRain | Arm::ClearSnow
+        )
+    }
+    pub fn snow(self) -> bool {
+        matches!(self.comparison, Arm::PatchSnow | Arm::ClearSnow)
+    }
+    pub fn optimized(self) -> bool {
+        matches!(
+            self.arm,
+            Arm::PatchMenu | Arm::PatchRain | Arm::PatchSnow | Arm::PatchLive
+        ) || matches!(self.comparison, Arm::ClearRain | Arm::ClearSnow)
+    }
     pub fn name(self) -> &'static str {
         self.arm.name()
     }
@@ -145,7 +203,7 @@ mod tests {
 
     #[test]
     fn balanced_adjacent_pairs_and_exact_duration() {
-        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120]) {
+        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120, 232, 120]) {
             assert_eq!(mode.seconds(), seconds);
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
             assert!(mode.window(LEAD_MS * 1000 - 1).is_none());
@@ -153,7 +211,19 @@ mod tests {
             for &arm in mode.arms() {
                 let mut order = [0, 0];
                 for slot in (0..mode.slots()).step_by(2) {
-                    let pair = [at(slot).unwrap().arm, at(slot + 1).unwrap().arm];
+                    let (a, b) = (at(slot).unwrap(), at(slot + 1).unwrap());
+                    assert_eq!(
+                        (a.comparison, a.menu(), a.snow()),
+                        (b.comparison, b.menu(), b.snow())
+                    );
+                    assert_eq!(
+                        a.optimized() != b.optimized(),
+                        matches!(
+                            a.comparison,
+                            Arm::PatchMenu | Arm::PatchRain | Arm::PatchSnow | Arm::PatchLive
+                        )
+                    );
+                    let pair = [a.arm, b.arm];
                     assert_eq!(pair.iter().filter(|&&a| a == Arm::All).count(), 1);
                     if let Some(pos) = pair.iter().position(|&a| a == arm) {
                         order[pos] += 1;

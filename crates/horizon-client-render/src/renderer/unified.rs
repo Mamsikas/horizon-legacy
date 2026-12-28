@@ -147,6 +147,11 @@ impl Renderer {
             renderer.stage_effects(skip_gui, skip_animations, skip_weather_submit);
         }
     }
+    pub fn stage_animation_trial(&mut self, narrow: bool, skip_hud: bool, skip_terrain: bool) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_animation_trial(narrow, skip_hud, skip_terrain);
+        }
+    }
     pub fn finish_effects(&mut self) -> legacy::EffectStats {
         match self {
             Self::D3d9(renderer) => renderer.finish_effects(),

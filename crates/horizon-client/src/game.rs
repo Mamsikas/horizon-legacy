@@ -4623,6 +4623,33 @@ impl Game<'_> {
     fn title_input_active(&self) -> bool {
         self.title.is_some() && self.screen != Screen::DebugOptions
     }
+    #[cfg(all(windows, feature = "legacy-d3d9"))]
+    fn dx9_trial_hud(&mut self, size: [u32; 2], menu: bool) -> (HudBatch, bool) {
+        // Borrow the creative screen only for HUD extraction. Never open or close
+        // a real container, grab the mouse or disturb the player's search text.
+        let saved = (self.screen, self.debug, self.cursor);
+        let c = &mut self.creative_screen;
+        let tab = (c.selected, c.page, c.scroll);
+        self.debug = menu;
+        if menu
+            && let Some(i) = c
+                .tabs
+                .iter()
+                .position(|t| !t.search && !t.inventory && !t.hotbar)
+        {
+            self.screen = Screen::Creative;
+            self.cursor = (-1000.0, -1000.0);
+            c.selected = i;
+            c.page = c.tabs[i].page;
+            c.scroll = 0.0;
+        }
+        let hud = self.hud(size);
+        let debug_passes = self.debug_lists_gpu_passes();
+        (self.screen, self.debug, self.cursor) = saved;
+        let c = &mut self.creative_screen;
+        (c.selected, c.page, c.scroll) = tab;
+        (hud, debug_passes)
+    }
     fn hud(&mut self, size: [u32; 2]) -> HudBatch {
         // Off a world (title, options, Win, a prompt before joining) the HUD shows nothing to
         // keep clear of; `hud_layers` fills it in once the world's HUD draws.
@@ -4653,7 +4680,15 @@ impl Game<'_> {
         // Gui.extractRenderState: the debug overlay comes after the screen
         // and the toasts, so it is over everything, menus included.
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let show_debug = self.dx9_scene.get_mut().arm() != Fx::NoF3;
+        let show_debug = self
+            .dx9_scene
+            .get_mut()
+            .experiment()
+            .is_none_or(|t| t.arm() != Fx::NoF3 && (t.synthetic().is_none() || t.with_menu()));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        if !show_debug && let Some(server) = &self.integrated {
+            server.request_debug(None);
+        }
         #[cfg(not(all(windows, feature = "legacy-d3d9")))]
         let show_debug = true;
         if show_debug {
@@ -8624,16 +8659,34 @@ impl Game<'_> {
         let _projection_frame = (!title).then(|| self.activate_projection_frame());
         pr.lap("pr_projection");
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let fx = {
-            self.dx9_scene.get_mut().begin_frame(
+        let (fx, synthetic) = {
+            let scene = self.dx9_scene.get_mut();
+            scene.begin_frame(
                 !title
                     && self.profile.perf.capturing()
                     && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()),
             );
-            self.dx9_scene.get_mut().arm()
+            let synthetic = scene.experiment().and_then(|t| {
+                t.synthetic()
+                    .map(|_| (t.with_menu(), t.weather_time(), t.animation_ticks()))
+            });
+            (scene.arm(), synthetic)
         };
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
-        let mut hud = horizon_client::spans::time("hud", || self.hud(size));
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let mut trial_debug_passes = None;
+        let mut hud = horizon_client::spans::time("hud", || {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if let Some((menu, _, _)) = synthetic
+                && self.screen == Screen::Playing
+                && self.creative
+            {
+                let (hud, passes) = self.dx9_trial_hud(size, menu);
+                trial_debug_passes = Some(passes);
+                return hud;
+            }
+            self.hud(size)
+        });
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         self.resolve_inline_profiles(&hud.inline_profiles);
@@ -8798,7 +8851,7 @@ impl Game<'_> {
         pr.lap("pr_screen_end");
         let show_weather = !title && self.can_have_weather() && self.settings.horizon.weather;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let show_weather = show_weather && fx != Fx::NoWeather;
+        let show_weather = (show_weather || synthetic.is_some()) && fx != Fx::NoWeather;
         let weather = if show_weather {
             horizon_client::spans::time("weather", || self.weather_geometry(camera, alpha))
         } else {
@@ -8874,11 +8927,17 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let (frame_weather, show_clouds, fast_clouds) = {
             if let Some(t) = &mut self.dx9_scene.get_mut().trial {
-                t.frame.rain_level = (rain * 1000.).round() as u64;
                 t.frame.weather_columns = (weather.len() / 4) as u64;
                 t.frame.hud_vertices = hud.vertices.len() as u64;
-                t.frame.f3 = self.debug;
-                t.frame.inventory = matches!(self.screen, Screen::Inventory | Screen::Creative);
+                if synthetic.is_some() {
+                    t.frame.rain_level = if show_weather { 1000 } else { 0 };
+                    t.frame.f3 = t.frame.f3_vertices != 0;
+                    t.frame.inventory = t.frame.inventory_vertices != 0;
+                } else {
+                    t.frame.rain_level = (rain * 1000.).round() as u64;
+                    t.frame.f3 = self.debug;
+                    t.frame.inventory = matches!(self.screen, Screen::Inventory | Screen::Creative);
+                }
                 t.view([camera.x, camera.y, camera.z, yaw as f64, pitch as f64]);
             }
             (
@@ -8891,9 +8950,16 @@ impl Game<'_> {
                 fast_clouds && fx != Fx::Fancy,
             )
         };
+        let weather_time = horizon_client::weather::Time::new(self.world.game_time, alpha as f32);
+        let ticks = self.texture_clock();
+        // Keep precipitation and textures moving under /tick freeze without
+        // advancing the world or any of its simulation clocks.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let (weather_time, ticks) =
+            synthetic.map_or((weather_time, ticks), |(_, time, ticks)| (time, ticks));
         let frame = Frame {
             weather: frame_weather,
-            weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
+            weather_time,
             nether_lighting: self.nether_lighting(),
             camera,
             yaw,
@@ -9005,7 +9071,7 @@ impl Game<'_> {
                     .get(n)
                     .map_or([0.0; 4], |r| [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0])
             }),
-            ticks: self.texture_clock(),
+            ticks,
             darkness: self.darkness_lighting(alpha as f32),
             night_vision: self.night_vision_intensity(alpha as f32),
             block_flicker: self.fog.block_light_flicker,
@@ -9039,6 +9105,9 @@ impl Game<'_> {
         pr.lap("pr_frame");
         // Renderer encoding and GPU waiting belong to render, not prepare.
         drop(prepare);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let debug_passes = trial_debug_passes.unwrap_or_else(|| self.debug_lists_gpu_passes());
+        #[cfg(not(all(windows, feature = "legacy-d3d9")))]
         let debug_passes = self.debug_lists_gpu_passes();
         let mut prepared_draws = std::mem::take(&mut *self.prepared_model_draws.borrow_mut());
         let result = match self.renderer.as_mut() {
@@ -9068,11 +9137,16 @@ impl Game<'_> {
                     );
                 }
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
-                if self.dx9_scene.get_mut().experiment().is_some() {
+                if let Some(t) = self.dx9_scene.get_mut().experiment() {
                     renderer.stage_effects(
                         fx == Fx::NoGui,
                         fx == Fx::NoAnimations,
                         fx == Fx::NoWeatherSubmit,
+                    );
+                    renderer.stage_animation_trial(
+                        t.optimized(),
+                        t.skip_hud_animations(),
+                        t.skip_terrain_animations(),
                     );
                 }
                 let result = consume(renderer, &frame);

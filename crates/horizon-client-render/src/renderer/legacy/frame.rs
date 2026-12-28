@@ -583,11 +583,20 @@ impl Renderer {
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
         let animate = self.animated_textures && !self.skip_animations;
-        if animate {
+        self.hud
+            .atlas
+            .start_upload_stats(self.effect_stats.is_some());
+        if animate && !self.skip_terrain {
             let start = self.begin_effect();
+            let previous = self.device.uploads;
             self.sprites
                 .animate(&mut self.device, frame.ticks, self.effect_stats.as_mut())?;
-            self.end_effect(start, |stats, us, _| stats.anim_us += us);
+            let bytes = self.device.uploads - previous;
+            self.end_effect(start, |stats, us, _| {
+                stats.terrain_bytes = bytes;
+                stats.terrain_anim_us = us;
+                stats.anim_us += us;
+            });
         }
         self.stamp("sprite animation", &mut clock);
         for patch in &frame.hud.patches {
@@ -595,10 +604,14 @@ impl Renderer {
                 .atlas
                 .patch(patch.x, patch.y, patch.width, patch.height, &patch.rgba)?;
         }
-        if animate {
+        if animate && !self.skip_hud_sprites {
             let start = self.begin_effect();
-            self.hud.animate(frame.ticks, self.effect_stats.as_mut())?;
-            self.end_effect(start, |stats, us, _| stats.anim_us += us);
+            self.hud
+                .animate(frame.ticks, self.effect_stats.as_mut(), self.narrow_uploads)?;
+            self.end_effect(start, |stats, us, _| {
+                stats.hud_anim_us = us;
+                stats.anim_us += us;
+            });
         }
         let mut texture_bytes = self.texture_bytes();
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
@@ -1138,6 +1151,7 @@ impl Renderer {
         }
         if let Some(stats) = &mut self.effect_stats {
             stats.fog_draws = self.device.fog_draws;
+            self.hud.atlas.finish_upload_stats(stats);
         }
         self.stamp("GUI draw", &mut clock);
         self.save_screenshot();

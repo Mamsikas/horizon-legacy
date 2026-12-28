@@ -495,7 +495,17 @@ impl Game<'_> {
         alpha: f64,
     ) -> Vec<horizon_client::weather::Vertex> {
         use horizon_client::weather;
-        let (intensity, _) = self.view_weather(alpha as f32);
+        // A local DX9 trial only replaces the visual columns. Keep real
+        // terrain heights, frustum, light and the player's weather radius.
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let synthetic = self
+            .dx9_scene
+            .get_mut()
+            .experiment()
+            .and_then(|t| t.synthetic());
+        #[cfg(not(all(windows, feature = "legacy-d3d9")))]
+        let synthetic = None;
+        let intensity = synthetic.map_or_else(|| self.view_weather(alpha as f32).0, |_| 1.0);
         if intensity <= 0.0 {
             return Vec::new();
         }
@@ -535,7 +545,7 @@ impl Game<'_> {
                         continue;
                     }
                 }
-                let Some(snow) = self.precipitation(x, cy, z) else {
+                let Some(snow) = synthetic.or_else(|| self.precipitation(x, cy, z)) else {
                     continue;
                 };
                 let parameters = self.weather_parameters.get(x, z);
