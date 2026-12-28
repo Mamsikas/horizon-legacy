@@ -67,9 +67,7 @@ impl Page {
             Page::Shaders => "Shader packs, Horizon's and shaders/ folder ones, and their options.",
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
             #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-            Page::D3d9 => {
-                "Only vertex processing requires a restart. Color depth and culling apply immediately."
-            }
+            Page::D3d9 => "Color depth and entity culling changes apply immediately.",
             Page::Hdr => "Brighter-than-white output on an HDR display.",
         }
     }
@@ -129,8 +127,6 @@ pub enum H {
     /// Opens the shader pack list (`options_ui::Page::ShaderPacks`).
     ShaderPacks,
     GraphicsApi,
-    #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-    D3d9VertexProcessing,
     #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
     D3d9ColorDepth,
     #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -604,24 +600,19 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 "Device",
                 vec![
                     h(
-                        H::D3d9VertexProcessing,
-                        None,
-                        "Software transforms vertices on the CPU; the GPU draws. Restart required.",
-                    ),
-                    h(
                         H::D3d9ColorDepth,
-                        None,
+                        Low,
                         "16-bit saves bandwidth but may band. Falls back to 32-bit. Check F3.",
                     ),
                     h(
                         H::D3d9AsyncMotionCulling,
                         Saves,
-                        "With Async Entity Culling, the CPU checks for entities behind walls when the camera changes position. This can cost time in open areas. Applies immediately.",
+                        "Hides entities behind walls as you move.",
                     ),
                     h(
                         H::D3d9AsyncMobCulling,
                         Saves,
-                        "Extra checks for mobs with Async Entity Culling. Turn off in open areas to save CPU time. While moving, also requires Async Entity Culling in Motion. Applies immediately.",
+                        "Hides mobs behind walls. As you move, both switches must be on.",
                     ),
                 ],
             )],
@@ -1045,10 +1036,6 @@ impl H {
             H::ShaderPacks => Text::literal(lang::get("Shader Packs...")),
             H::GraphicsApi => labelled("Graphics API", g.api.selected().label()),
             #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-            H::D3d9VertexProcessing => {
-                labelled("Vertex Processing", g.d3d9.vertex_processing.label())
-            }
-            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
             H::D3d9ColorDepth => {
                 labelled("Color Depth", format!("{} bit", g.d3d9.color_depth.name()))
             }
@@ -1199,14 +1186,6 @@ impl H {
                 g.api = step(GraphicsApi::choices(), g.api, back);
                 g.watchdog_api = None;
                 g.watchdog_driver = None;
-            }
-            #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
-            H::D3d9VertexProcessing => {
-                g.d3d9.vertex_processing = step(
-                    &horizon_client_d3d9::VertexProcessing::ALL,
-                    g.d3d9.vertex_processing,
-                    back,
-                );
             }
             #[cfg(all(target_os = "windows", feature = "legacy-d3d9"))]
             H::D3d9ColorDepth => {
@@ -1503,10 +1482,7 @@ impl Item {
             || matches!(
                 self,
                 Item::Horizon(
-                    H::D3d9VertexProcessing
-                        | H::D3d9ColorDepth
-                        | H::D3d9AsyncMotionCulling
-                        | H::D3d9AsyncMobCulling
+                    H::D3d9ColorDepth | H::D3d9AsyncMotionCulling | H::D3d9AsyncMobCulling
                 )
             );
         if !presetless {
@@ -1891,7 +1867,6 @@ mod tests {
         assert_eq!(
             ui.listed(&s, size),
             [
-                (Page::D3d9, Item::Horizon(H::D3d9VertexProcessing)),
                 (Page::D3d9, Item::Horizon(H::D3d9ColorDepth)),
                 (Page::D3d9, Item::Horizon(H::D3d9AsyncMotionCulling)),
                 (Page::D3d9, Item::Horizon(H::D3d9AsyncMobCulling)),

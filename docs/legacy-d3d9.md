@@ -49,10 +49,12 @@ The DX9 performance work is tracked in TZ 3.
   takes precedence. New DX9 settings default to 32-bit color. The saved 16-bit choice
   requests RGB565 with a checked 32-bit fallback. D24 depth takes priority over that
   request. Textures and alpha remain 32-bit.
-- VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
-  Graphics. Both preferences persist. VP requires a restart because device creation
-  fixes vertex processing and buffer placement. A developer environment VP override
-  takes precedence. Graphics API also requires a restart in the combined build.
+- Graphics → Direct3D 9 has three live settings. Color Depth carries the
+  standard Low cost label. Both entity culling switches use Async mode.
+  The client chooses hardware vertex processing when supported and software
+  otherwise. Existing `d3d9VertexProcessing` overrides in `horizon-graphics.txt`
+  still apply at device creation. `HORIZON_D3D9_VERTEX_PROCESSING` takes
+  precedence. Changing the graphics API still requires a restart.
 - Color Depth applies at a frame boundary in menus and in game. The driver must
   support the back buffer and depth surface together. If a live change fails,
   retry the previous pair for the same display mode. A saved 16-bit preference
