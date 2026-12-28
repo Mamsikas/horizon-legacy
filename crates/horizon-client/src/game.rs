@@ -9145,8 +9145,8 @@ impl Game<'_> {
                     );
                     renderer.stage_animation_trial(
                         t.optimized(),
+                        t.rows(),
                         t.skip_hud_animations(),
-                        t.skip_terrain_animations(),
                     );
                 }
                 let result = consume(renderer, &frame);

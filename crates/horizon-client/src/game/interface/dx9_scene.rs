@@ -206,9 +206,10 @@ pub(super) struct Scene {
 }
 impl Scene {
     pub(super) fn arm(&self) -> Arm {
-        match self.experiment().map_or(Arm::All, |t| t.arm()) {
-            Arm::ClearRain | Arm::ClearSnow => Arm::NoWeather,
-            arm => arm,
+        match self.experiment() {
+            Some(t) if t.synthetic().is_some() => Arm::NoWeather,
+            Some(t) => t.arm(),
+            None => Arm::All,
         }
     }
     pub(super) fn experiment(&self) -> Option<&effects::Trial> {

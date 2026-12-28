@@ -24,13 +24,12 @@ pub enum Arm {
     NoFog,
     NoAnimations,
     NoHudAnimations,
-    NoTerrainAnimations,
-    PatchRain,
-    PatchSnow,
-    PatchMenu,
-    PatchLive,
-    ClearRain,
-    ClearSnow,
+    DemandMenu,
+    Demand,
+    RowsMenu,
+    Rows,
+    DemandRowsMenu,
+    DemandRows,
 }
 
 impl Arm {
@@ -52,13 +51,12 @@ impl Arm {
             Self::NoFog => "no_fog",
             Self::NoAnimations => "no_animations",
             Self::NoHudAnimations => "no_hud_animations",
-            Self::NoTerrainAnimations => "no_terrain_animations",
-            Self::PatchRain => "patch_rain",
-            Self::PatchSnow => "patch_snow",
-            Self::PatchMenu => "patch_menu",
-            Self::PatchLive => "patch_live",
-            Self::ClearRain => "clear_rain",
-            Self::ClearSnow => "clear_snow",
+            Self::DemandMenu => "b_vs_a_menu",
+            Self::Demand => "b_vs_a",
+            Self::RowsMenu => "c_vs_b_menu",
+            Self::Rows => "c_vs_b",
+            Self::DemandRowsMenu => "c_vs_a_menu",
+            Self::DemandRows => "c_vs_a",
         }
     }
 }
@@ -80,24 +78,20 @@ const ARMS: &[Arm] = &[
     Arm::NoAnimations,
 ];
 
-// Both halves of a pair use the same scene. The clear controls use the
-// candidate upload path throughout, so they isolate precipitation alone.
+// A always uploads narrow patches. B adds demand tracking. C also
+// updates CPU rows directly. "all" names the reference half of a pair,
+// which can be any of A, B, or C depending on the comparison.
 const LOCAL: &[Arm] = &[
     Arm::Control,
-    Arm::PatchMenu,
-    Arm::PatchRain,
-    Arm::PatchSnow,
-    Arm::ClearRain,
-    Arm::ClearSnow,
+    Arm::DemandMenu,
+    Arm::Demand,
+    Arm::RowsMenu,
+    Arm::Rows,
+    Arm::DemandRowsMenu,
+    Arm::DemandRows,
     Arm::NoHudAnimations,
-    Arm::NoTerrainAnimations,
 ];
-const LIVE: &[Arm] = &[
-    Arm::Control,
-    Arm::PatchLive,
-    Arm::NoHudAnimations,
-    Arm::NoTerrainAnimations,
-];
+const LIVE: &[Arm] = &[Arm::Control, Arm::Demand, Arm::Rows, Arm::DemandRows];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -174,20 +168,34 @@ pub struct Window {
 
 impl Window {
     pub fn menu(self) -> bool {
-        !matches!(
+        matches!(
             self.comparison,
-            Arm::PatchRain | Arm::PatchSnow | Arm::ClearRain | Arm::ClearSnow
+            Arm::Control
+                | Arm::DemandMenu
+                | Arm::RowsMenu
+                | Arm::DemandRowsMenu
+                | Arm::NoHudAnimations
         )
     }
-    pub fn snow(self) -> bool {
-        matches!(self.comparison, Arm::PatchSnow | Arm::ClearSnow)
-    }
+
     pub fn optimized(self) -> bool {
         matches!(
+            self.comparison,
+            Arm::Rows | Arm::RowsMenu | Arm::NoHudAnimations
+        ) || matches!(
             self.arm,
-            Arm::PatchMenu | Arm::PatchRain | Arm::PatchSnow | Arm::PatchLive
-        ) || matches!(self.comparison, Arm::ClearRain | Arm::ClearSnow)
+            Arm::Demand | Arm::DemandMenu | Arm::DemandRows | Arm::DemandRowsMenu
+        )
     }
+
+    pub fn rows(self) -> bool {
+        self.comparison == Arm::NoHudAnimations
+            || matches!(
+                self.arm,
+                Arm::Rows | Arm::RowsMenu | Arm::DemandRows | Arm::DemandRowsMenu
+            )
+    }
+
     pub fn name(self) -> &'static str {
         self.arm.name()
     }
@@ -212,17 +220,7 @@ mod tests {
                 let mut order = [0, 0];
                 for slot in (0..mode.slots()).step_by(2) {
                     let (a, b) = (at(slot).unwrap(), at(slot + 1).unwrap());
-                    assert_eq!(
-                        (a.comparison, a.menu(), a.snow()),
-                        (b.comparison, b.menu(), b.snow())
-                    );
-                    assert_eq!(
-                        a.optimized() != b.optimized(),
-                        matches!(
-                            a.comparison,
-                            Arm::PatchMenu | Arm::PatchRain | Arm::PatchSnow | Arm::PatchLive
-                        )
-                    );
+                    assert_eq!((a.comparison, a.menu()), (b.comparison, b.menu()));
                     let pair = [a.arm, b.arm];
                     assert_eq!(pair.iter().filter(|&&a| a == Arm::All).count(), 1);
                     if let Some(pos) = pair.iter().position(|&a| a == arm) {
@@ -230,6 +228,64 @@ mod tests {
                     }
                 }
                 assert_eq!(order, [2, 2], "{}", arm.name());
+            }
+        }
+    }
+
+    #[test]
+    fn animated_atlas_paths_are_paired_in_the_same_scene() {
+        for mode in Mode::ALL {
+            let path = |w: Window| match (w.optimized(), w.rows()) {
+                (false, false) => 'A',
+                (true, false) => 'B',
+                (true, true) => 'C',
+                _ => panic!("rows without demand tracking"),
+            };
+            let mut pairs = Vec::new();
+            for slot in (0..mode.slots()).step_by(2) {
+                let at = |i: usize| mode.window((LEAD_MS + i as u64 * SLOT_MS) * 1000).unwrap();
+                let (first, second) = (at(slot), at(slot + 1));
+                let (base, test) = if first.arm == Arm::All {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert_eq!(base.comparison, test.arm);
+                if matches!(mode, Mode::Effects | Mode::Weather) {
+                    assert_eq!((path(base), path(test)), ('A', 'A'));
+                } else if slot < mode.arms().len() * 2 {
+                    pairs.push((
+                        path(base),
+                        path(test),
+                        mode == Mode::Auto && test.menu(),
+                        test.arm == Arm::NoHudAnimations,
+                    ));
+                }
+            }
+            if mode == Mode::Auto {
+                assert_eq!(
+                    pairs,
+                    [
+                        ('A', 'A', true, false),
+                        ('A', 'B', true, false),
+                        ('A', 'B', false, false),
+                        ('B', 'C', true, false),
+                        ('B', 'C', false, false),
+                        ('A', 'C', true, false),
+                        ('A', 'C', false, false),
+                        ('C', 'C', true, true),
+                    ]
+                );
+            } else if mode == Mode::Live {
+                assert_eq!(
+                    pairs,
+                    [
+                        ('A', 'A', false, false),
+                        ('A', 'B', false, false),
+                        ('B', 'C', false, false),
+                        ('A', 'C', false, false),
+                    ]
+                );
             }
         }
     }

@@ -23,12 +23,14 @@ struct Entry {
     revision: u64,
     vertices: Vec<dx::Vertex>,
     commands: Vec<GuiCommand>,
+    animations: Vec<(usize, usize)>,
 }
 impl Entry {
     fn bytes(&self) -> usize {
         self.source.capacity() * size_of::<crate::hud::HudVertex>()
             + self.vertices.capacity() * size_of::<dx::Vertex>()
             + self.commands.capacity() * size_of::<GuiCommand>()
+            + self.animations.capacity() * size_of::<(usize, usize)>()
     }
 }
 #[derive(Default)]
@@ -63,13 +65,13 @@ impl GuiCache {
         commands: &mut Vec<GuiCommand>,
     ) {
         if !run.cache {
-            build(&run, batches, vertices, commands);
+            build(&run, batches, vertices, commands, &mut Vec::new());
             return;
         }
         for source in run.source.chunks(CHUNK) {
             let slice = GuiRun { source, ..run };
             if self.at >= SLOTS {
-                build(&slice, batches, vertices, commands);
+                build(&slice, batches, vertices, commands, &mut Vec::new());
                 continue;
             }
             if self.at == self.entries.len() {
@@ -84,12 +86,20 @@ impl GuiCache {
                     == bytemuck::cast_slice::<_, u8>(source);
             if same {
                 self.hits += 1;
+                run.pixels.replay_gui(&entry.animations);
             } else {
                 self.misses += 1;
                 self.retained -= entry.bytes();
                 entry.vertices.clear();
                 entry.commands.clear();
-                build(&slice, batches, &mut entry.vertices, &mut entry.commands);
+                entry.animations.clear();
+                build(
+                    &slice,
+                    batches,
+                    &mut entry.vertices,
+                    &mut entry.commands,
+                    &mut entry.animations,
+                );
                 entry.source.clear();
                 entry.source.extend_from_slice(source);
                 entry.state = Some(run.state);
@@ -146,6 +156,7 @@ fn build(
     batches: &mut GuiBatches,
     vertices: &mut Vec<dx::Vertex>,
     commands: &mut Vec<GuiCommand>,
+    animations: &mut Vec<(usize, usize)>,
 ) {
     batches.begin(run.state);
     let mut previous_kind = 0;
@@ -191,7 +202,8 @@ fn build(
                 light: if kind == 0 { [0.0; 2] } else { v.glint_uv },
             }
         });
-        run.pixels.polygon(&input, |page, p| batches.push(page, p));
+        run.pixels
+            .gui_polygon(&input, animations, |page, p| batches.push(page, p));
     }
     batches.finish(vertices, commands, run.picture);
 }

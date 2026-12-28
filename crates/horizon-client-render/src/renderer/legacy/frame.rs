@@ -585,8 +585,8 @@ impl Renderer {
         let animate = self.animated_textures && !self.skip_animations;
         self.hud
             .atlas
-            .start_upload_stats(self.effect_stats.is_some());
-        if animate && !self.skip_terrain {
+            .start_upload_stats(self.effect_stats.is_some(), self.row_copies);
+        if animate {
             let start = self.begin_effect();
             let previous = self.device.uploads;
             self.sprites
@@ -607,7 +607,7 @@ impl Renderer {
         if animate && !self.skip_hud_sprites {
             let start = self.begin_effect();
             self.hud
-                .animate(frame.ticks, self.effect_stats.as_mut(), self.narrow_uploads)?;
+                .animate(frame.ticks, self.effect_stats.as_mut(), self.demand_uploads)?;
             self.end_effect(start, |stats, us, _| {
                 stats.hud_anim_us = us;
                 stats.anim_us += us;

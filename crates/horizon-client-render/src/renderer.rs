@@ -32,10 +32,10 @@ impl legacy::Renderer {
         self.skip_weather_submit = skip_weather_submit;
     }
 
-    pub fn stage_animation_trial(&mut self, narrow: bool, skip_hud: bool, skip_terrain: bool) {
-        self.narrow_uploads = narrow;
+    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool) {
+        self.demand_uploads = demand;
+        self.row_copies = rows;
         self.skip_hud_sprites = skip_hud;
-        self.skip_terrain = skip_terrain;
     }
 
     pub fn finish_effects(&mut self) -> EffectStats {

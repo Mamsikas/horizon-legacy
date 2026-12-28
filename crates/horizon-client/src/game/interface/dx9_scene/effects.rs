@@ -64,7 +64,8 @@ const FIELDS: &str = concat!(
     "particles,particle_vertices,particle_build_us,shadow_vertices,hud_vertices,",
     "f3_vertices,inventory_vertices,f3,inventory,moved,mobs,static_models,work_us,cpu_valid,",
     "optimized,synthetic,menu,snow_scene,hud_uploads,hud_bytes,compact_uploads,compact_bytes,",
-    "deferred,partial,atlas_upload_us,terrain_anim_us,hud_anim_us,terrain_bytes"
+    "deferred,partial,atlas_upload_us,terrain_anim_us,hud_anim_us,terrain_bytes,",
+    "rows,dirty_pages,dirty_page_bytes,dirty_bounds_bytes,catchups,tracked,pinned"
 );
 
 fn us(ms: f32) -> u64 {
@@ -98,7 +99,9 @@ impl Trial {
     }
 
     pub fn synthetic(&self) -> Option<bool> {
-        (self.mode == Mode::Auto).then(|| self.window.is_some_and(Window::snow))
+        // Keep the visual clock and scripted menu. The scene suppresses
+        // precipitation throughout this trial, including its lead-in.
+        (self.mode == Mode::Auto).then_some(false)
     }
 
     pub fn with_menu(&self) -> bool {
@@ -127,12 +130,12 @@ impl Trial {
         self.window.is_some_and(Window::optimized)
     }
 
-    pub fn skip_hud_animations(&self) -> bool {
-        self.arm() == Arm::NoHudAnimations
+    pub fn rows(&self) -> bool {
+        self.window.is_some_and(Window::rows)
     }
 
-    pub fn skip_terrain_animations(&self) -> bool {
-        self.arm() == Arm::NoTerrainAnimations
+    pub fn skip_hud_animations(&self) -> bool {
+        self.arm() == Arm::NoHudAnimations
     }
 
     pub fn view(&mut self, camera: [f64; 5]) {
@@ -235,6 +238,13 @@ impl Trial {
             d.terrain_anim_us,
             d.hud_anim_us,
             d.terrain_bytes,
+            self.rows() as u64,
+            d.dirty_pages,
+            d.dirty_page_bytes,
+            d.dirty_bounds_bytes,
+            d.catchups,
+            d.tracked,
+            d.pinned,
         ] {
             let _ = write!(self.batch, ",{value}");
         }
