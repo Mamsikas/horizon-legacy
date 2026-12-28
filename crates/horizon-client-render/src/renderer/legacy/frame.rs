@@ -292,10 +292,14 @@ impl Renderer {
                 [f.color[0], f.color[1], f.color[2]]
             })
         };
-        match self
+        let previous_bits = self.device.caps.color_bits;
+        let begun = self
             .device
-            .begin_scaled(clear, if frame.title { 1.0 } else { self.world_scale })
-        {
+            .begin_scaled(clear, if frame.title { 1.0 } else { self.world_scale });
+        if self.device.caps.color_bits != previous_bits {
+            self.info.driver_info = super::driver_info(&self.device.caps);
+        }
+        match begun {
             Ok(true) => {}
             Ok(false) => {
                 self.device.profile_end_frame(false);
@@ -345,6 +349,9 @@ impl Renderer {
         ));
         self.stage_times
             .push(("Present", self.last_wait.as_secs_f32() * 1000.0));
+        if shown && let Some(times) = &mut self.f3_times {
+            times.record(wait + self.last_wait, &self.stage_times);
+        }
         if self.diagnostics {
             let cpu_ms = self.last_encode.as_secs_f64() * 1000.0;
             self.profile_window.0 += 1;

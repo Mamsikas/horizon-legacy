@@ -15,6 +15,11 @@ pub(super) struct Display {
     pub(super) windowed: D3DPRESENT_PARAMETERS,
     desktop: D3DDISPLAYMODE,
     color: crate::ColorDepth,
+    probed_color: crate::ColorDepth,
+    // Only commit a format pair after the real chain and depth surface bind.
+    // Windowed and exclusive drivers can accept different pairs.
+    pub(super) windowed_fallback: (D3DFORMAT, D3DFORMAT),
+    last_exclusive: Option<D3DPRESENT_PARAMETERS>,
     request: Request,
     dirty: bool,
 }
@@ -29,9 +34,70 @@ impl Display {
             windowed,
             desktop,
             color,
+            probed_color: color,
+            windowed_fallback: (windowed.BackBufferFormat, windowed.AutoDepthStencilFormat),
+            last_exclusive: None,
             request: Request::Windowed,
             dirty: false,
         }
+    }
+
+    fn select_color(&mut self, color: crate::ColorDepth) {
+        if self.color != color {
+            self.color = color;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn accept(&mut self, params: D3DPRESENT_PARAMETERS) {
+        if params.Windowed.as_bool() {
+            self.windowed_fallback = (params.BackBufferFormat, params.AutoDepthStencilFormat);
+            self.last_exclusive = None;
+        } else {
+            self.last_exclusive = Some(params);
+        }
+    }
+
+    fn exclusive_formats(
+        &self,
+        width: u32,
+        height: u32,
+        hz: u32,
+    ) -> Option<(D3DFORMAT, D3DFORMAT)> {
+        self.last_exclusive
+            .filter(|old| {
+                old.BackBufferWidth == width
+                    && old.BackBufferHeight == height
+                    && old.FullScreen_RefreshRateInHz == hz
+            })
+            .map(|old| (old.BackBufferFormat, old.AutoDepthStencilFormat))
+    }
+
+    // After a failed Reset we may only retry Reset, so keep the fallback
+    // ready. Restore just the pair, retaining the latest size and VSync.
+    fn restore_formats(&mut self, params: &mut D3DPRESENT_PARAMETERS) -> bool {
+        let fallback = if params.Windowed.as_bool() {
+            self.windowed_fallback
+        } else if let Some(formats) = self.exclusive_formats(
+            params.BackBufferWidth,
+            params.BackBufferHeight,
+            params.FullScreen_RefreshRateInHz,
+        ) {
+            formats
+        } else {
+            return false;
+        };
+        if (params.BackBufferFormat, params.AutoDepthStencilFormat) == fallback {
+            return false;
+        }
+        (params.BackBufferFormat, params.AutoDepthStencilFormat) = fallback;
+        if params.Windowed.as_bool() {
+            (
+                self.windowed.BackBufferFormat,
+                self.windowed.AutoDepthStencilFormat,
+            ) = fallback;
+        }
+        true
     }
 
     fn select(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
@@ -58,6 +124,10 @@ pub(super) fn primary(mut params: D3DPRESENT_PARAMETERS) -> D3DPRESENT_PARAMETER
 }
 
 impl Device {
+    pub fn set_color_depth(&mut self, color: crate::ColorDepth) {
+        self.display.select_color(color);
+    }
+
     pub fn set_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
         self.display.select(exclusive, preferred);
     }
@@ -91,7 +161,21 @@ impl Device {
             Request::Windowed => unreachable!(),
         };
         let (color, depth, hz) =
-            presentation_formats::exclusive(d3d, width, height, hz, self.display.color)?;
+            match presentation_formats::exclusive(d3d, width, height, hz, self.display.color) {
+                Ok(formats) => formats,
+                Err(e) => {
+                    // A failed color probe alone should not kick the player out
+                    // of a working exclusive mode on this adapter.
+                    let Some((color, depth)) = self.display.exclusive_formats(width, height, hz)
+                    else {
+                        return Err(e);
+                    };
+                    log::warn!(
+                        "D3D9 exclusive color change unavailable ({e}), keeping previous formats"
+                    );
+                    (color, depth, hz)
+                }
+            };
         Ok(D3DPRESENT_PARAMETERS {
             Windowed: BOOL(0),
             BackBufferWidth: width,
@@ -112,14 +196,45 @@ impl Device {
         self.surface_pending = true;
     }
 
+    fn select_windowed_color(&mut self) -> Result<()> {
+        let d3d = &self.inner._d3d;
+        if self.inner.primary.get().Windowed.as_bool() {
+            // SAFETY: read the desktop only while the game does not own its mode.
+            unsafe { d3d.GetAdapterDisplayMode(0, &mut self.display.desktop)? };
+        }
+        let (color, depth) =
+            presentation_formats::choose(d3d, self.display.desktop.Format, self.display.color)?;
+        self.display.windowed.BackBufferFormat = color;
+        self.display.windowed.AutoDepthStencilFormat = depth;
+        Ok(())
+    }
+
+    pub(super) fn retry_color(&mut self, error: &dyn std::fmt::Display) -> bool {
+        if !self.display.restore_formats(&mut self.present) {
+            return false;
+        }
+        log::warn!("D3D9 color change failed ({error}), restoring previous formats");
+        self.surface_pending = true;
+        true
+    }
+
     pub(super) fn select_presentation(&mut self) {
-        if self.display.dirty {
+        if self.display.dirty && !self.inner.reset_prepared.get() {
             // The startup window can still be hidden. Wait for focus without
             // blocking menu/loading draws or stealing the foreground.
             if self.display.request != Request::Windowed && !self.inner._window.has_focus() {
                 return;
             }
             self.display.dirty = false;
+            let previous = self.present;
+            if self.display.probed_color != self.display.color {
+                self.display.probed_color = self.display.color;
+                if let Err(e) = self.select_windowed_color() {
+                    log::warn!(
+                        "D3D9 windowed color change unavailable ({e}), keeping previous formats"
+                    );
+                }
+            }
             if self.display.request == Request::Windowed {
                 self.present = self.display.windowed;
             } else {
@@ -128,7 +243,7 @@ impl Device {
                     Err(e) => self.reject_exclusive(&e),
                 }
             }
-            self.surface_pending = true;
+            self.surface_pending |= self.present != previous;
         }
         if self.surface_pending && self.inner.primary.get() != primary(self.present) {
             self.reset_pending = true;
@@ -199,17 +314,19 @@ impl Device {
                     self.lost = true;
                     return Ok(false);
                 }
-                Err(e) if !self.present.Windowed.as_bool() => self.reject_exclusive(&e),
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if self.retry_color(&e) {
+                        continue;
+                    }
+                    if self.present.Windowed.as_bool() {
+                        return Err(e.into());
+                    }
+                    self.reject_exclusive(&e);
+                }
             }
         }
         self.inner.reset_prepared.set(false);
         self.inner.primary.set(primary(self.present));
-        self.caps.color_bits = if self.present.BackBufferFormat == D3DFMT_R5G6B5 {
-            16
-        } else {
-            32
-        };
         self.reset_pending = false;
         self.lost = false;
         self.resets += 1;
@@ -285,6 +402,114 @@ mod tests {
             }),
             primary(exclusive)
         );
+    }
+
+    #[test]
+    fn color_is_independent_of_the_requested_mode_and_does_not_retry_on_replay() {
+        use crate::ColorDepth::{Bits16, Bits32};
+        let mut d = Display::new(Default::default(), Default::default(), Bits32);
+        let mode = Some((1366, 768, 60_000));
+        d.select(true, mode);
+        d.dirty = false;
+        d.select_color(Bits16);
+        assert!(d.dirty);
+        assert_eq!(d.request, Request::Mode(1366, 768, 60));
+        d.dirty = false;
+        d.select_color(Bits16);
+        d.select(true, mode);
+        assert!(!d.dirty);
+        d.select_color(Bits32);
+        assert!(d.dirty);
+    }
+
+    #[test]
+    fn a_saved_16_bit_choice_can_fall_back_before_the_first_real_surface() {
+        let mut target = D3DPRESENT_PARAMETERS {
+            Windowed: BOOL(1),
+            BackBufferFormat: D3DFMT_R5G6B5,
+            AutoDepthStencilFormat: D3DFMT_D24X8,
+            ..Default::default()
+        };
+        let mut d = Display::new(target, Default::default(), crate::ColorDepth::Bits16);
+        d.windowed_fallback = (D3DFMT_X8R8G8B8, D3DFMT_D24X8);
+        assert!(d.restore_formats(&mut target));
+        assert_eq!(target.BackBufferFormat, D3DFMT_X8R8G8B8);
+        d.accept(target);
+        d.select_color(crate::ColorDepth::Bits16);
+        assert!(!d.dirty);
+        assert!(!d.restore_formats(&mut target));
+    }
+
+    #[test]
+    fn failed_windowed_color_restores_only_the_last_bound_pair_once() {
+        let window = D3DPRESENT_PARAMETERS {
+            Windowed: BOOL(1),
+            BackBufferFormat: D3DFMT_X8R8G8B8,
+            AutoDepthStencilFormat: D3DFMT_D24X8,
+            ..Default::default()
+        };
+        let mut d = Display::new(window, Default::default(), crate::ColorDepth::Bits32);
+        d.windowed = D3DPRESENT_PARAMETERS {
+            BackBufferWidth: 1024,
+            BackBufferHeight: 600,
+            PresentationInterval: D3DPRESENT_INTERVAL_ONE as u32,
+            BackBufferFormat: D3DFMT_R5G6B5,
+            AutoDepthStencilFormat: D3DFMT_D16,
+            ..window
+        };
+        let mut failed = d.windowed;
+        assert!(d.restore_formats(&mut failed));
+        assert_eq!(failed, d.windowed);
+        assert_eq!(failed.BackBufferFormat, D3DFMT_X8R8G8B8);
+        assert_eq!(failed.AutoDepthStencilFormat, D3DFMT_D24X8);
+        assert_eq!(
+            (failed.BackBufferWidth, failed.BackBufferHeight),
+            (1024, 600)
+        );
+        assert_eq!(failed.PresentationInterval, D3DPRESENT_INTERVAL_ONE as u32);
+        assert!(!d.restore_formats(&mut failed));
+
+        // A later successful switch becomes the fallback for the reverse change.
+        d.windowed.BackBufferFormat = D3DFMT_R5G6B5;
+        d.accept(d.windowed);
+        assert!(d.restore_formats(&mut failed));
+        assert_eq!(failed.BackBufferFormat, D3DFMT_R5G6B5);
+    }
+
+    #[test]
+    fn a_previous_exclusive_format_is_valid_only_in_the_same_mode() {
+        let window = D3DPRESENT_PARAMETERS {
+            Windowed: BOOL(1),
+            BackBufferFormat: D3DFMT_X8R8G8B8,
+            ..Default::default()
+        };
+        let mut d = Display::new(window, Default::default(), crate::ColorDepth::Bits32);
+        let exclusive = D3DPRESENT_PARAMETERS {
+            Windowed: BOOL(0),
+            BackBufferWidth: 1366,
+            BackBufferHeight: 768,
+            FullScreen_RefreshRateInHz: 60,
+            BackBufferFormat: D3DFMT_R5G6B5,
+            ..window
+        };
+        d.accept(exclusive);
+        assert_eq!(d.exclusive_formats(1366, 768, 60).unwrap().0, D3DFMT_R5G6B5);
+        assert_eq!(d.exclusive_formats(1280, 720, 60), None);
+        assert_eq!(d.exclusive_formats(1366, 768, 75), None);
+        let mut failed = D3DPRESENT_PARAMETERS {
+            BackBufferFormat: D3DFMT_X8R8G8B8,
+            FullScreen_RefreshRateInHz: 75,
+            ..exclusive
+        };
+        assert!(!d.restore_formats(&mut failed));
+        failed.FullScreen_RefreshRateInHz = 60;
+        assert!(d.restore_formats(&mut failed));
+        assert_eq!(failed, exclusive);
+        assert!(!d.restore_formats(&mut failed));
+        assert_eq!(d.windowed, window);
+        d.accept(window);
+        failed.BackBufferFormat = D3DFMT_X8R8G8B8;
+        assert!(!d.restore_formats(&mut failed));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Device choices persisted by the client; both apply when the device is created.
+//! Vertex processing is fixed at device creation. Color depth can change between frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VertexProcessing {
     #[default]
@@ -7,7 +7,6 @@ pub enum VertexProcessing {
     Software,
 }
 impl VertexProcessing {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Hardware, Self::Software];
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "auto" => Some(Self::Auto),
@@ -21,13 +20,6 @@ impl VertexProcessing {
             Self::Auto => "auto",
             Self::Hardware => "hardware",
             Self::Software => "software",
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Hardware => "Hardware",
-            Self::Software => "Software",
         }
     }
     #[cfg(any(windows, test))]
