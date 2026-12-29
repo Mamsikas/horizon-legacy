@@ -9142,6 +9142,8 @@ impl Game<'_> {
                         fx == Fx::NoGui,
                         fx == Fx::NoAnimations,
                         fx == Fx::NoWeatherSubmit,
+                        t.wrap_weather(),
+                        t.weather_fog(),
                     );
                     renderer.stage_animation_trial(
                         t.optimized(),

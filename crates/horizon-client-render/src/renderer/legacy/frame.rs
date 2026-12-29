@@ -5,6 +5,7 @@ pub(super) mod entity_output;
 mod flat_faces;
 pub(super) mod gui_cache;
 pub(super) mod mob_faces;
+mod precipitation;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
 
@@ -2366,6 +2367,33 @@ impl Renderer {
         let start = self.begin_effect();
         let mut batches = Vec::new();
         let time = frame.weather_time.values;
+        let mut state = DrawState {
+            blend: Blend::Alpha,
+            depth_write: false,
+            cull: false,
+            alpha_test: false,
+            fog,
+            mipmaps: false,
+            ..Default::default()
+        };
+        // Fixed-function vertex fog depends on the original subdivision.
+        let mut wrap = self.wrap_weather;
+        if let Some(fog) = fog
+            && (wrap || self.weather_fog)
+        {
+            let requested = if self.weather_fog {
+                precipitation::program(fog, frame.weather.iter().map(|v| v.pos))
+            } else {
+                dx::FogProgram::Dual
+            };
+            if let Some(program) = self.device.pixel_fog_program(requested) {
+                state.fog_program = program;
+            } else {
+                wrap = false;
+            }
+        }
+        let mut previous = None;
+        let mut texture = None;
         for quad in frame.weather.chunks_exact(4) {
             if let Some(stats) = &mut self.effect_stats {
                 if quad[0].snow == 0 {
@@ -2395,15 +2423,42 @@ impl Renderer {
                     light: light_uv(v.light),
                 }
             });
-            let state = DrawState {
-                blend: Blend::Alpha,
-                depth_write: false,
-                cull: false,
-                alpha_test: false,
-                fog,
-                mipmaps: false,
-                ..Default::default()
-            };
+            if wrap {
+                // The source is ordered rain then snow. Resolve once per
+                // consecutive material, even if a pack requires fallback.
+                let rect = quad[0].rect;
+                if previous != Some(rect) {
+                    texture = self
+                        .hud
+                        .atlas
+                        .view()
+                        .weather_texture(&mut self.device, rect)?;
+                    previous = Some(rect);
+                }
+                if let Some((page, limit)) = texture
+                    && let Some(vertices) = precipitation::wrapped(input, limit)
+                {
+                    batch(
+                        &mut batches,
+                        page,
+                        DrawState {
+                            wrap: true,
+                            ..state
+                        },
+                        &vertices,
+                        false,
+                    );
+                    if let Some(stats) = &mut self.effect_stats {
+                        stats.weather_wrapped += 1;
+                    }
+                    continue;
+                }
+            }
+            if self.wrap_weather
+                && let Some(stats) = &mut self.effect_stats
+            {
+                stats.weather_fallback += 1;
+            }
             repeat_quad(&input, quad[0].rect, |p| {
                 self.hud.atlas.polygon(p, |page, poly| {
                     batch(&mut batches, page, state, poly, false)
@@ -2412,6 +2467,7 @@ impl Renderer {
         }
         self.end_effect(start, |stats, us, _| {
             stats.weather_build_us = us;
+            stats.weather_program = state.fog_program as u64;
             stats.weather_vertices = batches.iter().map(|b| b.vertices.len() as u64).sum();
         });
         if self.skip_weather_submit {

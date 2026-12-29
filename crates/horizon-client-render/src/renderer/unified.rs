@@ -142,9 +142,17 @@ impl Renderer {
         skip_gui: bool,
         skip_animations: bool,
         skip_weather_submit: bool,
+        wrap_weather: bool,
+        weather_fog: bool,
     ) {
         if let Self::D3d9(renderer) = self {
-            renderer.stage_effects(skip_gui, skip_animations, skip_weather_submit);
+            renderer.stage_effects(
+                skip_gui,
+                skip_animations,
+                skip_weather_submit,
+                wrap_weather,
+                weather_fog,
+            );
         }
     }
     pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool) {

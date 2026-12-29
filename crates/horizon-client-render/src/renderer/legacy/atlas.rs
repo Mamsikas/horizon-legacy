@@ -1047,7 +1047,21 @@ impl<'a> PixelView<'a> {
         device: &mut dx::Device,
         rect: [f32; 4],
     ) -> Result<Option<(usize, u32)>> {
-        self.beams.borrow_mut().prepare(self.image, device, rect)
+        // Beam geometry passes an absolute right edge, weather passes a span.
+        let [u0, v0, u1, h] = rect;
+        self.beams
+            .borrow_mut()
+            .prepare(self.image, device, [u0, v0, u1 - u0, h], false)
+    }
+
+    pub fn weather_texture(
+        self,
+        device: &mut dx::Device,
+        rect: [f32; 4],
+    ) -> Result<Option<(usize, u32)>> {
+        self.beams
+            .borrow_mut()
+            .prepare(self.image, device, rect, true)
     }
 
     pub fn prepare(self, device: &mut dx::Device) -> Result<()> {

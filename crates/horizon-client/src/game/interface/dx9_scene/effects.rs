@@ -2,7 +2,7 @@
 //! simulation. The only durable output is a sequence of marks in the .hzperf.
 use super::{
     Game, Work,
-    schedule::{Arm, LEAD_MS, Mode, SETTLE_MS, SLOT_MS, Window},
+    schedule::{Arm, LEAD_MS, Mode, Path, SETTLE_MS, SLOT_MS, Window},
 };
 use horizon_client::{
     client_perf::ClientPerf,
@@ -65,7 +65,8 @@ const FIELDS: &str = concat!(
     "f3_vertices,inventory_vertices,f3,inventory,moved,mobs,static_models,work_us,cpu_valid,",
     "optimized,synthetic,menu,snow_scene,hud_uploads,hud_bytes,compact_uploads,compact_bytes,",
     "deferred,partial,atlas_upload_us,terrain_anim_us,hud_anim_us,terrain_bytes,",
-    "rows,dirty_pages,dirty_page_bytes,dirty_bounds_bytes,catchups,tracked,pinned"
+    "rows,dirty_pages,dirty_page_bytes,dirty_bounds_bytes,catchups,tracked,pinned,",
+    "wrap_weather,weather_fog,weather_wrapped,weather_fallback,weather_program"
 );
 
 fn us(ms: f32) -> u64 {
@@ -99,13 +100,23 @@ impl Trial {
     }
 
     pub fn synthetic(&self) -> Option<bool> {
-        // Keep the visual clock and scripted menu. The scene suppresses
-        // precipitation throughout this trial, including its lead-in.
-        (self.mode == Mode::Auto).then_some(false)
+        self.mode
+            .local()
+            .then(|| self.window.is_some_and(Window::snow))
     }
 
     pub fn with_menu(&self) -> bool {
-        self.mode == Mode::Auto && self.window.is_none_or(Window::menu)
+        self.window.map_or(self.mode == Mode::Auto, Window::menu)
+    }
+
+    // A clear comparison keeps the same animation and weather paths. Only
+    // the alternate half suppresses precipitation. The atlas trial stays dry.
+    pub(super) fn scene_arm(&self) -> Arm {
+        match self.arm() {
+            Arm::ClearRain | Arm::ClearSnow => Arm::NoWeather,
+            _ if self.mode == Mode::Auto => Arm::NoWeather,
+            arm => arm,
+        }
     }
 
     // Both halves replay the same 3.5 s interval at normal speed. This affects
@@ -126,12 +137,25 @@ impl Trial {
         )
     }
 
+    fn animation(&self) -> Path {
+        self.window
+            .map_or(self.mode.initial_animation(), Window::animation)
+    }
+
     pub fn optimized(&self) -> bool {
-        self.window.is_some_and(Window::optimized)
+        self.animation() != Path::A
     }
 
     pub fn rows(&self) -> bool {
-        self.window.is_some_and(Window::rows)
+        self.animation() == Path::C
+    }
+
+    pub fn wrap_weather(&self) -> bool {
+        self.window.is_some_and(|w| w.weather() != Path::A)
+    }
+
+    pub fn weather_fog(&self) -> bool {
+        self.window.is_some_and(|w| w.weather() == Path::C)
     }
 
     pub fn skip_hud_animations(&self) -> bool {
@@ -245,6 +269,11 @@ impl Trial {
             d.catchups,
             d.tracked,
             d.pinned,
+            self.wrap_weather() as u64,
+            self.weather_fog() as u64,
+            d.weather_wrapped,
+            d.weather_fallback,
+            d.weather_program,
         ] {
             let _ = write!(self.batch, ",{value}");
         }
@@ -301,6 +330,9 @@ impl Game<'_> {
             s.render_distance, s.fov, s.max_fps, s.vsync, s.clouds, s.cloud_range,
             g.sky, g.fog, g.weather, s.weather_radius, s.particles, s.entity_shadows,
             g.animated_textures, FIELDS, TIME_NAMES));
+        if mode.local() && g.animated_textures {
+            perf.mark(now, &atlas_schedule(&self.gui.atlas));
+        }
         self.dx9_scene.get_mut().trial = Some(Trial {
             mode,
             start,
@@ -315,4 +347,56 @@ impl Game<'_> {
             frame: Frame::default(),
         });
     }
+}
+
+// Explain the animation counter without doing any classification inside
+// timed frames. These are scheduled changes at 20 Hz. A slow frame can
+// skip steps, so hud_anim_updates still counts actual work separately.
+fn atlas_schedule(atlas: &horizon_client::hud::HudAtlas) -> String {
+    use horizon_client::hud::Rect;
+    let key = |r: &Rect| [r.u0, r.v0, r.u1, r.v1].map(f32::to_bits);
+    let mut kinds: std::collections::HashMap<_, _> = atlas
+        .sprite_animations
+        .iter()
+        .map(|(rect, _)| (key(rect), 2usize))
+        .collect();
+    for (name, rect) in &atlas.sprites {
+        if let Some(kind) = kinds.get_mut(&key(rect)) {
+            let path = name.split_once(':').map_or(name.as_str(), |(_, path)| path);
+            if path.starts_with("block/") {
+                *kind = 0;
+            } else if path.starts_with("item/") {
+                *kind = 1;
+            }
+        }
+    }
+    let mut counts = [0; 3];
+    let mut changes = [0u64; 3];
+    let mut blends = 0u64;
+    let first = SETTLE_MS / 50;
+    let end = SLOT_MS / 50;
+    for (rect, animation) in &atlas.sprite_animations {
+        let kind = kinds[&key(rect)];
+        counts[kind] += 1;
+        let mut previous = animation.blend(first - 1);
+        for step in first..end {
+            let state = animation.blend(step);
+            if previous != state {
+                changes[kind] += 1;
+                blends += u64::from(state.millis != 0);
+                previous = state;
+            }
+        }
+    }
+    format!(
+        "DX9 atlas v=1 steps={} blocks={} items={} other={} block_changes={} item_changes={} other_changes={} blended_changes={}",
+        end - first,
+        counts[0],
+        counts[1],
+        counts[2],
+        changes[0],
+        changes[1],
+        changes[2],
+        blends
+    )
 }

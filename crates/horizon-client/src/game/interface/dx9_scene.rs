@@ -206,11 +206,8 @@ pub(super) struct Scene {
 }
 impl Scene {
     pub(super) fn arm(&self) -> Arm {
-        match self.experiment() {
-            Some(t) if t.synthetic().is_some() => Arm::NoWeather,
-            Some(t) => t.arm(),
-            None => Arm::All,
-        }
+        self.experiment()
+            .map_or(Arm::All, effects::Trial::scene_arm)
     }
     pub(super) fn experiment(&self) -> Option<&effects::Trial> {
         self.trial.as_ref().filter(|_| self.active)

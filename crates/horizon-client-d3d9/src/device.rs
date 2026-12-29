@@ -1418,6 +1418,18 @@ impl Device {
         self.caps.raw.RasterCaps & MASK == MASK
     }
 
+    /// In the fixed function fallback fog is interpolated between vertices.
+    /// Changing the subdivision of a fogged polygon is only safe with pixel fog.
+    pub fn pixel_fog_program(&self, requested: crate::FogProgram) -> Option<crate::FogProgram> {
+        self.fog_shader.as_ref()?;
+        let at = requested as usize;
+        Some(if at > 0 && self.fog_variants[at - 1].is_some() {
+            requested
+        } else {
+            crate::FogProgram::Dual
+        })
+    }
+
     /// Keep the regular pipeline when shader creation fell back to fixed function.
     pub fn mob_unfogged_supported(&self) -> bool {
         self.fog_shader.is_some()
@@ -1587,16 +1599,25 @@ impl Device {
     }
 
     pub fn repeat_v_limit(&self, width: u32, height: u32) -> Option<u32> {
+        self.repeat_limit(width, height, false)
+    }
+
+    pub fn repeat_uv_limit(&self, width: u32, height: u32) -> Option<u32> {
+        self.repeat_limit(width, height, true)
+    }
+
+    fn repeat_limit(&self, width: u32, height: u32, both: bool) -> Option<u32> {
         let caps = &self.caps.raw;
+        let extent = if both { width.max(height) } else { height };
         let pow2 = caps.TextureCaps & D3DPTEXTURECAPS_POW2 as u32 != 0;
         let square = caps.TextureCaps & D3DPTEXTURECAPS_SQUAREONLY as u32 != 0;
         let scaled_repeat = caps.TextureCaps & D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE as u32 == 0;
         let limit = if caps.MaxTextureRepeat == 0 {
             i32::MAX as u32
         } else {
-            caps.MaxTextureRepeat / if scaled_repeat { height.max(1) } else { 1 }
+            caps.MaxTextureRepeat / if scaled_repeat { extent.max(1) } else { 1 }
         };
-        (caps.TextureAddressCaps & D3DPTADDRESSCAPS_INDEPENDENTUV as u32 != 0
+        ((both || caps.TextureAddressCaps & D3DPTADDRESSCAPS_INDEPENDENTUV as u32 != 0)
             && caps.TextureAddressCaps & D3DPTADDRESSCAPS_WRAP as u32 != 0
             && (!pow2 || (width.is_power_of_two() && height.is_power_of_two()))
             && (!square || width == height)
@@ -2166,6 +2187,14 @@ impl Device {
                 && self.caps.raw.MaxTextureBlendStages >= 3
                 && self.caps.raw.TextureOpCaps & D3DTEXOPCAPS_BLENDFACTORALPHA as u32 != 0
         });
+        let mode = if shader_hurt {
+            Some(PixelProgram::Hurt { fog: hurt_fog })
+        } else if hurt_fog && state.lightmap && ffp_hurt.is_none() {
+            self.pixel_fog_program(state.fog_program)
+                .map(PixelProgram::Fog)
+        } else {
+            None
+        };
         let set_bias = previous.is_none_or(|(old, _, _)| old.shadow_bias != state.shadow_bias)
             && self.shadow_bias_supported();
         // SAFETY: validated resource ownership and documented D3D9 state constants.
@@ -2351,21 +2380,6 @@ impl Device {
                     bottom: (y + h) as i32,
                 })?;
             }
-            let mode = if shader_hurt {
-                Some(PixelProgram::Hurt { fog: hurt_fog })
-            } else if hurt_fog && state.lightmap && self.fog_shader.is_some() && ffp_hurt.is_none()
-            {
-                let at = state.fog_program as usize;
-                Some(PixelProgram::Fog(
-                    if at > 0 && self.fog_variants[at - 1].is_some() {
-                        state.fog_program
-                    } else {
-                        crate::FogProgram::Dual
-                    },
-                ))
-            } else {
-                None
-            };
             if mode != self.shader_active {
                 profile_call!(
                     self.inner,

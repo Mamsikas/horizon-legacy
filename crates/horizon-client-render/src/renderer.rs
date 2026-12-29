@@ -25,11 +25,15 @@ impl legacy::Renderer {
         skip_gui: bool,
         skip_animations: bool,
         skip_weather_submit: bool,
+        wrap_weather: bool,
+        weather_fog: bool,
     ) {
         self.effect_stats = Some(EffectStats::default());
         self.skip_gui = skip_gui;
         self.skip_animations = skip_animations;
         self.skip_weather_submit = skip_weather_submit;
+        self.wrap_weather = wrap_weather;
+        self.weather_fog = weather_fog;
     }
 
     pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool) {
@@ -39,7 +43,9 @@ impl legacy::Renderer {
     }
 
     pub fn finish_effects(&mut self) -> EffectStats {
-        self.stage_animation_trial(false, false, false);
+        self.stage_animation_trial(true, true, false);
+        self.wrap_weather = false;
+        self.weather_fog = false;
         self.skip_gui = false;
         self.skip_animations = false;
         self.skip_weather_submit = false;

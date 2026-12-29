@@ -30,6 +30,14 @@ pub enum Arm {
     Rows,
     DemandRowsMenu,
     DemandRows,
+    WrapRain,
+    WrapSnow,
+    FogRain,
+    FogSnow,
+    WrapFogRain,
+    WrapFogSnow,
+    ClearRain,
+    ClearSnow,
 }
 
 impl Arm {
@@ -57,6 +65,14 @@ impl Arm {
             Self::Rows => "c_vs_b",
             Self::DemandRowsMenu => "c_vs_a_menu",
             Self::DemandRows => "c_vs_a",
+            Self::WrapRain => "rain_b_vs_a",
+            Self::WrapSnow => "snow_b_vs_a",
+            Self::FogRain => "rain_c_vs_b",
+            Self::FogSnow => "snow_c_vs_b",
+            Self::WrapFogRain => "rain_c_vs_a",
+            Self::WrapFogSnow => "snow_c_vs_a",
+            Self::ClearRain => "clear_rain",
+            Self::ClearSnow => "clear_snow",
         }
     }
 }
@@ -94,15 +110,55 @@ const LOCAL: &[Arm] = &[
 const LIVE: &[Arm] = &[Arm::Control, Arm::Demand, Arm::Rows, Arm::DemandRows];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Path {
+    A,
+    B,
+    C,
+}
+
+// Weather A uses the existing atlas, B wraps a dedicated texture, C adds
+// the weather fog path. The final pair compares atlas A/C with weather A.
+const WEATHER_LOCAL: &[Arm] = &[
+    Arm::Control,
+    Arm::WrapRain,
+    Arm::WrapSnow,
+    Arm::FogRain,
+    Arm::FogSnow,
+    Arm::WrapFogRain,
+    Arm::WrapFogSnow,
+    Arm::ClearRain,
+    Arm::ClearSnow,
+    Arm::DemandRowsMenu,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Effects,
     Weather,
     Auto,
     Live,
+    WeatherAuto,
 }
 
 impl Mode {
-    pub const ALL: [Self; 4] = [Self::Effects, Self::Weather, Self::Auto, Self::Live];
+    pub const ALL: [Self; 5] = [
+        Self::Effects,
+        Self::Weather,
+        Self::Auto,
+        Self::Live,
+        Self::WeatherAuto,
+    ];
+
+    pub fn local(self) -> bool {
+        matches!(self, Self::Auto | Self::WeatherAuto)
+    }
+
+    pub fn initial_animation(self) -> Path {
+        match self {
+            Self::Auto | Self::Live => Path::A,
+            _ => Path::C,
+        }
+    }
 
     pub fn command(self) -> &'static str {
         match self {
@@ -110,6 +166,7 @@ impl Mode {
             Self::Weather => "effects_weather",
             Self::Auto => "effects_auto",
             Self::Live => "effects_ab",
+            Self::WeatherAuto => "weather_auto",
         }
     }
 
@@ -119,6 +176,7 @@ impl Mode {
             Self::Weather => &ARMS[..4],
             Self::Auto => LOCAL,
             Self::Live => LIVE,
+            Self::WeatherAuto => WEATHER_LOCAL,
         }
     }
 
@@ -150,6 +208,7 @@ impl Mode {
             self.arms()[index]
         };
         Some(Window {
+            mode: self,
             slot,
             age_us: us % (SLOT_MS * 1000),
             arm,
@@ -160,6 +219,7 @@ impl Mode {
 
 #[derive(Clone, Copy)]
 pub struct Window {
+    mode: Mode,
     pub slot: usize,
     pub age_us: u64,
     pub arm: Arm,
@@ -168,32 +228,46 @@ pub struct Window {
 
 impl Window {
     pub fn menu(self) -> bool {
+        match self.comparison {
+            Arm::Control => self.mode == Mode::Auto,
+            Arm::DemandMenu | Arm::RowsMenu | Arm::DemandRowsMenu | Arm::NoHudAnimations => true,
+            _ => false,
+        }
+    }
+
+    pub fn snow(self) -> bool {
         matches!(
             self.comparison,
-            Arm::Control
-                | Arm::DemandMenu
-                | Arm::RowsMenu
-                | Arm::DemandRowsMenu
-                | Arm::NoHudAnimations
+            Arm::WrapSnow | Arm::FogSnow | Arm::WrapFogSnow | Arm::ClearSnow
         )
     }
 
-    pub fn optimized(self) -> bool {
-        matches!(
-            self.comparison,
-            Arm::Rows | Arm::RowsMenu | Arm::NoHudAnimations
-        ) || matches!(
-            self.arm,
-            Arm::Demand | Arm::DemandMenu | Arm::DemandRows | Arm::DemandRowsMenu
-        )
+    fn path(self, reference: Path, candidate: Path) -> Path {
+        if self.arm == Arm::All {
+            reference
+        } else {
+            candidate
+        }
     }
 
-    pub fn rows(self) -> bool {
-        self.comparison == Arm::NoHudAnimations
-            || matches!(
-                self.arm,
-                Arm::Rows | Arm::RowsMenu | Arm::DemandRows | Arm::DemandRowsMenu
-            )
+    pub fn animation(self) -> Path {
+        match self.comparison {
+            Arm::Demand | Arm::DemandMenu => self.path(Path::A, Path::B),
+            Arm::Rows | Arm::RowsMenu => self.path(Path::B, Path::C),
+            Arm::DemandRows | Arm::DemandRowsMenu => self.path(Path::A, Path::C),
+            Arm::NoHudAnimations => Path::C,
+            _ => self.mode.initial_animation(),
+        }
+    }
+
+    pub fn weather(self) -> Path {
+        match self.comparison {
+            Arm::WrapRain | Arm::WrapSnow => self.path(Path::A, Path::B),
+            Arm::FogRain | Arm::FogSnow => self.path(Path::B, Path::C),
+            Arm::WrapFogRain | Arm::WrapFogSnow => self.path(Path::A, Path::C),
+            Arm::ClearRain | Arm::ClearSnow => Path::C,
+            _ => Path::A,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -211,8 +285,12 @@ mod tests {
 
     #[test]
     fn balanced_adjacent_pairs_and_exact_duration() {
-        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120, 232, 120]) {
+        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120, 232, 120, 288]) {
             assert_eq!(mode.seconds(), seconds);
+            assert_eq!(
+                mode.local(),
+                matches!(mode.command(), "effects_auto" | "weather_auto")
+            );
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
             assert!(mode.window(LEAD_MS * 1000 - 1).is_none());
             assert!(at(mode.slots()).is_none());
@@ -220,7 +298,10 @@ mod tests {
                 let mut order = [0, 0];
                 for slot in (0..mode.slots()).step_by(2) {
                     let (a, b) = (at(slot).unwrap(), at(slot + 1).unwrap());
-                    assert_eq!((a.comparison, a.menu()), (b.comparison, b.menu()));
+                    assert_eq!(
+                        (a.comparison, a.menu(), a.snow()),
+                        (b.comparison, b.menu(), b.snow())
+                    );
                     let pair = [a.arm, b.arm];
                     assert_eq!(pair.iter().filter(|&&a| a == Arm::All).count(), 1);
                     if let Some(pos) = pair.iter().position(|&a| a == arm) {
@@ -233,15 +314,32 @@ mod tests {
     }
 
     #[test]
-    fn animated_atlas_paths_are_paired_in_the_same_scene() {
+    fn only_the_selected_effect_changes_in_each_pair() {
+        use Path::*;
+        let atlas_pairs = [
+            (A, A, true),
+            (A, B, true),
+            (A, B, false),
+            (B, C, true),
+            (B, C, false),
+            (A, C, true),
+            (A, C, false),
+            (C, C, true),
+        ];
+        let live_pairs = [(A, A, false), (A, B, false), (B, C, false), (A, C, false)];
+        let weather_pairs = [
+            (A, A, false),
+            (A, B, false),
+            (A, B, true),
+            (B, C, false),
+            (B, C, true),
+            (A, C, false),
+            (A, C, true),
+            (C, C, false),
+            (C, C, true),
+            (A, A, false),
+        ];
         for mode in Mode::ALL {
-            let path = |w: Window| match (w.optimized(), w.rows()) {
-                (false, false) => 'A',
-                (true, false) => 'B',
-                (true, true) => 'C',
-                _ => panic!("rows without demand tracking"),
-            };
-            let mut pairs = Vec::new();
             for slot in (0..mode.slots()).step_by(2) {
                 let at = |i: usize| mode.window((LEAD_MS + i as u64 * SLOT_MS) * 1000).unwrap();
                 let (first, second) = (at(slot), at(slot + 1));
@@ -251,40 +349,27 @@ mod tests {
                     (second, first)
                 };
                 assert_eq!(base.comparison, test.arm);
-                if matches!(mode, Mode::Effects | Mode::Weather) {
-                    assert_eq!((path(base), path(test)), ('A', 'A'));
-                } else if slot < mode.arms().len() * 2 {
-                    pairs.push((
-                        path(base),
-                        path(test),
-                        mode == Mode::Auto && test.menu(),
-                        test.arm == Arm::NoHudAnimations,
-                    ));
-                }
-            }
-            if mode == Mode::Auto {
+                let i = mode.arms().iter().position(|&arm| arm == test.arm).unwrap();
+                let atlas = match mode {
+                    Mode::Auto => atlas_pairs[i],
+                    Mode::Live => live_pairs[i],
+                    Mode::WeatherAuto if test.arm == Arm::DemandRowsMenu => (A, C, true),
+                    _ => (C, C, false),
+                };
+                let weather = if mode == Mode::WeatherAuto {
+                    weather_pairs[i]
+                } else {
+                    (A, A, false)
+                };
+                assert_eq!((base.animation(), test.animation(), test.menu()), atlas);
+                assert_eq!((base.weather(), test.weather(), test.snow()), weather);
                 assert_eq!(
-                    pairs,
-                    [
-                        ('A', 'A', true, false),
-                        ('A', 'B', true, false),
-                        ('A', 'B', false, false),
-                        ('B', 'C', true, false),
-                        ('B', 'C', false, false),
-                        ('A', 'C', true, false),
-                        ('A', 'C', false, false),
-                        ('C', 'C', true, true),
-                    ]
+                    test.arm == Arm::NoHudAnimations,
+                    mode == Mode::Auto && i == 7
                 );
-            } else if mode == Mode::Live {
                 assert_eq!(
-                    pairs,
-                    [
-                        ('A', 'A', false, false),
-                        ('A', 'B', false, false),
-                        ('B', 'C', false, false),
-                        ('A', 'C', false, false),
-                    ]
+                    matches!(test.arm, Arm::ClearRain | Arm::ClearSnow),
+                    mode == Mode::WeatherAuto && matches!(i, 7 | 8)
                 );
             }
         }
