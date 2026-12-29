@@ -46,6 +46,7 @@ impl Layouts {
 
 pub(in crate::renderer::legacy) struct Atlas<'a> {
     pub image: &'a mut dx::TileImage,
+    pub deferred: Option<&'a mut crate::renderer::legacy::atlas::Deferred>,
     pub layouts: &'a mut Layouts,
 }
 
@@ -98,6 +99,14 @@ impl Atlas<'_> {
                 continue;
             }
             let uv = quad.each_ref().map(|v| v.uv);
+            if let Some(deferred) = self.deferred.as_deref_mut()
+                && let Some(rect) = self.image.mob_face_rect(uv)
+                && deferred.read(self.image, rect).is_err()
+            {
+                // Keep the face with its normal blend state on a failed read.
+                complete = false;
+                continue;
+            }
             match self.image.mob_face_tracked(uv, &mut stamp) {
                 Some((empty, binary, opaque)) => {
                     if empty {

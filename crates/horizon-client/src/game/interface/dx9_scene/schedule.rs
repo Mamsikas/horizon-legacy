@@ -1,9 +1,8 @@
 //! Paired windows use elapsed time, never a fixed count of rendered frames.
-//! Each comparison gets its own adjacent reference, twice in each order.
+//! Each comparison gets its own adjacent reference, equally often in each order.
 pub const LEAD_MS: u64 = 8_000;
 pub const SLOT_MS: u64 = 3_500;
 pub const SETTLE_MS: u64 = 500;
-const ROUNDS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Arm {
@@ -38,6 +37,8 @@ pub enum Arm {
     WrapFogSnow,
     ClearRain,
     ClearSnow,
+    Lazy,
+    LazyMenu,
 }
 
 impl Arm {
@@ -73,6 +74,8 @@ impl Arm {
             Self::WrapFogSnow => "snow_c_vs_a",
             Self::ClearRain => "clear_rain",
             Self::ClearSnow => "clear_snow",
+            Self::Lazy => "lazy",
+            Self::LazyMenu => "lazy_menu",
         }
     }
 }
@@ -108,6 +111,9 @@ const LOCAL: &[Arm] = &[
     Arm::NoHudAnimations,
 ];
 const LIVE: &[Arm] = &[Arm::Control, Arm::Demand, Arm::Rows, Arm::DemandRows];
+// Keep the selected upload path (C) throughout. Only the timing of the
+// CPU pixel work changes. Repeat the pairs to resolve sub-millisecond costs.
+const ATLAS_LOCAL: &[Arm] = &[Arm::Control, Arm::Lazy, Arm::LazyMenu];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
@@ -138,19 +144,25 @@ pub enum Mode {
     Auto,
     Live,
     WeatherAuto,
+    AtlasAuto,
 }
 
 impl Mode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Effects,
         Self::Weather,
         Self::Auto,
         Self::Live,
         Self::WeatherAuto,
+        Self::AtlasAuto,
     ];
 
     pub fn local(self) -> bool {
-        matches!(self, Self::Auto | Self::WeatherAuto)
+        self.dry() || self == Self::WeatherAuto
+    }
+
+    pub fn dry(self) -> bool {
+        matches!(self, Self::Auto | Self::AtlasAuto)
     }
 
     pub fn initial_animation(self) -> Path {
@@ -167,6 +179,7 @@ impl Mode {
             Self::Auto => "effects_auto",
             Self::Live => "effects_ab",
             Self::WeatherAuto => "weather_auto",
+            Self::AtlasAuto => "atlas_auto",
         }
     }
 
@@ -177,11 +190,13 @@ impl Mode {
             Self::Auto => LOCAL,
             Self::Live => LIVE,
             Self::WeatherAuto => WEATHER_LOCAL,
+            Self::AtlasAuto => ATLAS_LOCAL,
         }
     }
 
     pub fn slots(self) -> usize {
-        self.arms().len() * ROUNDS * 2
+        let rounds = if self == Self::AtlasAuto { 8 } else { 4 };
+        self.arms().len() * rounds * 2
     }
 
     pub fn seconds(self) -> u32 {
@@ -230,7 +245,11 @@ impl Window {
     pub fn menu(self) -> bool {
         match self.comparison {
             Arm::Control => self.mode == Mode::Auto,
-            Arm::DemandMenu | Arm::RowsMenu | Arm::DemandRowsMenu | Arm::NoHudAnimations => true,
+            Arm::DemandMenu
+            | Arm::RowsMenu
+            | Arm::DemandRowsMenu
+            | Arm::NoHudAnimations
+            | Arm::LazyMenu => true,
             _ => false,
         }
     }
@@ -260,13 +279,18 @@ impl Window {
         }
     }
 
+    pub fn lazy(self) -> bool {
+        matches!(self.arm, Arm::Lazy | Arm::LazyMenu)
+    }
+
     pub fn weather(self) -> Path {
         match self.comparison {
             Arm::WrapRain | Arm::WrapSnow => self.path(Path::A, Path::B),
             Arm::FogRain | Arm::FogSnow => self.path(Path::B, Path::C),
             Arm::WrapFogRain | Arm::WrapFogSnow => self.path(Path::A, Path::C),
             Arm::ClearRain | Arm::ClearSnow => Path::C,
-            _ => Path::A,
+            _ if self.mode == Mode::WeatherAuto => Path::A,
+            _ => Path::B,
         }
     }
 
@@ -285,11 +309,14 @@ mod tests {
 
     #[test]
     fn balanced_adjacent_pairs_and_exact_duration() {
-        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120, 232, 120, 288]) {
+        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120, 232, 120, 288, 176]) {
             assert_eq!(mode.seconds(), seconds);
             assert_eq!(
                 mode.local(),
-                matches!(mode.command(), "effects_auto" | "weather_auto")
+                matches!(
+                    mode.command(),
+                    "effects_auto" | "weather_auto" | "atlas_auto"
+                )
             );
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
             assert!(mode.window(LEAD_MS * 1000 - 1).is_none());
@@ -308,7 +335,8 @@ mod tests {
                         order[pos] += 1;
                     }
                 }
-                assert_eq!(order, [2, 2], "{}", arm.name());
+                let each = if mode == Mode::AtlasAuto { 4 } else { 2 };
+                assert_eq!(order, [each, each], "{}", arm.name());
             }
         }
     }
@@ -354,15 +382,18 @@ mod tests {
                     Mode::Auto => atlas_pairs[i],
                     Mode::Live => live_pairs[i],
                     Mode::WeatherAuto if test.arm == Arm::DemandRowsMenu => (A, C, true),
+                    Mode::AtlasAuto => (C, C, i == 2),
                     _ => (C, C, false),
                 };
                 let weather = if mode == Mode::WeatherAuto {
                     weather_pairs[i]
                 } else {
-                    (A, A, false)
+                    (B, B, false)
                 };
                 assert_eq!((base.animation(), test.animation(), test.menu()), atlas);
                 assert_eq!((base.weather(), test.weather(), test.snow()), weather);
+                assert!(!base.lazy());
+                assert_eq!(test.lazy(), mode == Mode::AtlasAuto && i != 0);
                 assert_eq!(
                     test.arm == Arm::NoHudAnimations,
                     mode == Mode::Auto && i == 7

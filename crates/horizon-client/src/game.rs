@@ -9149,6 +9149,7 @@ impl Game<'_> {
                         t.optimized(),
                         t.rows(),
                         t.skip_hud_animations(),
+                        t.lazy(),
                     );
                 }
                 let result = consume(renderer, &frame);

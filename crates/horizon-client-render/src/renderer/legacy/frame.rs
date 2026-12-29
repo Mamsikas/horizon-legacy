@@ -607,8 +607,12 @@ impl Renderer {
         }
         if animate && !self.skip_hud_sprites {
             let start = self.begin_effect();
-            self.hud
-                .animate(frame.ticks, self.effect_stats.as_mut(), self.demand_uploads)?;
+            self.hud.animate(
+                frame.ticks,
+                self.effect_stats.as_mut(),
+                self.demand_uploads,
+                self.lazy_hud,
+            )?;
             self.end_effect(start, |stats, us, _| {
                 stats.hud_anim_us = us;
                 stats.anim_us += us;

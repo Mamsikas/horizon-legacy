@@ -2,6 +2,8 @@ use super::*;
 use std::cell::{Ref, RefCell};
 mod beam;
 mod changes;
+mod deferred;
+pub(super) use deferred::Deferred;
 mod usage;
 use changes::Region;
 use usage::Usage;
@@ -312,7 +314,8 @@ fn sprite_mips(pixels: &[u8], settings: crate::mipmap::Settings) -> Vec<crate::m
 pub(super) struct Pixels {
     pub width: u32,
     pub height: u32,
-    image: dx::TileImage,
+    image: RefCell<dx::TileImage>,
+    deferred: RefCell<Deferred>,
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
     beams: RefCell<beam::Sprites>,
@@ -384,7 +387,8 @@ struct CompactSlots {
 /// belong to the layout they were built for.
 #[derive(Clone, Copy)]
 pub(super) struct PixelView<'a> {
-    image: &'a dx::TileImage,
+    image: &'a RefCell<dx::TileImage>,
+    deferred: &'a RefCell<Deferred>,
     layout: &'a RefCell<PixelPages>,
     compact: Option<&'a RefCell<PixelPages>>,
     beams: &'a RefCell<beam::Sprites>,
@@ -605,37 +609,11 @@ impl PixelPages {
     // Register the same cell-local rectangles produced by TileImage::patch,
     // including adjacent seam copies. Model windows retain full updates.
     fn register_animation(&mut self, image: &dx::TileImage, rect: [u32; 4]) {
-        let [x, y, w, h] = rect;
-        if w == 0
-            || h == 0
-            || x.checked_add(w).is_none_or(|end| end > image.width)
-            || y.checked_add(h).is_none_or(|end| end > image.height)
-        {
-            return;
-        }
-        let range = |start: u32, len: u32, extent: u32| {
-            start.saturating_sub(image.padding) / image.tile
-                ..=(start + len - 1)
-                    .saturating_add(image.padding)
-                    .min(extent - 1)
-                    / image.tile
-        };
-        for row in range(y, h, image.height) {
-            for col in range(x, w, image.width) {
-                let id = (row * image.columns + col) as usize;
-                if let Some(region) = Region::changed(
-                    id,
-                    image.tile,
-                    image.padding,
-                    [image.width, image.height],
-                    rect,
-                ) {
-                    self.usage[id]
-                        .get_or_insert_with(Default::default)
-                        .register(region);
-                }
-            }
-        }
+        animation_regions(image, rect, |id, region| {
+            self.usage[id]
+                .get_or_insert_with(Default::default)
+                .register(region);
+        });
     }
 
     fn place(&mut self, image: &dx::TileImage, id: usize) -> Option<(usize, u32, u32)> {
@@ -711,29 +689,79 @@ fn sprite_region(rect: &Rect, width: u32, height: u32) -> [u32; 4] {
     [x, y, w, h]
 }
 
+fn animation_regions(image: &dx::TileImage, rect: [u32; 4], mut visit: impl FnMut(usize, Region)) {
+    let [x, y, w, h] = rect;
+    if w == 0
+        || h == 0
+        || x.checked_add(w).is_none_or(|end| end > image.width)
+        || y.checked_add(h).is_none_or(|end| end > image.height)
+    {
+        return;
+    }
+    let range = |start: u32, len: u32, extent: u32| {
+        start.saturating_sub(image.padding) / image.tile
+            ..=(start + len - 1)
+                .saturating_add(image.padding)
+                .min(extent - 1)
+                / image.tile
+    };
+    for row in range(y, h, image.height) {
+        for col in range(x, w, image.width) {
+            let id = (row * image.columns + col) as usize;
+            if let Some(region) = Region::changed(
+                id,
+                image.tile,
+                image.padding,
+                [image.width, image.height],
+                rect,
+            ) {
+                visit(id, region);
+            }
+        }
+    }
+}
+
 impl Hud {
     pub(super) fn animate(
         &mut self,
         ticks: u64,
         mut stats: Option<&mut EffectStats>,
         demand: bool,
+        lazy: bool,
     ) -> Result<()> {
-        for (rect, animation, previous) in &mut self.sprite_animations {
+        let atlas = &mut self.atlas;
+        if lazy {
+            atlas
+                .deferred
+                .get_mut()
+                .init(ticks, atlas.image.get_mut(), &self.sprite_animations);
+        }
+        for (index, (rect, animation, previous)) in self.sprite_animations.iter_mut().enumerate() {
+            if atlas.deferred.get_mut().waiting(index, previous, lazy) {
+                continue;
+            }
             let blend = animation.blend(ticks);
             let state = (blend.frame, blend.next, blend.millis);
             if state == *previous {
                 continue;
             }
-            let [x, y, w, h] = sprite_region(rect, self.atlas.width, self.atlas.height);
-            let mut pixels = animation.resized_pixels(blend.frame, w, h);
-            if blend.millis != 0 {
-                let next = animation.resized_pixels(blend.next, w, h);
-                let t = blend.millis;
-                for (a, b) in pixels.iter_mut().zip(next) {
-                    *a = ((u32::from(*a) * (1000 - t) + u32::from(b) * t + 500) / 1000) as u8;
-                }
+            // Write the first frame eagerly. Sparse placement and cached UV
+            // plans must see newly present tiles before their first lookup.
+            if lazy
+                && previous.0 != usize::MAX
+                && atlas.deferred.get_mut().schedule(
+                    atlas.image.get_mut(),
+                    index,
+                    atlas.main.get_mut(),
+                    atlas.entities.as_mut().map(RefCell::get_mut),
+                    atlas.beams.get_mut(),
+                )
+            {
+                continue;
             }
-            self.atlas.patch_sprite([x, y, w, h], &pixels, demand)?;
+            let [x, y, w, h] = sprite_region(rect, atlas.width, atlas.height);
+            let pixels = deferred::pixels(animation, blend, w, h);
+            atlas.patch_sprite([x, y, w, h], &pixels, demand)?;
             *previous = state;
             if let Some(stats) = &mut stats {
                 stats.hud_anim_updates += 1;
@@ -815,7 +843,8 @@ impl Pixels {
         Ok(Self {
             width,
             height,
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
             main,
             entities: None,
             beams: Default::default(),
@@ -827,6 +856,7 @@ impl Pixels {
     pub fn view(&self) -> PixelView<'_> {
         PixelView {
             image: &self.image,
+            deferred: &self.deferred,
             layout: &self.main,
             compact: None,
             beams: &self.beams,
@@ -836,6 +866,7 @@ impl Pixels {
     pub fn entity_view(&self) -> Option<PixelView<'_>> {
         Some(PixelView {
             image: &self.image,
+            deferred: &self.deferred,
             layout: &self.main,
             compact: Some(self.entities.as_ref()?),
             beams: &self.beams,
@@ -854,7 +885,7 @@ impl Pixels {
     }
 
     pub fn enable_entity_page(&mut self) -> Result<()> {
-        let mut pages = PixelPages::new(&self.image, ENTITY_PAGE_SIDE, true)?;
+        let mut pages = PixelPages::new(self.image.get_mut(), ENTITY_PAGE_SIDE, true)?;
         for (id, usage) in self.main.get_mut().usage.iter().enumerate() {
             if let Some(usage) = usage {
                 pages.usage[id] = Some(Box::new(usage.empty_copy()));
@@ -874,7 +905,7 @@ impl Pixels {
                 .compact
                 .as_mut()
                 .unwrap()
-                .begin_frame(self.image.cell());
+                .begin_frame(self.image.get_mut().cell());
         }
     }
 
@@ -896,7 +927,8 @@ impl Pixels {
     }
 
     pub fn cpu_bytes(&self) -> usize {
-        self.image.bytes()
+        self.image.borrow().bytes()
+            + self.deferred.borrow().bytes()
             + self.entity_faces.borrow().bytes()
             + self.entity_uv.borrow().bytes()
             + self.main.borrow().cpu_bytes()
@@ -915,7 +947,9 @@ impl Pixels {
     }
 
     pub fn patch(&mut self, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-        for id in self.image.patch(x, y, width, height, rgba)? {
+        let image = self.image.get_mut();
+        self.deferred.get_mut().read(image, [x, y, width, height])?;
+        for id in image.patch(x, y, width, height, rgba)? {
             self.main.get_mut().queue(id);
             if let Some(pages) = &mut self.entities {
                 pages.get_mut().queue(id);
@@ -926,6 +960,7 @@ impl Pixels {
     }
 
     pub(super) fn start_upload_stats(&mut self, active: bool, rows: bool) {
+        self.deferred.get_mut().begin(active);
         self.main.get_mut().row_copies = rows;
         self.main.get_mut().stats = active.then(UploadStats::default);
         if let Some(p) = &mut self.entities {
@@ -935,6 +970,7 @@ impl Pixels {
     }
 
     pub(super) fn finish_upload_stats(&mut self, out: &mut EffectStats) {
+        self.deferred.get_mut().finish(out);
         let a = self.main.get_mut().stats.take().unwrap_or_default();
         let b = self
             .entities
@@ -962,13 +998,13 @@ impl Pixels {
         let [x, y, w, h] = rect;
         // CPU image, alpha coverage, beams and virtual model windows all
         // continue seeing the exact same texels as a full update.
+        let image = self.image.get_mut();
         let changed = if self.main.get_mut().row_copies {
-            self.image.patch_rows(x, y, w, h, rgba)?
+            image.patch_rows(x, y, w, h, rgba)?
         } else {
-            self.image.patch(x, y, w, h, rgba)?
+            image.patch(x, y, w, h, rgba)?
         };
         for id in changed {
-            let image = &self.image;
             let change = (image.cell() <= 130)
                 .then(|| {
                     Region::changed(
@@ -991,13 +1027,18 @@ impl Pixels {
 
     pub(super) fn mob_coverage(&mut self) -> frame::mob_faces::Atlas<'_> {
         frame::mob_faces::Atlas {
-            image: &mut self.image,
+            image: self.image.get_mut(),
+            deferred: self
+                .deferred
+                .get_mut()
+                .active()
+                .then(|| self.deferred.get_mut()),
             layouts: &mut self.entity_faces.get_mut().layouts,
         }
     }
 
     pub fn revision(&self) -> u64 {
-        self.image.presence_revision()
+        self.image.borrow().presence_revision()
     }
 
     pub fn polygon(&self, input: &[dx::Vertex], emit: impl FnMut(usize, &[dx::Vertex])) {
@@ -1049,9 +1090,13 @@ impl<'a> PixelView<'a> {
     ) -> Result<Option<(usize, u32)>> {
         // Beam geometry passes an absolute right edge, weather passes a span.
         let [u0, v0, u1, h] = rect;
-        self.beams
-            .borrow_mut()
-            .prepare(self.image, device, [u0, v0, u1 - u0, h], false)
+        self.beams.borrow_mut().prepare(
+            &mut self.image.borrow_mut(),
+            &mut self.deferred.borrow_mut(),
+            device,
+            [u0, v0, u1 - u0, h],
+            false,
+        )
     }
 
     pub fn weather_texture(
@@ -1059,9 +1104,13 @@ impl<'a> PixelView<'a> {
         device: &mut dx::Device,
         rect: [f32; 4],
     ) -> Result<Option<(usize, u32)>> {
-        self.beams
-            .borrow_mut()
-            .prepare(self.image, device, rect, true)
+        self.beams.borrow_mut().prepare(
+            &mut self.image.borrow_mut(),
+            &mut self.deferred.borrow_mut(),
+            device,
+            rect,
+            true,
+        )
     }
 
     pub fn prepare(self, device: &mut dx::Device) -> Result<()> {
@@ -1082,6 +1131,13 @@ impl<'a> PixelView<'a> {
         }
         let mut scratch = Vec::new();
         let side = s.side;
+        let image = &mut *self.image.borrow_mut();
+        let mut deferred = self.deferred.borrow_mut();
+        if deferred.active() {
+            for &id in &s.pending {
+                deferred.upload(image, id, s.region[id])?;
+            }
+        }
         let start = s.stats.as_ref().map(|_| std::time::Instant::now());
         // Remove only after all writes succeed; device-loss recovery may retry.
         for i in 0..s.pending.len() {
@@ -1100,15 +1156,15 @@ impl<'a> PixelView<'a> {
                 };
                 s.pages[page] = Some(texture);
             }
-            let cell = self.image.cell();
+            let cell = image.cell();
             let area = s.region[id].map_or([0, 0, cell, cell], Region::xywh);
             let data = if s.row_copies
                 && s.region[id].is_some()
-                && self.image.raw_region(id, area, &mut scratch)
+                && image.raw_region(id, area, &mut scratch)
             {
                 scratch.as_slice()
             } else {
-                self.image.decode(id, &mut scratch)?;
+                image.decode(id, &mut scratch)?;
                 match s.region[id] {
                     Some(r) => r.pack(cell, &mut scratch),
                     None => scratch.as_slice(),
@@ -1244,7 +1300,7 @@ impl<'a> PixelView<'a> {
         }
         let mut main = self.layout.borrow_mut();
         let mut compact = self.compact.map(RefCell::borrow_mut);
-        let image = self.image;
+        let image = &*self.image.borrow();
         let (start, end) = tile_bounds(image, input);
         if start != end
             && let Some((id, origin)) = model_window(image, start, input)
@@ -1413,7 +1469,8 @@ mod tests {
                 beams: Default::default(),
                 entity_faces: Default::default(),
                 entity_uv: Default::default(),
-                image,
+                image: RefCell::new(image),
+                deferred: Default::default(),
             }
         }
     }
@@ -1576,16 +1633,16 @@ mod tests {
             sprite_animations: vec![(sprite, clip, (usize::MAX, 0, 0))],
         };
         let mut stats = EffectStats::default();
-        hud.animate(1, Some(&mut stats), true).unwrap();
-        hud.animate(1, Some(&mut stats), true).unwrap();
+        hud.animate(1, Some(&mut stats), true, false).unwrap();
+        hud.animate(1, Some(&mut stats), true, false).unwrap();
         assert_eq!(stats.hud_anim_updates, 1);
-        let pixel = |x, y| hud.atlas.image.copy_rect([x, y, 1, 1]).unwrap();
+        let pixel = |x, y| hud.atlas.image.borrow().copy_rect([x, y, 1, 1]).unwrap();
         assert_eq!(pixel(24, 2), [0, 0, 50, 255]);
         assert_eq!(pixel(27, 5), [3, 3, 50, 255]);
         assert_eq!(pixel(4, 4), [255; 4]);
-        hud.animate(2, None, true).unwrap();
+        hud.animate(2, None, true, false).unwrap();
         assert_eq!(
-            hud.atlas.image.copy_rect([24, 2, 1, 1]).unwrap(),
+            hud.atlas.image.borrow().copy_rect([24, 2, 1, 1]).unwrap(),
             [0, 0, 99, 255]
         );
     }
@@ -1686,7 +1743,8 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
         };
         let view = pixels.view();
         let quad = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|uv| Vertex {
@@ -1895,7 +1953,8 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
         };
         let view = pixels.entity_view().unwrap();
         for (left, right, pieces) in [(1., 7., 1), (6., 12., 2), (10., 14., 1), (26., 30., 0)] {
@@ -1945,7 +2004,8 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
         };
         let quad = |left, right| {
             [[left, 0.13], [right, 0.13], [right, 0.52], [left, 0.52]].map(|uv| dx::Vertex {
@@ -1998,7 +2058,8 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
         };
         let quad = [[6.0, 2.0], [10.0, 2.0], [10.0, 6.0], [6.0, 6.0]].map(|[x, y]| dx::Vertex {
             pos: [x, y, 0.0],

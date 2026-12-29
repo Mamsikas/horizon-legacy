@@ -894,6 +894,14 @@ impl Game<'_> {
                 )));
                 return;
             }
+            if mode == super::dx9_scene::schedule::Mode::AtlasAuto
+                && !self.settings.horizon.animated_textures
+            {
+                self.notify(lines::error(
+                    "Enable Animated Textures before running atlas_auto",
+                ));
+                return;
+            }
             self.refresh_creative_tabs();
         }
         let options = StartOptions {

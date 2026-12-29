@@ -66,7 +66,8 @@ const FIELDS: &str = concat!(
     "optimized,synthetic,menu,snow_scene,hud_uploads,hud_bytes,compact_uploads,compact_bytes,",
     "deferred,partial,atlas_upload_us,terrain_anim_us,hud_anim_us,terrain_bytes,",
     "rows,dirty_pages,dirty_page_bytes,dirty_bounds_bytes,catchups,tracked,pinned,",
-    "wrap_weather,weather_fog,weather_wrapped,weather_fallback,weather_program"
+    "wrap_weather,weather_fog,weather_wrapped,weather_fallback,weather_program,",
+    "lazy,hud_late_updates,hud_late_us,hud_deferred"
 );
 
 fn us(ms: f32) -> u64 {
@@ -106,7 +107,7 @@ impl Trial {
     }
 
     pub fn with_menu(&self) -> bool {
-        self.window.map_or(self.mode == Mode::Auto, Window::menu)
+        self.window.map_or(self.mode.dry(), Window::menu)
     }
 
     // A clear comparison keeps the same animation and weather paths. Only
@@ -114,7 +115,7 @@ impl Trial {
     pub(super) fn scene_arm(&self) -> Arm {
         match self.arm() {
             Arm::ClearRain | Arm::ClearSnow => Arm::NoWeather,
-            _ if self.mode == Mode::Auto => Arm::NoWeather,
+            _ if self.mode.dry() => Arm::NoWeather,
             arm => arm,
         }
     }
@@ -150,8 +151,13 @@ impl Trial {
         self.animation() == Path::C
     }
 
+    pub fn lazy(&self) -> bool {
+        self.window.is_some_and(Window::lazy)
+    }
+
     pub fn wrap_weather(&self) -> bool {
-        self.window.is_some_and(|w| w.weather() != Path::A)
+        self.window
+            .map_or(self.mode != Mode::WeatherAuto, |w| w.weather() != Path::A)
     }
 
     pub fn weather_fog(&self) -> bool {
@@ -274,6 +280,10 @@ impl Trial {
             d.weather_wrapped,
             d.weather_fallback,
             d.weather_program,
+            self.lazy() as u64,
+            d.hud_late_updates,
+            d.hud_late_us,
+            d.hud_deferred,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

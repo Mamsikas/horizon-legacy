@@ -155,9 +155,9 @@ impl Renderer {
             );
         }
     }
-    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool) {
+    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool, lazy: bool) {
         if let Self::D3d9(renderer) = self {
-            renderer.stage_animation_trial(demand, rows, skip_hud);
+            renderer.stage_animation_trial(demand, rows, skip_hud, lazy);
         }
     }
     pub fn finish_effects(&mut self) -> legacy::EffectStats {

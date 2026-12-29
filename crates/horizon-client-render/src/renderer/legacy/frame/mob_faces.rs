@@ -229,6 +229,7 @@ mod tests {
                 Some(fog(start)),
                 fog_available,
                 Atlas {
+                    deferred: None,
                     image: &mut test_image(),
                     layouts: &mut Layouts::default(),
                 },
@@ -250,6 +251,7 @@ mod tests {
                 Some(fog(2.)),
                 true,
                 Atlas {
+                    deferred: None,
                     image: &mut test_image(),
                     layouts: &mut Layouts::default(),
                 },
@@ -332,6 +334,7 @@ mod tests {
                 None,
                 false,
                 Atlas {
+                    deferred: None,
                     image: &mut image,
                     layouts: &mut layouts,
                 },
@@ -355,6 +358,7 @@ mod tests {
                 Some(fog(start)),
                 true,
                 Atlas {
+                    deferred: None,
                     image: &mut test_image(),
                     layouts: &mut Layouts::default(),
                 },
@@ -437,6 +441,7 @@ mod tests {
                 Some(fog(10.)),
                 true,
                 Atlas {
+                    deferred: None,
                     image: &mut image,
                     layouts: &mut layouts,
                 },
@@ -481,6 +486,7 @@ mod tests {
                     Some(fog(start)),
                     true,
                     Atlas {
+                        deferred: None,
                         image: &mut image,
                         layouts: &mut layouts,
                     },
@@ -521,6 +527,7 @@ mod tests {
                 Some(fog(5.)),
                 true,
                 Atlas {
+                    deferred: None,
                     image,
                     layouts: &mut layouts,
                 },
@@ -580,6 +587,7 @@ mod tests {
                         Some(fog(start)),
                         true,
                         Atlas {
+                            deferred: None,
                             image: &mut image,
                             layouts: &mut layouts,
                         },

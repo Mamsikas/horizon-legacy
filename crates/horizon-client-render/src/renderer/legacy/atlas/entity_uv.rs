@@ -71,13 +71,13 @@ impl UvCache {
             ^ uv[2][1].rotate_left(19);
         let slot =
             &mut self.slots[(hash.wrapping_mul(0x9e37_79b9) >> (32 - ENTRIES.ilog2())) as usize];
+        let image = &*pixels.image.borrow();
         if slot.as_ref().is_none_or(|entry| entry.uv != uv) {
             *slot = Some(Entry {
                 uv,
-                plan: Plan::build(pixels.image, quad),
+                plan: Plan::build(image, quad),
             });
         }
-        let image = pixels.image;
         let plan = &slot.as_ref().unwrap().plan;
         if matches!(plan, Plan::Live) {
             pixels.polygon_tiles(quad, emit);
@@ -202,7 +202,8 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
         }
     }
 

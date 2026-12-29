@@ -43,7 +43,8 @@ impl Sprites {
 
     pub(super) fn prepare(
         &mut self,
-        image: &dx::TileImage,
+        image: &mut dx::TileImage,
+        deferred: &mut Deferred,
         device: &mut dx::Device,
         rect: [f32; 4],
         both_axes: bool,
@@ -83,6 +84,7 @@ impl Sprites {
         };
         let sprite = &mut self.entries[index];
         if sprite.dirty {
+            deferred.read(image, rect)?;
             let result = (|| device.texture(w, h, 1, &image.copy_rect(rect)?))();
             match result {
                 Ok(texture) => sprite.texture = Some(texture),

@@ -36,15 +36,16 @@ impl legacy::Renderer {
         self.weather_fog = weather_fog;
     }
 
-    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool) {
+    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool, lazy: bool) {
         self.demand_uploads = demand;
         self.row_copies = rows;
         self.skip_hud_sprites = skip_hud;
+        self.lazy_hud = lazy;
     }
 
     pub fn finish_effects(&mut self) -> EffectStats {
-        self.stage_animation_trial(true, true, false);
-        self.wrap_weather = false;
+        self.stage_animation_trial(true, true, false, false);
+        self.wrap_weather = true;
         self.weather_fog = false;
         self.skip_gui = false;
         self.skip_animations = false;
