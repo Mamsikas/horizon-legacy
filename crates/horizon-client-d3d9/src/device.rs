@@ -388,6 +388,17 @@ pub struct WalkSubmit {
     pub bind: std::time::Duration,
     pub up: std::time::Duration,
     pub up_calls: u64,
+    pub new_main_up: std::time::Duration,
+    pub new_main_up_calls: u64,
+    new_main_pages: Vec<usize>,
+}
+
+impl WalkSubmit {
+    // Track only pages allocated during this dynamic submission. The atlas
+    // owns each texture for the pass. No COM reference survives the draw.
+    pub fn watch_main_page(&mut self, page: &Texture) {
+        self.new_main_pages.push(page.raw.as_raw() as usize);
+    }
 }
 
 /// Render-thread wall times for one immutable terrain upload. A slow driver
@@ -2968,8 +2979,18 @@ impl Device {
             )
         };
         if let (Some(start), Some(walk)) = (start, &mut self.walk_submit) {
-            walk.up += start.elapsed();
+            let elapsed = start.elapsed();
+            walk.up += elapsed;
             walk.up_calls += 1;
+            if let Some(index) = walk
+                .new_main_pages
+                .iter()
+                .position(|&id| id == self.state_cache.textures[0])
+            {
+                walk.new_main_pages.swap_remove(index);
+                walk.new_main_up += elapsed;
+                walk.new_main_up_calls += 1;
+            }
         }
         // DX9 clears stream zero and the IB after DrawIndexedPrimitiveUP.
         // Force both bindings to be restored by the next buffered draw.

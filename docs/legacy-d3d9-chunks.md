@@ -1,5 +1,98 @@
 # TZ 6 · DX9 server walks
 
+## Walk 25 · Patch the shared DX9 atlas by row
+
+| Command | CPU pixel updates |
+| --- | --- |
+| `/profiler start client walk_base` | Walk 24 with the scalar tile loop |
+| `/profiler start client walk_rows` | Clip to touched spans and skip unchanged cells |
+
+Run Rows then Base on GMA3150 at two chunks. Start each from a fresh
+client, take the same path to the start and wait about 30 s there after
+joining. Both Walk 24 recordings had about 32–33 s from join to capture.
+Use the same settings and view. Start recording, stand 10 s, walk with
+the usual pause, stand 10 s and use `/profiler stop`. Save both logs and
+profiles. Both arms use Feed and Repeat on SWVP. HWVP keeps Coalesce.
+The experiment does not require a fresh atlas or a manual camera turn.
+
+The GUI patches stage took 3.20 and 3.09 s across the interior five-second
+blocks in Walk 24 (two blocks trimmed at each end). It includes updates
+to the shared HUD and entity atlas, even with terrain animation off.
+B clips each update to the affected cell rows, copies their intersections
+and replicates clamped edges, including the partial final tile. Exact byte
+equality can suppress a dirty notification on an already present cell.
+First writes still change presence, even if fully transparent. Preserve
+previously queued writes, dependent model windows, beam invalidation,
+upload order and physical page policy. No new persistent pixel cache.
+
+Schema 25 has 44 client and 306 DX9 fields.
+
+- `hud_patch_us` and `hud_patch_cycles` cover both CPU update loops.
+  `hud_animation_us` is the nested HUD animation loop. `hud_patch_n`
+  and `hud_patch_bytes` describe frame-provided patches only. Compare
+  `hud_animation_n` and `hud_animation_bytes` separately. These exclude
+  hardware uploads and the later texture budget check.
+- `atlas_dirty_n` counts returned IDs including dependent windows before
+  deduplication or checking physical placement. `atlas_unchanged_n` counts
+  native cells skipped in B. See `tile_bytes` for actual tile submissions.
+- `new_main_up_n` and `new_main_up_us` count the first attempted
+  DrawIndexedPrimitiveUP with each newly allocated main page in the same
+  measured dynamic pass. This is a subset of `dynamic_up_us`. A buffered
+  draw or use in a later pass may go unobserved. Compare initial page
+  counts, compact state, uploads, long frames and total frame cycles.
+  These clocks measure host elapsed time, including possible waits.
+
+## Walk 24 results
+
+`d06c255531`, Atom N455 / GMA3150, two chunks, SWVP, exclusive 1024×600.
+Base then Feed, 744.40 and 744.50 blocks. Moving FPS before filtering
+was 19.99 → 19.86 with 21 → 23 frames over 100 ms. Both installed 1,975
+staged sections with zero stale results. The Walk 19 paired background
+filter removes [42,73) from [0,744) in both walks.
+
+| Paired moving intervals | Base | Feed |
+| --- | ---: | ---: |
+| FPS | 20.24 | 20.15 |
+| p95 / p99 frame, ms | 74.60 / 91.82 | 75.48 / 89.88 |
+| Worst frame, ms | 153.15 | 196.11 |
+| Frames over 100 ms / total excess, ms | 12 / 119.60 | 11 / 161.04 |
+| Frame thread cycles/frame, millions | 77.05 | 76.76 |
+| Staged sections | 1,881 | 1,881 |
+| Mean staged wait before admission, ms | 36.09 | 19.66 |
+| Mean admission to CPU delivery, ms | 43.00 | 47.80 |
+| Mean / max staged backlog to CPU, ms | 79.09 / 498.48 | 67.46 / 282.71 |
+| Staged over 100 / 250 ms | 524 / 47 | 427 / 4 |
+| Complete immediate VB samples | 1,368 | 1,328 |
+| Mean / max backlog to immediate VB, ms | 67.07 / 500.58 | 61.72 / 232.09 |
+| Synchronous updates / max delivery, ms | 249 / 379.01 | 258 / 810.90 |
+| Peak sampled upload reservations, MiB | 1.45 | 3.50 |
+| Peak CPU terrain mesh storage, MiB | 35.13 | 35.42 |
+
+Keep Feed for further SWVP testing. Across 89 opportunities B submitted
+73 extra sections in seven frames and installed all 73. Total additional
+submission time was 4.18 ms with a 0.78 ms peak. Neither sends nor
+completions coincided with a frame over 100 ms. The VB sample excludes
+partial or hidden uploads and includes both kinds of delivery. The
+longest B synchronous update spent 810.37 ms waiting for admission at
+block 351.7 during repeated edits. Its frame took 34.81 ms. Feed only
+acts on new geometry. Both queues drained. RSS started at 515 / 614 MiB
+and peaked at 718 / 749 MiB across the entire recordings.
+
+Load differed. At [480,500) both installed 46 staged sections, including
+eight extra sends in B. This interval accounted for 39 of A's 47 staged
+deliveries above 250 ms. Excluding it gives 71.78 → 67.03 ms mean staged
+delivery and 8 → 4 above 250 ms. B had no extra sends in [656,704).
+One pair supports a latency trial but cannot establish an FPS gain.
+
+Both worst frames had zero synchronous updates or staged installations.
+A at 225.8 blocks allocated a 4 MiB main page (7.39 ms) and spent
+34.57 ms in dynamic UP draws. B allocated its page earlier at 36.2
+blocks. At 241.7 blocks B recorded 57.41 ms of tile packing within
+77.16 ms of dynamic submission, with only 37.31 million thread cycles
+for that entire submission. An interruption is possible. Both compact
+layouts were already managed on entry, with 34 / 48 occupied slots and
+3 / 2 main pages. The first UP draw was not isolated in this capture.
+
 ## Walk 24 · Feed the DX9 worker during bursts of edits
 
 | Command | Admission after the normal automatic time stop |

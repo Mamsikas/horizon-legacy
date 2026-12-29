@@ -1432,14 +1432,15 @@ mod tests {
             "walk_coalesce",
             "walk_bounds",
             "walk_repeat",
+            "walk_feed",
         ] {
             assert!(!accepts(&format!("profiler start client {retired}")));
         }
         let line = "profiler start client walk_";
         let (_, suggestions) = tree.client_suggestions(&tree.parse(line, &reg), line.len(), &reg);
         let names: Vec<_> = suggestions.into_iter().map(|s| s.text).collect();
-        assert_eq!(names, ["walk_base", "walk_feed"]);
-        for mode in ["walk_base", "walk_feed", "gpu_detail"] {
+        assert_eq!(names, ["walk_base", "walk_rows"]);
+        for mode in ["walk_base", "walk_rows", "gpu_detail"] {
             assert!(accepts(&format!("profiler start client {mode}")));
         }
         for suffix in 'a'..='l' {

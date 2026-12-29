@@ -595,6 +595,17 @@ sample!(
     feed_installed_n,
     feed_pipeline_us,
     feed_pipeline_max_us,
+    hud_patch_us,
+    hud_patch_cycles,
+    hud_patch_n,
+    hud_patch_bytes,
+    hud_animation_us,
+    hud_animation_n,
+    hud_animation_bytes,
+    atlas_dirty_n,
+    atlas_unchanged_n,
+    new_main_up_n,
+    new_main_up_us,
 );
 
 impl Sample {
@@ -715,9 +726,13 @@ impl Renderer {
         }
         crate::renderer::DX9_WALK_ACTIVE.set(active);
         self.device.walk_submit = None;
-        self.hud
-            .atlas
-            .set_walk_pages(active.then_some(true), active, active, active);
+        self.hud.atlas.set_walk_pages(
+            active.then_some(true),
+            active,
+            active,
+            active,
+            arm == Some(ChunkArm::Rows),
+        );
         self.chunks.latency = Latency::default();
         self.chunks.hidden = HiddenSet::default();
         self.chunks.route_origin = None;
@@ -725,7 +740,7 @@ impl Renderer {
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.inputs = Default::default();
         self.chunks.check_inputs = active && self.device.caps.software_vertices;
-        self.chunks.feed = arm == Some(ChunkArm::Feed);
+        self.chunks.feed = active && self.device.caps.software_vertices;
         self.chunks.run = arm.map(|_| {
             // Sample once, before the walk. No memory queries in the draw loop.
             let caps = &self.device.caps;
@@ -772,6 +787,7 @@ impl Renderer {
         let copy_bounds = self.chunks.run.as_ref().is_some_and(|r| r.copy_bounds);
         let check_inputs = self.chunks.check_inputs;
         let feed = self.chunks.feed;
+        let patch_rows = self.hud.atlas.walk_rows();
         let feed_divisor = mesh::FEED_DIVISOR;
         let input_limit = mesh::INPUT_LIMIT;
         let input_slots = mesh::INPUT_SLOTS;
@@ -786,7 +802,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} patch_rows={patch_rows} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,

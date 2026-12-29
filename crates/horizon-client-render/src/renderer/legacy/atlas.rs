@@ -322,11 +322,14 @@ struct WalkPages {
     direct: bool,
     grouped: bool,
     sparse: bool,
+    rows: bool,
     frame: RefCell<PageFrame>,
 }
 
 #[derive(Default)]
 struct PageFrame {
+    dirty: u64,
+    unchanged: u64,
     page_new_n: u64,
     page_new_bytes: u64,
     page_new: Duration,
@@ -702,6 +705,7 @@ impl Pixels {
         grouped: bool,
         sparse: bool,
         stream: bool,
+        rows: bool,
     ) {
         // Leave live pages alone on stop, including one that needs a Reset
         // restore. Changing policy must never invalidate a resident item's UV.
@@ -715,6 +719,7 @@ impl Pixels {
                 direct,
                 grouped,
                 sparse,
+                rows,
                 frame: RefCell::default(),
             })
         });
@@ -722,6 +727,10 @@ impl Pixels {
             pages.get_mut().walk = walk.clone();
         }
         self.main.get_mut().walk = walk;
+    }
+
+    pub(super) fn walk_rows(&self) -> bool {
+        self.main.borrow().walk.as_ref().is_some_and(|w| w.rows)
     }
 
     pub(super) fn streamed_layout(&self) -> bool {
@@ -773,6 +782,8 @@ impl Pixels {
             return;
         };
         let frame = walk.frame.take();
+        out.atlas_dirty_n += frame.dirty;
+        out.atlas_unchanged_n += frame.unchanged;
         out.page_new_n += frame.page_new_n;
         out.page_new_bytes += frame.page_new_bytes;
         out.page_new_us += chunks::us(frame.page_new);
@@ -993,8 +1004,22 @@ impl Pixels {
     }
 
     pub fn patch(&mut self, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-        for id in self.image.patch(x, y, width, height, rgba)? {
-            self.main.get_mut().queue(id);
+        let main = self.main.get_mut();
+        let dirty = if let Some(walk) = &main.walk {
+            let (dirty, unchanged) = if walk.rows {
+                self.image.patch_rows([x, y, width, height], rgba)?
+            } else {
+                (self.image.patch(x, y, width, height, rgba)?, 0)
+            };
+            let mut frame = walk.frame.borrow_mut();
+            frame.dirty += dirty.len() as u64;
+            frame.unchanged += unchanged as u64;
+            dirty
+        } else {
+            self.image.patch(x, y, width, height, rgba)?
+        };
+        for id in dirty {
+            main.queue(id);
             if let Some(pages) = &mut self.entities {
                 pages.get_mut().queue(id);
             }
@@ -1208,6 +1233,9 @@ impl<'a> PixelView<'a> {
                     blank.resize(bytes as usize, 0);
                     device.texture(side, side, 1, &blank)
                 })?;
+                if !compact && let Some(calls) = &mut device.walk_submit {
+                    calls.watch_main_page(&texture);
+                }
                 s.pages[page] = Some(texture);
             }
             let mut count = s.row_run(i, cell, max_run);
@@ -1675,9 +1703,9 @@ mod tests {
             )
         };
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(false), false, false, false);
+        atlas.set_walk_pages(Some(false), false, false, false, false);
         assert_eq!(direct(&atlas), (false, true));
-        atlas.set_walk_pages(Some(true), true, false, false);
+        atlas.set_walk_pages(Some(true), true, false, false, false);
         assert_eq!(direct(&atlas), (true, true));
         assert_eq!(direct(&plain), (false, true));
         {
@@ -1715,7 +1743,7 @@ mod tests {
         );
         assert_eq!((sample.tile_rect_n, sample.main_rect_peak), (1, 1));
         assert_eq!(sample.pixel_prepare_us, 14);
-        atlas.set_walk_pages(None, false, false, false);
+        atlas.set_walk_pages(None, false, false, false, false);
         assert!(!atlas.main.get_mut().direct_init());
     }
 

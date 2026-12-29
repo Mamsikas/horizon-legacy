@@ -253,8 +253,27 @@ impl TileImage {
         h: u32,
         rgba: &[u8],
     ) -> Result<Vec<usize>, String> {
+        Ok(self.patch_impl::<false>([x, y, w, h], rgba)?.0)
+    }
+
+    /// Walk 25. Return dirty tile IDs and the count of unchanged native
+    /// cells. The first write to an empty cell still changes its presence,
+    /// including a fully transparent write.
+    pub fn patch_rows(
+        &mut self,
+        rect: [u32; 4],
+        rgba: &[u8],
+    ) -> Result<(Vec<usize>, usize), String> {
+        self.patch_impl::<true>(rect, rgba)
+    }
+
+    fn patch_impl<const ROWS: bool>(
+        &mut self,
+        [x, y, w, h]: [u32; 4],
+        rgba: &[u8],
+    ) -> Result<(Vec<usize>, usize), String> {
         if w == 0 || h == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         if x.checked_add(w).is_none_or(|n| n > self.width)
             || y.checked_add(h).is_none_or(|n| n > self.height)
@@ -262,6 +281,7 @@ impl TileImage {
         {
             return Err("D3D9 tiled patch outside atlas".into());
         }
+        let mut unchanged = 0;
         let mut dirty = Vec::new();
         let cell = self.cell();
         for py in y.saturating_sub(self.padding) / self.tile
@@ -271,7 +291,8 @@ impl TileImage {
                 ..=((x + w - 1 + self.padding).min(self.width - 1) / self.tile)
             {
                 let id = (py * self.columns + px) as usize;
-                if matches!(self.tiles[id], Tile::Empty) {
+                let empty = matches!(self.tiles[id], Tile::Empty);
+                if empty {
                     self.presence_revision = self.presence_revision.wrapping_add(1);
                 }
                 if !matches!(self.tiles[id], Tile::Raw(_)) {
@@ -282,22 +303,41 @@ impl TileImage {
                 let Tile::Raw(raw) = &mut self.tiles[id] else {
                     unreachable!()
                 };
-                for cy in 0..cell {
-                    let sy = (i64::from(py * self.tile + cy) - i64::from(self.padding))
-                        .clamp(0, i64::from(self.height - 1)) as u32;
-                    if sy < y || sy >= y + h {
+                if ROWS {
+                    let changed = patch_cell(
+                        raw,
+                        cell,
+                        [
+                            i64::from(px * self.tile) - i64::from(self.padding),
+                            i64::from(py * self.tile) - i64::from(self.padding),
+                        ],
+                        [self.width, self.height],
+                        [x, y, w, h],
+                        rgba,
+                    );
+                    if !changed && !empty {
+                        unchanged += 1;
                         continue;
                     }
-                    for cx in 0..cell {
-                        let sx = (i64::from(px * self.tile + cx) - i64::from(self.padding))
-                            .clamp(0, i64::from(self.width - 1))
+                } else {
+                    for cy in 0..cell {
+                        let sy = (i64::from(py * self.tile + cy) - i64::from(self.padding))
+                            .clamp(0, i64::from(self.height - 1))
                             as u32;
-                        if sx < x || sx >= x + w {
+                        if sy < y || sy >= y + h {
                             continue;
                         }
-                        let src = (((sy - y) * w + sx - x) * 4) as usize;
-                        let dst = ((cy * cell + cx) * 4) as usize;
-                        raw[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                        for cx in 0..cell {
+                            let sx = (i64::from(px * self.tile + cx) - i64::from(self.padding))
+                                .clamp(0, i64::from(self.width - 1))
+                                as u32;
+                            if sx < x || sx >= x + w {
+                                continue;
+                            }
+                            let src = (((sy - y) * w + sx - x) * 4) as usize;
+                            let dst = ((cy * cell + cx) * 4) as usize;
+                            raw[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                        }
                     }
                 }
                 dirty.push(id);
@@ -317,9 +357,71 @@ impl TileImage {
                 }
             }
         }
-        Ok(dirty)
+        Ok((dirty, unchanged))
     }
 }
+
+// Coordinates in a physical cell, including its gutters. A patch touching
+// the image edge also owns every repeated texel beyond that edge, including
+// the unused tail of a partially filled final cell.
+fn patch_cell(
+    raw: &mut [u8],
+    cell: u32,
+    [ox, oy]: [i64; 2],
+    [width, height]: [u32; 2],
+    [x, y, w, h]: [u32; 4],
+    rgba: &[u8],
+) -> bool {
+    let extent = |origin: i64, lo: u32, hi: u32, size: u32| {
+        let begin = if lo == 0 {
+            0
+        } else {
+            (i64::from(lo) - origin).max(0)
+        };
+        let end = if hi == size {
+            i64::from(cell)
+        } else {
+            (i64::from(hi) - origin).min(i64::from(cell))
+        };
+        begin..end
+    };
+    let xs = extent(ox, x, x + w, width);
+    let ys = extent(oy, y, y + h, height);
+    if xs.is_empty() || ys.is_empty() {
+        return false;
+    }
+    let left = (ox + xs.start).max(0);
+    let right = (ox + xs.end).min(i64::from(width));
+    let src_x = (left - i64::from(x)) as usize * 4;
+    let dst_x = xs.start as usize * 4;
+    let prefix = (left - ox - xs.start) as usize * 4;
+    let len = (right - left) as usize * 4;
+    let span = (xs.end - xs.start) as usize * 4;
+    let mut changed = false;
+    for cy in ys {
+        let sy = (oy + cy).clamp(0, i64::from(height) - 1) - i64::from(y);
+        let from = sy as usize * w as usize * 4 + src_x;
+        let to = cy as usize * cell as usize * 4 + dst_x;
+        let src = &rgba[from..from + len];
+        let dst = &mut raw[to..to + span];
+        let (before, rest) = dst.split_at_mut(prefix);
+        let (middle, after) = rest.split_at_mut(len);
+        if changed || middle != src {
+            middle.copy_from_slice(src);
+            changed = true;
+        }
+        for (edge, pixel) in [(before, &src[..4]), (after, &src[len - 4..])] {
+            for texel in edge.chunks_exact_mut(4) {
+                if changed || texel != pixel {
+                    texel.copy_from_slice(pixel);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +536,61 @@ mod tests {
                 source[at..at + (pw * 4) as usize].copy_from_slice(&patch[..(pw * 4) as usize]);
             }
             check(&image, &source);
+        }
+    }
+    #[test]
+    fn row_patches_preserve_native_cells_windows_and_clamped_seams() {
+        // Compare against the original scalar path, including repeated
+        // writes, sparse cells and windows whose source spans tile seams.
+        for (width, height, tile) in [(1, 1, 4), (9, 7, 4), (8, 8, 4), (7, 9, 3)] {
+            for pad in 0..=tile {
+                let source = vec![0; (width * height * 4) as usize];
+                let mut a = TileImage::new(&source, width, height, tile, pad).unwrap();
+                let mut b = TileImage::new(&source, width, height, tile, pad).unwrap();
+                let window = [tile - 1, tile - 1, 2, 2];
+                a.register_window(window);
+                b.register_window(window);
+                let rects = [
+                    [0, 0, 1, 1],
+                    [0, 0, width, height],
+                    [width - 1, 0, 1, height],
+                    [0, height - 1, width, 1],
+                    [0, 0, 1, height],
+                    [0, 0, width, 1],
+                    [width / 2, height / 2, 1, 1],
+                ];
+                for (i, [x, y, w, h]) in rects.into_iter().enumerate() {
+                    let rgba: Vec<u8> = (0..w * h * 4)
+                        .map(|n| (i * (n as usize + 1)) as u8)
+                        .collect();
+                    let old: Vec<_> = (0..b.len())
+                        .map(|id| {
+                            let mut pixels = Vec::new();
+                            b.decode(id, &mut pixels).unwrap();
+                            (b.present(id), pixels)
+                        })
+                        .collect();
+                    let all = a.patch(x, y, w, h, &rgba).unwrap();
+                    let (dirty, _) = b.patch_rows([x, y, w, h], &rgba).unwrap();
+                    assert_eq!(a.presence_revision(), b.presence_revision());
+                    assert!(dirty.iter().all(|id| all.contains(id)));
+                    for (id, (present, prev)) in old.into_iter().enumerate() {
+                        let (mut reference, mut actual) = (Vec::new(), Vec::new());
+                        a.decode(id, &mut reference).unwrap();
+                        b.decode(id, &mut actual).unwrap();
+                        assert_eq!(a.present(id), b.present(id));
+                        assert_eq!(reference, actual);
+                        if prev != actual || present != b.present(id) {
+                            assert!(dirty.contains(&id));
+                        }
+                    }
+                    let (again, skipped) = b.patch_rows([x, y, w, h], &rgba).unwrap();
+                    assert!(again.is_empty() && skipped != 0);
+                }
+                assert!(b.patch_rows([width, 0, 1, 1], &[0; 4]).is_err());
+                assert!(b.patch_rows([0, 0, 1, 1], &[0; 3]).is_err());
+                assert_eq!(b.patch_rows([0, 0, 0, 1], &[]).unwrap(), (vec![], 0));
+            }
         }
     }
 }

@@ -582,11 +582,21 @@ impl Renderer {
             self.sprites.animate(&mut self.device, frame.ticks)?;
         }
         self.stamp("sprite animation", &mut clock);
+        let patch_start = self
+            .chunks
+            .frame
+            .as_ref()
+            .map(|_| (Instant::now(), dx::thread_cycles()));
         for patch in &frame.hud.patches {
+            if let Some(sample) = &mut self.chunks.frame {
+                sample.hud_patch_n += 1;
+                sample.hud_patch_bytes += patch.rgba.len() as u64;
+            }
             self.hud
                 .atlas
                 .patch(patch.x, patch.y, patch.width, patch.height, &patch.rgba)?;
         }
+        let anim_start = patch_start.map(|_| Instant::now());
         for (rect, animation, old) in &mut self.hud.sprite_animations {
             let selected = animation.frame(frame.ticks);
             if old.0 == selected {
@@ -594,8 +604,22 @@ impl Renderer {
             }
             let (x, y) = rect.texels((self.hud.atlas.width, self.hud.atlas.height));
             let pixels = animation.resized_pixels(selected, rect.w, rect.h);
+            if let Some(sample) = &mut self.chunks.frame {
+                sample.hud_animation_n += 1;
+                sample.hud_animation_bytes += pixels.len() as u64;
+            }
             self.hud.atlas.patch(x, y, rect.w, rect.h, &pixels)?;
             *old = (selected, 0, 0);
+        }
+        if let (Some(sample), Some((start, cycles)), Some(animation)) =
+            (&mut self.chunks.frame, patch_start, anim_start)
+        {
+            let end = Instant::now();
+            sample.hud_patch_us += chunks::us(end.duration_since(start));
+            sample.hud_animation_us += chunks::us(end.duration_since(animation));
+            sample.hud_patch_cycles += cycles
+                .and_then(|c| dx::thread_cycles()?.checked_sub(c))
+                .unwrap_or(0);
         }
         let mut texture_bytes = self.texture_bytes();
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
@@ -1656,6 +1680,8 @@ impl Renderer {
                 sample.dynamic_bind_us += chunks::us(calls.bind);
                 sample.dynamic_up_us += chunks::us(calls.up);
                 sample.dynamic_up_n += calls.up_calls;
+                sample.new_main_up_n += calls.new_main_up_calls;
+                sample.new_main_up_us += chunks::us(calls.new_main_up);
             }
             sample.dynamic_vertices += input.len() as u64;
         }
