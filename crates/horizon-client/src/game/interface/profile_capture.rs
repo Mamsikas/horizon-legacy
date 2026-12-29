@@ -1424,21 +1424,27 @@ mod tests {
         }
         assert!(accepts("profiler start client"));
         assert!(accepts("profiler stop client"));
-        for retired in ["walk_pages", "walk_reuse", "walk_decode"] {
+        for retired in [
+            "walk_pages",
+            "walk_reuse",
+            "walk_decode",
+            "walk_pool",
+            "walk_coalesce",
+        ] {
             assert!(!accepts(&format!("profiler start client {retired}")));
         }
         let line = "profiler start client walk_";
         let (_, suggestions) = tree.client_suggestions(&tree.parse(line, &reg), line.len(), &reg);
         let names: Vec<_> = suggestions.into_iter().map(|s| s.text).collect();
-        assert_eq!(names, ["walk_coalesce", "walk_pool"]);
-        for mode in ["walk_coalesce", "walk_pool", "gpu_detail"] {
+        assert_eq!(names, ["walk_base", "walk_bounds"]);
+        for mode in ["walk_base", "walk_bounds", "gpu_detail"] {
             assert!(accepts(&format!("profiler start client {mode}")));
         }
         for suffix in 'a'..='l' {
             assert!(!accepts(&format!("profiler start client chunks_{suffix}")));
         }
         assert!(accepts("profiler stop"));
-        assert!(!accepts("profiler start server walk_pool"));
+        assert!(!accepts("profiler start server walk_base"));
     }
 
     fn chat_request(line: &str) -> std::result::Result<request::Parsed, String> {

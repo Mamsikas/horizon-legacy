@@ -49,6 +49,35 @@ fn quantize(vertices: &[Vertex]) -> Bounds {
     [lo, hi].map(|p| p.to_array().map(|v| (v as i16 + 64) as u8))
 }
 
+// Keep XYZ together through both the reduction and outward rounding.
+// Vec3A floor/ceil use packed operations on the Win7 SSE2 baseline.
+fn quantize_fast(vertices: &[Vertex]) -> Bounds {
+    use glam::{BVec3A, Vec3A};
+    let mut lo = Vec3A::INFINITY;
+    let mut hi = Vec3A::NEG_INFINITY;
+    let mut valid = BVec3A::TRUE;
+    for vertex in vertices {
+        let p = Vec3A::from_array(vertex.pos);
+        // A later min or max can otherwise hide an earlier NaN.
+        valid &= p.is_finite_mask();
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let lo = lo * 8.;
+    let hi = hi * 8.;
+    if !(valid & lo.cmpge(Vec3A::splat(-64.)) & hi.cmple(Vec3A::splat(191.))).all() {
+        return UNKNOWN;
+    }
+    // Round before biasing. At 2^23, f32 has unit spacing, so adding
+    // an integer in 0..=255 stores it exactly in the low byte. This
+    // avoids six scalar saturating float conversions per child.
+    [lo.floor(), hi.ceil()].map(|p| {
+        (p + Vec3A::splat(8_388_608. + 64.))
+            .to_array()
+            .map(|v| v.to_bits() as u8)
+    })
+}
+
 #[inline]
 fn rejected(bounds: Bounds, outside: &mut impl FnMut([Vec3; 2]) -> bool) -> bool {
     bounds[0][0] <= bounds[1][0]
@@ -98,6 +127,19 @@ impl SolidEdges {
     }
 
     pub fn append(&mut self, vertices: &[Vertex]) -> EdgeGroups {
+        self.append_with(vertices, quantize)
+    }
+
+    /// Walk 22 SWVP candidate. Keep the exact same partitions and budgets.
+    pub fn append_fast(&mut self, vertices: &[Vertex]) -> EdgeGroups {
+        self.append_with(vertices, quantize_fast)
+    }
+
+    fn append_with(
+        &mut self,
+        vertices: &[Vertex],
+        measure: impl Fn(&[Vertex]) -> Bounds,
+    ) -> EdgeGroups {
         if vertices.len() < 2 * MIN_WIDTH || !vertices.len().is_multiple_of(4) {
             return EdgeGroups::default();
         }
@@ -118,7 +160,7 @@ impl SolidEdges {
             let mut parent = [[255; 3], [0; 3]];
             let mut valid = true;
             for (child, part) in children.iter_mut().zip(group.chunks(width / 4)) {
-                *child = quantize(part);
+                *child = measure(part);
                 valid &= *child != UNKNOWN;
                 for axis in 0..3 {
                     parent[0][axis] = parent[0][axis].min(child[0][axis]);
@@ -232,6 +274,60 @@ mod tests {
             color: 0,
             light: [0.; 2],
             uv: [0.; 2],
+        }
+    }
+
+    #[test]
+    fn packed_edges_match_scalar_around_every_grid_plane() {
+        let mut vertices = [vertex(0.); 8];
+        for grid in -65..=192 {
+            let x = grid as f32 / 8.;
+            for value in [x.next_down(), x, x.next_up()] {
+                for axis in 0..3 {
+                    vertices.fill(vertex(0.));
+                    vertices[3].pos[axis] = value;
+                    assert_eq!(quantize_fast(&vertices), quantize(&vertices));
+                    let repeated = vertices[3];
+                    vertices.fill(repeated);
+                    assert_eq!(quantize_fast(&vertices), quantize(&vertices));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_edges_match_scalar_for_partial_invalid_and_full_sections() {
+        let mut reference = SolidEdges::default();
+        let mut packed = SolidEdges::default();
+        let mut seed = 1_u32;
+        for size in [60, 64, 68, 127, 196, 4092, 4100]
+            .into_iter()
+            .chain([8192; 10])
+        {
+            let mut vertices = vec![vertex(0.); size];
+            for v in &mut vertices {
+                for p in &mut v.pos {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *p = (seed as f32 / u32::MAX as f32) * 31. - 8.;
+                }
+            }
+            for (i, x) in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+                -f32::MAX,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                vertices[8 * i].pos[i % 3] = x;
+            }
+            let a = reference.append(&vertices);
+            let b = packed.append_fast(&vertices);
+            assert_eq!((a.first, a.count, a.shift), (b.first, b.count, b.shift));
+            assert_eq!(packed.children, reference.children);
+            assert_eq!(packed.boxes, reference.boxes);
         }
     }
 

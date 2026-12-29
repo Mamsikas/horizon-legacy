@@ -1,20 +1,125 @@
 # TZ 6 · DX9 server walks
 
-## Walk 21 · Coalesce offscreen replacements
+## Walk 22 · Prepare SWVP Solid bounds during the vertex copy
 
-| Command | Synchronous updates |
+| Command | GMA3150 path |
 | --- | --- |
-| `/profiler start client walk_pool` | Walk 20 Pool |
-| `/profiler start client walk_coalesce` | Pool with offscreen VB coalescing |
+| `/profiler start client walk_base` | Walk 21 Pool, independent scans |
+| `/profiler start client walk_bounds` | Same policy, combined copy and bounds, packed edge boxes |
 
-Use a fresh client per walk. Start on GT 310M at nine effective chunks
-(Pool then Coalesce) and GMA3150 at two (Coalesce then Pool). Keep cave
-culling on. Check the worker, capture settings, yaw and effective radius.
-Hold for 10 s, walk the same route and pause at the same landmark. On
-reaching the finish, immediately turn around in place, hold for 2 s,
-turn back and hold for 10 s before `/profiler stop`. Analyze the turn
-separately using relative position and yaw. Save the log for each run.
-Leave HD 4570 for confirmation if the change helps.
+Run Base then Bounds on GMA3150 at two effective chunks, with a fresh
+client each time. Keep the same view and settings, including side
+culling. Hold 10 s, walk the usual route with the usual pause, hold
+10 s at the finish, then `/profiler stop`. No manual turn. Save both
+profiles and logs. Both commands use Coalesce on HWVP, so this pair
+only tests SWVP. Ordinary play stays unchanged.
+
+The candidate leaves face planes and edge boxes in section space. It
+rounds XYZ together when building the latter. It translates each vertex
+once and measures the values being copied into the output. Both levels
+share the scan even when a fine interval crosses a coarse boundary. The
+coarse ranges still get first claim on the same 128 slots. When neither
+level fits, the bucket still receives bounds for that packet. No change
+to visibility tests, TS, worker limits, submission order or edits.
+
+Check schema 22 and `copy_bounds` false then true. Compare
+`staged_solid_build_ns` and `sync_solid_build_ns` separately per Solid
+vertex, using sums over matched segments. These nested wall times cover
+packet preparation after atlas grouping through the last cluster,
+including faces, edge boxes and translation. Staged timings are reported
+at accepted installation and can include worker descheduling. Do not
+add them to the encompassing conversion times or to frame time.
+Check conversion, section latency, frame tails on arrival and edit
+frames, total cycles, RSS and idle controls. On the earlier Intel A,
+164 frames with staged installations after block 50 averaged 69.6 ms
+versus 49.4 ms overall and accounted for 52 of 116 frames over 75 ms.
+This association motivates testing both conversion paths.
+
+## Walk 21 results · reverse order and Radeon
+
+Same build, dry, exclusive 1366×768 at nine chunks. GT 310M ran B
+then A, HD 4570 A then B. Both reached 7,281 staged installations
+per full walk. Apply the Walk 19 paired background filter. On NVIDIA
+use [0,747) except [271,290). On Radeon use [0,746) except [12,40),
+[47,70), [83,101), [219,244), [370,402), [686,700) and [739,746).
+
+| Moving metric, Pool → Coalesce | GT 310M | HD 4570 |
+| --- | ---: | ---: |
+| FPS, all moving frames | 110.50 → 110.27 | 81.04 → 80.67 |
+| FPS, paired clean distances below | 110.07 → 109.80 | 81.24 → 80.74 |
+| p95 frame, ms | 14.63 → 14.38 | 19.96 → 20.01 |
+| p99 frame, ms | 18.57 → 18.10 | 23.88 → 24.00 |
+| Worst frame, ms | 76.39 → 32.65 | 37.57 → 41.29 |
+| Frames over 25 / 50 ms | 22 / 2 → 7 / 0 | 59 / 0 → 57 / 0 |
+| Staged installations | 7,121 → 7,121 | 5,731 → 5,678 |
+| Mean staged delivery, ms | 11.50 → 12.09 | 21.95 → 20.79 |
+| Synchronous replacements | 2,227 → 2,110 | 1,153 → 1,194 |
+| Direct VB uploads | 1,466 → 733 | 966 → 351 |
+| Direct VB traffic, MiB | 494.62 → 231.55 | 350.20 → 99.14 |
+| Total VB traffic, MiB | 1,323.87 → 1,086.35 | 998.01 → 745.85 |
+| VB cycles, millions | 4,589 → 4,211 | 3,050 → 2,651 |
+| Total VB wall time, s | 6.57 → 5.13 | 1.82 → 1.39 |
+| Present wall time, s | 9.03 → 11.34 | 2.38 → 2.14 |
+| Frame thread cycles/frame, millions | 21.90 → 21.76 | 25.05 → 25.16 |
+
+NVIDIA repeated the p95/p99 improvement. The two long A frames spent
+65.4 and 68.5 ms in Present. VB locks fell from 3.71 to 2.54 s, but
+VB plus Present grew from 1.00 to 1.05 ms/frame. On Radeon, this sum
+fell from 0.452 to 0.384 ms/frame while Solid, Entity and TS together
+rose from 2.87 to 2.95 ms/frame. The longest frames in both arms
+included ordinary demand near block 521. Peak RSS grew by 33 / 40 MiB
+with a starting difference of 40 / 44 MiB. No terrain evictions.
+
+Keep Coalesce as an HWVP candidate for the lower cost of VB updates.
+Neither an average FPS gain nor elimination of rare stalls is established.
+No urgent deferred returns across either full pair. Check sudden turns
+automatically and repeat the small Radeon loss at final validation.
+Use Pool on SWVP.
+
+## Walk 21 results · first pairs
+
+`a974aff3f6`, dry, same settings within each pair. A is Pool and B
+Coalesce. GT 310M ran A then B at nine effective chunks (HWVP), GMA3150
+B then A at two (SWVP). No deliberate camera turn in these recordings.
+Use Walk 19 filtering for background load. On NVIDIA, exclude [154,168)
+and omit the return segment −120 < relative X < −104 on both walks. B
+reversed by 2.873 blocks at +132.136 s. Subtract the 5.746 extra blocks
+from subsequent path length and stop both at 747. On Intel, omit [421,448)
+and stop both at 744. The second Intel comparison additionally excludes
+[0,50), before the first B eligibility test, to show sensitivity to the
+early CPU burst. It is part of the same pair.
+
+| Moving metric A → B | GT 310M | GMA3150 | GMA3150 after 50 |
+| --- | ---: | ---: | ---: |
+| FPS | 110.84 → 111.81 | 19.97 → 19.75 | 20.25 → 20.26 |
+| p95 frame, ms | 14.91 → 14.20 | 74.85 → 77.17 | 73.64 → 74.08 |
+| p99 frame, ms | 19.53 → 18.16 | 94.39 → 98.89 | 91.49 → 87.56 |
+| Worst frame, ms | 29.53 → 55.75 | 111.26 → 168.32 | 111.26 → 129.31 |
+| Frames over 50 ms (Intel over 100) | 0 → 1 | 10 → 26 | 10 → 7 |
+| Staged installations | 6,947 → 6,947 | 1,888 → 1,889 | 1,751 → 1,752 |
+| Mean staged delivery, ms | 12.51 → 12.11 | 82.32 → 81.53 | 82.25 → 80.48 |
+| Synchronous replacements | 2,013 → 2,322 | 370 → 257 | 370 → 257 |
+| Total VB uploads, MiB | 1,289.76 → 1,032.36 | 376.77 → 328.47 | 359.72 → 308.45 |
+| Frame thread cycles/frame, millions | 21.49 → 21.47 | 77.92 → 78.63 | 76.82 → 77.17 |
+
+310M deferred 877 writes on the shared route. 757 revisions (271.72 MiB)
+were superseded and 120 prefetched. VB time fell 7.16 → 4.98 s, including
+4.24 → 2.49 s in locks. Present increased 9.96 → 10.63 s. Frames over
+20 ms fell 130 → 84, but >33 ms rose 0 → 4. None of the four had a
+deferred return. The worst B frame spent 41.25 ms in the lock for a
+32,160-byte ordinary arrival. Idle start / end were 110.36 → 110.35 /
+91.10 → 89.99 FPS.
+
+GMA had 19 long frames at blocks 31.9–49.2 before any synchronous
+conversion in B. A streamed Ogg opened around +15 s, with the process
+using 1.72–1.96 logical CPUs in seconds 15–20. This is a correlation.
+The first coalescing check was at 54.58 blocks and the first deferral
+at 111.35. Full-motion B avoided 29 of 51 writes (14.48 of 19.99 MiB).
+One pair gives no clear SWVP benefit. Both devices prefetched all
+remaining deferred versions and had zero urgent deferred returns during
+the full captures. A camera turn remains untested.
+
+### Walk 21 policy
 
 Both arms use the Walk 20 Pool rule on HWVP. SWVP has no index pages.
 Both install the current section, block entities, visibility and CPU mesh

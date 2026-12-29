@@ -110,6 +110,7 @@ pub(super) struct Run {
     pub index_limit: usize,
     pub index_basis: u64,
     pub coalesce: bool,
+    pub copy_bounds: bool,
     pub ready_charge: bool,
     pub hold_limit: u64,
     pub reads: Arc<dx::ShadowReads>,
@@ -515,6 +516,8 @@ sample!(
     vb_return_demand_peak_us,
     vb_return_prefetch_peak_us,
     vb_defer_test_ns,
+    staged_solid_build_ns,
+    sync_solid_build_ns,
 );
 
 impl Sample {
@@ -655,7 +658,8 @@ impl Renderer {
                 ready_charge: self.device.caps.software_vertices,
                 hold_limit: hold_limit(self.mesh_budget),
                 block_decode: dx::EncodedVertices::BLOCK_DECODE,
-                coalesce: mode == ChunkArm::Coalesce,
+                coalesce: !caps.software_vertices,
+                copy_bounds: caps.software_vertices && mode == ChunkArm::Bounds,
                 index_basis,
                 index_limit: dx::walk_index_limit(
                     caps.software_vertices,
@@ -685,6 +689,7 @@ impl Renderer {
         let stream_indices = index_limit != 0;
         let index_basis = self.chunks.run.as_ref().map_or(0, |r| r.index_basis);
         let coalesce = self.chunks.run.as_ref().is_some_and(|r| r.coalesce);
+        let copy_bounds = self.chunks.run.as_ref().is_some_and(|r| r.copy_bounds);
         let quiet_ms = mesh::QUIET.as_millis();
         let guard_blocks = mesh::GUARD_BLOCKS;
         let driver_memory_at_init = self.device.caps.available_texture_bytes;
@@ -696,7 +701,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,

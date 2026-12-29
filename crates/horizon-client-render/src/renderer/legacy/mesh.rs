@@ -632,6 +632,7 @@ impl Renderer {
             visibility,
             gpu,
             shadow_time: _,
+            solid_build_time,
             attempted_retention,
         } = ready;
         if let Some(s) = &mut self.chunks.frame {
@@ -640,9 +641,11 @@ impl Renderer {
             let translucent_n = gpu.len() as u64 - solid_n;
             if staged {
                 s.staged_solid_n += solid_n;
+                s.staged_solid_build_ns += solid_build_time.as_nanos() as u64;
                 s.staged_translucent_n += translucent_n;
             } else {
                 s.sync_solid_n += solid_n;
+                s.sync_solid_build_ns += solid_build_time.as_nanos() as u64;
                 s.sync_translucent_n += translucent_n;
             }
             s.converted_bytes += bytes;

@@ -7,14 +7,14 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Walk 20 index capacity on hardware VP, ordinary synchronous replacements.
-    Pool,
-    /// Same policy, coalesce offscreen vertex uploads across edits.
-    Coalesce,
+    /// Walk 21 Pool on SWVP, Coalesce on HWVP.
+    Base,
+    /// On SWVP, compute both levels of Solid bounds while translating.
+    Bounds,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub const DX9_CHUNK_FIELDS: usize = 258;
+pub const DX9_CHUNK_FIELDS: usize = 260;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

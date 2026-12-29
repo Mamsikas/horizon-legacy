@@ -43,6 +43,68 @@ fn include_bounds(bounds: &mut Bounds, [lo, hi]: Bounds) {
         *bounds = [Vec3::splat(f32::NAN); 2];
     }
 }
+
+/// Measure the exact translated values written to the VB. Coarse widths can
+/// contain an odd number of quads, so a fine box may cross a coarse boundary.
+/// Split the scan at the next boundary of either level, never the geometry.
+fn copy_with_bounds(
+    part: &[dx::Vertex],
+    offset: Vec3,
+    vertices: &mut Vec<dx::Vertex>,
+    bucket: &mut Bounds,
+    coarse: &mut [Bounds],
+    fine: &mut [Bounds],
+) {
+    use glam::Vec3A;
+    let offset = Vec3A::from(offset);
+    let n = part.len();
+    let coarse_width = cluster_vertices(n as u32) as usize;
+    let fine_width = fine_cluster_vertices(n as u32) as usize;
+    let mut next_coarse = if coarse.is_empty() { n } else { coarse_width };
+    let mut next_fine = if fine.is_empty() { n } else { fine_width };
+    let mut ci = 0;
+    let mut fi = 0;
+    let mut start = 0;
+    while start < n {
+        let end = n.min(next_coarse).min(next_fine);
+        let mut lo = Vec3A::splat(f32::INFINITY);
+        let mut hi = Vec3A::splat(f32::NEG_INFINITY);
+        let mut valid = glam::BVec3A::TRUE;
+        vertices.extend(part[start..end].iter().copied().map(|mut v| {
+            let pos = Vec3A::from_array(v.pos) + offset;
+            valid &= pos.is_finite_mask();
+            lo = lo.min(pos);
+            hi = hi.max(pos);
+            v.pos = pos.to_array();
+            v
+        }));
+        let bounds = if valid.all() {
+            [lo.into(), hi.into()]
+        } else {
+            [Vec3::splat(f32::NAN); 2]
+        };
+        if let Some(slot) = coarse.get_mut(ci) {
+            include_bounds(slot, bounds);
+            if end == next_coarse || end == n {
+                include_bounds(bucket, *slot);
+                ci += 1;
+                next_coarse += coarse_width;
+            }
+        } else {
+            include_bounds(bucket, bounds);
+        }
+        if let Some(slot) = fine.get_mut(fi) {
+            include_bounds(slot, bounds);
+            if end == next_fine || end == n {
+                fi += 1;
+                next_fine += fine_width;
+            }
+        }
+        start = end;
+    }
+    debug_assert!(coarse.len() == ci && fine.len() == fi);
+}
+
 #[derive(Default)]
 pub(in super::super) struct Scratch {
     groups: Vec<Vec<dx::Vertex>>,
@@ -82,6 +144,7 @@ pub(in super::super) struct Converted {
     pub visibility: u64,
     pub(super) gpu: Upload,
     pub(super) shadow_time: Duration,
+    pub(super) solid_build_time: Duration,
     pub(super) attempted_retention: bool,
 }
 impl Converted {
@@ -202,6 +265,10 @@ impl Scratch {
                 .map_err(|e| e.to_string())?;
             }
         }
+        let solid_start = trial
+            .filter(|_| !mesh.solid.is_empty())
+            .map(|_| Instant::now());
+        let copy_bounds = self.software_vertices && trial.is_some_and(|run| run.copy_bounds);
         let vertices = &mut self.vertices;
         vertices.clear();
         vertices.reserve(mesh.solid.len() + mesh.translucent.len());
@@ -212,6 +279,7 @@ impl Scratch {
         let mut solid = Vec::new();
         let fused = trial.is_some();
         let mut edge_boxes = dx::SolidEdges::default();
+        let mut solid_len = 0;
         for (i, part) in self
             .groups
             .iter()
@@ -221,7 +289,8 @@ impl Scratch {
             let page = i / 2 % pages;
             let bucket = i / (2 * pages);
             let start = solid_clusters.len() as u16;
-            let first = vertices.len();
+            let first = solid_len;
+            solid_len += part.len();
             let mut face_bands = dx::SolidFaceBands::default();
             let mut edge_groups = dx::EdgeGroups::default();
             if fused {
@@ -231,15 +300,25 @@ impl Scratch {
                     if thresholds.is_some() {
                         face_bands = dx::SolidFaceBands::build(bucket as u8, part);
                     }
-                    edge_groups = edge_boxes.append(part);
+                    edge_groups = if copy_bounds {
+                        edge_boxes.append_fast(part)
+                    } else {
+                        edge_boxes.append(part)
+                    };
                 }
-                vertices.extend(part.iter().copied().map(|mut v| {
-                    v.pos = (Vec3::from_array(v.pos) + offset).to_array();
-                    v
-                }));
+                if !copy_bounds {
+                    vertices.extend(part.iter().copied().map(|mut v| {
+                        v.pos = (Vec3::from_array(v.pos) + offset).to_array();
+                        v
+                    }));
+                }
             }
             if let Some(bounds) = &mut solid_bounds {
-                let part = if fused { &vertices[first..] } else { &part[..] };
+                let part = if fused && !copy_bounds {
+                    &vertices[first..]
+                } else {
+                    &part[..]
+                };
                 let measure = |v: &[dx::Vertex]| {
                     if fused {
                         translated_bounds(v)
@@ -248,13 +327,19 @@ impl Scratch {
                     }
                 };
                 let width = cluster_vertices(part.len() as u32) as usize;
-                if solid_clusters.len() + part.len().div_ceil(width) <= MAX_SOLID_CLUSTERS {
-                    for cluster in part.chunks(width) {
-                        let cluster = measure(cluster);
-                        include_bounds(&mut bounds[bucket], cluster);
-                        solid_clusters.push(cluster);
+                let end = solid_clusters.len() + part.len().div_ceil(width);
+                if end <= MAX_SOLID_CLUSTERS {
+                    if copy_bounds {
+                        // Reserve all coarse ranges before assigning any fine ones.
+                        solid_clusters.resize(end, EMPTY_BOUNDS);
+                    } else {
+                        for cluster in part.chunks(width) {
+                            let cluster = measure(cluster);
+                            include_bounds(&mut bounds[bucket], cluster);
+                            solid_clusters.push(cluster);
+                        }
                     }
-                } else {
+                } else if !copy_bounds {
                     include_bounds(&mut bounds[bucket], measure(part));
                 }
             }
@@ -281,7 +366,7 @@ impl Scratch {
                 vertices.extend_from_slice(part);
             }
         }
-        let translate_from = if fused { vertices.len() } else { 0 };
+
         if self.software_vertices {
             if !fused {
                 for packet in &mut solid {
@@ -298,10 +383,32 @@ impl Scratch {
                 let width = fine_cluster_vertices(packet.count) as usize;
                 let count = packet.count as usize;
                 let start = solid_clusters.len();
-                if packet.clusters.is_empty()
-                    || count <= width
-                    || start + count.div_ceil(width) > MAX_SOLID_CLUSTERS
-                {
+                let end = start + count.div_ceil(width);
+                let fine =
+                    !packet.clusters.is_empty() && count > width && end <= MAX_SOLID_CLUSTERS;
+                if copy_bounds {
+                    if fine {
+                        solid_clusters.resize(end, EMPTY_BOUNDS);
+                        packet.fine_clusters = start as u16..end as u16;
+                    }
+                    let bucket = usize::from(packet.bucket);
+                    let group = (bucket * pages + packet.page) * 2 + usize::from(packet.opaque);
+                    let (prefix, detail) = solid_clusters.split_at_mut(start);
+                    let coarse =
+                        &mut prefix[packet.clusters.start as usize..packet.clusters.end as usize];
+                    debug_assert_eq!(vertices.len(), packet.first as usize);
+                    let bounds = &mut solid_bounds.as_mut().expect("nonempty SWVP solid")[bucket];
+                    copy_with_bounds(
+                        &self.groups[group],
+                        offset,
+                        vertices,
+                        bounds,
+                        coarse,
+                        detail,
+                    );
+                    continue;
+                }
+                if !fine {
                     continue;
                 }
                 let first = packet.first as usize;
@@ -315,6 +422,9 @@ impl Scratch {
                 packet.fine_clusters = start as u16..solid_clusters.len() as u16;
             }
         }
+        debug_assert_eq!(vertices.len(), solid_len);
+        let translate_from = if fused { solid_len } else { 0 };
+        let solid_build_time = solid_start.map_or(Duration::ZERO, |t| t.elapsed());
         for group in &mut self.groups {
             group.clear();
         }
@@ -384,6 +494,7 @@ impl Scratch {
             translucent,
             shadow,
             shadow_time,
+            solid_build_time,
             attempted_retention: trial.is_some(),
             sides,
             blocks: mesh.block_entities.clone(),
@@ -452,6 +563,65 @@ mod tests {
                 assert_eq!(actual, expected);
             } else {
                 assert!(actual.iter().all(|v| v.is_nan_mask().all()));
+            }
+        }
+    }
+
+    #[test]
+    fn copied_vertices_and_both_levels_match_independent_scans() {
+        let offset = section_offset((-1, 2, -3));
+        let check = |a: Bounds, b: Bounds| {
+            for (x, y) in a.into_iter().zip(b) {
+                assert!(x == y || (x.is_nan_mask().all() && y.is_nan_mask().all()));
+            }
+        };
+        // At 2052 vertices coarse width is 260 and fine is 128.
+        // A NaN in the crossing box must only poison matching ranges.
+        for n in [4, 128, 132, 256, 260, 2048, 2052, 4164] {
+            let mut part: Vec<_> = (0..n)
+                .map(|i| dx::Vertex {
+                    pos: [(i % 77) as f32 * 0.125, -(i as f32), (i % 13) as f32],
+                    uv: [0.125, 0.5],
+                    color: i as u32,
+                    light: [0.5, 0.625],
+                })
+                .collect();
+            let cw = cluster_vertices(n as u32) as usize;
+            let fw = fine_cluster_vertices(n as u32) as usize;
+            for invalid in [false, true] {
+                if invalid {
+                    part[(cw + 1).min(n - 1)].pos[2] = f32::NAN;
+                }
+                for levels in 0..=2 {
+                    let mut out = Vec::new();
+                    let mut bucket = EMPTY_BOUNDS;
+                    let mut coarse =
+                        vec![EMPTY_BOUNDS; if levels > 0 { n.div_ceil(cw) } else { 0 }];
+                    let mut fine = vec![
+                        EMPTY_BOUNDS;
+                        if levels > 1 && n > fw {
+                            n.div_ceil(fw)
+                        } else {
+                            0
+                        }
+                    ];
+                    copy_with_bounds(&part, offset, &mut out, &mut bucket, &mut coarse, &mut fine);
+                    assert_eq!(out.len(), n);
+                    for (src, dst) in part.iter().zip(&out) {
+                        let pos = (Vec3::from_array(src.pos) + offset).to_array();
+                        assert_eq!(pos.map(f32::to_bits), dst.pos.map(f32::to_bits));
+                        assert_eq!(
+                            (src.color, src.uv, src.light),
+                            (dst.color, dst.uv, dst.light)
+                        );
+                    }
+                    check(bucket, translated_bounds(&out));
+                    for (slots, width) in [(&coarse, cw), (&fine, fw)] {
+                        for (&bounds, chunk) in slots.iter().zip(out.chunks(width)) {
+                            check(bounds, translated_bounds(chunk));
+                        }
+                    }
+                }
             }
         }
     }
