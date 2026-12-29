@@ -7,14 +7,14 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Walk 22 Bounds on SWVP, Coalesce on HWVP.
+    /// Walk 23 Repeat on SWVP, Coalesce on HWVP.
     Base,
-    /// Skip conversion of identical recent synchronous replacements.
-    Repeat,
+    /// Keep the DX9 worker supplied during bursts of synchronous edits.
+    Feed,
 }
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub const DX9_CHUNK_FIELDS: usize = 277;
+pub const DX9_CHUNK_FIELDS: usize = 295;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

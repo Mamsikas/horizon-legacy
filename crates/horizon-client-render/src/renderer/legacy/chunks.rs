@@ -133,7 +133,8 @@ pub(super) struct Admission {
 #[derive(Default)]
 pub(super) struct Latency {
     waiting: HashMap<SectionKey, Instant>,
-    submitted: HashMap<SectionKey, Instant>,
+    // First seen in backlog, wait until admission (us), and submission path.
+    submitted: HashMap<SectionKey, (Instant, u64, bool)>,
     applied: Vec<(SectionKey, Instant)>,
     sync_keys: FxHashSet<SectionKey>,
 }
@@ -149,12 +150,22 @@ impl Latency {
     }
 
     pub fn submit(&mut self, key: SectionKey, now: Instant, sample: &mut Sample) {
+        self.dispatch(key, now, sample, false);
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        key: SectionKey,
+        now: Instant,
+        sample: &mut Sample,
+        feed: bool,
+    ) {
         if let Some(start) = self.waiting.remove(&key) {
             let delay = us(now.duration_since(start));
             sample.dispatch_n += 1;
             sample.dispatch_wait_us += delay;
             sample.dispatch_max_us = sample.dispatch_max_us.max(delay);
-            self.submitted.insert(key, start);
+            self.submitted.insert(key, (start, delay, feed));
         } else {
             self.submitted.remove(&key);
         }
@@ -185,12 +196,21 @@ impl Latency {
         sample: &mut Sample,
         staged: bool,
     ) -> Option<Instant> {
-        self.submitted.remove(&key).inspect(|start| {
+        self.submitted.remove(&key).map(|(start, wait, feed)| {
             let elapsed = us(start.elapsed());
             sample.pipeline_n += 1;
             sample.pipeline_us += elapsed;
             sample.pipeline_max_us = sample.pipeline_max_us.max(elapsed);
             if staged {
+                sample.staged_dispatch_us += wait;
+                sample.staged_dispatch_max_us = sample.staged_dispatch_max_us.max(wait);
+                sample.staged_dispatch_over100_n += u64::from(wait > 100_000);
+                sample.staged_dispatch_over250_n += u64::from(wait > 250_000);
+                if feed {
+                    sample.feed_installed_n += 1;
+                    sample.feed_pipeline_us += elapsed;
+                    sample.feed_pipeline_max_us = sample.feed_pipeline_max_us.max(elapsed);
+                }
                 sample.staged_pipeline_max_us = sample.staged_pipeline_max_us.max(elapsed);
                 sample.staged_over100_n += u64::from(elapsed > 100_000);
                 sample.staged_over250_n += u64::from(elapsed > 250_000);
@@ -203,6 +223,7 @@ impl Latency {
                 sample.sync_over250_n += u64::from(elapsed > 250_000);
                 sample.sync_over500_n += u64::from(elapsed > 500_000);
             }
+            start
         })
     }
 
@@ -232,6 +253,7 @@ impl Latency {
 pub(super) struct Trial {
     pub latency: Latency,
     pub check_inputs: bool,
+    pub feed: bool,
     pub inputs: mesh::RecentInputs,
     pub hidden: HiddenSet,
     pub route_origin: Option<[f64; 3]>,
@@ -253,6 +275,7 @@ impl Default for Trial {
             retained: BTreeMap::new(),
             latency: Latency::default(),
             check_inputs: false,
+            feed: false,
             inputs: Default::default(),
             hidden: HiddenSet::default(),
             route_origin: None,
@@ -554,6 +577,24 @@ sample!(
     sync_over100_n,
     sync_over250_n,
     sync_over500_n,
+    staged_dispatch_us,
+    staged_dispatch_max_us,
+    staged_dispatch_over100_n,
+    staged_dispatch_over250_n,
+    feed_idle_n,
+    feed_candidate_n,
+    feed_skip_n,
+    feed_send_n,
+    feed_send_bytes,
+    feed_limit_n,
+    feed_full_n,
+    feed_rejected_n,
+    feed_budget_us,
+    feed_work_us,
+    feed_peak_us,
+    feed_installed_n,
+    feed_pipeline_us,
+    feed_pipeline_max_us,
 );
 
 impl Sample {
@@ -683,7 +724,8 @@ impl Renderer {
         self.chunks.upload_view = None;
         self.chunks.frame = arm.map(|_| Sample::default());
         self.chunks.inputs = Default::default();
-        self.chunks.check_inputs = arm == Some(ChunkArm::Repeat);
+        self.chunks.check_inputs = active && self.device.caps.software_vertices;
+        self.chunks.feed = arm == Some(ChunkArm::Feed);
         self.chunks.run = arm.map(|_| {
             // Sample once, before the walk. No memory queries in the draw loop.
             let caps = &self.device.caps;
@@ -729,6 +771,8 @@ impl Renderer {
         let coalesce = self.chunks.run.as_ref().is_some_and(|r| r.coalesce);
         let copy_bounds = self.chunks.run.as_ref().is_some_and(|r| r.copy_bounds);
         let check_inputs = self.chunks.check_inputs;
+        let feed = self.chunks.feed;
+        let feed_divisor = mesh::FEED_DIVISOR;
         let input_limit = mesh::INPUT_LIMIT;
         let input_slots = mesh::INPUT_SLOTS;
         let quiet_ms = mesh::QUIET.as_millis();
@@ -742,7 +786,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,

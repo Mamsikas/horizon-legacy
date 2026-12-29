@@ -1,6 +1,8 @@
 use super::*;
 mod arrival;
 mod coalesce;
+mod feed;
+pub(super) use feed::FEED_DIVISOR;
 mod compact;
 pub(super) mod convert;
 pub(super) use coalesce::{GUARD_BLOCKS, QUIET, UploadView};

@@ -425,6 +425,16 @@ impl Game<'_> {
                     count += 1;
                     bytes += size;
                 }
+                // DX9 walk only. Once the automatic pass stops, the experiment
+                // can hand off new sections without running more synchronous work.
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if let Some(time) = auto
+                    && matches!(stop, UploadStop::AutoTime)
+                    && self.profile.recording_chunks()
+                {
+                    count +=
+                        renderer.dx9_feed_worker(pending, self.streaming.mesh_recycler(), time);
+                }
                 drop(upload_span);
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if self.profile.recording_chunks() && (count != 0 || !pending.is_empty()) {

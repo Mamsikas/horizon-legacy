@@ -289,6 +289,17 @@ impl Renderer {
     pub fn upload_room(&self, key: SectionKey, mesh: &SectionMesh) -> bool {
         self.as_d3d9().is_none_or(|r| r.upload_room(key, mesh))
     }
+    pub fn dx9_feed_worker(
+        &mut self,
+        pending: &mut Vec<(SectionKey, SectionMesh)>,
+        recycler: crate::streaming::MeshRecycler,
+        auto: Duration,
+    ) -> usize {
+        if let Self::D3d9(renderer) = self {
+            return renderer.dx9_feed_worker(pending, recycler, auto);
+        }
+        0
+    }
     pub fn upload_owned(
         &mut self,
         key: SectionKey,

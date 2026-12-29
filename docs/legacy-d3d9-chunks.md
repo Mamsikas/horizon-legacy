@@ -1,5 +1,88 @@
 # TZ 6 · DX9 server walks
 
+## Walk 24 · Feed the DX9 worker during bursts of edits
+
+| Command | Admission after the normal automatic time stop |
+| --- | --- |
+| `/profiler start client walk_base` | End the pass as usual |
+| `/profiler start client walk_feed` | Offer new non-urgent sections to the worker |
+
+Run Base then Feed on GMA3150 at two chunks with automatic upload budgets.
+Use a fresh client per arm and wait about 60 s at the start after joining
+in each run. Start recording, hold 10 s, walk the same route with the
+usual pause, hold 10 s and use `/profiler stop`. Keep camera and settings
+unchanged. Save both profiles and logs. Both arms include Walk 23 Repeat
+on SWVP to isolate admission. HWVP keeps Coalesce without Repeat.
+
+Only B can extend an automatic pass with synchronous work and zero
+outstanding terrain reservations. The worker can still be busy with
+other tasks. Preserve the urgent suffix and try the nearest new sections
+first. Skip empty meshes, use the existing worker checks, byte quota,
+tickets and non-blocking send, and stop on refusal. Leave unsent work in
+order for the next frame. Never perform extra inline conversions. The
+trial allows a quarter of the automatic budget for submission (0.5 ms
+at 2 ms). This is a soft limit checked between offers. The final offer
+and queue compaction can overrun it. Explicit player limits always win.
+
+Schema 24 adds the following counters.
+
+- `feed_idle_n` counts opportunities in both arms. In B, `feed_candidate_n`
+  sums the non-urgent prefix lengths before filtering. `feed_skip_n`,
+  `feed_send_n`, `feed_send_bytes`, `feed_limit_n`, `feed_full_n` and
+  `feed_rejected_n` describe the extra attempts and stops. `admit_n`
+  includes sends. `admit_time_n` preserves the original stop.
+- Compare `feed_budget_us` with `feed_work_us` and `feed_peak_us`. Check
+  frame tails, synchronous delivery, stale tickets, CPU cycles and RSS.
+- For completed staged deliveries, `staged_dispatch_us` measures waiting
+  before admission. Subtract it from
+  `pipeline_us - sync_pipeline_us` to get elapsed time after admission.
+  Both paths record maxima and counts above 100
+  and 250 ms. `feed_installed_n`, `feed_pipeline_us` and its maximum
+  cover the subset delivered to the CPU via the extra pass. Check
+  `resident_*` separately for vertex-buffer availability.
+
+## Walk 23 results
+
+`0642c95a5c`, Atom N455 / GMA3150, SWVP, two chunks, exclusive 1024×600,
+dry. Repeat first (744.33 blocks), Base second (745.75). Moving FPS
+before filtering was 19.79 → 19.82. Use the Walk 19 paired background
+filter on [0,744), excluding [344,363) and [456,483) from both runs.
+
+| Metric | Base | Repeat |
+| --- | ---: | ---: |
+| FPS | 19.62 | 19.50 |
+| p95 / p99 frame, ms | 76.84 / 89.72 | 80.36 / 107.81 |
+| Worst frame, ms | 134.97 | 206.10 |
+| Frames over 100 ms | 3 | 36 |
+| Synchronous updates / repeated key | 258 / 199 | 408 / 331 |
+| Raw synchronous input, MiB | 61.82 | 90.83 |
+| Conversion plus input checks and saves, ms | 1,121 | 1,437 |
+| Same per raw MiB, ms | 18.13 | 15.82 |
+| Mean / max synchronous delivery, ms | 44.89 / 544.79 | 35.30 / 420.54 |
+| Staged deliveries | 1,850 | 1,859 |
+| Mean staged backlog to CPU installation, ms | 76.29 | 103.23 |
+| Staged over 250 ms | 27 | 142 |
+| Frame thread cycles/frame, millions | 79.38 | 78.79 |
+
+B skipped 42 of 408 conversions, 16.00 MiB (17.6%) of raw input. Checks
+and saves cost 52.22 and 82.27 ms. Peak snapshot capacity was 1.90 MiB
+with 76 evictions and zero bypasses. The lower cost per MiB makes Repeat
+a candidate. Different edit loads and hit concentration in two short
+stretches leave the overall gain unresolved.
+
+B started about 15 s after joining versus 64 s in A. 22 of B's 36 long
+frames preceded the first input check. The 206 ms frame had zero
+synchronous updates and staged deliveries. Excluding the first 64
+blocks in both arms yields 19.96 → 20.22 FPS, p99 88.25 → 92.73 ms
+and 3 → 9 frames above 100 ms. The slowdown at the start has no
+established cause. Retain it in the primary comparison.
+
+At [656,704), both installed 147 staged sections. Synchronous work rose
+from 16 to 44 updates and automatic time stops from 10 to 33. Mean
+staged delivery rose from 67 to 216 ms, with 0 → 57 above 250 ms. In
+32 of B's 33 stops there was work waiting and zero reserved terrain
+bytes at the sample. Walk 24 tests whether earlier submission helps.
+
 ## Walk 23 · Skip identical DX9 section conversions
 
 | Command | Synchronous replacements |
