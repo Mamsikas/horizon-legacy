@@ -62,6 +62,7 @@ impl Renderer {
             (
                 "D3D9 section metadata",
                 self.sections.heap_bytes()
+                    + self.chunks.inputs.bytes()
                     + self
                         .sections
                         .values()

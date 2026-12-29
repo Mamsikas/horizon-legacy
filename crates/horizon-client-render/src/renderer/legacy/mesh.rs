@@ -4,6 +4,8 @@ mod coalesce;
 mod compact;
 pub(super) mod convert;
 pub(super) use coalesce::{GUARD_BLOCKS, QUIET, UploadView};
+mod repeat;
+pub(super) use repeat::{INPUT_LIMIT, INPUT_SLOTS, RecentInputs};
 mod shadows;
 mod upload;
 #[cfg(feature = "legacy-d3d9-dev")]
@@ -540,6 +542,12 @@ impl Renderer {
             self.revision = self.revision.wrapping_add(1);
             return Ok(());
         }
+        let check = replace
+            && self.chunks.frame.is_some()
+            && (!mesh.solid.is_empty() || !mesh.translucent.is_empty());
+        if check && self.unchanged_input(key, mesh) {
+            return Ok(());
+        }
         // Only synchronous HWVP replacements can reuse the previous spatial
         // partition. Worker jobs own their inputs and always build independently.
         let hardware_vp = !self.device.caps.software_vertices;
@@ -587,6 +595,9 @@ impl Renderer {
         let gpu = self.apply_converted(key, ready, false);
         if let (Some(s), Some(t)) = (&mut self.chunks.frame, apply) {
             s.sync_apply_us += chunks::us(t.elapsed());
+        }
+        if check && self.chunks.check_inputs {
+            self.remember_input(key, mesh);
         }
         if candidate && self.defer_offscreen(key, &gpu, bounds) {
             return Ok(());
@@ -1072,6 +1083,7 @@ impl Renderer {
             worker.shadow_queue.clear();
         }
         self.chunks.latency = Default::default();
+        self.chunks.inputs = Default::default();
         self.chunks.upload_view = None;
         self.chunks.retained.clear();
         self.sections.clear();
@@ -1101,6 +1113,7 @@ impl Renderer {
         self.occlusion.remove_columns(&columns);
         if self.chunks.frame.is_some() {
             self.chunks.latency.forget(&columns);
+            self.chunks.inputs.forget(&columns);
         }
         let keys: Vec<_> = self
             .sections

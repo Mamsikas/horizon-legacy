@@ -172,7 +172,20 @@ impl Latency {
     }
 
     pub fn installed(&mut self, key: SectionKey, sample: &mut Sample, staged: bool) {
-        if let Some(start) = self.submitted.remove(&key) {
+        if let Some(start) = self.delivered(key, sample, staged) {
+            self.applied.push((key, start));
+        }
+    }
+
+    // A confirmed unchanged revision completes the CPU delivery clock
+    // without starting the separate clock for a fresh VB upload.
+    pub(super) fn delivered(
+        &mut self,
+        key: SectionKey,
+        sample: &mut Sample,
+        staged: bool,
+    ) -> Option<Instant> {
+        self.submitted.remove(&key).inspect(|start| {
             let elapsed = us(start.elapsed());
             sample.pipeline_n += 1;
             sample.pipeline_us += elapsed;
@@ -186,9 +199,11 @@ impl Latency {
                 sample.sync_pipeline_n += 1;
                 sample.sync_pipeline_us += elapsed;
                 sample.sync_pipeline_max_us = sample.sync_pipeline_max_us.max(elapsed);
+                sample.sync_over100_n += u64::from(elapsed > 100_000);
+                sample.sync_over250_n += u64::from(elapsed > 250_000);
+                sample.sync_over500_n += u64::from(elapsed > 500_000);
             }
-            self.applied.push((key, start));
-        }
+        })
     }
 
     pub fn finish(&mut self, resident: &FxHashSet<SectionKey>, sample: &mut Sample) {
@@ -216,6 +231,8 @@ impl Latency {
 
 pub(super) struct Trial {
     pub latency: Latency,
+    pub check_inputs: bool,
+    pub inputs: mesh::RecentInputs,
     pub hidden: HiddenSet,
     pub route_origin: Option<[f64; 3]>,
     pub upload_view: Option<mesh::UploadView>,
@@ -235,6 +252,8 @@ impl Default for Trial {
             budget: Arc::new(dx::ShadowBudget::new(SHADOW_LIMIT)),
             retained: BTreeMap::new(),
             latency: Latency::default(),
+            check_inputs: false,
+            inputs: Default::default(),
             hidden: HiddenSet::default(),
             route_origin: None,
             upload_view: None,
@@ -518,6 +537,23 @@ sample!(
     vb_defer_test_ns,
     staged_solid_build_ns,
     sync_solid_build_ns,
+    input_n,
+    input_bytes,
+    input_hot_n,
+    input_compare_n,
+    input_hit_n,
+    input_hit_bytes,
+    input_hit_resident_n,
+    input_check_ns,
+    input_save_ns,
+    input_saved_bytes,
+    input_live_bytes,
+    input_peak_bytes,
+    input_evict_n,
+    input_bypass_n,
+    sync_over100_n,
+    sync_over250_n,
+    sync_over500_n,
 );
 
 impl Sample {
@@ -646,7 +682,9 @@ impl Renderer {
         self.chunks.route_origin = None;
         self.chunks.upload_view = None;
         self.chunks.frame = arm.map(|_| Sample::default());
-        self.chunks.run = arm.map(|mode| {
+        self.chunks.inputs = Default::default();
+        self.chunks.check_inputs = arm == Some(ChunkArm::Repeat);
+        self.chunks.run = arm.map(|_| {
             // Sample once, before the walk. No memory queries in the draw loop.
             let caps = &self.device.caps;
             let index_basis = caps
@@ -659,7 +697,7 @@ impl Renderer {
                 hold_limit: hold_limit(self.mesh_budget),
                 block_decode: dx::EncodedVertices::BLOCK_DECODE,
                 coalesce: !caps.software_vertices,
-                copy_bounds: caps.software_vertices && mode == ChunkArm::Bounds,
+                copy_bounds: caps.software_vertices,
                 index_basis,
                 index_limit: dx::walk_index_limit(
                     caps.software_vertices,
@@ -690,6 +728,9 @@ impl Renderer {
         let index_basis = self.chunks.run.as_ref().map_or(0, |r| r.index_basis);
         let coalesce = self.chunks.run.as_ref().is_some_and(|r| r.coalesce);
         let copy_bounds = self.chunks.run.as_ref().is_some_and(|r| r.copy_bounds);
+        let check_inputs = self.chunks.check_inputs;
+        let input_limit = mesh::INPUT_LIMIT;
+        let input_slots = mesh::INPUT_SLOTS;
         let quiet_ms = mesh::QUIET.as_millis();
         let guard_blocks = mesh::GUARD_BLOCKS;
         let driver_memory_at_init = self.device.caps.available_texture_bytes;
@@ -701,7 +742,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -751,6 +792,8 @@ impl Renderer {
             out.cooled_read_bytes,
         ] = run.reads.take();
         self.chunks.latency.sample_waiting(&mut out);
+        out.input_live_bytes = self.chunks.inputs.bytes() as u64;
+        out.input_peak_bytes = out.input_peak_bytes.max(out.input_live_bytes);
         self.hud.atlas.take_walk_pages(&mut out);
         out.values()
     }

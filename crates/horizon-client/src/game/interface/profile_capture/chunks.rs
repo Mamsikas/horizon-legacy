@@ -8,7 +8,7 @@ use std::fmt::Write;
 // Registration, dispatch and the recorded name all use this list.
 pub(super) const COMMANDS: [(&str, ChunkArm); 2] = [
     ("walk_base", ChunkArm::Base),
-    ("walk_bounds", ChunkArm::Bounds),
+    ("walk_repeat", ChunkArm::Repeat),
 ];
 
 const BLOCK_S: f64 = 5.0;
@@ -270,7 +270,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=22 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=23 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -439,7 +439,7 @@ mod tests {
         for (part, data) in parts.iter().enumerate() {
             assert!(data.len() < 64 * 1024);
             let (header, rows) = data.split_once(" samples=").unwrap();
-            assert!(header.starts_with("DX9 chunks frames arm=walk_bounds "));
+            assert!(header.starts_with("DX9 chunks frames arm=walk_repeat "));
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {

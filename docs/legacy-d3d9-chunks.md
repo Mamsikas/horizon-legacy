@@ -1,5 +1,99 @@
 # TZ 6 · DX9 server walks
 
+## Walk 23 · Skip identical DX9 section conversions
+
+| Command | Synchronous replacements |
+| --- | --- |
+| `/profiler start client walk_base` | Walk 22 Bounds on SWVP, Coalesce on HWVP |
+| `/profiler start client walk_repeat` | Same policy plus exact input comparison |
+
+Start with GMA3150 at two effective chunks. Use a fresh launch for each
+arm, Repeat then Base. Stand still 10 s, walk the normal route with the
+usual pause, stand still 10 s and use `/profiler stop`. Save both profiles
+and logs. Keep the camera and graphics settings the same. No manual turn.
+
+Walk 19 compared encoded bytes after conversion. Here B compares the
+original Solid and TS vertices before any conversion. Entries belong to a
+section key and its current geometry revision. Require identical side
+partitioning, live block entities, bounds, pass lengths and all vertex
+bytes, including color, light and UV. A hit keeps the CPU mesh, atlas
+coordinates, alpha plan and any existing slices. It updates occlusion
+and the block-entity revision immediately. Normal demand handles missing
+slices. The cache holds no GPU resources. Clear it on world/capture
+changes and remove unloaded columns. New bulk deliveries and ordinary
+gameplay do not use it. No change to the time budget or edit priority.
+
+B keeps up to four recent replacements and 2 MiB total input capacity.
+These are experimental limits. In Walk 22 B, among 181 frames with a
+single synchronous conversion, 129 repeated a key and matched the vertex
+counts of some previous single conversion within four such frames.
+Extending that window to eight only raised the count to 131. The 129
+frames contained 636 ms of conversion. The largest isolated payload
+was 0.643 MiB at 32 bytes per output vertex, about 0.482 MiB of input
+at 24 bytes per vertex without splitting. Equal lengths alone give no
+evidence of identical contents.
+
+Schema 23 records the following per frame.
+
+- `input_n` and `input_bytes` cover geometry-bearing synchronous
+  replacements in both arms. `input_hot_n` requires matching sides,
+  blocks, key and revision. `input_compare_n` also requires matching
+  bounds and both lengths. `input_hit_n` and `input_hit_bytes` count exact
+  hits and raw input bytes. `input_hit_resident_n` counts hits already
+  on the GPU. These are not necessarily avoided upload bytes.
+- Include `input_check_ns` and `input_save_ns` in the cost alongside
+  `sync_us` when comparing CPU-side elapsed time per MiB. Check total
+  queue time, cycles, VB traffic, frame tails, RSS and idle controls too.
+  `input_saved_bytes` counts copies into snapshots. `input_live_bytes`
+  and `input_peak_bytes` charge capacity. `input_evict_n` counts cold
+  evictions and `input_bypass_n` covers oversized or failed saves.
+- `sync` and pipeline latency include hits. Conversion-only fields
+  (`sync_us`, `sync_bytes`, vertex counts) exclude hits. No fresh upload
+  clock is started for a reused revision. `sync_over100_n`,
+  `sync_over250_n` and `sync_over500_n` measure backlog to CPU delivery,
+  independent of staged arrivals.
+
+## Walk 22 results
+
+`288fc5e598`, Atom N455 / GMA3150, two chunks, SWVP, side culling,
+exclusive 1024×600, dry. A then B, 745.62 and 745.15 blocks. Apply the
+Walk 19 paired background filter to [0,745), removing [551,576) in both.
+The full moving intervals had 20.00 → 20.17 FPS with 16 → 8 frames
+above 100 ms. All rows below use the paired clean intervals.
+
+| Metric | Base | Bounds |
+| --- | ---: | ---: |
+| FPS | 20.16 | 20.26 |
+| p95 / p99 frame, ms | 75.26 / 91.13 | 75.20 / 91.62 |
+| Worst frame, ms | 125.92 | 116.45 |
+| Frames over 75 / 90 / 100 ms | 148 / 34 / 11 | 148 / 39 / 8 |
+| Summed excess over 100 ms, ms | 113.97 | 70.46 |
+| Mean staged backlog to CPU installation, ms | 81.23 | 76.17 |
+| Staged over 100 / 250 ms | 575 / 24 | 506 / 17 |
+| Staged deliveries / stale tickets | 1,879 / 0 | 1,878 / 1 |
+| Worker Solid output vertices | 5,047,220 | 5,043,528 |
+| Solid packet build, worker ns/vertex | 269.22 | 189.51 |
+| Solid packet build, synchronous ns/vertex | 202.55 | 149.41 |
+| Entire worker conversion, ms | 2,538 | 2,133 |
+| Entire synchronous conversion, ms | 1,064 | 966 |
+| Synchronous updates / repeated key | 242 / 180 | 254 / 191 |
+| Mean / max synchronous delivery, ms | 47.68 / 431.72 | 51.53 / 1,521.87 |
+| Frame thread cycles/frame, millions | 77.42 | 77.10 |
+
+Keep Bounds on SWVP. The nested Solid time per vertex improved in all
+42 worker and 8 synchronous 16-block segments with at least 10,000
+vertices of the respective type in both arms. They share one pair of
+walks. A sustained FPS or p99 improvement is unproven. The peak sampled
+RSS difference (702 → 611 MiB) started with a 69 MiB launch difference.
+
+B waited 1,519 ms before dispatching one replacement near block 684
+during 23 consecutive frames with synchronous conversions. The frame
+itself lasted 69.6 ms. 105 of 130 auto-time stops in B coincided with
+synchronous work. This motivates measuring exact input reuse. Both
+worst frames were near block 226 with zero staged installations, a new
+4 MiB atlas page and a dynamic DrawIndexedPrimitiveUP cost of 27 / 20 ms.
+Investigate that event separately.
+
 ## Walk 22 · Prepare SWVP Solid bounds during the vertex copy
 
 | Command | GMA3150 path |
