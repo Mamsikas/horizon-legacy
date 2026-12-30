@@ -54,6 +54,8 @@ timings! {
     solid_us => "terrain solid", translucent_us => "terrain translucent",
     entities_us => "entities", effects_hand_us => "effects/hand",
     tick_us => "tick", renderer_us => "renderer", prepare_us => "prepare",
+    gui_project_us => "d3d9_gui_project", gui_textures_us => "d3d9_gui_textures",
+    gui_upload_us => "d3d9_gui_upload",
 }
 
 const FIELDS: &str = concat!(
@@ -67,7 +69,10 @@ const FIELDS: &str = concat!(
     "deferred,partial,atlas_upload_us,terrain_anim_us,hud_anim_us,terrain_bytes,",
     "rows,dirty_pages,dirty_page_bytes,dirty_bounds_bytes,catchups,tracked,pinned,",
     "wrap_weather,weather_fog,weather_wrapped,weather_fallback,weather_program,",
-    "lazy,hud_late_updates,hud_late_us,hud_deferred"
+    "lazy,hud_late_updates,hud_late_us,hud_deferred,gui_skip,gui_page,",
+    "gui_commands,gui_depth_draws,gui_clears,gui_glints,gui_switches,gui_state_breaks,",
+    "gui_binds,gui_hits,gui_misses,gui_vertices,gui_skipped,gui_slots,",
+    "gui_page_draws,gui_page_writes,gui_page_bytes"
 );
 
 fn us(ms: f32) -> u64 {
@@ -108,6 +113,18 @@ impl Trial {
 
     pub fn with_menu(&self) -> bool {
         self.window.map_or(self.mode.dry(), Window::menu)
+    }
+
+    pub fn with_f3(&self) -> bool {
+        self.window.map_or(self.mode.dry(), Window::f3)
+    }
+
+    pub fn gui_skip(&self) -> bool {
+        self.window.is_some_and(Window::gui_skip)
+    }
+
+    pub fn gui_page(&self) -> bool {
+        self.window.is_some_and(Window::gui_page)
     }
 
     // A clear comparison keeps the same animation and weather paths. Only
@@ -152,7 +169,7 @@ impl Trial {
     }
 
     pub fn lazy(&self) -> bool {
-        self.window.is_some_and(Window::lazy)
+        self.window.map_or(self.mode.initial_lazy(), Window::lazy)
     }
 
     pub fn wrap_weather(&self) -> bool {
@@ -284,6 +301,23 @@ impl Trial {
             d.hud_late_updates,
             d.hud_late_us,
             d.hud_deferred,
+            self.gui_skip() as u64,
+            self.gui_page() as u64,
+            d.gui_commands,
+            d.gui_depth_draws,
+            d.gui_clears,
+            d.gui_glints,
+            d.gui_switches,
+            d.gui_state_breaks,
+            d.gui_binds,
+            d.gui_hits,
+            d.gui_misses,
+            d.gui_vertices,
+            d.gui_skipped,
+            d.gui_slots,
+            d.gui_page_draws,
+            d.gui_page_writes,
+            d.gui_page_bytes,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

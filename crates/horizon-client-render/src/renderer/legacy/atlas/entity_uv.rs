@@ -204,6 +204,7 @@ mod tests {
             entity_uv: Default::default(),
             image: RefCell::new(image),
             deferred: Default::default(),
+            gui: Default::default(),
         }
     }
 

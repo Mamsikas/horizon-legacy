@@ -3,6 +3,7 @@ use std::cell::{Ref, RefCell};
 mod beam;
 mod changes;
 mod deferred;
+pub(super) mod gui;
 pub(super) use deferred::Deferred;
 mod usage;
 use changes::Region;
@@ -316,6 +317,7 @@ pub(super) struct Pixels {
     pub height: u32,
     image: RefCell<dx::TileImage>,
     deferred: RefCell<Deferred>,
+    gui: gui::GuiPage,
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
     beams: RefCell<beam::Sprites>,
@@ -753,7 +755,10 @@ impl Hud {
                     atlas.image.get_mut(),
                     index,
                     atlas.main.get_mut(),
-                    atlas.entities.as_mut().map(RefCell::get_mut),
+                    [
+                        atlas.entities.as_mut().map(RefCell::get_mut),
+                        atlas.gui.pages.as_mut().map(RefCell::get_mut),
+                    ],
                     atlas.beams.get_mut(),
                 )
             {
@@ -845,6 +850,7 @@ impl Pixels {
             height,
             image: RefCell::new(image),
             deferred: Default::default(),
+            gui: Default::default(),
             main,
             entities: None,
             beams: Default::default(),
@@ -920,6 +926,7 @@ impl Pixels {
     pub fn bytes(&self) -> u64 {
         self.main.borrow().bytes()
             + self.beams.borrow().bytes()
+            + self.gui.pages.as_ref().map_or(0, |p| p.borrow().bytes())
             + self
                 .entities
                 .as_ref()
@@ -932,6 +939,11 @@ impl Pixels {
             + self.entity_faces.borrow().bytes()
             + self.entity_uv.borrow().bytes()
             + self.main.borrow().cpu_bytes()
+            + self
+                .gui
+                .pages
+                .as_ref()
+                .map_or(0, |p| p.borrow().cpu_bytes())
             + self
                 .entities
                 .as_ref()
@@ -951,7 +963,10 @@ impl Pixels {
         self.deferred.get_mut().read(image, [x, y, width, height])?;
         for id in image.patch(x, y, width, height, rgba)? {
             self.main.get_mut().queue(id);
-            if let Some(pages) = &mut self.entities {
+            for pages in [&mut self.entities, &mut self.gui.pages]
+                .into_iter()
+                .flatten()
+            {
                 pages.get_mut().queue(id);
             }
         }
@@ -963,7 +978,10 @@ impl Pixels {
         self.deferred.get_mut().begin(active);
         self.main.get_mut().row_copies = rows;
         self.main.get_mut().stats = active.then(UploadStats::default);
-        if let Some(p) = &mut self.entities {
+        for p in [&mut self.entities, &mut self.gui.pages]
+            .into_iter()
+            .flatten()
+        {
             p.get_mut().row_copies = rows;
             p.get_mut().stats = active.then(UploadStats::default);
         }
@@ -992,6 +1010,7 @@ impl Pixels {
         out.dirty_pages = pages + pages_b;
         out.dirty_page_bytes = bytes + bytes_b;
         out.dirty_bounds_bytes = area + area_b;
+        self.gui.finish(out);
     }
 
     fn patch_sprite(&mut self, rect: [u32; 4], rgba: &[u8], demand: bool) -> Result<()> {
@@ -1017,7 +1036,10 @@ impl Pixels {
                 })
                 .flatten();
             self.main.get_mut().animation(id, change, demand);
-            if let Some(pages) = &mut self.entities {
+            for pages in [&mut self.entities, &mut self.gui.pages]
+                .into_iter()
+                .flatten()
+            {
                 pages.get_mut().animation(id, change, demand);
             }
         }
@@ -1051,13 +1073,28 @@ impl Pixels {
         deps: &mut Vec<(usize, usize)>,
         mut emit: impl FnMut(usize, &[dx::Vertex]),
     ) {
-        self.view()
-            .map_parts(input, Some(deps), |tile, p, _| emit(tile.page, p));
+        let mut view = self.view();
+        view.compact = self.gui.layout();
+        view.map_parts(input, Some(deps), |tile, p, _| emit(tile.page, p));
     }
 
     pub(super) fn replay_gui(&self, deps: &[(usize, usize)]) {
-        if !deps.is_empty() {
-            self.main.borrow_mut().replay_gui(deps);
+        if deps.is_empty() {
+            return;
+        }
+        let mut main = self.main.borrow_mut();
+        if let Some(layout) = self.gui.layout() {
+            let mut gui = layout.borrow_mut();
+            for dep in deps {
+                let pages = if gui.locations[dep.0].is_some() {
+                    &mut gui
+                } else {
+                    &mut main
+                };
+                pages.replay_gui(std::slice::from_ref(dep));
+            }
+        } else {
+            main.replay_gui(deps);
         }
     }
 }
@@ -1429,19 +1466,22 @@ fn place_tile(
     input: &[dx::Vertex],
     main: &mut PixelPages,
     compact: Option<&mut PixelPages>,
-    gui: Option<&mut Vec<(usize, usize)>>,
+    mut gui: Option<&mut Vec<(usize, usize)>>,
 ) -> (FaceTile, f32) {
-    let (page, x, y, inverse_side) = compact
-        .and_then(|s| {
-            let (_, x, y) = s.place(image, id)?;
-            s.observe(image, id, input, None);
-            Some((ENTITY_PAGE, x, y, s.inverse_side))
-        })
-        .unwrap_or_else(|| {
-            let (page, x, y) = main.place(image, id).unwrap();
-            main.observe(image, id, input, gui);
-            (page, x, y, main.inverse_side)
-        });
+    if let Some(pages) = compact {
+        let placement = if gui.is_some() {
+            pages.gui_slot(image, id).map(|(x, y)| (gui::PAGE, x, y))
+        } else {
+            pages.place(image, id).map(|(_, x, y)| (ENTITY_PAGE, x, y))
+        };
+        if let Some((page, x, y)) = placement {
+            pages.observe(image, id, input, gui.as_deref_mut());
+            return (FaceTile { id, page, x, y }, pages.inverse_side);
+        }
+    }
+    let (page, x, y) = main.place(image, id).unwrap();
+    main.observe(image, id, input, gui);
+    let inverse_side = main.inverse_side;
     (FaceTile { id, page, x, y }, inverse_side)
 }
 
@@ -1471,6 +1511,7 @@ mod tests {
                 entity_uv: Default::default(),
                 image: RefCell::new(image),
                 deferred: Default::default(),
+                gui: Default::default(),
             }
         }
     }
@@ -1745,6 +1786,7 @@ mod tests {
             entity_uv: Default::default(),
             image: RefCell::new(image),
             deferred: Default::default(),
+            gui: Default::default(),
         };
         let view = pixels.view();
         let quad = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|uv| Vertex {
@@ -1955,6 +1997,7 @@ mod tests {
             entity_uv: Default::default(),
             image: RefCell::new(image),
             deferred: Default::default(),
+            gui: Default::default(),
         };
         let view = pixels.entity_view().unwrap();
         for (left, right, pieces) in [(1., 7., 1), (6., 12., 2), (10., 14., 1), (26., 30., 0)] {
@@ -2006,6 +2049,7 @@ mod tests {
             entity_uv: Default::default(),
             image: RefCell::new(image),
             deferred: Default::default(),
+            gui: Default::default(),
         };
         let quad = |left, right| {
             [[left, 0.13], [right, 0.13], [right, 0.52], [left, 0.52]].map(|uv| dx::Vertex {
@@ -2060,6 +2104,7 @@ mod tests {
             entity_uv: Default::default(),
             image: RefCell::new(image),
             deferred: Default::default(),
+            gui: Default::default(),
         };
         let quad = [[6.0, 2.0], [10.0, 2.0], [10.0, 6.0], [6.0, 6.0]].map(|[x, y]| dx::Vertex {
             pos: [x, y, 0.0],

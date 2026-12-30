@@ -152,7 +152,7 @@ impl Deferred {
         image: &mut dx::TileImage,
         index: usize,
         main: &mut PixelPages,
-        mut compact: Option<&mut PixelPages>,
+        mut extra: [Option<&mut PixelPages>; 2],
         beams: &mut beam::Sprites,
     ) -> bool {
         let src = &mut self.sources[index];
@@ -167,10 +167,10 @@ impl Deferred {
             if main.locations[id].is_some() {
                 main.animation(id, Some(region), true);
             }
-            if let Some(pages) = compact.as_deref_mut()
-                && pages.locations[id].is_some()
-            {
-                pages.animation(id, Some(region), true);
+            for pages in extra.iter_mut().flatten() {
+                if pages.locations[id].is_some() {
+                    pages.animation(id, Some(region), true);
+                }
             }
         }
         beams.dirty(src.rect);

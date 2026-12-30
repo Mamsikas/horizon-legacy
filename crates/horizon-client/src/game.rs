@@ -4624,13 +4624,13 @@ impl Game<'_> {
         self.title.is_some() && self.screen != Screen::DebugOptions
     }
     #[cfg(all(windows, feature = "legacy-d3d9"))]
-    fn dx9_trial_hud(&mut self, size: [u32; 2], menu: bool) -> (HudBatch, bool) {
+    fn dx9_trial_hud(&mut self, size: [u32; 2], menu: bool, f3: bool) -> (HudBatch, bool) {
         // Borrow the creative screen only for HUD extraction. Never open or close
         // a real container, grab the mouse or disturb the player's search text.
         let saved = (self.screen, self.debug, self.cursor);
         let c = &mut self.creative_screen;
         let tab = (c.selected, c.page, c.scroll);
-        self.debug = menu;
+        self.debug = f3;
         if menu
             && let Some(i) = c
                 .tabs
@@ -4684,7 +4684,7 @@ impl Game<'_> {
             .dx9_scene
             .get_mut()
             .experiment()
-            .is_none_or(|t| t.arm() != Fx::NoF3 && (t.synthetic().is_none() || t.with_menu()));
+            .is_none_or(|t| t.arm() != Fx::NoF3 && (t.synthetic().is_none() || t.with_f3()));
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if !show_debug && let Some(server) = &self.integrated {
             server.request_debug(None);
@@ -8667,8 +8667,14 @@ impl Game<'_> {
                     && self.renderer.as_ref().is_some_and(|r| r.is_d3d9()),
             );
             let synthetic = scene.experiment().and_then(|t| {
-                t.synthetic()
-                    .map(|_| (t.with_menu(), t.weather_time(), t.animation_ticks()))
+                t.synthetic().map(|_| {
+                    (
+                        t.with_menu(),
+                        t.with_f3(),
+                        t.weather_time(),
+                        t.animation_ticks(),
+                    )
+                })
             });
             (scene.arm(), synthetic)
         };
@@ -8677,11 +8683,11 @@ impl Game<'_> {
         let mut trial_debug_passes = None;
         let mut hud = horizon_client::spans::time("hud", || {
             #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if let Some((menu, _, _)) = synthetic
+            if let Some((menu, f3, _, _)) = synthetic
                 && self.screen == Screen::Playing
                 && self.creative
             {
-                let (hud, passes) = self.dx9_trial_hud(size, menu);
+                let (hud, passes) = self.dx9_trial_hud(size, menu, f3);
                 trial_debug_passes = Some(passes);
                 return hud;
             }
@@ -8956,7 +8962,7 @@ impl Game<'_> {
         // advancing the world or any of its simulation clocks.
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let (weather_time, ticks) =
-            synthetic.map_or((weather_time, ticks), |(_, time, ticks)| (time, ticks));
+            synthetic.map_or((weather_time, ticks), |(_, _, time, ticks)| (time, ticks));
         let frame = Frame {
             weather: frame_weather,
             weather_time,
@@ -9151,6 +9157,7 @@ impl Game<'_> {
                         t.skip_hud_animations(),
                         t.lazy(),
                     );
+                    renderer.stage_gui_trial(t.gui_skip(), t.gui_page());
                 }
                 let result = consume(renderer, &frame);
                 #[cfg(all(windows, feature = "legacy-d3d9"))]

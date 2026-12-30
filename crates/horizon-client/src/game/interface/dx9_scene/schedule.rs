@@ -39,6 +39,13 @@ pub enum Arm {
     ClearSnow,
     Lazy,
     LazyMenu,
+    GuiSkip,
+    GuiBoth,
+    GuiPage,
+    GuiBothVsPage,
+    GuiCreative,
+    GuiF3,
+    GuiHud,
 }
 
 impl Arm {
@@ -76,6 +83,13 @@ impl Arm {
             Self::ClearSnow => "clear_snow",
             Self::Lazy => "lazy",
             Self::LazyMenu => "lazy_menu",
+            Self::GuiSkip => "gui_b_vs_a",
+            Self::GuiBoth => "gui_c_vs_a",
+            Self::GuiPage => "gui_d_vs_a",
+            Self::GuiBothVsPage => "gui_c_vs_d",
+            Self::GuiCreative => "gui_c_vs_a_creative",
+            Self::GuiF3 => "gui_c_vs_a_f3",
+            Self::GuiHud => "gui_c_vs_a_hud",
         }
     }
 }
@@ -137,6 +151,19 @@ const WEATHER_LOCAL: &[Arm] = &[
     Arm::DemandRowsMenu,
 ];
 
+// A is the original GUI. B drops degenerate triangles, D uses a dedicated
+// texture page and C combines both. Keep the HUD identical within a pair.
+const GUI_LOCAL: &[Arm] = &[
+    Arm::Control,
+    Arm::GuiSkip,
+    Arm::GuiBoth,
+    Arm::GuiPage,
+    Arm::GuiBothVsPage,
+    Arm::GuiCreative,
+    Arm::GuiF3,
+    Arm::GuiHud,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Effects,
@@ -145,16 +172,18 @@ pub enum Mode {
     Live,
     WeatherAuto,
     AtlasAuto,
+    GuiAuto,
 }
 
 impl Mode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Effects,
         Self::Weather,
         Self::Auto,
         Self::Live,
         Self::WeatherAuto,
         Self::AtlasAuto,
+        Self::GuiAuto,
     ];
 
     pub fn local(self) -> bool {
@@ -162,7 +191,11 @@ impl Mode {
     }
 
     pub fn dry(self) -> bool {
-        matches!(self, Self::Auto | Self::AtlasAuto)
+        matches!(self, Self::Auto | Self::AtlasAuto | Self::GuiAuto)
+    }
+
+    pub fn initial_lazy(self) -> bool {
+        matches!(self, Self::Effects | Self::Weather | Self::GuiAuto)
     }
 
     pub fn initial_animation(self) -> Path {
@@ -180,6 +213,7 @@ impl Mode {
             Self::Live => "effects_ab",
             Self::WeatherAuto => "weather_auto",
             Self::AtlasAuto => "atlas_auto",
+            Self::GuiAuto => "gui_auto",
         }
     }
 
@@ -191,6 +225,7 @@ impl Mode {
             Self::Live => LIVE,
             Self::WeatherAuto => WEATHER_LOCAL,
             Self::AtlasAuto => ATLAS_LOCAL,
+            Self::GuiAuto => GUI_LOCAL,
         }
     }
 
@@ -243,6 +278,9 @@ pub struct Window {
 
 impl Window {
     pub fn menu(self) -> bool {
+        if self.mode == Mode::GuiAuto {
+            return !matches!(self.comparison, Arm::GuiF3 | Arm::GuiHud);
+        }
         match self.comparison {
             Arm::Control => self.mode == Mode::Auto,
             Arm::DemandMenu
@@ -252,6 +290,28 @@ impl Window {
             | Arm::LazyMenu => true,
             _ => false,
         }
+    }
+
+    pub fn f3(self) -> bool {
+        if self.mode == Mode::GuiAuto {
+            return !matches!(self.comparison, Arm::GuiCreative | Arm::GuiHud);
+        }
+        self.menu()
+    }
+
+    fn gui_combined(self) -> bool {
+        matches!(
+            self.arm,
+            Arm::GuiBoth | Arm::GuiBothVsPage | Arm::GuiCreative | Arm::GuiF3 | Arm::GuiHud
+        )
+    }
+
+    pub fn gui_skip(self) -> bool {
+        self.arm == Arm::GuiSkip || self.gui_combined()
+    }
+
+    pub fn gui_page(self) -> bool {
+        self.comparison == Arm::GuiBothVsPage || self.arm == Arm::GuiPage || self.gui_combined()
     }
 
     pub fn snow(self) -> bool {
@@ -280,7 +340,7 @@ impl Window {
     }
 
     pub fn lazy(self) -> bool {
-        matches!(self.arm, Arm::Lazy | Arm::LazyMenu)
+        self.mode.initial_lazy() || matches!(self.arm, Arm::Lazy | Arm::LazyMenu)
     }
 
     pub fn weather(self) -> Path {
@@ -309,13 +369,16 @@ mod tests {
 
     #[test]
     fn balanced_adjacent_pairs_and_exact_duration() {
-        for (mode, seconds) in Mode::ALL.into_iter().zip([400, 120, 232, 120, 288, 176]) {
+        for (mode, seconds) in Mode::ALL
+            .into_iter()
+            .zip([400, 120, 232, 120, 288, 176, 232])
+        {
             assert_eq!(mode.seconds(), seconds);
             assert_eq!(
                 mode.local(),
                 matches!(
                     mode.command(),
-                    "effects_auto" | "weather_auto" | "atlas_auto"
+                    "effects_auto" | "weather_auto" | "atlas_auto" | "gui_auto"
                 )
             );
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
@@ -326,8 +389,8 @@ mod tests {
                 for slot in (0..mode.slots()).step_by(2) {
                     let (a, b) = (at(slot).unwrap(), at(slot + 1).unwrap());
                     assert_eq!(
-                        (a.comparison, a.menu(), a.snow()),
-                        (b.comparison, b.menu(), b.snow())
+                        (a.comparison, a.menu(), a.f3(), a.snow()),
+                        (b.comparison, b.menu(), b.f3(), b.snow())
                     );
                     let pair = [a.arm, b.arm];
                     assert_eq!(pair.iter().filter(|&&a| a == Arm::All).count(), 1);
@@ -383,6 +446,7 @@ mod tests {
                     Mode::Live => live_pairs[i],
                     Mode::WeatherAuto if test.arm == Arm::DemandRowsMenu => (A, C, true),
                     Mode::AtlasAuto => (C, C, i == 2),
+                    Mode::GuiAuto => (C, C, i < 6),
                     _ => (C, C, false),
                 };
                 let weather = if mode == Mode::WeatherAuto {
@@ -392,8 +456,23 @@ mod tests {
                 };
                 assert_eq!((base.animation(), test.animation(), test.menu()), atlas);
                 assert_eq!((base.weather(), test.weather(), test.snow()), weather);
-                assert!(!base.lazy());
-                assert_eq!(test.lazy(), mode == Mode::AtlasAuto && i != 0);
+                let lazy = matches!(mode, Mode::Effects | Mode::Weather | Mode::GuiAuto);
+                assert_eq!(base.lazy(), lazy);
+                assert_eq!(test.lazy(), lazy || (mode == Mode::AtlasAuto && i != 0));
+                let gui = |w: Window| match (w.gui_skip(), w.gui_page()) {
+                    (false, false) => 'A',
+                    (true, false) => 'B',
+                    (true, true) => 'C',
+                    (false, true) => 'D',
+                };
+                if mode == Mode::GuiAuto {
+                    assert_eq!(test.f3(), !matches!(i, 5 | 7));
+                    assert_eq!(gui(base), if i == 4 { 'D' } else { 'A' });
+                    assert_eq!(gui(test), ['A', 'B', 'C', 'D', 'C', 'C', 'C', 'C'][i]);
+                } else {
+                    assert_eq!(test.f3(), test.menu());
+                    assert_eq!((gui(base), gui(test)), ('A', 'A'));
+                }
                 assert_eq!(
                     test.arm == Arm::NoHudAnimations,
                     mode == Mode::Auto && i == 7

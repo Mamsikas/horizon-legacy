@@ -584,6 +584,28 @@ impl Renderer {
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
         let animate = self.animated_textures && !self.skip_animations;
+        // Keep the allocation across adjacent trial windows. Cached physical
+        // UVs become invalid as soon as the diagnostic layout is released.
+        if self.effect_stats.is_none() {
+            self.gui_page_failed = false;
+            if self.hud.atlas.has_gui_page() {
+                self.hud.atlas.drop_gui_page();
+                self.gui_cache.invalidate();
+            }
+        }
+        let enable = self.gui_page
+            && !self.gui_page_failed
+            && (self.hud.atlas.has_gui_page()
+                || self.texture_bytes().saturating_add(atlas::gui::BYTES) <= self.texture_budget);
+        self.gui_page = match self.hud.atlas.select_gui_page(&mut self.device, enable) {
+            Ok(active) => active,
+            Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
+            Err(error) => {
+                self.gui_page_failed = true;
+                log::warn!("D3D9 GUI page unavailable ({error}), using main pages");
+                false
+            }
+        };
         self.hud
             .atlas
             .start_upload_stats(self.effect_stats.is_some(), self.row_copies);
@@ -619,6 +641,14 @@ impl Renderer {
             });
         }
         let mut texture_bytes = self.texture_bytes();
+        // Prefer the existing entity layout over the experimental GUI page.
+        if texture_bytes > self.texture_budget && self.hud.atlas.has_gui_page() {
+            self.hud.atlas.drop_gui_page();
+            self.gui_cache.invalidate();
+            self.gui_page = false;
+            self.gui_page_failed = true;
+            texture_bytes = self.texture_bytes();
+        }
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
             self.hud.atlas.drop_entity_page();
             self.entity_page_items_only = false;
@@ -1153,6 +1183,7 @@ impl Renderer {
                 stats.gui_us = us;
                 stats.gui_draws = draws;
             });
+            self.record_gui_commands();
         }
         if let Some(stats) = &mut self.effect_stats {
             stats.fog_draws = self.device.fog_draws;
@@ -1951,7 +1982,7 @@ impl Renderer {
             .transform(identity, identity, projection.to_cols_array())?;
         self.gui_vertices.clear();
         self.gui_commands.clear();
-        self.gui_cache.begin();
+        self.gui_cache.begin(self.gui_skip, self.gui_page);
         self.gui_depth.begin();
         let mut blur = frame.menu_blur.map(|radius| (h.blur_at, radius));
         let mut runs = h.runs();
@@ -2044,6 +2075,7 @@ impl Renderer {
         }
         phases.lap("d3d9_gui_project");
         self.hud.atlas.prepare(&mut self.device)?;
+        self.hud.atlas.prepare_gui_page(&mut self.device)?;
         for picture in self.pictures.values() {
             picture.prepare(&mut self.device)?;
         }
@@ -2075,6 +2107,7 @@ impl Renderer {
             None
         };
         phases.lap("d3d9_gui_upload");
+        let gui_texture = self.hud.atlas.gui_texture();
         for command in &self.gui_commands {
             let (page, state, picture, range) = match command {
                 GuiCommand::ClearDepth => {
@@ -2098,7 +2131,11 @@ impl Renderer {
                 .and_then(|id| self.pictures.get(&id))
                 .unwrap_or(&self.hud.atlas);
             let textures = pixels.textures();
-            let Some(texture) = &textures[*page] else {
+            let texture = if *page == atlas::gui::PAGE {
+                gui_texture.as_deref().ok_or("D3D9 missing GUI page")?
+            } else if let Some(texture) = &textures[*page] {
+                texture
+            } else {
                 continue;
             };
             let second = if state.glint != 0 {
@@ -2136,6 +2173,39 @@ impl Renderer {
         ];
         self.gui_stats = std::array::from_fn(|i| after[i] - before[i]);
         Ok(())
+    }
+
+    fn record_gui_commands(&mut self) {
+        if let Some(stats) = &mut self.effect_stats {
+            stats.gui_hits = self.gui_cache.hits as u64;
+            stats.gui_misses = self.gui_cache.misses as u64;
+            stats.gui_skipped = self.gui_cache.skipped;
+            stats.gui_vertices = self.gui_vertices.len() as u64;
+            stats.gui_binds = self.gui_stats[1];
+            stats.gui_clears = self.gui_depth.clears;
+            let mut previous = None;
+            for command in &self.gui_commands {
+                let GuiCommand::Draw {
+                    page,
+                    state,
+                    picture,
+                    ..
+                } = command
+                else {
+                    previous = None;
+                    continue;
+                };
+                stats.gui_commands += 1;
+                stats.gui_depth_draws += u64::from(state.depth_test);
+                stats.gui_glints += u64::from(state.glint != 0);
+                stats.gui_page_draws += u64::from(*page == atlas::gui::PAGE);
+                if let Some((old_page, old_picture, old_state)) = previous {
+                    stats.gui_switches += u64::from(old_page != page || old_picture != picture);
+                    stats.gui_state_breaks += u64::from(old_state != state);
+                }
+                previous = Some((page, picture, state));
+            }
+        }
     }
     fn draw_crosshair(&mut self, frame: &Frame) -> Result<()> {
         if frame.debug_crosshair.is_empty() {

@@ -24,6 +24,7 @@ struct Entry {
     vertices: Vec<dx::Vertex>,
     commands: Vec<GuiCommand>,
     animations: Vec<(usize, usize)>,
+    skipped: u64,
 }
 impl Entry {
     fn bytes(&self) -> usize {
@@ -40,12 +41,28 @@ pub(in super::super) struct GuiCache {
     retained: usize,
     pub hits: usize,
     pub misses: usize,
+    pub skipped: u64,
+    skip: bool,
+    page: bool,
 }
 impl GuiCache {
-    pub fn begin(&mut self) {
+    pub fn invalidate(&mut self) {
+        // Keep the backing buffers, but never replay commands or animation
+        // dependencies that refer to an old physical page.
+        for entry in &mut self.entries {
+            entry.state = None;
+        }
+    }
+    pub fn begin(&mut self, skip: bool, page: bool) {
+        if (self.skip, self.page) != (skip, page) {
+            self.invalidate();
+            self.skip = skip;
+            self.page = page;
+        }
         self.at = 0;
         self.hits = 0;
         self.misses = 0;
+        self.skipped = 0;
     }
     pub fn finish(&mut self) {
         self.retained -= self.entries[self.at..]
@@ -65,13 +82,27 @@ impl GuiCache {
         commands: &mut Vec<GuiCommand>,
     ) {
         if !run.cache {
-            build(&run, batches, vertices, commands, &mut Vec::new());
+            self.skipped += build(
+                &run,
+                batches,
+                vertices,
+                commands,
+                &mut Vec::new(),
+                self.skip,
+            );
             return;
         }
         for source in run.source.chunks(CHUNK) {
             let slice = GuiRun { source, ..run };
             if self.at >= SLOTS {
-                build(&slice, batches, vertices, commands, &mut Vec::new());
+                self.skipped += build(
+                    &slice,
+                    batches,
+                    vertices,
+                    commands,
+                    &mut Vec::new(),
+                    self.skip,
+                );
                 continue;
             }
             if self.at == self.entries.len() {
@@ -93,12 +124,13 @@ impl GuiCache {
                 entry.vertices.clear();
                 entry.commands.clear();
                 entry.animations.clear();
-                build(
+                entry.skipped = build(
                     &slice,
                     batches,
                     &mut entry.vertices,
                     &mut entry.commands,
                     &mut entry.animations,
+                    self.skip,
                 );
                 entry.source.clear();
                 entry.source.extend_from_slice(source);
@@ -107,6 +139,7 @@ impl GuiCache {
                 entry.revision = run.pixels.revision();
                 self.retained += entry.bytes();
             }
+            self.skipped += entry.skipped;
             let offset = vertices.len() as u32;
             vertices.extend_from_slice(&entry.vertices);
             for command in &entry.commands {
@@ -157,9 +190,11 @@ fn build(
     vertices: &mut Vec<dx::Vertex>,
     commands: &mut Vec<GuiCommand>,
     animations: &mut Vec<(usize, usize)>,
-) {
+    skip: bool,
+) -> u64 {
     batches.begin(run.state);
     let mut previous_kind = 0;
+    let mut skipped = 0;
     for tri in run.source.chunks_exact(3) {
         let kind = if tri[0].uv[0] < 2.0 {
             0
@@ -189,6 +224,12 @@ fn build(
             });
             previous_kind = kind;
         }
+        // Item icons encode a clipped triangle as [a,b,c,c]. Quad expansion
+        // leaves [a,c,c] with no coverage. Compare the full vertex exactly.
+        if skip && bytemuck::bytes_of(&tri[1]) == bytemuck::bytes_of(&tri[2]) {
+            skipped += 1;
+            continue;
+        }
         let input: [dx::Vertex; 3] = std::array::from_fn(|i| {
             let v = &tri[i];
             dx::Vertex {
@@ -206,4 +247,55 @@ fn build(
             .gui_polygon(&input, animations, |page, p| batches.push(page, p));
     }
     batches.finish(vertices, commands, run.picture);
+    skipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_triangle_skips_survive_hits_and_invalidate_on_layout_change() {
+        let pixels = Pixels::single_slot_fixture();
+        let mut cache = GuiCache::default();
+        let state = DrawState::default();
+        let mut batches = GuiBatches::new(state);
+        let corner = |pos| crate::hud::HudVertex {
+            pos,
+            uv: [0.125, 0.5],
+            color: u32::MAX,
+            depth: 0.5,
+            glint_uv: [0.; 2],
+            text: 0,
+        };
+        let [a, b, c] = [[0., 0.], [4., 0.], [4., 4.]].map(corner);
+        let mut source = [a, b, c, a, c, c];
+        let mut draw = |cache: &mut GuiCache, skip, page, input: &[crate::hud::HudVertex]| {
+            cache.begin(skip, page);
+            let mut vertices = Vec::new();
+            cache.append(
+                GuiRun {
+                    source: input,
+                    pixels: &pixels,
+                    state,
+                    picture: None,
+                    cache: true,
+                    glint_color: 0,
+                },
+                &mut batches,
+                &mut vertices,
+                &mut Vec::new(),
+            );
+            cache.finish();
+            (vertices.len(), cache.skipped, cache.hits)
+        };
+        assert_eq!(draw(&mut cache, false, false, &source), (6, 0, 0));
+        assert_eq!(draw(&mut cache, true, false, &source), (3, 1, 0));
+        assert_eq!(draw(&mut cache, true, false, &source), (3, 1, 1));
+        assert_eq!(draw(&mut cache, true, true, &source), (3, 1, 0));
+        cache.invalidate();
+        assert_eq!(draw(&mut cache, true, true, &source), (3, 1, 0));
+        source[5].glint_uv[0] = -0.0;
+        assert_eq!(draw(&mut cache, true, true, &source), (6, 0, 0));
+    }
 }

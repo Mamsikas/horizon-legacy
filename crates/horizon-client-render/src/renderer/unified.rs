@@ -160,6 +160,11 @@ impl Renderer {
             renderer.stage_animation_trial(demand, rows, skip_hud, lazy);
         }
     }
+    pub fn stage_gui_trial(&mut self, skip: bool, page: bool) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_gui_trial(skip, page);
+        }
+    }
     pub fn finish_effects(&mut self) -> legacy::EffectStats {
         match self {
             Self::D3d9(renderer) => renderer.finish_effects(),
