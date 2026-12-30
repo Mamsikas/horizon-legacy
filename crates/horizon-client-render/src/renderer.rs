@@ -43,14 +43,16 @@ impl legacy::Renderer {
         self.lazy_hud = lazy;
     }
 
-    pub fn stage_gui_trial(&mut self, skip: bool, page: bool) {
+    pub fn stage_gui_trial(&mut self, skip: bool, page: bool, foil: bool, group: bool) {
         self.gui_skip = skip;
         self.gui_page = page;
+        self.gui_foil = foil;
+        self.gui_group = group;
     }
 
     pub fn finish_effects(&mut self) -> EffectStats {
         self.stage_animation_trial(true, true, false, true);
-        self.stage_gui_trial(false, false);
+        self.stage_gui_trial(true, true, false, false);
         self.wrap_weather = true;
         self.weather_fog = false;
         self.skip_gui = false;

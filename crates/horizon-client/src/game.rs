@@ -4631,12 +4631,22 @@ impl Game<'_> {
         let c = &mut self.creative_screen;
         let tab = (c.selected, c.page, c.scroll);
         self.debug = f3;
+        let trial = self.dx9_scene.get_mut().trial.as_mut();
+        let step = trial.as_ref().and_then(|t| t.tab_step());
         if menu
-            && let Some(i) = c
+            && let Some((i, _)) = c
                 .tabs
                 .iter()
-                .position(|t| !t.search && !t.inventory && !t.hotbar)
+                .enumerate()
+                .filter(|(_, t)| !t.search && !t.inventory && !t.hotbar)
+                .cycle()
+                .nth(step.unwrap_or(0))
         {
+            if step.is_some()
+                && let Some(t) = trial
+            {
+                t.frame.gui_tab = i as u64 + 1;
+            }
             self.screen = Screen::Creative;
             self.cursor = (-1000.0, -1000.0);
             c.selected = i;
@@ -9157,7 +9167,12 @@ impl Game<'_> {
                         t.skip_hud_animations(),
                         t.lazy(),
                     );
-                    renderer.stage_gui_trial(t.gui_skip(), t.gui_page());
+                    renderer.stage_gui_trial(
+                        t.gui_skip(),
+                        t.gui_page(),
+                        t.gui_foil(),
+                        t.gui_group(),
+                    );
                 }
                 let result = consume(renderer, &frame);
                 #[cfg(all(windows, feature = "legacy-d3d9"))]

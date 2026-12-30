@@ -23,6 +23,7 @@ pub(in crate::game) struct Frame {
     pub hud_vertices: u64,
     pub f3_vertices: u64,
     pub inventory_vertices: u64,
+    pub gui_tab: u64,
     pub f3: bool,
     pub inventory: bool,
     pub moved: bool,
@@ -72,7 +73,8 @@ const FIELDS: &str = concat!(
     "lazy,hud_late_updates,hud_late_us,hud_deferred,gui_skip,gui_page,",
     "gui_commands,gui_depth_draws,gui_clears,gui_glints,gui_switches,gui_state_breaks,",
     "gui_binds,gui_hits,gui_misses,gui_vertices,gui_skipped,gui_slots,",
-    "gui_page_draws,gui_page_writes,gui_page_bytes"
+    "gui_page_draws,gui_page_writes,gui_page_bytes,gui_foil,gui_group,",
+    "gui_merges,gui_foil_draws,gui_locks,gui_upload_bytes,gui_group_us,gui_alloc_us,gui_tab_step,gui_tab"
 );
 
 fn us(ms: f32) -> u64 {
@@ -119,12 +121,26 @@ impl Trial {
         self.window.map_or(self.mode.dry(), Window::f3)
     }
 
+    pub fn tab_step(&self) -> Option<usize> {
+        self.window.and_then(Window::tab_step)
+    }
+
     pub fn gui_skip(&self) -> bool {
-        self.window.is_some_and(Window::gui_skip)
+        self.window
+            .map_or(self.mode.initial_gui(), Window::gui_skip)
     }
 
     pub fn gui_page(&self) -> bool {
-        self.window.is_some_and(Window::gui_page)
+        self.window
+            .map_or(self.mode.initial_gui(), Window::gui_page)
+    }
+
+    pub fn gui_foil(&self) -> bool {
+        self.window.is_some_and(|w| w.glint() != Path::A)
+    }
+
+    pub fn gui_group(&self) -> bool {
+        self.window.is_some_and(|w| w.glint() == Path::C)
     }
 
     // A clear comparison keeps the same animation and weather paths. Only
@@ -318,6 +334,18 @@ impl Trial {
             d.gui_page_draws,
             d.gui_page_writes,
             d.gui_page_bytes,
+            self.gui_foil() as u64,
+            self.gui_group() as u64,
+            d.gui_merges,
+            d.gui_foil_draws,
+            d.gui_locks,
+            d.gui_upload_bytes,
+            d.gui_group_us,
+            d.gui_alloc_us,
+            // One-based sequence and resolved tab. Zero means no sweep
+            // or no regular tab available, respectively.
+            self.tab_step().map_or(0, |step| step as u64 + 1),
+            f.gui_tab,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

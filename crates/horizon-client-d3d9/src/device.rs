@@ -396,7 +396,7 @@ pub struct Device {
     transient_ring: Ring,
     transient_serial: u64,
     screen: gui_device::Stream,
-    screen_active: bool,
+    screen_active: Option<gui_device::Layout>,
     dynamic_indices: Option<IDirect3DIndexBuffer9>,
     index_ring: Ring,
     using_dynamic_indices: bool,
@@ -786,7 +786,7 @@ impl Device {
             transient_ring: Ring::default(),
             transient_serial: 0,
             screen: gui_device::Stream::default(),
-            screen_active: false,
+            screen_active: None,
             dynamic_indices: None,
             index_ring: Ring::default(),
             using_dynamic_indices: false,
@@ -960,7 +960,7 @@ impl Device {
             transient_ring: Ring::default(),
             transient_serial: 0,
             screen: gui_device::Stream::default(),
-            screen_active: false,
+            screen_active: None,
             dynamic_indices: None,
             index_ring: Ring::default(),
             using_dynamic_indices: false,
@@ -1017,7 +1017,7 @@ impl Device {
     }
     fn vertex_pipeline(&mut self, encoding: VertexEncoding) -> Result<()> {
         if encoding == VertexEncoding::Full {
-            if self.terrain_encoding.take().is_some() || self.screen_active {
+            if self.terrain_encoding.take().is_some() || self.screen_active.is_some() {
                 // SAFETY: the canonical FVF matches every transient/full vertex.
                 unsafe {
                     profile_call!(
@@ -1027,7 +1027,7 @@ impl Device {
                     )?;
                     self.inner.device.SetFVF(FVF)?;
                 }
-                self.screen_active = false;
+                self.screen_active = None;
             }
             return Ok(());
         }
@@ -1049,7 +1049,7 @@ impl Device {
                 })?;
             }
             self.terrain_encoding = Some(encoding);
-            self.screen_active = false;
+            self.screen_active = None;
             self.vertex_constants_dirty = true;
         }
         if self.vertex_constants_dirty {
@@ -1281,7 +1281,7 @@ impl Device {
         self.stream_locks = 0;
         self.transient_serial = 0;
         self.screen.serial = 0;
-        self.screen_active = false;
+        self.screen_active = None;
         self.index_uploads = 0;
         self.draws = 0;
         self.fog_draws = [0; 5];

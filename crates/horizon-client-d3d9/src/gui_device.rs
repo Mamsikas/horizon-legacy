@@ -1,12 +1,38 @@
 //! A separate bounded XYZRHW stream: CPU-projected GUI needs no software T&L.
 use super::*;
-use crate::ScreenVertex;
-const SCREEN_FVF: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+use crate::{FoilScreenVertex, ScreenVertex};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Layout {
+    #[default]
+    Plain,
+    Foil,
+}
+
+impl Layout {
+    fn fvf(self) -> u32 {
+        D3DFVF_XYZRHW
+            | D3DFVF_DIFFUSE
+            | match self {
+                Self::Plain => D3DFVF_TEX1,
+                Self::Foil => D3DFVF_TEX2,
+            }
+    }
+
+    fn stride(self) -> usize {
+        match self {
+            Self::Plain => size_of::<ScreenVertex>(),
+            Self::Foil => size_of::<FoilScreenVertex>(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Stream {
     raw: Option<IDirect3DVertexBuffer9>,
+    capacity: usize,
     ring: Ring,
+    layout: Layout,
     pub(super) serial: u64,
 }
 pub struct ScreenTriangles {
@@ -17,12 +43,33 @@ pub struct ScreenTriangles {
 }
 impl Device {
     pub fn stage_screen(&mut self, vertices: &[ScreenVertex]) -> Result<ScreenTriangles> {
-        if vertices.is_empty() || vertices.len() % 3 != 0 || vertices.len() > self.max_vertices() {
+        self.stage_projected(bytemuck::cast_slice(vertices), Layout::Plain)
+    }
+    pub fn stage_foil_screen(&mut self, vertices: &[FoilScreenVertex]) -> Result<ScreenTriangles> {
+        self.stage_projected(bytemuck::cast_slice(vertices), Layout::Foil)
+    }
+    fn stage_projected(&mut self, bytes: &[u8], layout: Layout) -> Result<ScreenTriangles> {
+        let stride = layout.stride();
+        if layout == Layout::Foil && self.caps.raw.MaxStreamStride < stride as u32 {
+            return Err("D3D9 foil screen stride exceeds HAL limit".into());
+        }
+        debug_assert_eq!(bytes.len() % stride, 0);
+        let count = bytes.len() / stride;
+        if count == 0 || count % 3 != 0 || count > self.max_vertices() {
             return Err("D3D9 screen upload exceeds complete triangle/caps limits".into());
         }
-        let capacity = self.max_vertices() * size_of::<ScreenVertex>();
-        if self.screen.raw.is_none() {
-            // SAFETY: checked capacity and FVF matching ScreenVertex's repr(C).
+        let capacity = self.max_vertices() * stride;
+        if self.screen.capacity < capacity {
+            // Keep the original buffer until the first TEX2 upload succeeds in
+            // allocating a larger, mixed-format buffer. Pass FVF 0 for mixed
+            // storage and select the actual format explicitly at draw time.
+            let fvf = if layout == Layout::Plain {
+                layout.fvf()
+            } else {
+                0
+            };
+            let mut raw = None;
+            // SAFETY: max_vertices caps the allocation at 65,532 vertices.
             // These vertices are already transformed, so DEFAULT is GPU input;
             // SOFTWAREPROCESSING is deliberately absent, even on a SWVP HAL.
             unsafe {
@@ -32,18 +79,28 @@ impl Device {
                     self.inner.device.CreateVertexBuffer(
                         capacity as u32,
                         (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32,
-                        SCREEN_FVF,
+                        fvf,
                         D3DPOOL_DEFAULT,
-                        &mut self.screen.raw,
+                        &mut raw,
                         ptr::null_mut(),
                     )
                 )?;
             }
+            self.screen.raw = raw;
+            self.screen.capacity = capacity;
+            self.screen.ring.reset();
         }
-        let bytes = bytemuck::cast_slice::<_, u8>(vertices);
-        let (offset, discard) = self
-            .screen
-            .ring
+        // A previous byte offset need not be a whole vertex at the new
+        // stride. DISCARD on a switch, keeping the original index limit.
+        if self.screen.layout != layout {
+            self.screen.layout = layout;
+            self.screen.ring.reset();
+        }
+        // A failed lock or unlock invalidates old tokens. Publish the new
+        // cursor only on success so a retry always starts with DISCARD.
+        self.screen.serial = 0;
+        let mut ring = std::mem::take(&mut self.screen.ring);
+        let (offset, discard) = ring
             .reserve(bytes.len(), capacity)
             .ok_or("D3D9 screen stream overflow")?;
         if discard {
@@ -86,6 +143,7 @@ impl Device {
             profile_call!(self.inner, UnlockVertex, buffer.Unlock())?;
         }
         self.inner.stream_sequence.set(serial);
+        self.screen.ring = ring;
         self.screen.serial = serial;
         self.uploads += bytes.len() as u64;
         self.stream_uploads += bytes.len() as u64;
@@ -94,8 +152,8 @@ impl Device {
         Ok(ScreenTriangles {
             owner: self.inner.clone(),
             serial,
-            first: (offset / size_of::<ScreenVertex>()) as u32,
-            count: vertices.len() as u32,
+            first: (offset / stride) as u32,
+            count: count as u32,
         })
     }
     pub fn draw_screen(
@@ -123,20 +181,20 @@ impl Device {
         // SAFETY: ownership/generation/range were checked; world draws restore
         // their FVF/shader through vertex_pipeline before using their streams.
         unsafe {
-            if !self.screen_active {
+            if self.screen_active != Some(self.screen.layout) {
                 profile_call!(
                     self.inner,
                     SetVertexShader,
                     self.inner.device.SetVertexShader(None)
                 )?;
-                self.inner.device.SetFVF(SCREEN_FVF)?;
+                self.inner.device.SetFVF(self.screen.layout.fvf())?;
                 self.terrain_encoding = None;
-                self.screen_active = true;
+                self.screen_active = Some(self.screen.layout);
             }
             self.state_cache.bind_stream(
                 &self.inner,
                 buffer,
-                size_of::<ScreenVertex>() as u32,
+                self.screen.layout.stride() as u32,
                 self.caps.software_vertices,
             )?;
             profile_call!(

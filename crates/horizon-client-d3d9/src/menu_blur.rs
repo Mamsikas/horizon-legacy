@@ -154,7 +154,7 @@ impl Device {
         self.cached_state = None;
         self.shader_active = None;
         self.fog_constants = None;
-        self.screen_active = false;
+        self.screen_active = None;
         self.terrain_encoding = None;
         restored?;
         if let Err(error) = passes {

@@ -44,6 +44,10 @@ impl Pixels {
         self.gui.pages.is_some()
     }
 
+    pub(in crate::renderer::legacy) fn gui_page_active(&self) -> bool {
+        self.gui.active
+    }
+
     pub(in crate::renderer::legacy) fn drop_gui_page(&mut self) {
         self.gui = GuiPage::default();
     }
@@ -52,10 +56,10 @@ impl Pixels {
         &mut self,
         device: &mut dx::Device,
         enabled: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.gui.active = false;
         if !enabled || device.caps.max_texture < SIDE {
-            return Ok(false);
+            return Ok(());
         }
         if self.gui.pages.is_none() {
             let mut pages = PixelPages::new(self.image.get_mut(), SIDE, false)?;
@@ -70,7 +74,7 @@ impl Pixels {
             self.gui.pages = Some(RefCell::new(pages));
         }
         self.gui.active = true;
-        Ok(true)
+        Ok(())
     }
 
     pub(in crate::renderer::legacy) fn prepare_gui_page(

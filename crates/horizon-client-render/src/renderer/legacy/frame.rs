@@ -4,6 +4,7 @@ pub(super) mod entity_faces;
 pub(super) mod entity_output;
 mod flat_faces;
 pub(super) mod gui_cache;
+mod gui_foil;
 pub(super) mod mob_faces;
 mod precipitation;
 pub(super) mod shelf_buffers;
@@ -423,7 +424,7 @@ impl Renderer {
                     self.gui_stats[1],
                     self.gui_stats[2],
                     self.gui_stats[3],
-                    !self.gui_screen.is_empty(),
+                    !self.gui_screen.is_empty() || !self.gui_foil_screen.is_empty(),
                     self.gui_depth.clears,
                     self.gui_depth.reused
                 );
@@ -577,6 +578,12 @@ impl Renderer {
             + self.white.bytes
             + self.lightmap.bytes
     }
+    fn release_gui_page(&mut self) {
+        self.hud.atlas.drop_gui_page();
+        self.gui_cache.invalidate();
+        // Avoid allocating and evicting the same page every other frame.
+        self.gui_page_failed = true;
+    }
     fn draw_frame(&mut self, frame: &Frame) -> Result<()> {
         self.device.profile_pass(dx::SubmitPass::Prepare);
         self.translucent_stats = [0; 3];
@@ -584,28 +591,28 @@ impl Renderer {
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
         let animate = self.animated_textures && !self.skip_animations;
-        // Keep the allocation across adjacent trial windows. Cached physical
-        // UVs become invalid as soon as the diagnostic layout is released.
-        if self.effect_stats.is_none() {
-            self.gui_page_failed = false;
-            if self.hud.atlas.has_gui_page() {
-                self.hud.atlas.drop_gui_page();
-                self.gui_cache.invalidate();
-            }
-        }
+        // Let the in-world HUD get the first slots, not the title panorama.
+        // Retain the page across frames and across adjacent trial windows.
+        let cold = !self.hud.atlas.has_gui_page();
         let enable = self.gui_page
+            && !frame.title
+            && !frame.hud.vertices.is_empty()
             && !self.gui_page_failed
-            && (self.hud.atlas.has_gui_page()
+            && (!cold
                 || self.texture_bytes().saturating_add(atlas::gui::BYTES) <= self.texture_budget);
-        self.gui_page = match self.hud.atlas.select_gui_page(&mut self.device, enable) {
-            Ok(active) => active,
-            Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
-            Err(error) => {
-                self.gui_page_failed = true;
-                log::warn!("D3D9 GUI page unavailable ({error}), using main pages");
-                false
-            }
+        let start = if cold && enable {
+            self.begin_effect()
+        } else {
+            None
         };
+        if let Err(error) = self.hud.atlas.select_gui_page(&mut self.device, enable) {
+            if dx::is_device_lost(error.as_ref()) {
+                return Err(error);
+            }
+            self.gui_page_failed = true;
+            log::warn!("D3D9 GUI page unavailable ({error}), using main pages");
+        }
+        self.end_effect(start, |stats, us, _| stats.gui_alloc_us = us);
         self.hud
             .atlas
             .start_upload_stats(self.effect_stats.is_some(), self.row_copies);
@@ -641,12 +648,9 @@ impl Renderer {
             });
         }
         let mut texture_bytes = self.texture_bytes();
-        // Prefer the existing entity layout over the experimental GUI page.
+        // Give the world atlas priority when new content fills the budget.
         if texture_bytes > self.texture_budget && self.hud.atlas.has_gui_page() {
-            self.hud.atlas.drop_gui_page();
-            self.gui_cache.invalidate();
-            self.gui_page = false;
-            self.gui_page_failed = true;
+            self.release_gui_page();
             texture_bytes = self.texture_bytes();
         }
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
@@ -1667,9 +1671,18 @@ impl Renderer {
             let page_breaks = page_breaks + resident_breaks;
             if self.entity_page_pending && page_breaks >= ENTITY_PAGE_BREAKS {
                 self.entity_page_pending = false;
-                if self.texture_budget.saturating_sub(self.texture_bytes())
-                    >= atlas::ENTITY_PAGE_BYTES
+                let mut used = self.texture_bytes();
+                if self.hud.atlas.has_gui_page()
+                    && used.saturating_add(atlas::ENTITY_PAGE_BYTES) > self.texture_budget
+                    && used
+                        .saturating_sub(atlas::gui::BYTES)
+                        .saturating_add(atlas::ENTITY_PAGE_BYTES)
+                        <= self.texture_budget
                 {
+                    self.release_gui_page();
+                    used = self.texture_bytes();
+                }
+                if self.texture_budget.saturating_sub(used) >= atlas::ENTITY_PAGE_BYTES {
                     match self.hud.atlas.enable_entity_page() {
                         Ok(()) => {
                             self.entity_page_items_only = items_only;
@@ -1982,7 +1995,8 @@ impl Renderer {
             .transform(identity, identity, projection.to_cols_array())?;
         self.gui_vertices.clear();
         self.gui_commands.clear();
-        self.gui_cache.begin(self.gui_skip, self.gui_page);
+        self.gui_cache
+            .begin(self.gui_skip, self.hud.atlas.gui_page_active());
         self.gui_depth.begin();
         let mut blur = frame.menu_blur.map(|radius| (h.blur_at, radius));
         let mut runs = h.runs();
@@ -2064,9 +2078,37 @@ impl Renderer {
             self.gui_commands.push(GuiCommand::Blur(radius));
         }
         self.gui_cache.finish();
+        let projected = self.gui_projected && self.device.caps.software_vertices;
+        let fits = self.gui_vertices.len() <= self.device.max_vertices();
+        let foil = self.gui_foil
+            && projected
+            && fits
+            && !self.gui_foil_failed
+            && gui_foil::flat_foil(&self.gui_commands);
+        // Reorder only if the base and foil use exactly the same transform.
+        if self.gui_group && (foil || !projected) {
+            let start = self.begin_effect();
+            let merges = gui_foil::group(
+                &mut self.gui_commands,
+                &mut self.gui_vertices,
+                scale,
+                [self.config.width, self.config.height],
+            );
+            self.end_effect(start, |stats, us, _| {
+                stats.gui_group_us = us;
+                stats.gui_merges = merges;
+            });
+        }
         phases.lap("d3d9_gui_prepare");
         self.gui_screen.clear();
-        if self.gui_projected && self.device.caps.software_vertices {
+        self.gui_foil_screen.clear();
+        if foil {
+            self.gui_foil_screen.extend(
+                self.gui_vertices
+                    .iter()
+                    .map(|v| dx::FoilScreenVertex::from_gui(v, scale)),
+            );
+        } else if projected {
             self.gui_screen.extend(
                 self.gui_vertices
                     .iter()
@@ -2080,9 +2122,20 @@ impl Renderer {
             picture.prepare(&mut self.device)?;
         }
         phases.lap("d3d9_gui_textures");
-        let screen = if !self.gui_screen.is_empty()
-            && self.gui_screen.len() <= self.device.max_vertices()
-        {
+        let screen = if foil {
+            match self.device.stage_foil_screen(&self.gui_foil_screen) {
+                Ok(screen) => Some(screen),
+                Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
+                Err(error) => {
+                    // Submit the whole frame through TEX2 FFP so a grouped
+                    // item cannot straddle two different projection paths.
+                    self.gui_foil_failed = true;
+                    self.gui_foil_screen.clear();
+                    log::warn!("D3D9 projected foil unavailable ({error}), using FFP");
+                    None
+                }
+            }
+        } else if !self.gui_screen.is_empty() && fits {
             match self.device.stage_screen(&self.gui_screen) {
                 Ok(screen) => Some(screen),
                 Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
@@ -2098,10 +2151,7 @@ impl Renderer {
         } else {
             None
         };
-        let staged = if self.gui_screen.is_empty()
-            && !self.gui_vertices.is_empty()
-            && self.gui_vertices.len() <= self.device.max_vertices()
-        {
+        let staged = if screen.is_none() && !self.gui_vertices.is_empty() && fits {
             Some(self.device.stage_triangles(&self.gui_vertices)?)
         } else {
             None
@@ -2144,11 +2194,8 @@ impl Renderer {
                 &self.lightmap
             };
             self.device.state(*state, texture, Some(second))?;
-            // The staged TEX2 stream already contains foil UVs. Reuse it for
-            // every command: a transient foil upload would invalidate its serial
-            // before the next ordinary widget. SWVP's separate XYZRHW stream
-            // lacks the second UV, so only that path needs transient foil draws.
-            if state.glint != 0 && staged.is_none() {
+            // Only the original projected TEX1 stream lacks the foil UV.
+            if state.glint != 0 && staged.is_none() && self.gui_foil_screen.is_empty() {
                 self.device
                     .draw_triangles(&self.gui_vertices[range.start as usize..range.end as usize])?;
             } else if let Some(screen) = &screen {
@@ -2182,6 +2229,8 @@ impl Renderer {
             stats.gui_skipped = self.gui_cache.skipped;
             stats.gui_vertices = self.gui_vertices.len() as u64;
             stats.gui_binds = self.gui_stats[1];
+            stats.gui_upload_bytes = self.gui_stats[2];
+            stats.gui_locks = self.gui_stats[3];
             stats.gui_clears = self.gui_depth.clears;
             let mut previous = None;
             for command in &self.gui_commands {
@@ -2198,6 +2247,8 @@ impl Renderer {
                 stats.gui_commands += 1;
                 stats.gui_depth_draws += u64::from(state.depth_test);
                 stats.gui_glints += u64::from(state.glint != 0);
+                stats.gui_foil_draws +=
+                    u64::from(state.glint != 0 && !self.gui_foil_screen.is_empty());
                 stats.gui_page_draws += u64::from(*page == atlas::gui::PAGE);
                 if let Some((old_page, old_picture, old_state)) = previous {
                     stats.gui_switches += u64::from(old_page != page || old_picture != picture);
