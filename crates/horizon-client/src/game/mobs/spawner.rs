@@ -612,9 +612,15 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .filter(|_| self.pack_ids.is_some() && self.occlusion.shadow_casters.0);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let columns = self.dx9_block_model_columns(camera);
         for (key, (_, mob)) in &self.spawners.displays {
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));
             if at.distance_squared(camera) >= 64.0 * 64.0 {
+                continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if columns.is_some_and(|keep| !keep([key.0, key.1, key.2])) {
                 continue;
             }
             if let Some(r) = shadow_sections

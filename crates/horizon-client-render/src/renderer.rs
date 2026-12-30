@@ -7,14 +7,17 @@ mod legacy;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkArm {
-    /// Walk 24 Feed on SWVP, Coalesce on HWVP.
-    Base,
-    /// Update only affected spans of the shared pixel atlas.
-    Rows,
+    Walk,
+    Scene,
 }
 
+// Walk 26 fixes the policy before the menu and the first worker job. Changing
+// it in a live world would measure a mixture of resources from both policies.
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub const DX9_CHUNK_FIELDS: usize = 306;
+pub const CHUNK_OPTIMIZED: bool = option_env!("HORIZON_DX9_CHUNKS_B").is_some();
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub const DX9_CHUNK_FIELDS: usize = 308;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

@@ -40,11 +40,16 @@ permissions:
   contents: read
 jobs:
   package-x64:
-    name: Package x64
+    name: Package x64 ${{ matrix.policy }}
+    strategy: &comparison
+      fail-fast: false
+      matrix:
+        policy: ${{ fromJSON(github.ref == 'refs/heads/dx9-optimize-chunks' && '["A-main","B-chunks"]' || '["normal"]') }}
     if: inputs.architecture != 'x86'
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x64
+      HORIZON_DX9_TRIAL: ${{ matrix.policy }}
     steps: &package_steps
       - uses: actions/checkout@v4
         with:
@@ -65,7 +70,11 @@ jobs:
           WIN7_CROSS_ROOT: ${{ runner.temp }}/win7-client/cross
           CARGO_HOME: /home/runner/.cargo
           RUSTUP_HOME: /home/runner/.rustup
-        run: tools/build_win7_client.sh
+        run: |
+          if [[ "${HORIZON_DX9_TRIAL:-}" == B-chunks ]]; then
+            export HORIZON_DX9_CHUNKS_B=1
+          fi
+          tools/build_win7_client.sh
       - name: Check Win7 import policy
         run: python3 -m unittest discover -s tests -p test_check_win7_imports.py
       - name: Check CPU resource plans and embedded SM2 fog
@@ -74,7 +83,7 @@ jobs:
         run: cargo +nightly-2026-11-11 test --locked -p horizon-client-d3d9 --lib
       - uses: actions/upload-artifact@v4
         with:
-          name: horizon-client-win7-${{ env.WIN7_ARCH }}
+          name: horizon-client-win7-${{ env.WIN7_ARCH }}${{ env.HORIZON_DX9_TRIAL && env.HORIZON_DX9_TRIAL != 'normal' && format('-{0}', env.HORIZON_DX9_TRIAL) || '' }}
           retention-days: 30
           if-no-files-found: error
           # The downloadable client artifact is intentionally a one-file ZIP.
@@ -82,7 +91,8 @@ jobs:
           # in the build workspace, but are not shipped beside the executable.
           path: ${{ runner.temp }}/win7-client/artifacts/package/horizon-client.exe
   package-x86:
-    name: Package x86
+    name: Package x86 ${{ matrix.policy }}
+    strategy: *comparison
     needs: package-x64
     # Also run after an x64 failure or when an x86-only dispatch skips x64.
     if: >-
@@ -92,4 +102,5 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       WIN7_ARCH: x86
+      HORIZON_DX9_TRIAL: ${{ matrix.policy }}
     steps: *package_steps

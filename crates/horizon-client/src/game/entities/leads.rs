@@ -833,6 +833,16 @@ impl Game<'_> {
             )
         };
         let mut knots: Vec<[i32; 3]> = Vec::new();
+        // The lead belongs to the leashed mob or boat. Its fence knot has its own section.
+        let mut remember_knot = |holder| {
+            if let Holder::Knot(p) = holder
+                && !knots.contains(&p)
+            {
+                knots.push(p);
+            }
+        };
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         // EntityRenderer.extractRenderState: a leashed mob or boat (an
         // `AbstractBoat` is `Leashable` too) with where it hangs.
         let body_of = |previous: f32, current: f32| {
@@ -846,12 +856,11 @@ impl Game<'_> {
             if let Some(holder) = m.extra.leash {
                 // A mob a mod's pre hook canceled draws no lead (it is part of the mob's own
                 // render), but the fence knot it hangs from is an entity of its own.
-                if self.render_canceled(m.id) {
-                    if let Holder::Knot(p) = holder
-                        && !knots.contains(&p)
-                    {
-                        knots.push(p);
-                    }
+                let hidden = self.render_canceled(m.id);
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                let hidden = hidden || !in_terrain(m.position.components());
+                if hidden {
+                    remember_knot(holder);
                     continue;
                 }
                 ropes.push(Rope {
@@ -866,6 +875,11 @@ impl Game<'_> {
         }
         for b in &self.boats {
             if let Some(holder) = b.leash {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(b.position.components()) {
+                    remember_knot(holder);
+                    continue;
+                }
                 ropes.push(Rope {
                     holder,
                     here: lerp3(b.previous, b.position),
@@ -910,9 +924,7 @@ impl Game<'_> {
                 let start = here + offset;
                 let end = match holder {
                     Holder::Knot(p) => {
-                        if !knots.contains(&p) {
-                            knots.push(p);
-                        }
+                        remember_knot(holder);
                         glam::DVec3::new(
                             f64::from(p[0]) + 0.5,
                             f64::from(p[1]) + 0.375 + 0.2,
@@ -1020,6 +1032,10 @@ impl Game<'_> {
         let start = out.len();
         for p in knots {
             let state = leash::knot_state(p);
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(state.position.components()) {
+                continue;
+            }
             let at =
                 glam::DVec3::new(state.position.x, state.position.y, state.position.z) - camera;
             let base = glam::Mat4::from_translation(at.as_vec3())

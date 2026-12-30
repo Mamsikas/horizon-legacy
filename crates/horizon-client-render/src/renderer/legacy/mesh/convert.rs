@@ -277,7 +277,7 @@ impl Scratch {
             (self.software_vertices && !mesh.solid.is_empty()).then(|| Box::new([EMPTY_BOUNDS; 7]));
         let mut solid_clusters = Vec::new();
         let mut solid = Vec::new();
-        let fused = trial.is_some();
+        let fused = trial.is_some_and(|r| r.optimized);
         let mut edge_boxes = dx::SolidEdges::default();
         let mut solid_len = 0;
         for (i, part) in self
@@ -495,7 +495,7 @@ impl Scratch {
             shadow,
             shadow_time,
             solid_build_time,
-            attempted_retention: trial.is_some(),
+            attempted_retention: fused,
             sides,
             blocks: mesh.block_entities.clone(),
             bounds: mesh.bounds,
@@ -510,7 +510,10 @@ impl Scratch {
         hw: bool,
         trial: Option<&chunks::Run>,
     ) -> (Upload, dx::MeshData) {
-        let gpu = if let Some(budget) = trial.map(|run| run.budget.as_ref()) {
+        let gpu = if let Some(budget) = trial
+            .filter(|run| run.optimized)
+            .map(|run| run.budget.as_ref())
+        {
             match dx::MeshData::try_retain(gpu, budget) {
                 Ok((shared, shadow)) => return (Upload::Shared(shared), shadow),
                 Err(gpu) => gpu,

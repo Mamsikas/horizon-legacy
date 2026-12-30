@@ -140,6 +140,9 @@ impl Renderer {
         self.suspended = false;
         Ok(())
     }
+    pub fn set_color_depth(&mut self, color: dx::ColorDepth) {
+        self.device.set_color_depth(color);
+    }
     pub fn set_fullscreen(&mut self, exclusive: bool, preferred: Option<(u32, u32, u32)>) {
         self.device.set_fullscreen(exclusive, preferred);
     }
@@ -477,8 +480,22 @@ impl Renderer {
         Vec::new()
     }
     pub fn cpu_pass_times(&self) -> Vec<(String, f32)> {
-        self.stage_times
-            .iter()
+        Self::label_cpu_passes(&self.stage_times)
+    }
+    pub fn set_f3_cpu_timing(&mut self, enabled: bool) {
+        if enabled {
+            self.f3_times.get_or_insert_default();
+        } else {
+            self.f3_times = None;
+        }
+    }
+    pub fn f3_cpu_pass_times(&self) -> Vec<(String, f32)> {
+        self.f3_times
+            .as_ref()
+            .map_or_else(Vec::new, |times| Self::label_cpu_passes(&times.rows))
+    }
+    fn label_cpu_passes(rows: &[(&str, f32)]) -> Vec<(String, f32)> {
+        rows.iter()
             .map(|(name, ms)| (format!("D3D9 {name}"), *ms))
             .collect()
     }

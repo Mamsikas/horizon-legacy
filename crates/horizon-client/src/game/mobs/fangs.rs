@@ -340,8 +340,14 @@ impl Game<'_> {
             return;
         };
         let partial = alpha as f32;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for f in &self.fangs.list {
             if !f.started {
+                continue;
+            }
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(f.pos) {
                 continue;
             }
             // getAnimationProgress.

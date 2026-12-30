@@ -22,8 +22,10 @@ use std::{
 use winit::window::Window;
 mod atlas;
 mod chunks;
+mod clouds;
 mod compat;
 mod entity_timing;
+mod f3_times;
 mod frame;
 pub use frame::shelf_buffers::{ItemBufferStats, ShelfDraw, ShelfTemplate};
 mod glint;
@@ -47,6 +49,7 @@ pub struct Renderer {
     panorama_faces: Arc<panorama::Faces>,
     pictures: HashMap<u64, Pixels>,
     lightning_cache: HashMap<i64, (Vec<Vertex>, [f32; 2])>,
+    clouds: clouds::Cache,
     white: dx::Texture,
     forcefield: dx::Texture,
     pub hud: Hud,
@@ -139,6 +142,7 @@ pub struct Renderer {
     entity_timing: Option<EntityTiming>,
     timings: Vec<(&'static str, f32)>,
     profile_laps: crate::spans::Laps,
+    mob_faces: Option<frame::mob_faces::Plan>,
     texture_target_warned: bool,
     cache_warning: bool,
     dropped: bool,
@@ -152,8 +156,19 @@ pub struct Renderer {
     profile_window: (u64, f64, f64),
     worst_stages: Vec<(&'static str, f32)>,
     stage_times: Vec<(&'static str, f32)>,
+    f3_times: Option<f3_times::PassTimes>,
     shader_refusal: Option<(i32, String, Instant)>,
 }
+
+fn driver_info(caps: &dx::Caps) -> String {
+    let vp = if caps.software_vertices {
+        "software"
+    } else {
+        "hardware"
+    };
+    format!("VP={vp} RGB{}", caps.color_bits)
+}
+
 impl Renderer {
     pub fn stage_dx9_shelves(
         &mut self,
@@ -161,6 +176,9 @@ impl Renderer {
         profile: Option<[Range<usize>; 7]>,
     ) {
         self.shelf_buffers.stage(items, profile);
+    }
+    pub fn stage_dx9_mobs(&mut self, range: Range<usize>) {
+        self.mob_faces = (!range.is_empty()).then(|| frame::mob_faces::Plan::new(range));
     }
     pub fn dx9_item_stats(&self) -> ItemBufferStats {
         self.shelf_buffers.stats
@@ -276,7 +294,7 @@ impl Renderer {
             texture_budget
         );
         log::debug!(
-            "Direct3D9 limitations: SDR; no shader packs, distant LOD, GPU occlusion/skinning, HDR, TAA/FXAA, frame generation, PBR, post chains or fancy clouds. Stored graphics options remain unchanged."
+            "Direct3D9 limitations: SDR; no shader packs, distant LOD, GPU occlusion/skinning, HDR, TAA/FXAA, frame generation, PBR or post chains. Stored graphics options remain unchanged."
         );
         let info = wgpu::AdapterInfo {
             name: format!("Direct3D9 HAL: {}", device.caps.name),
@@ -284,15 +302,7 @@ impl Renderer {
             device: device.caps.device,
             device_type: wgpu::DeviceType::Other,
             driver: "Direct3D9 HAL".into(),
-            driver_info: format!(
-                "VP={} RGB{}",
-                if device.caps.software_vertices {
-                    "software"
-                } else {
-                    "hardware"
-                },
-                device.caps.color_bits
-            ),
+            driver_info: driver_info(&device.caps),
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Noop)
         };
         let diagnostics = dx::log_stats_enabled();
@@ -334,7 +344,7 @@ impl Renderer {
             device.trial_enabled(dx::benchmark::Trial::BaseTextureReuse),
             entity_staging && device.direct_entity_slices(),
         );
-        Ok(Self {
+        let mut renderer = Self {
             device,
             sprites,
             lightmap,
@@ -343,6 +353,7 @@ impl Renderer {
             panorama_faces,
             pictures: HashMap::default(),
             lightning_cache: HashMap::default(),
+            clouds: clouds::Cache::default(),
             white,
             forcefield,
             hud: Hud {
@@ -452,6 +463,7 @@ impl Renderer {
             entity_timing: None,
             timings: Vec::new(),
             profile_laps: crate::spans::laps(),
+            mob_faces: None,
             texture_target_warned: false,
             cache_warning: false,
             dropped: false,
@@ -465,8 +477,11 @@ impl Renderer {
             profile_window: (0, 0.0, 0.0),
             worst_stages: Vec::new(),
             stage_times: Vec::new(),
+            f3_times: None,
             shader_refusal: None,
-        })
+        };
+        renderer.init_dx9_chunks();
+        Ok(renderer)
     }
 }
 fn budget(name: &str, default: u64) -> Result<u64> {

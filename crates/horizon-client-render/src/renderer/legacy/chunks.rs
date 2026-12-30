@@ -106,6 +106,7 @@ impl HiddenSet {
 }
 
 pub(super) struct Run {
+    pub optimized: bool,
     pub block_decode: bool,
     pub index_limit: usize,
     pub index_basis: u64,
@@ -606,6 +607,8 @@ sample!(
     atlas_unchanged_n,
     new_main_up_n,
     new_main_up_us,
+    gui_draws,
+    clouds_us,
 );
 
 impl Sample {
@@ -639,6 +642,7 @@ impl Sample {
                 "begin/reset" => &mut self.begin_us,
                 "lightmap" | "sprite animation" | "GUI patches" => &mut self.texture_us,
                 "sky" => &mut self.sky_us,
+                "clouds" => &mut self.clouds_us,
                 "visibility" => &mut self.visibility_us,
                 "terrain cache" => &mut self.terrain_cache_us,
                 "terrain indices/cold draws" => &mut self.terrain_plan_us,
@@ -698,76 +702,56 @@ impl Renderer {
         }
     }
 
-    pub fn dx9_chunks_baseline_ready(&self) -> bool {
-        // A queued retention job may reserve storage even after the recording ends.
-        Arc::strong_count(&self.chunks.budget) == 1
-            && self.chunks.budget.used() == 0
-            && !self.hud.atlas.streamed_layout()
+    pub(super) fn init_dx9_chunks(&mut self) {
+        let optimized = crate::renderer::CHUNK_OPTIMIZED;
+        let caps = &self.device.caps;
+        let sw = optimized && caps.software_vertices;
+        let hw = optimized && !caps.software_vertices;
+        self.hud
+            .atlas
+            .set_walk_pages(Some(optimized), optimized, optimized, optimized, optimized);
+        self.chunks.frame = Some(Sample::default());
+        self.chunks.check_inputs = sw;
+        self.chunks.feed = sw;
+        // Sample headroom once. Workers, retained revisions and the live
+        // renderer share this same quota across all recordings.
+        let index_basis = if hw {
+            caps.adapter_memory
+                .index_growth_basis(dx::memory_headroom())
+        } else {
+            0
+        };
+        self.chunks.run = Some(Arc::new(Run {
+            optimized,
+            ready_charge: sw,
+            hold_limit: if optimized {
+                hold_limit(self.mesh_budget)
+            } else {
+                0
+            },
+            block_decode: optimized && dx::EncodedVertices::BLOCK_DECODE,
+            coalesce: hw,
+            copy_bounds: sw,
+            index_basis,
+            index_limit: if hw {
+                dx::walk_index_limit(false, self.mesh_budget, index_basis)
+            } else {
+                0
+            },
+            reads: Arc::default(),
+            budget: Arc::clone(&self.chunks.budget),
+            send_us: AtomicU64::new(0),
+            nominal: Default::default(),
+            admission: Admission::default(),
+        }));
     }
 
     pub fn set_dx9_chunks(&mut self, arm: Option<ChunkArm>) {
-        // Never replace a quota while a worker or a live upload still owns it.
-        // Stopping keeps the old quota for the rejoin check.
-        let active = arm.is_some();
-        if active {
-            if !self.dx9_chunks_baseline_ready() {
-                return;
-            }
-            self.chunks.budget = Arc::new(dx::ShadowBudget::new(SHADOW_LIMIT));
-        }
-        // Drop the timing marks. Resident buffers still follow normal pruning and LRU.
-        if !active && self.chunks.run.is_some() {
-            // Weak page handles expire here. A surviving range lazily rebuilds
-            // its managed IB even if the visibility plan is still a hit.
-            self.device.clear_walk_indices();
-            for section in self.sections.values_mut() {
-                section.history = GpuHistory::default();
-            }
-        }
-        crate::renderer::DX9_WALK_ACTIVE.set(active);
-        self.device.walk_submit = None;
-        self.hud.atlas.set_walk_pages(
-            active.then_some(true),
-            active,
-            active,
-            active,
-            arm == Some(ChunkArm::Rows),
-        );
+        // Only reset measurement windows, never invalidate live renderer state.
+        crate::renderer::DX9_WALK_ACTIVE.set(arm.is_some());
         self.chunks.latency = Latency::default();
-        self.chunks.hidden = HiddenSet::default();
         self.chunks.route_origin = None;
-        self.chunks.upload_view = None;
-        self.chunks.frame = arm.map(|_| Sample::default());
-        self.chunks.inputs = Default::default();
-        self.chunks.check_inputs = active && self.device.caps.software_vertices;
-        self.chunks.feed = active && self.device.caps.software_vertices;
-        self.chunks.run = arm.map(|_| {
-            // Sample once, before the walk. No memory queries in the draw loop.
-            let caps = &self.device.caps;
-            let index_basis = caps
-                .adapter_memory
-                .index_growth_basis(dx::memory_headroom());
-            Arc::new(Run {
-                // Only the Atom walks showed repeatable latency savings from early credit.
-                // Keep admission identical within each pair.
-                ready_charge: self.device.caps.software_vertices,
-                hold_limit: hold_limit(self.mesh_budget),
-                block_decode: dx::EncodedVertices::BLOCK_DECODE,
-                coalesce: !caps.software_vertices,
-                copy_bounds: caps.software_vertices,
-                index_basis,
-                index_limit: dx::walk_index_limit(
-                    caps.software_vertices,
-                    self.mesh_budget,
-                    index_basis,
-                ),
-                reads: Arc::default(),
-                budget: Arc::clone(&self.chunks.budget),
-                send_us: AtomicU64::new(0),
-                nominal: Default::default(),
-                admission: Admission::default(),
-            })
-        });
+        let _ = self.take_dx9_chunk_sample();
     }
 
     pub fn dx9_chunk_atlas(&self) -> &'static str {
@@ -776,7 +760,7 @@ impl Renderer {
 
     pub fn dx9_chunk_info(&self) -> String {
         let (compact_state, compact_slots) = self.hud.atlas.compact_state();
-        let active = self.chunks.run.is_some();
+        let active = crate::renderer::CHUNK_OPTIMIZED;
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
         let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
         let block_decode = self.chunks.run.as_ref().is_some_and(|run| run.block_decode);
@@ -802,7 +786,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=fa9104b3791bbc68563db4f9dfa0ac49c2d98864 software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} patch_rows={patch_rows} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=20ff77e4c8cf51d8002320c547ef06974aa15946 optimized={active} software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} patch_rows={patch_rows} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,

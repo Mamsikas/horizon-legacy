@@ -731,9 +731,9 @@ impl Game<'_> {
         // of 1.
         let range = 16.0 * 64.0 * self.view_scale();
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let block_model_columns = self.dx9_block_model_columns(camera);
+        let in_terrain = self.dx9_entity_sections(camera);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let dx9 = block_model_columns.is_some();
+        let dx9 = self.renderer.as_ref().is_some_and(|r| r.is_d3d9());
         #[cfg(not(all(windows, feature = "legacy-d3d9")))]
         let dx9 = false;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
@@ -774,12 +774,15 @@ impl Game<'_> {
                     continue;
                 }
             }
-            #[cfg(all(windows, feature = "legacy-d3d9"))]
-            if block_model_columns.is_some_and(|keep| !keep(f.pos)) {
-                continue;
-            }
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(f.id) {
+                continue;
+            }
+            let (lo, hi) = f.bounds();
+            let (mut lo, mut hi) = (glam::DVec3::from(lo), glam::DVec3::from(hi));
+            let center = (lo + hi) / 2.0;
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(center.to_array()) {
                 continue;
             }
             if pass == FramePass::Standard {
@@ -788,18 +791,15 @@ impl Game<'_> {
             let map = f.item.as_ref().and_then(super::maps::map_id);
             // EntityRenderer.shouldRender: its box (a block wide with a map),
             // measured from the box's centre.
-            let (lo, hi) = f.bounds();
-            let (mut lo, mut hi) = (glam::DVec3::from(lo), glam::DVec3::from(hi));
             if map.is_some() {
                 let s = f.step();
                 for i in 0..3 {
                     if s[i] == 0 {
-                        let c = (lo[i] + hi[i]) / 2.0;
-                        (lo[i], hi[i]) = (c - 0.5, c + 0.5);
+                        (lo[i], hi[i]) = (center[i] - 0.5, center[i] + 0.5);
                     }
                 }
             }
-            let Some(sight) = self.entity_sight(camera, (lo + hi) / 2.0, range, lo, hi) else {
+            let Some(sight) = self.entity_sight(camera, center, range, lo, hi) else {
                 continue;
             };
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(f, 1.0));
@@ -1056,9 +1056,7 @@ impl Game<'_> {
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let mut dx9_frames = (!skinning && dx9).then(|| self.dx9_shelves.borrow_mut());
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        let _frame_items = block_model_columns
-            .as_ref()
-            .map(|_| horizon_client::spans::guard("eg_frame_items"));
+        let _frame_items = dx9.then(|| horizon_client::spans::guard("eg_frame_items"));
         for item in items {
             let entity_start = out.len();
             self.mark_entity(entity_start, item.kind);

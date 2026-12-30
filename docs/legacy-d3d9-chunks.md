@@ -1,5 +1,87 @@
 # TZ 6 · DX9 server walks
 
+## Walk 26 · Full comparison against main
+
+Only the two commands in this section are active. Earlier commands below
+describe archived experiments. The x64 artifacts are
+`horizon-client-win7-x64-A-main` and `horizon-client-win7-x64-B-chunks`.
+Both share the instrumentation and DX9 updates from main at `20ff77e4c8`
+(including entity overdraw, live settings and clouds). A selects the
+main algorithms, B selects the TZ 6 candidate. Neither is a release build.
+The choice is compiled into each executable. The profiler starts a new
+measurement window without changing policy, rebuilding the atlas, clearing
+resident geometry or giving workers a second quota.
+
+| B policy | Software VP | Hardware VP |
+| --- | --- | --- |
+| Publish ready sections individually, fuse conversion, retain encoded geometry with pressure relief, lossless block decode where supported | Yes | Yes |
+| Keep recently hidden VB data within budget, group and stream atlas updates, clip pixel updates by row, prepare Unihex during DX9 menu loading | Yes | Yes |
+| Credit completed input bytes early, collect Solid bounds while copying, skip exact repeats, feed the idle worker after timed admission | Yes | No |
+| Coalesce out-of-view GPU writes and use a memory-aware index page pool | No | Yes |
+| Direct VB DISCARD experiment or post-encode equality scan | No | No |
+
+The initial 8 MiB / 64 job staging limits are shared. Retained CPU geometry
+has a separate 48 MiB ceiling in B and falls back to compression. The hidden
+VB allowance is bounded by both the mesh budget and pressure. The index pool
+depends on the adapter and memory headroom. Record actual limits at startup.
+The tested distances do not establish capacity at 32 chunks.
+
+Use the same settings, resources, location, initial view, route and order
+of scenes in both clients. Start each Walk from a fresh process, approach
+the start the same way and allow about 30 seconds to settle. Keep logs
+with their profiles. Run each cell once per executable.
+
+| Machine | Distance | Manual | Automatic |
+| --- | --- | --- | --- |
+| GMA3150 | 2 | Server Walk | Warehouse, mall, Solid world |
+| 310M and HD 4570 | 9 | Server Walk | Warehouse, mall |
+
+- `/profiler start client walk` records 10 s still, the usual manual
+  route with the usual pause, then 10 s still. End with `/profiler stop`.
+- `/profiler start client scene` needs no input and saves at 120 s.
+  Stand in the chosen view. The client renders 5 s of warmup, three cycles
+  of 15 s still, 15 s smooth 360 degree yaw and 5 s quick turns, then 10 s
+  in the original view. It never moves the player or sends synthetic yaw.
+  Stopping early removes the render offset immediately.
+
+Schema 26 identifies `variant=main|chunks` separately from `arm=walk|scene`.
+There are 45 client fields and 308 DX9 fields per frame. Client field
+`scene_phase` is 0 for Walk, 1 for warmup, 2/5/8 still, 3/6/9 smooth,
+4/7/10 quick and 11 recovery. DX9 appends `gui_draws` and `clouds_us`.
+Check settings and actual VP, cap, weather, entities, atlas occupancy,
+view and distance before comparing matching phases or route segments.
+Report time-weighted FPS, p95/p99, stalls, mesh backlog, throughput,
+time to installation, VB and index traffic, driver waits, RSS and
+available memory. Keep raw tails and flag paired exclusions. Look for
+late uploads on turns. A combined result cannot attribute a regression
+to one individual change. Repeat or isolate only disputed scenes.
+
+## Walk 25 results · GMA3150 at two chunks
+
+Rows ran first (103047Z), Base second (103547Z). Compare the common
+moving distance [0,743) excluding [171,185) and [675,693) in both with
+the Walk 19 background filter. Both installed 1,880 staged sections.
+
+| Metric | Base | Rows |
+| --- | ---: | ---: |
+| CPU time in HUD updates, ms | 3,004 | 733 |
+| HUD updates at rest, ms/frame | 1.176 | 0.321 |
+| Draw calls/frame | 236 | 257 |
+| Synchronous updates | 250 | 319 |
+| Moving FPS | 19.86 | 19.38 |
+| Frame p95 / p99, ms | 75.86 / 91.50 | 76.31 / 93.11 |
+| Frames above 100 ms | 11 | 15 |
+| Mean staged latency, ms | 70.22 | 74.86 |
+
+HUD CPU time fell in all 42 segments. The same 111 ordinary patches
+arrived in both runs. HUD animation dominated despite terrain animation
+being off. The initial atlas layout differed (two vs three main pages)
+and GUI draw time rose in Rows. A similar variation in draw count existed
+before Rows. Keep Rows as a candidate and test stationary views too.
+Over the full moving samples FPS was 19.61 vs 19.14, with 24 vs 19 frames
+above 100 ms. The raw worst frame fell from 201.46 to 144.40 ms, but
+the excluded background intervals affect that comparison.
+
 ## Walk 25 · Patch the shared DX9 atlas by row
 
 | Command | CPU pixel updates |

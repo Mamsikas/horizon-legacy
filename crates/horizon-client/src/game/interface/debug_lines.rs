@@ -174,7 +174,10 @@ impl Game<'_> {
                     let own_lines = self.renderer.as_ref().map_or_else(Vec::new, |r| {
                         #[cfg(all(windows, feature = "legacy-d3d9"))]
                         if r.is_d3d9() {
-                            return overlay::labelled_pass_lines("D3D9 CPU", &r.cpu_pass_times());
+                            return overlay::labelled_pass_lines(
+                                "D3D9 CPU",
+                                &r.f3_cpu_pass_times(),
+                            );
                         }
                         overlay::labelled_pass_lines("Horizon GPU", &r.own_pass_times())
                     });

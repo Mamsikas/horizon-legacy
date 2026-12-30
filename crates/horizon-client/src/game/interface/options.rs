@@ -120,6 +120,8 @@ pub(super) fn apply_window_mode(
         .and_then(horizon_client::window::VideoMode::read);
     #[cfg(all(windows, feature = "legacy-d3d9"))]
     if let Some(renderer) = _renderer.filter(|r| r.is_d3d9()) {
+        // Color is a discrete choice, independent of the pending mode slider.
+        renderer.set_dx9_color_depth(settings.horizon.d3d9.color_depth);
         // A saved mode can belong to a previously connected monitor.
         // As in Horizon, an unavailable preference means the desktop mode.
         let preferred = preferred

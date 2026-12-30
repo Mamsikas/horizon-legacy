@@ -188,6 +188,8 @@ metrics!(
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) active: bool,
+    /// Vertex span for the mob face pass, including frames without a capture.
+    pub(super) mob_range: Range<usize>,
     pub(super) ranges: [Range<usize>; 7],
     pub(super) current: Work,
     sum: Work,
@@ -199,6 +201,7 @@ pub(super) struct Scene {
 impl Scene {
     pub(super) fn begin_frame(&mut self, active: bool) {
         self.active = active;
+        self.mob_range = 0..0;
         if active {
             self.ranges = Default::default();
             self.current = Work::default();

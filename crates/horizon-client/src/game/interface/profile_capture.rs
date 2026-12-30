@@ -1299,6 +1299,8 @@ impl Game<'_> {
 
     /// Once per loop turn: the captures whose files are whole, told to whoever waits for them.
     pub(super) fn poll_profile(&mut self) {
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        self.poll_chunk_scene();
         #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
         if let Some(benchmark) = self.profile.dx9_benchmark {
             let now = self.profile.perf.now();
@@ -1433,21 +1435,24 @@ mod tests {
             "walk_bounds",
             "walk_repeat",
             "walk_feed",
+            "walk_base",
+            "walk_rows",
         ] {
             assert!(!accepts(&format!("profiler start client {retired}")));
         }
-        let line = "profiler start client walk_";
-        let (_, suggestions) = tree.client_suggestions(&tree.parse(line, &reg), line.len(), &reg);
-        let names: Vec<_> = suggestions.into_iter().map(|s| s.text).collect();
-        assert_eq!(names, ["walk_base", "walk_rows"]);
-        for mode in ["walk_base", "walk_rows", "gpu_detail"] {
+        for (prefix, mode) in [("wa", "walk"), ("sc", "scene")] {
+            let line = format!("profiler start client {prefix}");
+            let (_, choices) = tree.client_suggestions(&tree.parse(&line, &reg), line.len(), &reg);
+            assert!(choices.iter().any(|s| s.text == mode));
+            assert!(!accepts(&format!("profiler start server {mode}")));
+        }
+        for mode in ["walk", "scene", "gpu_detail"] {
             assert!(accepts(&format!("profiler start client {mode}")));
         }
         for suffix in 'a'..='l' {
             assert!(!accepts(&format!("profiler start client chunks_{suffix}")));
         }
         assert!(accepts("profiler stop"));
-        assert!(!accepts("profiler start server walk_base"));
     }
 
     fn chat_request(line: &str) -> std::result::Result<request::Parsed, String> {

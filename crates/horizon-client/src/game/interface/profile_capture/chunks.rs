@@ -1,4 +1,4 @@
-//! One manual server walk, one DX9 policy. The completed frame interval
+//! Manual server walk or automatic scene, one DX9 policy per binary. Each interval
 //! includes this frame's streaming and draw work, even on an upload spike.
 use super::*;
 use horizon_client::renderer::{ChunkArm, memory_headroom, thread_cycles};
@@ -7,15 +7,44 @@ use std::fmt::Write;
 
 // Registration, dispatch and the recorded name all use this list.
 pub(super) const COMMANDS: [(&str, ChunkArm); 2] =
-    [("walk_base", ChunkArm::Base), ("walk_rows", ChunkArm::Rows)];
+    [("walk", ChunkArm::Walk), ("scene", ChunkArm::Scene)];
+
+const VARIANT: &str = if horizon_client::renderer::CHUNK_OPTIMIZED {
+    "chunks"
+} else {
+    "main"
+};
+const SCENE_S: f64 = 120.;
+const QUICK_DEGREES: [f32; 5] = [90., 0., -90., 180., 0.];
+
+// Use elapsed time for the phase and yaw across different frame rates.
+// Always offset this frame's real view so interrupted captures need no restore.
+fn scene_pose(elapsed: f64) -> (u64, f32) {
+    if elapsed < 5. {
+        return (1, 0.);
+    }
+    if elapsed >= SCENE_S - 10. {
+        return (11, 0.);
+    }
+    let active = elapsed - 5.;
+    let phase = 2 + 3 * (active / 35.) as u64;
+    let t = active % 35.;
+    if t < 15. {
+        (phase, 0.)
+    } else if t < 30. {
+        (phase + 1, ((t - 15.) * 24.) as f32)
+    } else {
+        (phase + 2, QUICK_DEGREES[(t - 30.) as usize])
+    }
+}
 
 const BLOCK_S: f64 = 5.0;
-const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,item_prepare_us,item_vb_n,item_vb_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n";
+const FIELDS: &str = "gap_us,distance_mm,entities,cycles,frame_cpu_us,chunks,pending_uploads,remote,arriving,cap,flags,update_us,stream_plan_us,stream_us,upload_queue_us,poll_us,tick_us,prepare_us,entities_us,block_entities_us,armor_stands_us,dynamic_submit_us,translucent_us,animate_us,dynamic_convert_us,static_build_us,static_fallback_us,static_submit_us,sync_atlas_us,sync_pack_us,unihex_us,hex_lookup_n,hex_lookup_us,item_prepare_us,item_vb_n,item_vb_us,admit_before_n,admit_n,admit_auto_us,admit_drain_n,admit_room_n,admit_time_n,admit_count_n,admit_bytes_n,scene_phase";
 const COST_COUNT: usize = 25;
 const ADMISSION_COUNT: usize = 8;
 const DX_COUNT: usize = horizon_client::renderer::DX9_CHUNK_FIELDS;
 // Stay below the 64 KiB mark limit including header and 21 bytes per value.
-const PART: usize = (64 * 1024 - 128) / (21 * (11 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
+const PART: usize = (64 * 1024 - 128) / (21 * (12 + COST_COUNT + ADMISSION_COUNT + DX_COUNT));
 
 // Only the frame thread contributes here. Background conversions have
 // separate renderer counters and can overlap the spans below.
@@ -114,6 +143,7 @@ impl Admission {
 pub(super) struct Walk {
     arm: &'static str,
     started: f64,
+    phase: u64,
     last: f64,
     last_cycles: Option<u64>,
     eye: Option<glam::DVec3>,
@@ -130,6 +160,7 @@ impl Walk {
         Self {
             arm,
             started: now,
+            phase: 0,
             last: now,
             last_cycles: thread_cycles(),
             eye: None,
@@ -140,6 +171,10 @@ impl Walk {
             number: 1,
             lines: String::with_capacity(12 * 1024),
         }
+    }
+
+    fn scene_done(&self, now: f64) -> bool {
+        self.arm == "scene" && now - self.started >= SCENE_S
     }
 
     fn moved(&mut self, eye: glam::DVec3) {
@@ -164,6 +199,7 @@ impl Walk {
             .into_iter()
             .chain(costs)
             .chain(admission)
+            .chain([self.phase])
             .chain(renderer)
         {
             let _ = write!(self.lines, "{value},");
@@ -203,10 +239,26 @@ impl Profile {
         self.chunks.is_some()
     }
 
-    pub(in crate::game) fn chunk_eye(&mut self, eye: glam::DVec3) {
-        if let Some(walk) = &mut self.chunks {
-            walk.moved(eye);
+    pub(in crate::game) fn chunk_view(&mut self, eye: glam::DVec3, yaw: f32) -> f32 {
+        let Some(w) = &mut self.chunks else {
+            return yaw;
+        };
+        w.moved(eye);
+        if w.arm != "scene" {
+            return yaw;
         }
+        let now = self.perf.now();
+        let elapsed = now - w.started;
+        let (phase, offset) = scene_pose(elapsed);
+        if phase != w.phase {
+            w.phase = phase;
+            let line = format!(
+                "DX9 chunks phase arm=scene id={phase} elapsed={elapsed:.6} base_yaw={yaw} offset_deg={offset}"
+            );
+            log::info!("{line}");
+            self.perf.mark(now, &line);
+        }
+        yaw + offset
     }
 
     // Use the actual limiter decision, including AFK, battery and mod hooks.
@@ -229,12 +281,17 @@ impl Game<'_> {
         };
         let s = &self.settings;
         let h = &s.horizon;
+        let cloud_mode = match s.clouds.as_str() {
+            "false" => "off",
+            "fast" => "fast",
+            _ => "fancy",
+        };
         let (hex_glyphs, hex_bytes, hex_build_us) = self.gui.atlas.font.dx9_walk_font();
         self.chunks_mark(now, format!(
-            "DX9 chunks graphics phase={phase} arm={arm} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} weather={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} hex_glyphs={hex_glyphs} hex_bytes={hex_bytes} hex_build_us={hex_build_us} {}",
+            "DX9 chunks graphics phase={phase} arm={arm} variant={VARIANT} render_chunks={} effective_chunks={} terrain_chunks={} chunk_updates={} upload_budget_kib={} fov={} vsync={} max_fps={} battery={} pacing={:?} fog={} weather={} cloud_mode={cloud_mode} cloud_range_chunks={} mipmaps={} resolution_scale={} cave_culling={} animated_textures={} entity_culling={} async_motion={} async_mobs={} hex_glyphs={hex_glyphs} hex_bytes={hex_bytes} hex_build_us={hex_build_us} {}",
             s.render_distance, self.effective_render_distance(), self.terrain_distance(),
             h.chunk_updates, h.upload_budget_kib, s.fov, s.vsync, s.max_fps, h.battery,
-            h.pacing, h.fog, h.weather, s.mipmap_levels, h.resolution_scale, h.cave_culling,
+            h.pacing, h.fog, h.weather, s.cloud_range, s.mipmap_levels, h.resolution_scale, h.cave_culling,
             h.animated_textures, h.entity_culling.name(), h.d3d9_async_motion_culling,
             h.d3d9_async_mob_culling, r.dx9_chunk_info(),
         ));
@@ -245,11 +302,7 @@ impl Game<'_> {
             self.profiler_status();
             return;
         }
-        let Some(r) = self.renderer.as_ref().filter(|r| r.is_d3d9()) else {
-            return;
-        };
-        if !r.dx9_chunks_baseline_ready() {
-            self.notify(lines::chunks_rejoin());
+        if !self.renderer.as_ref().is_some_and(|r| r.is_d3d9()) {
             return;
         }
         // Exclude the one-time Win64 thread clock calibration from all arms.
@@ -268,7 +321,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=25 arm={arm} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT}"),
+            format!("DX9 chunks suite v=26 arm={arm} variant={VARIANT} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT} phases=walk,warmup,static,smooth,quick,static,smooth,quick,static,smooth,quick,recovery scene_s={SCENE_S} quick_deg=90,0,-90,180,0"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
@@ -278,7 +331,19 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .map_or("absent", |r| r.dx9_chunk_atlas());
-        self.notify(lines::chunks_started(arm, atlas));
+        self.notify(lines::chunks_started(arm, VARIANT, atlas));
+    }
+
+    pub(super) fn poll_chunk_scene(&mut self) {
+        if self
+            .profile
+            .chunks
+            .as_ref()
+            .is_some_and(|w| w.scene_done(self.profile.perf.now()))
+            && let Err(error) = self.stop_profile(StopReason::Normal)
+        {
+            log::warn!("D3D9 scene stop: {error}");
+        }
     }
 
     pub(super) fn record_chunk_frame(
@@ -420,9 +485,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scene_follows_elapsed_time_and_returns_to_the_real_view() {
+        let start = 64.;
+        let scene = Walk::new("scene", start);
+        assert!(!scene.scene_done(start + 119.99));
+        assert!(scene.scene_done(start + 120.));
+        assert!(!Walk::new("walk", start).scene_done(start + 3600.));
+        assert_eq!(scene_pose(4.999), (1, 0.));
+        for cycle in 0..3 {
+            let t = 5. + cycle as f64 * 35.;
+            let id = 2 + 3 * cycle;
+            assert_eq!(scene_pose(t), (id, 0.));
+            assert_eq!(scene_pose(t + 15.), (id + 1, 0.));
+            assert_eq!(scene_pose(t + 22.5), (id + 1, 180.));
+            for (second, offset) in [90., 0., -90., 180., 0.].into_iter().enumerate() {
+                assert_eq!(scene_pose(t + 30. + second as f64), (id + 2, offset));
+            }
+        }
+        for t in [110., 120., 121.] {
+            assert_eq!(scene_pose(t), (11, 0.));
+        }
+    }
+
+    #[test]
     fn bounded_parts_and_partial_tail_keep_every_row() {
         let mut w = Walk::new(COMMANDS[1].0, 0.);
         let mut parts = Vec::new();
+        w.phase = 7;
         for i in 0..PART + 1 {
             let mut game = [u64::MAX; 11];
             game[0] = i as u64;
@@ -437,12 +526,13 @@ mod tests {
         for (part, data) in parts.iter().enumerate() {
             assert!(data.len() < 64 * 1024);
             let (header, rows) = data.split_once(" samples=").unwrap();
-            assert!(header.starts_with("DX9 chunks frames arm=walk_rows "));
+            assert!(header.starts_with("DX9 chunks frames arm=scene "));
             assert!(header.ends_with(&format!("block=1 part={part}")));
             assert_eq!(rows.matches(';').count(), if part == 0 { PART } else { 1 });
             for (i, row) in rows.split_terminator(';').enumerate() {
                 assert_eq!(row.split(',').count(), FIELDS.split(',').count() + DX_COUNT);
                 assert!(row.starts_with(&format!("{},", part * PART + i)));
+                assert_eq!(row.split(',').nth(FIELDS.split(',').count() - 1), Some("7"));
             }
         }
     }

@@ -2239,7 +2239,13 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         let orientation = glam::Mat4::from_quat(self.camera_orientation());
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for t in &self.potions.thrown {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(t.position.components()) {
+                continue;
+            }
             let previous = glam::DVec3::new(t.previous.x, t.previous.y, t.previous.z);
             let position = glam::DVec3::new(t.position.x, t.position.y, t.position.z);
             // ThrowableProjectile.shouldRenderAtSqrDistance: hidden for its

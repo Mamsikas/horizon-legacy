@@ -430,7 +430,8 @@ impl Game<'_> {
                 #[cfg(all(windows, feature = "legacy-d3d9"))]
                 if let Some(time) = auto
                     && matches!(stop, UploadStop::AutoTime)
-                    && self.profile.recording_chunks()
+                    && horizon_client::renderer::CHUNK_OPTIMIZED
+                    && renderer.is_d3d9()
                 {
                     count +=
                         renderer.dx9_feed_worker(pending, self.streaming.mesh_recycler(), time);

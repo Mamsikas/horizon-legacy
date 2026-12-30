@@ -50,10 +50,18 @@ The [TZ 6 server walk](legacy-d3d9-chunks.md) covers DX9 chunk streaming.
   takes precedence. New DX9 settings default to 32-bit color. The saved 16-bit choice
   requests RGB565 with a checked 32-bit fallback. D24 depth takes priority over that
   request. Textures and alpha remain 32-bit.
-- VP Auto/Hardware/Software and Color Depth 16/32 are on the Direct3D 9 tab in
-  Graphics. They persist and require restart. A developer environment VP override
-  takes precedence. F3 reports effective VP/color, startup logs identify the adapter.
-  Graphics API offers Direct3D 9 as an explicit restart choice in the combined build.
+- Graphics → Direct3D 9 has three live settings. Color Depth carries the
+  standard Low cost label. Both entity culling switches use Async mode.
+  The client chooses hardware vertex processing when supported and software
+  otherwise. Existing `d3d9VertexProcessing` overrides in `horizon-graphics.txt`
+  still apply at device creation. `HORIZON_D3D9_VERTEX_PROCESSING` takes
+  precedence. Changing the graphics API still requires a restart.
+- Color Depth applies at a frame boundary in menus and in game. The driver must
+  support the back buffer and depth surface together. If a live change fails,
+  retry the previous pair for the same display mode. A saved 16-bit preference
+  can therefore show RGB32 in F3. F3 reports the active VP and swap chain format.
+  Check 32 → 16 → 32 in a window and in exclusive fullscreen, then F11, Alt+Tab,
+  resizing, VSync and a resource reload on each VP path.
 - DX9 defaults the Exclusive Fullscreen checkbox to on when the key is
   missing, including automatic fallback to DX9. The initial window stays
   windowed. Existing `exclusiveFullscreen:false` in `options.txt` is respected.
@@ -80,6 +88,7 @@ The [TZ 6 server walk](legacy-d3d9-chunks.md) covers DX9 chunk streaming.
 | Native Windows/D3D9 facade | `crates/horizon-client-d3d9/src/`: COM, pointers, locked memory and Win32 stay here. Device/resources are !Send/!Sync and retain their owner. |
 | Backend selection | `horizon-client-render/src/renderer/unified.rs` runs Horizon's device search before opening the DX9 HAL fallback. The active backend owns its resources through the loading screen and world handoff. |
 | World renderer | `renderer/legacy.rs`, `legacy/frame.rs`, `legacy/compat.rs`: Frame consumption, lighting, state, unsupported capabilities. |
+| Fast and Fancy clouds | `renderer/legacy/clouds.rs` owns the managed mask and draw. `legacy/clouds/geometry.rs` builds the radial sheet and visible walls from `Frame.clouds`. |
 | Shelf and frame items | `game/blocks/shelf_dx9.rs` and `game/entities/frames.rs` share local model templates within each display context. `legacy/frame/shelf_buffers.rs` submits visible shelf ranges in source order with live fallback. See the [shopping centre measurements](legacy-d3d9-perf.md#dx9-shelf-buffers-and-framed-items-in-the-shopping-centre). |
 | Geometry transfer | `legacy/mesh.rs`, `mesh/{convert,upload,arrival,compact,shadows}.rs`, `solid_cache.rs`, `resident.rs`: owned/bounded conversion, immutable arenas, visibility/index plans. |
 | CPU geometry and indices | D3D9 `geometry.rs`, `terrain.rs`, `upload_batch.rs`, `shadow_queue.rs` and `terrain/pack.rs` keep exact vertex layouts, lossless shadows and bounded jobs. |
@@ -162,7 +171,7 @@ The [TZ 6 server walk](legacy-d3d9-chunks.md) covers DX9 chunk streaming.
 
 Terrain/cutouts/basic transparency, models and CPU-skinned entities, held/dropped
 items, armour, enchantment shimmer, HUD/inventory/chat, particles/weather, overlays,
-lightmap, tint/AO, reverse world Z and forward GUI Z are supported. Sky/End effects
+Fast and Fancy clouds, lightmap, tint/AO, reverse world Z and forward GUI Z are supported. Sky/End effects
 are simplified. Verify glint on held items, GUI/inventory models, dropped items and
 armour, including alpha masks, occlusion, scrolling, strength zero and custom tint.
 
@@ -177,7 +186,7 @@ texel and its optional PvP override. Their SM2 programs apply it before the
 lightmap and fog and retain the base alpha. A capable three-stage fixed-function
 device can apply the tint with the existing fixed-function fog approximation.
 
-Clouds/star field, glowing outlines, shader packs/core shaders, PBR, LOD/BlueMap,
+The star field, glowing outlines, shader packs/core shaders, PBR, LOD/BlueMap,
 GPU culling/skinning, HDR, MSAA/TAA/FXAA, advanced upscaling, dynamic resolution,
 frame generation, offscreen video export, improved transparency, custom CIT glint and split-screen
 composition are not implemented. Upstream prepared GPU models fall back to CPU
@@ -194,6 +203,37 @@ requires a supported newer Windows system. The existing
 `HORIZON_GRAPHICS_API=legacy-d3d9` setting explicitly selects DX9.
 VP and color choices persist across starts. The Direct3D 9 page appears
 while that renderer is active.
+
+### Clouds on DX9
+
+Use **Graphics → Quality → Clouds** and **Cloud Distance**. Off skips the draw.
+Both VP modes follow the saved cloud range (2–128 chunks), independent of
+terrain distance. Keep the pack mask, 12-block cell spacing, clock drift,
+environment height and colour. The cloud fade uses spherical distance and
+the current cloud fog end. A low range can put the entire layer outside
+the fade distance, especially at ground level.
+
+Fast samples the point-filtered occupancy mask on one double-sided sheet.
+The ring vertices approximate the smooth alpha fade. The texture defines
+the silhouette. Fancy uses the facing surface of a four-block layer and adds
+exposed side walls, ordered front to back within visible tiles. Close to or
+inside the layer, also keep the inward faces of the nearest 3×3 cells.
+Holes fail the alpha test before writing depth. Draw after solid terrain and
+before translucent geometry because glass and water do not write depth on
+DX9. Keep cloud blending separate from additive sky sprites and terrain fog.
+
+The usual 256×256 mask uses a single repeating managed texture (256 KiB).
+For a non-repeating HAL or a mask that does not tile into that square, a
+512×512 managed window follows long moves without resizing the source cells.
+A resource reload replaces the cache. Both paths use one material with
+caps-limited batches, direct draws where supported on software VP and the
+ordinary transient stream on hardware VP. Highly fragmented packs cost
+more wall vertices in Fancy.
+
+Check both sides of the layer, including the near clip as the camera crosses
+it. Try negative coordinates, F3+T, rain, sunset, stained glass, water and
+a dimension without clouds. In F3 and ordinary profiles, `clouds` measures
+CPU preparation and submission. Compare full frame time and Present too.
 
 ## Profiling and TZ 3 baseline
 
@@ -528,7 +568,10 @@ See the [GMA3150 measurements and the terrain breakdown](legacy-d3d9-perf.md#swv
 Use the standard client profiler above. Entity counts and timing marks
 are collected during a capture. F3 separates entities and block entities,
 and charges shared submission time once. All rows compete for the same
-eight positions in the timing list.
+eight positions in the timing list. While this group is visible, the D3D9 CPU
+rows and total use the same exponential average over displayed frames (120 ms
+time constant). Hiding the group or pausing for 600 ms clears the history.
+The profiler and control interface keep their raw measurements.
 
 The distribution uses the optimized Entity path on both VP modes. The
 comparison commands, 0.1 control path, test camera and temporary GPU
@@ -552,6 +595,52 @@ For the original comparisons see the
 [0.1 benchmark](legacy-d3d9-perf.md#entity-regression-suite-15-december)
 and [regression recheck](legacy-d3d9-perf.md#entity-regression-recheck-16-december).
 The paired hardware measurements used the identified test revisions.
+
+### Entity distance on DX9
+
+Java 26.3 checks the owner's current block position in
+`LevelExtractor.isEntityVisible`. Use the camera column and the effective
+render distance, capped by the server. The streaming margin and far LODs
+do not extend the entity view. Use the terrain walk's
+`ChunkTrackingView.isInViewDistance` rule, including its diagonal edges.
+Inside build height the column must still be loaded and the section must
+have a resident mesh, including a completed empty section. DX9 has no
+section fade. Outside build height vanilla bypasses the section check.
+
+Keep each type's own distance and frustum tests. Interpolate for drawing
+after selecting the section. An invisible armour stand's equipment,
+name and fire follow its owner. Wall occlusion is independent of this
+test in Off, Sync and Async. Block-owned items, including campfire and
+vault contents and spawner previews, follow the block model column.
+This affects rendering only. Server tracking, simulation and interaction
+are unchanged.
+
+Check both sides of a chunk boundary facing a building. Strafe within
+the same column, turn in place and step across it. Repeat with a larger
+radius and a server cap. A stand in an excluded column must never appear
+on its own. After the column enters view, test its contents through an
+opening and behind a solid wall.
+
+### Close-up mob rendering
+
+Both VP paths reuse texture alpha classifications across ordinary mob
+faces. The atlas caches padded footprints and groups of up to 32 ordered
+quads. Each of 64 sets holds two groups. A hit requires identical UV
+bits and eligible faces. Atlas edits invalidate the affected groups.
+Pose, light and camera movement can change between hits. Vertex opacity,
+filtering and both fog curves are checked on the current frame.
+
+Skip only fully transparent footprints. Constant U or V on a thin part
+still samples the padded area. Disable blending only when every retained
+ordinary face of the model permits it. Fractional alpha, uncertain
+coverage or faded vertices keep blending for the full model. This keeps
+thin fins from splitting adjacent compatible draws. Preserve the alpha
+test, overlays, draw order, source indices and packet boundaries.
+
+Select the unfogged shader only when it exists and both fog curves are
+inactive throughout the model bounds. Verify water, blindness, distance
+fog, atlas edits and resource reloads. Check a villager and a cow close
+to the camera, then a mixed herd and a school of fish.
 
 ## Build, CI and validation
 

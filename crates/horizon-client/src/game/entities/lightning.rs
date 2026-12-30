@@ -834,9 +834,15 @@ impl Game<'_> {
         camera: glam::DVec3,
     ) -> Vec<horizon_client::gfx::lightning::Bolt> {
         let range = 64.0 * self.view_scale();
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         self.bolts
             .iter()
             .filter(|b| {
+                #[cfg(all(windows, feature = "legacy-d3d9"))]
+                if !in_terrain(b.at) {
+                    return false;
+                }
                 let at = glam::DVec3::new(b.at[0], b.at[1], b.at[2]);
                 at.distance_squared(camera) < range * range
             })

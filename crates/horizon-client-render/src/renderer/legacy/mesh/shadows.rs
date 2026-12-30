@@ -160,7 +160,7 @@ impl Renderer {
         if worker.busy || worker.reserved_uploads() != 0 {
             return;
         }
-        let Some(run) = self.chunks.run.as_ref() else {
+        let Some(run) = self.chunks.run.as_ref().filter(|r| r.optimized) else {
             return;
         };
         let over = run.budget.used().saturating_sub(chunks::SHADOW_HIGH);

@@ -710,7 +710,13 @@ impl Game<'_> {
             return;
         };
         let sprites = &self.gui.atlas.sprites;
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let in_terrain = self.dx9_entity_sections(camera);
         for c in &self.cushions {
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            if !in_terrain(c.position.components()) {
+                continue;
+            }
             let a = aabb(c.bounds());
             let (lo, hi) = (a.min_position(), a.max_position());
             let (lo, hi) = (
