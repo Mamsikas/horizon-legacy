@@ -153,7 +153,10 @@ impl PixelPages {
 
     pub(super) fn upload(&mut self, device: &mut dx::Device, image: &dx::TileImage) -> Result<()> {
         let mut scratch = Vec::new();
-        let group = self.group_patches && self.pending.len() > LIMIT;
+        // The freshly zeroed GUI texture is dirty in full already. Reuse a
+        // single decode buffer for its first population instead of staging
+        // dozens of complete cells for a redundant set of combined locks.
+        let group = self.group_patches && !self.fresh_gui && self.pending.len() > LIMIT;
         if group && self.pages.len() > 1 {
             // Each id owns one distinct physical cell and appears at most once.
             self.pending
@@ -192,6 +195,7 @@ impl PixelPages {
                 }
             }
         }
+        self.fresh_gui = false;
         Ok(())
     }
 }

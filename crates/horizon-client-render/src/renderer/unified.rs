@@ -174,6 +174,11 @@ impl Renderer {
             renderer.stage_gui_trial(skip, page, foil, group, layout, block, group_patches);
         }
     }
+    pub fn stage_cloud_trial(&mut self, path: u8) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_cloud_trial(path);
+        }
+    }
     pub fn finish_effects(&mut self) -> legacy::EffectStats {
         match self {
             Self::D3d9(renderer) => renderer.finish_effects(),

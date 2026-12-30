@@ -8939,7 +8939,16 @@ impl Game<'_> {
         let skin = std::mem::take(self.skin_frame.get_mut());
         let frame_weather = weather.as_slice();
         let show_clouds = !title && self.overworld_skybox();
-        let fast_clouds = self.settings.clouds == "fast";
+        let cloud_input = (self.settings.clouds.as_str(), self.world.game_time, alpha);
+        #[cfg(all(windows, feature = "legacy-d3d9"))]
+        let cloud_input = self
+            .dx9_scene
+            .get_mut()
+            .experiment()
+            .and_then(|trial| trial.cloud_trial())
+            .unwrap_or(cloud_input);
+        let (cloud_mode, cloud_time, cloud_partial_tick) = cloud_input;
+        let fast_clouds = cloud_mode == "fast";
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         let (frame_weather, show_clouds, fast_clouds) = {
             if let Some(t) = &mut self.dx9_scene.get_mut().trial {
@@ -9036,15 +9045,15 @@ impl Game<'_> {
             glint_alpha: self.glint_frame.alpha,
             glint_ticks: self.glint_frame.scroll_ticks(),
             clouds: (show_clouds
-                && horizon_client::clouds::visible(&self.settings.clouds, sky.cloud_color[3]))
+                && horizon_client::clouds::visible(cloud_mode, sky.cloud_color[3]))
             .then(|| self.gui.atlas.sprites.get("horizon/white"))
             .flatten()
             .map(|white| horizon_client::clouds::Input {
                 texture: &self.pack.clouds,
                 uv: [(white.u0 + white.u1) / 2.0, (white.v0 + white.v1) / 2.0],
                 camera,
-                time: self.world.game_time,
-                partial_tick: alpha,
+                time: cloud_time,
+                partial_tick: cloud_partial_tick,
                 range: self.settings.cloud_range,
                 fast: fast_clouds,
                 color: sky.cloud_color,
@@ -9176,6 +9185,7 @@ impl Game<'_> {
                         t.gui_block(),
                         t.group_patches(),
                     );
+                    renderer.stage_cloud_trial(t.cloud_path());
                 }
                 let result = consume(renderer, &frame);
                 #[cfg(all(windows, feature = "legacy-d3d9"))]

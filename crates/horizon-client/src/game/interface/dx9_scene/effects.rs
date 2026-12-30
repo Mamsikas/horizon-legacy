@@ -79,7 +79,9 @@ const FIELDS: &str = concat!(
     "patch_group,gui_texture_budget,gui_resident_bytes,",
     "gui_patch_locks,gui_locked_bytes,gui_patch_peak,",
     "main_patch_locks,main_locked_bytes,main_patch_peak,",
-    "compact_patch_locks,compact_locked_bytes,compact_patch_peak"
+    "compact_patch_locks,compact_locked_bytes,compact_patch_peak,",
+    "cloud_path,cloud_fast,cloud_plane_vertices,cloud_wall_vertices,",
+    "cloud_build_us,cloud_submit_us,cloud_up_draws,cloud_vb_draws"
 );
 
 fn us(ms: f32) -> u64 {
@@ -119,12 +121,17 @@ impl Trial {
     }
 
     pub fn with_menu(&self) -> bool {
-        self.window.map_or(self.mode.dry(), Window::menu)
+        self.window.map_or(
+            self.mode.dry() && self.mode != Mode::CloudsAuto,
+            Window::menu,
+        )
     }
 
     pub fn with_f3(&self) -> bool {
-        self.window
-            .map_or(self.mode.dry() && self.mode != Mode::PatchAuto, Window::f3)
+        self.window.map_or(
+            self.mode.dry() && !matches!(self.mode, Mode::PatchAuto | Mode::CloudsAuto),
+            Window::f3,
+        )
     }
 
     pub fn tab_step(&self) -> Option<usize> {
@@ -159,7 +166,10 @@ impl Trial {
     }
 
     pub fn gui_layout(&self) -> u8 {
-        self.window.map_or(0, Window::gui_layout)
+        self.window.map_or(
+            if self.mode.grouped_atlas() { 2 } else { 0 },
+            Window::gui_layout,
+        )
     }
 
     pub fn gui_block(&self) -> u8 {
@@ -167,7 +177,22 @@ impl Trial {
     }
 
     pub fn group_patches(&self) -> bool {
-        self.window.is_some_and(Window::group_patches)
+        self.window
+            .map_or(self.mode.grouped_atlas(), Window::group_patches)
+    }
+
+    pub fn cloud_path(&self) -> u8 {
+        self.window.map_or(0, Window::cloud_path)
+    }
+
+    pub fn cloud_trial(&self) -> Option<(&'static str, i64, f64)> {
+        if self.mode != Mode::CloudsAuto {
+            return None;
+        }
+        let (style, us) = self
+            .window
+            .map_or_else(|| ("fast", self.visual_us()), Window::cloud_phase);
+        Some((style, (us / 50_000) as i64, (us % 50_000) as f64 / 50_000.0))
     }
 
     // A clear comparison keeps the same animation and weather paths. Only
@@ -391,6 +416,14 @@ impl Trial {
             d.compact_patch_locks,
             d.compact_locked_bytes,
             d.compact_patch_peak,
+            u64::from(self.cloud_path()),
+            d.cloud_fast,
+            d.cloud_plane_vertices,
+            d.cloud_wall_vertices,
+            d.cloud_build_us,
+            d.cloud_submit_us,
+            d.cloud_up_draws,
+            d.cloud_vb_draws,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

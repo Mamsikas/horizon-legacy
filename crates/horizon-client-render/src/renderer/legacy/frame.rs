@@ -593,36 +593,58 @@ impl Renderer {
         let animate = self.animated_textures && !self.skip_animations;
         // Let the in-world HUD get the first slots, not the title panorama.
         // Retain the page across frames and across adjacent trial windows.
-        if self.last_gui_block != self.gui_block {
+        if self.last_gui_block != self.gui_block || self.last_gui_layout != self.gui_layout {
             self.hud.atlas.drop_gui_page();
             self.gui_cache.invalidate();
             self.gui_page_failed = false;
             self.last_gui_block = self.gui_block;
+            self.last_gui_layout = self.gui_layout;
         }
-        let size = atlas::gui::dimensions(self.gui_layout);
         let cold = !self.hud.atlas.has_gui_page();
         let enable = self.gui_page
             && !frame.title
             && !frame.hud.vertices.is_empty()
-            && !self.gui_page_failed
-            && (!cold
-                || self.texture_bytes().saturating_add(atlas::gui::bytes(size))
-                    <= self.texture_budget);
-        let start = if cold && enable {
+            && !self.gui_page_failed;
+        let allow_smaller = self.gui_block == 0;
+        let size = if enable && cold {
+            atlas::gui::choose(
+                self.gui_layout,
+                allow_smaller,
+                self.device.supports_wide_gui_page(),
+                self.texture_budget.saturating_sub(self.texture_bytes()),
+            )
+        } else {
+            Some(atlas::gui::dimensions(self.gui_layout))
+        };
+        let start = if cold && enable && size.is_some() {
             self.begin_effect()
         } else {
             None
         };
-        if let Err(error) = self
-            .hud
-            .atlas
-            .select_gui_page(&mut self.device, enable, size)
-        {
+        let dimensions = size.unwrap_or([1024; 2]);
+        let result =
+            self.hud
+                .atlas
+                .select_gui_page(&mut self.device, enable && size.is_some(), dimensions);
+        if let Err(error) = result {
             if dx::is_device_lost(error.as_ref()) {
                 return Err(error);
             }
-            self.gui_page_failed = true;
-            log::warn!("D3D9 GUI page unavailable ({error}), using main pages");
+            let retry = allow_smaller && cold && dimensions[0] > dimensions[1];
+            let fallback = if retry {
+                self.hud
+                    .atlas
+                    .select_gui_page(&mut self.device, true, atlas::gui::dimensions(1))
+            } else {
+                Err(error)
+            };
+            if let Err(error) = fallback {
+                if dx::is_device_lost(error.as_ref()) {
+                    return Err(error);
+                }
+                self.gui_page_failed = true;
+                log::warn!("D3D9 GUI page unavailable ({error}), using main pages");
+            }
         }
         self.end_effect(start, |stats, us, _| stats.gui_alloc_us = us);
         self.hud.atlas.start_upload_stats(
@@ -1004,6 +1026,8 @@ impl Renderer {
                     frame.sky.cloud_height,
                     frame.fog.map_or(2048.0, |f| f.cloud_end),
                     &frustum,
+                    self.cloud_path,
+                    self.effect_stats.as_mut(),
                 )?;
                 self.end_effect(start, |stats, us, draws| {
                     stats.clouds_us = us;
@@ -1689,7 +1713,7 @@ impl Renderer {
                 if self.hud.atlas.has_gui_page()
                     && used.saturating_add(atlas::ENTITY_PAGE_BYTES) > self.texture_budget
                     && used
-                        .saturating_sub(atlas::gui::bytes(atlas::gui::dimensions(self.gui_layout)))
+                        .saturating_sub(self.hud.atlas.gui_allocated_bytes())
                         .saturating_add(atlas::ENTITY_PAGE_BYTES)
                         <= self.texture_budget
                 {
@@ -2242,7 +2266,7 @@ impl Renderer {
         }
         // Count the physical tiles actually sampled, including cached ranges.
         // Each emitted triangle lies in one padded cell. Exclude external pictures.
-        if self.gui_layout != 0 {
+        if self.gui_block != 0 {
             let mut census = self.hud.atlas.gui_census();
             for command in &self.gui_commands {
                 if let GuiCommand::Draw {

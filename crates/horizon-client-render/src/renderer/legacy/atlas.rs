@@ -386,6 +386,7 @@ struct PixelPages {
     stats: Option<UploadStats>,
     row_copies: bool,
     group_patches: bool,
+    fresh_gui: bool,
 }
 
 struct CompactSlots {
@@ -510,6 +511,7 @@ impl PixelPages {
             stats: None,
             row_copies: false,
             group_patches: false,
+            fresh_gui: false,
         })
     }
 

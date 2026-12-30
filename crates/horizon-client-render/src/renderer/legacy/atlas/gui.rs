@@ -11,6 +11,24 @@ pub(in crate::renderer::legacy) fn dimensions(layout: u8) -> [u32; 2] {
     }
 }
 
+// Dedicated comparison blocks need exactly the requested layout. Outside
+// them the original square page is still useful on constrained adapters.
+pub(in crate::renderer::legacy) fn choose(
+    layout: u8,
+    allow_smaller: bool,
+    wide: bool,
+    free: u64,
+) -> Option<[u32; 2]> {
+    let size = dimensions(layout);
+    if (layout != 2 || wide) && bytes(size) <= free {
+        Some(size)
+    } else if layout == 2 && allow_smaller && bytes(dimensions(1)) <= free {
+        Some(dimensions(1))
+    } else {
+        None
+    }
+}
+
 pub(in crate::renderer::legacy) fn bytes([w, h]: [u32; 2]) -> u64 {
     u64::from(w) * u64::from(h) * 4
 }
@@ -106,6 +124,10 @@ impl Pixels {
         }
     }
 
+    pub(in crate::renderer::legacy) fn gui_allocated_bytes(&self) -> u64 {
+        self.gui.pages.as_ref().map_or(0, |p| p.borrow().bytes())
+    }
+
     pub(in crate::renderer::legacy) fn has_gui_page(&self) -> bool {
         self.gui.pages.is_some()
     }
@@ -124,29 +146,33 @@ impl Pixels {
         enabled: bool,
         [width, height]: [u32; 2],
     ) -> Result<()> {
+        // A resident page can be the square fallback for a wide request.
+        // Keep using its original physical coordinates until eviction.
+        if !enabled || self.gui.pages.is_some() {
+            self.gui.active = enabled;
+            return Ok(());
+        }
         self.gui.active = false;
         let supported = if width == height {
             device.caps.max_texture >= width
         } else {
             device.supports_wide_gui_page()
         };
-        if !enabled || !supported {
+        if !supported {
             return Ok(());
         }
-        if self.gui.pages.is_none() {
-            let mut pages = PixelPages::for_gui(self.image.get_mut(), [width, height])?;
-            for (id, usage) in self.main.get_mut().usage.iter().enumerate() {
-                if let Some(usage) = usage {
-                    pages.usage[id] = Some(Box::new(usage.empty_copy()));
-                }
+        let mut pages = PixelPages::for_gui(self.image.get_mut(), [width, height])?;
+        for (id, usage) in self.main.get_mut().usage.iter().enumerate() {
+            if let Some(usage) = usage {
+                pages.usage[id] = Some(Box::new(usage.empty_copy()));
             }
-            // Allocate before converting any UVs. An allocation failure can
-            // still use the main pages for the entire frame.
-            pages
-                .pages
-                .push(Some(device.zeroed_texture(width, height)?));
-            self.gui.pages = Some(RefCell::new(pages));
         }
+        // Allocate before converting any UVs. An allocation failure can
+        // still use the main pages for the entire frame.
+        pages
+            .pages
+            .push(Some(device.zeroed_texture(width, height)?));
+        self.gui.pages = Some(RefCell::new(pages));
         self.gui.active = true;
         Ok(())
     }
@@ -169,6 +195,7 @@ impl Pixels {
 impl PixelPages {
     fn for_gui(image: &dx::TileImage, [width, height]: [u32; 2]) -> Result<Self> {
         let mut pages = Self::new(image, width, false)?;
+        pages.fresh_gui = true;
         pages.page_height = height;
         pages.inverse_size[1] = (height as f32).recip();
         Ok(pages)
@@ -192,6 +219,17 @@ impl PixelPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_wide_when_it_fits_without_displacing_world_textures() {
+        assert_eq!(choose(2, true, true, 8 << 20), Some([2048, 1024]));
+        assert_eq!(choose(2, true, true, (8 << 20) - 1), Some([1024; 2]));
+        assert_eq!(choose(2, true, false, 8 << 20), Some([1024; 2]));
+        assert_eq!(choose(2, true, true, (4 << 20) - 1), None);
+        assert_eq!(choose(2, false, true, 4 << 20), None);
+        assert_eq!(choose(2, false, false, 8 << 20), None);
+        assert_eq!(choose(1, false, true, 8 << 20), Some([1024; 2]));
+    }
 
     #[test]
     fn wide_page_uses_physical_rows_and_counts_shared_tiles_once() {
