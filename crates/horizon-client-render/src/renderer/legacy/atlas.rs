@@ -4,6 +4,7 @@ mod beam;
 mod changes;
 mod deferred;
 pub(super) mod gui;
+mod patches;
 pub(super) use deferred::Deferred;
 mod usage;
 use changes::Region;
@@ -326,6 +327,9 @@ pub(super) struct Pixels {
 }
 #[derive(Default)]
 struct UploadStats {
+    locks: u64,
+    locked_bytes: u64,
+    peak: u64,
     writes: u64,
     bytes: u64,
     partial: u64,
@@ -336,15 +340,18 @@ struct UploadStats {
     pinned: u64,
     // One entry per touched physical texture. A dirty bounding box is a
     // diagnostic for upload spread, not a measurement of driver traffic.
-    bounds: Vec<(usize, [u32; 4])>,
+    bounds: Vec<(usize, [u32; 4], u64)>,
 }
 
 impl UploadStats {
     fn write(&mut self, page: usize, x: u32, y: u32, w: u32, h: u32) {
-        if let Some((_, b)) = self.bounds.iter_mut().find(|(p, _)| *p == page) {
+        if let Some((_, b, count)) = self.bounds.iter_mut().find(|(p, _, _)| *p == page) {
+            *count += 1;
+            self.peak = self.peak.max(*count);
             *b = [b[0].min(x), b[1].min(y), b[2].max(x + w), b[3].max(y + h)];
         } else {
-            self.bounds.push((page, [x, y, x + w, y + h]));
+            self.bounds.push((page, [x, y, x + w, y + h], 1));
+            self.peak = self.peak.max(1);
         }
     }
 
@@ -353,7 +360,7 @@ impl UploadStats {
         let area = self
             .bounds
             .iter()
-            .map(|(_, [x0, y0, x1, y1])| u64::from(x1 - x0) * u64::from(y1 - y0) * 4)
+            .map(|(_, [x0, y0, x1, y1], _)| u64::from(x1 - x0) * u64::from(y1 - y0) * 4)
             .sum();
         (
             pages,
@@ -378,6 +385,7 @@ struct PixelPages {
     usage: Vec<Option<Box<Usage>>>,
     stats: Option<UploadStats>,
     row_copies: bool,
+    group_patches: bool,
 }
 
 struct CompactSlots {
@@ -501,6 +509,7 @@ impl PixelPages {
             usage: (0..image.len()).map(|_| None).collect(),
             stats: None,
             row_copies: false,
+            group_patches: false,
         })
     }
 
@@ -903,6 +912,11 @@ impl Pixels {
                 pages.usage[id] = Some(Box::new(usage.empty_copy()));
             }
         }
+        // The entity page can be enabled after this frame's upload settings.
+        let main = self.main.get_mut();
+        pages.row_copies = main.row_copies;
+        pages.group_patches = main.group_patches;
+        pages.stats = main.stats.as_ref().map(|_| UploadStats::default());
         self.entities = Some(RefCell::new(pages));
         Ok(())
     }
@@ -980,16 +994,16 @@ impl Pixels {
         Ok(())
     }
 
-    pub(super) fn start_upload_stats(&mut self, active: bool, rows: bool) {
+    pub(super) fn start_upload_stats(&mut self, active: bool, rows: bool, group: bool) {
         self.deferred.get_mut().begin(active);
-        self.main.get_mut().row_copies = rows;
-        self.main.get_mut().stats = active.then(UploadStats::default);
-        for p in [&mut self.entities, &mut self.gui.pages]
-            .into_iter()
-            .flatten()
+        for p in std::iter::once(&mut self.main)
+            .chain(self.entities.iter_mut())
+            .chain(self.gui.pages.iter_mut())
         {
-            p.get_mut().row_copies = rows;
-            p.get_mut().stats = active.then(UploadStats::default);
+            let layout = p.get_mut();
+            layout.row_copies = rows;
+            layout.group_patches = group;
+            layout.stats = active.then(UploadStats::default);
         }
     }
 
@@ -1001,6 +1015,12 @@ impl Pixels {
             .as_mut()
             .and_then(|p| p.get_mut().stats.take())
             .unwrap_or_default();
+        out.main_patch_locks = a.locks;
+        out.main_locked_bytes = a.locked_bytes;
+        out.main_patch_peak = a.peak;
+        out.compact_patch_locks = b.locks;
+        out.compact_locked_bytes = b.locked_bytes;
+        out.compact_patch_peak = b.peak;
         out.hud_uploads = a.writes;
         out.hud_bytes = a.bytes;
         out.compact_uploads = b.writes;
@@ -1172,9 +1192,6 @@ impl<'a> PixelView<'a> {
         if s.pending.is_empty() {
             return Ok(());
         }
-        let mut scratch = Vec::new();
-        let side = s.side;
-        let height = s.page_height;
         let image = &mut *self.image.borrow_mut();
         let mut deferred = self.deferred.borrow_mut();
         if deferred.active() {
@@ -1182,55 +1199,16 @@ impl<'a> PixelView<'a> {
                 deferred.upload(image, id, s.region[id])?;
             }
         }
-        let start = s.stats.as_ref().map(|_| std::time::Instant::now());
+        // Peak is per physical page within one upload, even when a frame
+        // prepares that page several times. Keep the frame-wide bounds.
+        let start = s.stats.as_mut().map(|stats| {
+            for (_, _, count) in &mut stats.bounds {
+                *count = 0;
+            }
+            std::time::Instant::now()
+        });
         // Remove only after all writes succeed; device-loss recovery may retry.
-        for i in 0..s.pending.len() {
-            let id = s.pending[i];
-            let (page, x, y) = s.locations[id].unwrap();
-            if s.pages[page].is_none() {
-                let texture = if s.compact.is_some() {
-                    let _init = crate::spans::guard("d3d9_entity_page_init");
-                    device.zeroed_texture(side, height)?
-                } else {
-                    let bytes = (side * height * 4) as usize;
-                    let mut blank = Vec::new();
-                    blank.try_reserve_exact(bytes)?;
-                    blank.resize(bytes, 0);
-                    device.texture(side, height, 1, &blank)?
-                };
-                s.pages[page] = Some(texture);
-            }
-            let cell = image.cell();
-            let area = s.region[id].map_or([0, 0, cell, cell], Region::xywh);
-            let data = if s.row_copies
-                && s.region[id].is_some()
-                && image.raw_region(id, area, &mut scratch)
-            {
-                scratch.as_slice()
-            } else {
-                image.decode(id, &mut scratch)?;
-                match s.region[id] {
-                    Some(r) => r.pack(cell, &mut scratch),
-                    None => scratch.as_slice(),
-                }
-            };
-            let [left, top, width, height] = area;
-            device.patch(
-                s.pages[page].as_ref().unwrap(),
-                0,
-                x + left,
-                y + top,
-                width,
-                height,
-                data,
-            )?;
-            if let Some(stats) = &mut s.stats {
-                stats.write(page, x + left, y + top, width, height);
-                stats.writes += 1;
-                stats.bytes += data.len() as u64;
-                stats.partial += u64::from(width < cell || height < cell);
-            }
-        }
+        s.upload(device, image)?;
         if let (Some(stats), Some(start)) = (&mut s.stats, start) {
             stats.us += start.elapsed().as_micros() as u64;
         }

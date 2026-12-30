@@ -51,6 +51,7 @@ impl legacy::Renderer {
         group: bool,
         layout: u8,
         block: u8,
+        group_patches: bool,
     ) {
         self.gui_skip = skip;
         self.gui_page = page;
@@ -58,11 +59,12 @@ impl legacy::Renderer {
         self.gui_group = group;
         self.gui_layout = layout;
         self.gui_block = block;
+        self.group_patches = group_patches;
     }
 
     pub fn finish_effects(&mut self) -> EffectStats {
         self.stage_animation_trial(true, true, false, true);
-        self.stage_gui_trial(true, true, true, true, 0, 0);
+        self.stage_gui_trial(true, true, true, true, 0, 0, false);
         self.wrap_weather = true;
         self.weather_fog = false;
         self.skip_gui = false;

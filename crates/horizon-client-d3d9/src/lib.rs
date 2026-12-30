@@ -65,6 +65,15 @@ mod shadow_queue;
 #[cfg(any(windows, test))]
 mod texture_upload;
 pub use shadow_queue::ShadowQueue;
+
+/// A level-zero rectangle in texels and its tightly packed RGBA rows.
+#[derive(Clone, Copy, Debug)]
+pub struct TexturePatch<'a> {
+    /// `[x, y, width, height]` in the destination texture.
+    pub rect: [u32; 4],
+    pub rgba: &'a [u8],
+}
+
 mod world_size;
 pub use world_size::world_buffer_size;
 

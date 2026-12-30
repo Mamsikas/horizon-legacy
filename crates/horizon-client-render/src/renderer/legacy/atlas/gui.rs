@@ -7,7 +7,6 @@ pub(in crate::renderer::legacy) const PAGE: usize = 1 << (usize::BITS - 1);
 pub(in crate::renderer::legacy) fn dimensions(layout: u8) -> [u32; 2] {
     match layout {
         2 => [2048, 1024],
-        3 => [2048, 2048],
         _ => [1024, 1024],
     }
 }
@@ -40,6 +39,9 @@ impl GuiPage {
         }
         out.gui_page_writes = stats.writes;
         out.gui_page_bytes = stats.bytes;
+        out.gui_patch_locks = stats.locks;
+        out.gui_locked_bytes = stats.locked_bytes;
+        out.gui_patch_peak = stats.peak;
         out.partial += stats.partial;
         out.deferred += stats.deferred;
         out.catchups += stats.catchups;

@@ -23,6 +23,7 @@ use winit::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const D3DERR_DEVICELOST: HRESULT = HRESULT(0x88760868u32 as i32);
 const D3DERR_DEVICENOTRESET: HRESULT = HRESULT(0x88760869u32 as i32);
+const D3DERR_INVALIDCALL: HRESULT = HRESULT(0x8876086Cu32 as i32);
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
 const MAX_QUADS: u32 = 16_383;
@@ -1703,6 +1704,66 @@ impl Device {
         rgba: &[u8],
     ) -> Result<()> {
         self.write_texture(texture, level, x, y, width, height, Some(rgba))
+    }
+
+    /// Write level-zero patches in order, returning successful lock count and
+    /// locked texel bytes. Upload counters still track only the copied bytes.
+    pub fn patch_group(
+        &mut self,
+        texture: &Texture,
+        patches: &[crate::TexturePatch<'_>],
+    ) -> Result<(u64, u64)> {
+        if !Rc::ptr_eq(&texture.owner, &self.inner) || texture.levels == 0 {
+            return Err("D3D9 texture group level/device mismatch".into());
+        }
+        let group = crate::texture_upload::PatchGroup::new(texture.width, texture.height, patches)
+            .ok_or("D3D9 invalid texture patch group")?;
+        let [left, top, right, bottom] = group.bounds();
+        let rect = RECT {
+            left: left as i32,
+            top: top as i32,
+            right: right as i32,
+            bottom: bottom as i32,
+        };
+        let mut locked = D3DLOCKED_RECT::default();
+        // SAFETY: every patch fits the validated level-zero rectangle. A normal
+        // managed lock preserves the pixels between the written row fragments.
+        let lock = unsafe {
+            profile_call!(
+                self.inner,
+                LockTexture,
+                texture.raw.LockRect(0, &mut locked, &rect, 0)
+            )
+        };
+        if let Err(error) = lock {
+            // Retry only an unsupported combined rectangle, before any writes.
+            if error.code() != D3DERR_INVALIDCALL || patches.len() == 1 {
+                return Err(error.into());
+            }
+            for patch in patches {
+                let [x, y, w, h] = patch.rect;
+                self.patch(texture, 0, x, y, w, h, patch.rgba)?;
+            }
+            return Ok((patches.len() as u64, group.bytes));
+        }
+        let dest = locked.pBits.cast::<u8>();
+        let valid = !dest.is_null()
+            && group.write_rows(locked.Pitch, |offset, source, copy| {
+                // SAFETY: write_rows checks pitch and offsets before the first
+                // write. The selected row copier only uses available instructions.
+                unsafe {
+                    let row = std::slice::from_raw_parts_mut(dest.add(offset), source.len());
+                    copy(row, source);
+                }
+            });
+        // SAFETY: always unlock a successful lock, even for invalid pitch.
+        unsafe { profile_call!(self.inner, UnlockTexture, texture.raw.UnlockRect(0))? };
+        if !valid {
+            return Err("D3D9 invalid texture lock pitch".into());
+        }
+        self.uploads += group.bytes;
+        profile_count!(self.inner, |c| c.upload_bytes[3] += group.bytes);
+        Ok((1, u64::from(right - left) * u64::from(bottom - top) * 4))
     }
 
     fn write_texture(

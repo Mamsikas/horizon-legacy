@@ -297,7 +297,7 @@ mod tests {
         let mut a = fixture();
         let mut b = fixture();
         let mut stats = EffectStats::default();
-        b.atlas.start_upload_stats(true, true);
+        b.atlas.start_upload_stats(true, true, false);
         for tick in 0..=102 {
             a.animate(tick, None, true, false).unwrap();
             b.animate(tick, Some(&mut stats), true, true).unwrap();

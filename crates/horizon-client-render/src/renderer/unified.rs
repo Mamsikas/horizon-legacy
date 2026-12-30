@@ -168,9 +168,10 @@ impl Renderer {
         group: bool,
         layout: u8,
         block: u8,
+        group_patches: bool,
     ) {
         if let Self::D3d9(renderer) = self {
-            renderer.stage_gui_trial(skip, page, foil, group, layout, block);
+            renderer.stage_gui_trial(skip, page, foil, group, layout, block, group_patches);
         }
     }
     pub fn finish_effects(&mut self) -> legacy::EffectStats {

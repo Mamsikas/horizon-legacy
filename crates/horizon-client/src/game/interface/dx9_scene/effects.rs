@@ -76,7 +76,10 @@ const FIELDS: &str = concat!(
     "gui_page_draws,gui_page_writes,gui_page_bytes,gui_foil,gui_group,",
     "gui_merges,gui_foil_draws,gui_locks,gui_upload_bytes,gui_group_us,gui_alloc_us,gui_tab_step,gui_tab,",
     "gui_layout,gui_block,gui_capacity,gui_alloc_bytes,gui_tiles,gui_fallback_tiles,",
-    "gui_ordered,gui_texture_budget,gui_resident_bytes"
+    "patch_group,gui_texture_budget,gui_resident_bytes,",
+    "gui_patch_locks,gui_locked_bytes,gui_patch_peak,",
+    "main_patch_locks,main_locked_bytes,main_patch_peak,",
+    "compact_patch_locks,compact_locked_bytes,compact_patch_peak"
 );
 
 fn us(ms: f32) -> u64 {
@@ -121,7 +124,7 @@ impl Trial {
 
     pub fn with_f3(&self) -> bool {
         self.window
-            .map_or(self.mode.dry() && self.mode != Mode::TabsAuto, Window::f3)
+            .map_or(self.mode.dry() && self.mode != Mode::PatchAuto, Window::f3)
     }
 
     pub fn tab_step(&self) -> Option<usize> {
@@ -138,7 +141,7 @@ impl Trial {
 
     pub fn gui_page(&self) -> bool {
         self.window.map_or(
-            self.mode.initial_gui() && self.mode != Mode::TabsAuto,
+            self.mode.initial_gui() && self.mode != Mode::PatchAuto,
             Window::gui_page,
         )
     }
@@ -161,6 +164,10 @@ impl Trial {
 
     pub fn gui_block(&self) -> u8 {
         self.window.map_or(0, Window::gui_block)
+    }
+
+    pub fn group_patches(&self) -> bool {
+        self.window.is_some_and(Window::group_patches)
     }
 
     // A clear comparison keeps the same animation and weather paths. Only
@@ -372,9 +379,18 @@ impl Trial {
             d.gui_alloc_bytes,
             d.gui_tiles,
             d.gui_fallback_tiles,
-            d.gui_ordered,
+            u64::from(self.group_patches()),
             d.gui_texture_budget,
             d.gui_resident_bytes,
+            d.gui_patch_locks,
+            d.gui_locked_bytes,
+            d.gui_patch_peak,
+            d.main_patch_locks,
+            d.main_locked_bytes,
+            d.main_patch_peak,
+            d.compact_patch_locks,
+            d.compact_locked_bytes,
+            d.compact_patch_peak,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

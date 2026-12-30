@@ -9174,6 +9174,7 @@ impl Game<'_> {
                         t.gui_group(),
                         t.gui_layout(),
                         t.gui_block(),
+                        t.group_patches(),
                     );
                 }
                 let result = consume(renderer, &frame);
