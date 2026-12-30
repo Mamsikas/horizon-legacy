@@ -4,8 +4,17 @@
 use super::*;
 
 pub(in crate::renderer::legacy) const PAGE: usize = 1 << (usize::BITS - 1);
-const SIDE: u32 = 1024;
-pub(in crate::renderer::legacy) const BYTES: u64 = 4 * SIDE as u64 * SIDE as u64;
+pub(in crate::renderer::legacy) fn dimensions(layout: u8) -> [u32; 2] {
+    match layout {
+        2 => [2048, 1024],
+        3 => [2048, 2048],
+        _ => [1024, 1024],
+    }
+}
+
+pub(in crate::renderer::legacy) fn bytes([w, h]: [u32; 2]) -> u64 {
+    u64::from(w) * u64::from(h) * 4
+}
 
 #[derive(Default)]
 pub(super) struct GuiPage {
@@ -18,13 +27,17 @@ impl GuiPage {
         self.pages.as_ref().filter(|_| self.active)
     }
 
-    pub(super) fn finish(&mut self, out: &mut EffectStats) {
+    pub(super) fn finish(&mut self, out: &mut EffectStats, cell: u32) {
         let Some(layout) = &mut self.pages else {
             return;
         };
         let pages = layout.get_mut();
         let stats = pages.stats.take().unwrap_or_default();
         out.gui_slots = u64::from(pages.slots);
+        out.gui_alloc_bytes = pages.bytes();
+        if self.active {
+            out.gui_capacity = u64::from((pages.side / cell) * (pages.page_height / cell));
+        }
         out.gui_page_writes = stats.writes;
         out.gui_page_bytes = stats.bytes;
         out.partial += stats.partial;
@@ -32,14 +45,65 @@ impl GuiPage {
         out.catchups += stats.catchups;
         out.atlas_upload_us += stats.us;
         out.tracked += stats.tracked;
-        let (n, bytes, area) = stats.totals(pages.side);
+        let (n, bytes, area) = stats.totals([pages.side, pages.page_height]);
         out.dirty_pages += n;
         out.dirty_page_bytes += bytes;
         out.dirty_bounds_bytes += area;
     }
 }
 
+pub(in crate::renderer::legacy) struct Census {
+    cell: usize,
+    // Page dimensions and the base bit for each layout.
+    grids: [[usize; 3]; 2],
+    bits: Vec<u64>,
+}
+
+impl Census {
+    pub(in crate::renderer::legacy) fn record(&mut self, page: usize, vertices: &[dx::Vertex]) {
+        let [w, h, offset] = self.grids[usize::from(page == PAGE)];
+        let cols = w / self.cell;
+        let base = if page == PAGE {
+            offset
+        } else {
+            page * cols * cols
+        };
+        for triangle in vertices.chunks_exact(3) {
+            let [u, v] = triangle[0].uv;
+            let x = (u * w as f32) as usize / self.cell;
+            let y = (v * h as f32) as usize / self.cell;
+            let slot = base + y * cols + x;
+            if let Some(word) = self.bits.get_mut(slot >> 6) {
+                *word |= 1 << (slot & 63);
+            }
+        }
+    }
+
+    pub(in crate::renderer::legacy) fn counts(&self) -> (u64, u64) {
+        let (main, gui) = self.bits.split_at(self.grids[1][2] / 64);
+        let count = |v: &[u64]| v.iter().map(|x| u64::from(x.count_ones())).sum::<u64>();
+        let fallback = count(main);
+        (fallback + count(gui), fallback)
+    }
+}
+
 impl Pixels {
+    pub(in crate::renderer::legacy) fn gui_census(&self) -> Census {
+        let cell = self.image.borrow().cell() as usize;
+        let main = self.main.borrow();
+        let side = main.side as usize;
+        let offset = (main.slots as usize).next_multiple_of(64);
+        let [w, h] = self.gui.layout().map_or([0, 0], |p| {
+            let p = p.borrow();
+            [p.side as usize, p.page_height as usize]
+        });
+        Census {
+            cell,
+            grids: [[side, side, 0], [w, h, offset]],
+            bits: vec![0; (offset + (w / cell) * (h / cell)).div_ceil(64)],
+        }
+    }
+
     pub(in crate::renderer::legacy) fn has_gui_page(&self) -> bool {
         self.gui.pages.is_some()
     }
@@ -56,13 +120,19 @@ impl Pixels {
         &mut self,
         device: &mut dx::Device,
         enabled: bool,
+        [width, height]: [u32; 2],
     ) -> Result<()> {
         self.gui.active = false;
-        if !enabled || device.caps.max_texture < SIDE {
+        let supported = if width == height {
+            device.caps.max_texture >= width
+        } else {
+            device.supports_wide_gui_page()
+        };
+        if !enabled || !supported {
             return Ok(());
         }
         if self.gui.pages.is_none() {
-            let mut pages = PixelPages::new(self.image.get_mut(), SIDE, false)?;
+            let mut pages = PixelPages::for_gui(self.image.get_mut(), [width, height])?;
             for (id, usage) in self.main.get_mut().usage.iter().enumerate() {
                 if let Some(usage) = usage {
                     pages.usage[id] = Some(Box::new(usage.empty_copy()));
@@ -70,7 +140,9 @@ impl Pixels {
             }
             // Allocate before converting any UVs. An allocation failure can
             // still use the main pages for the entire frame.
-            pages.pages.push(Some(device.zeroed_texture(SIDE, SIDE)?));
+            pages
+                .pages
+                .push(Some(device.zeroed_texture(width, height)?));
             self.gui.pages = Some(RefCell::new(pages));
         }
         self.gui.active = true;
@@ -93,10 +165,21 @@ impl Pixels {
 }
 
 impl PixelPages {
+    fn for_gui(image: &dx::TileImage, [width, height]: [u32; 2]) -> Result<Self> {
+        let mut pages = Self::new(image, width, false)?;
+        pages.page_height = height;
+        pages.inverse_size[1] = (height as f32).recip();
+        Ok(pages)
+    }
+
     // Only placements on physical page zero belong to this layout.
     // Overflow stays in main forever, so replay can use the same decision.
     pub(super) fn gui_slot(&mut self, image: &dx::TileImage, id: usize) -> Option<(u32, u32)> {
-        if self.locations[id].is_none() && image.placement(self.slots, self.side)?.0 != 0 {
+        // placement() uses the page width as its row stride. A wide page
+        // runs out of physical rows before it reaches a second square page.
+        if self.locations[id].is_none()
+            && self.slots >= (self.side / image.cell()) * (self.page_height / image.cell())
+        {
             return None;
         }
         let (_, x, y) = self.place(image, id)?;
@@ -107,6 +190,71 @@ impl PixelPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_page_uses_physical_rows_and_counts_shared_tiles_once() {
+        let mut pixels = Pixels::single_slot_fixture();
+        // Four source tiles, three physical cells across and only one row.
+        let page = PixelPages::for_gui(pixels.image.get_mut(), [32, 16]).unwrap();
+        pixels.gui.pages = Some(RefCell::new(page));
+        pixels.gui.active = true;
+        let mut draws = Vec::new();
+        for id in [0, 1, 2, 3, 0, 3] {
+            let tri = [[2., 2.], [6., 2.], [6., 6.]].map(|[x, y]| dx::Vertex {
+                pos: [x, y, 0.],
+                uv: [(x + 8. * id as f32) / 32., y / 8.],
+                light: [0.; 2],
+                color: u32::MAX,
+            });
+            pixels.gui_polygon(&tri, &mut Vec::new(), |page, mapped| {
+                let (expected, u) = if id < 3 {
+                    (PAGE, (3. + 10. * id as f32) / 32.)
+                } else {
+                    (0, 3. / 16.)
+                };
+                assert_eq!(page, expected);
+                assert_eq!(mapped[0].uv, [u, 3. / 16.]);
+                draws.push((page, mapped.to_vec()));
+            });
+        }
+        assert_eq!(draws.len(), 6);
+        let mut census = pixels.gui_census();
+        for (page, vertices) in &draws {
+            census.record(*page, vertices);
+        }
+        assert_eq!(census.counts(), (4, 1));
+        let mut stats = EffectStats::default();
+        pixels.gui.finish(&mut stats, pixels.image.get_mut().cell());
+        assert_eq!((stats.gui_slots, stats.gui_capacity), (3, 3));
+        assert_eq!(pixels.gui.layout().unwrap().borrow().pending, [0, 1, 2]);
+    }
+
+    #[test]
+    fn wide_page_clips_and_pads_both_sides_of_a_seam() {
+        let mut pixels = Pixels::single_slot_fixture();
+        let page = PixelPages::for_gui(pixels.image.get_mut(), [32, 16]).unwrap();
+        pixels.gui.pages = Some(RefCell::new(page));
+        pixels.gui.active = true;
+        let tri = [[6., 2.], [12., 2.], [6., 6.]].map(|[x, y]| dx::Vertex {
+            pos: [x, y, 0.],
+            uv: [x / 32., y / 8.],
+            light: [0.; 2],
+            color: u32::MAX,
+        });
+        let mut seams = Vec::new();
+        pixels.gui_polygon(&tri, &mut Vec::new(), |page, mapped| {
+            assert_eq!(page, PAGE);
+            let mut edge = None;
+            for v in mapped {
+                assert!((v.uv[1] * 16. - v.pos[1] - 1.).abs() < 0.0001);
+                if v.pos[0] == 8. {
+                    edge = Some(v.uv[0]);
+                }
+            }
+            seams.push(edge.unwrap());
+        });
+        assert_eq!(seams, [9. / 32., 11. / 32.]);
+    }
 
     #[test]
     fn overflow_and_cached_animation_reads_keep_their_physical_page() {

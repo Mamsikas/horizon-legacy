@@ -54,6 +54,10 @@ pub enum Arm {
     GlintFoilHud,
     GlintGroupHud,
     GuiTabs,
+    TabsSmall,
+    TabsWide,
+    TabsLarge,
+    TabsOrder,
 }
 
 impl Arm {
@@ -106,6 +110,10 @@ impl Arm {
             Self::GlintFoilHud => "glint_b_vs_a_hud",
             Self::GlintGroupHud => "glint_c_vs_b_hud",
             Self::GuiTabs => "gui_tabs",
+            Self::TabsSmall => "tabs_small",
+            Self::TabsWide => "tabs_wide",
+            Self::TabsLarge => "tabs_large",
+            Self::TabsOrder => "tabs_order",
         }
     }
 }
@@ -198,6 +206,15 @@ const GLINT_LOCAL: &[Arm] = &[
 const GLINT_FIXED_SLOTS: usize = (GLINT_LOCAL.len() - 1) * 4 * 2;
 const TAB_MS: u64 = 500;
 
+// One layout for four adjacent pairs, repeated in reverse block order.
+const TAB_LAYOUTS: &[Arm] = &[
+    Arm::TabsSmall,
+    Arm::TabsWide,
+    Arm::TabsLarge,
+    Arm::TabsOrder,
+];
+const TAB_BLOCK_SLOTS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Effects,
@@ -208,10 +225,11 @@ pub enum Mode {
     AtlasAuto,
     GuiAuto,
     GlintAuto,
+    TabsAuto,
 }
 
 impl Mode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Effects,
         Self::Weather,
         Self::Auto,
@@ -220,6 +238,7 @@ impl Mode {
         Self::AtlasAuto,
         Self::GuiAuto,
         Self::GlintAuto,
+        Self::TabsAuto,
     ];
 
     pub fn local(self) -> bool {
@@ -229,7 +248,7 @@ impl Mode {
     pub fn dry(self) -> bool {
         matches!(
             self,
-            Self::Auto | Self::AtlasAuto | Self::GuiAuto | Self::GlintAuto
+            Self::Auto | Self::AtlasAuto | Self::GuiAuto | Self::GlintAuto | Self::TabsAuto
         )
     }
 
@@ -238,7 +257,27 @@ impl Mode {
     }
 
     pub fn initial_gui(self) -> bool {
-        matches!(self, Self::Effects | Self::Weather | Self::GlintAuto)
+        self.initial_glint() == Path::C || self == Self::GlintAuto
+    }
+
+    pub fn initial_glint(self) -> Path {
+        match self {
+            Self::Effects | Self::Weather | Self::TabsAuto => Path::C,
+            _ => Path::A,
+        }
+    }
+
+    // Warm the shared atlas once through both sequences, then settle on
+    // the first tab for the last second. Each candidate still starts cold.
+    pub fn tab_warmup(self, elapsed_us: u64) -> Option<usize> {
+        if self != Self::TabsAuto || elapsed_us >= LEAD_MS * 1000 {
+            return None;
+        }
+        if elapsed_us < 2 * SLOT_MS * 1000 {
+            Some((elapsed_us / (TAB_MS * 1000)) as usize)
+        } else {
+            Some(0)
+        }
     }
 
     pub fn initial_animation(self) -> Path {
@@ -258,6 +297,7 @@ impl Mode {
             Self::AtlasAuto => "atlas_auto",
             Self::GuiAuto => "gui_auto",
             Self::GlintAuto => "glint_auto",
+            Self::TabsAuto => "tabs_auto",
         }
     }
 
@@ -271,10 +311,14 @@ impl Mode {
             Self::AtlasAuto => ATLAS_LOCAL,
             Self::GuiAuto => GUI_LOCAL,
             Self::GlintAuto => GLINT_LOCAL,
+            Self::TabsAuto => TAB_LAYOUTS,
         }
     }
 
     pub fn slots(self) -> usize {
+        if self == Self::TabsAuto {
+            return TAB_LAYOUTS.len() * TAB_BLOCK_SLOTS * 2;
+        }
         let rounds = if self == Self::AtlasAuto { 8 } else { 4 };
         self.arms().len() * rounds * 2
     }
@@ -291,7 +335,21 @@ impl Mode {
         if slot >= self.slots() {
             return None;
         }
-        let (comparison, order) = if self == Self::GlintAuto && slot >= GLINT_FIXED_SLOTS {
+        let (comparison, order) = if self == Self::TabsAuto {
+            let block = slot / TAB_BLOCK_SLOTS;
+            let reverse = block >= TAB_LAYOUTS.len();
+            let index = if reverse {
+                2 * TAB_LAYOUTS.len() - 1 - block
+            } else {
+                block
+            };
+            // AB, BA, BA, AB on the outward pass, opposite on return.
+            let pair = slot % TAB_BLOCK_SLOTS / 2;
+            (
+                TAB_LAYOUTS[index],
+                pair % 2 + pair / 2 + usize::from(reverse),
+            )
+        } else if self == Self::GlintAuto && slot >= GLINT_FIXED_SLOTS {
             // The two tab sequences each run once in either order.
             let pair = (slot - GLINT_FIXED_SLOTS) / 2;
             (Arm::GuiTabs, pair % 2 + pair / 2)
@@ -330,6 +388,9 @@ pub struct Window {
 
 impl Window {
     pub fn menu(self) -> bool {
+        if self.mode == Mode::TabsAuto {
+            return true;
+        }
         if self.mode == Mode::GuiAuto {
             return !matches!(self.comparison, Arm::GuiF3 | Arm::GuiHud);
         }
@@ -353,14 +414,36 @@ impl Window {
         if self.mode == Mode::GuiAuto {
             return !matches!(self.comparison, Arm::GuiCreative | Arm::GuiHud);
         }
-        self.menu() && !matches!(self.comparison, Arm::GlintCreative | Arm::GuiTabs)
+        self.mode != Mode::TabsAuto
+            && self.menu()
+            && !matches!(self.comparison, Arm::GlintCreative | Arm::GuiTabs)
     }
 
     pub fn tab_step(self) -> Option<usize> {
-        (self.comparison == Arm::GuiTabs).then(|| {
-            let sequence = ((self.slot - GLINT_FIXED_SLOTS) / 2) % 2;
+        (self.mode == Mode::TabsAuto || self.comparison == Arm::GuiTabs).then(|| {
+            let sequence = (self.slot / 2) % 2;
             sequence * (SLOT_MS / TAB_MS) as usize + (self.age_us / (TAB_MS * 1000)) as usize
         })
+    }
+
+    // The reference uses the main atlas, but shares the layout request and
+    // lifetime of its paired candidate. A new block must start a fresh page.
+    pub fn gui_layout(self) -> u8 {
+        match self.comparison {
+            Arm::TabsSmall => 1,
+            Arm::TabsWide => 2,
+            Arm::TabsLarge => 3,
+            Arm::TabsOrder => 4,
+            _ => 0,
+        }
+    }
+
+    pub fn gui_block(self) -> u8 {
+        if self.mode == Mode::TabsAuto {
+            (self.slot / TAB_BLOCK_SLOTS + 1) as u8
+        } else {
+            0
+        }
     }
 
     fn gui_combined(self) -> bool {
@@ -375,8 +458,8 @@ impl Window {
     }
 
     pub fn gui_page(self) -> bool {
-        if self.comparison == Arm::GuiTabs {
-            return self.arm == Arm::GuiTabs;
+        if self.mode == Mode::TabsAuto || self.comparison == Arm::GuiTabs {
+            return self.arm != Arm::All;
         }
         self.mode.initial_gui()
             || self.comparison == Arm::GuiBothVsPage
@@ -389,7 +472,7 @@ impl Window {
             Arm::GlintFoil | Arm::GlintFoilHud => self.path(Path::A, Path::B),
             Arm::GlintGroup | Arm::GlintGroupHud => self.path(Path::B, Path::C),
             Arm::GlintBoth | Arm::GlintCreative | Arm::GlintHud => self.path(Path::A, Path::C),
-            _ => Path::A,
+            _ => self.mode.initial_glint(),
         }
     }
 
@@ -450,14 +533,19 @@ mod tests {
     fn balanced_adjacent_pairs_and_exact_duration() {
         for (mode, seconds) in Mode::ALL
             .into_iter()
-            .zip([400, 120, 232, 120, 288, 176, 232, 260])
+            .zip([400, 120, 232, 120, 288, 176, 232, 260, 232])
         {
             assert_eq!(mode.seconds(), seconds);
             assert_eq!(
                 mode.local(),
                 matches!(
                     mode.command(),
-                    "effects_auto" | "weather_auto" | "atlas_auto" | "gui_auto" | "glint_auto"
+                    "effects_auto"
+                        | "weather_auto"
+                        | "atlas_auto"
+                        | "gui_auto"
+                        | "glint_auto"
+                        | "tabs_auto"
                 )
             );
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
@@ -477,7 +565,11 @@ mod tests {
                         order[pos] += 1;
                     }
                 }
-                let each = if mode == Mode::AtlasAuto { 4 } else { 2 };
+                let each = if matches!(mode, Mode::AtlasAuto | Mode::TabsAuto) {
+                    4
+                } else {
+                    2
+                };
                 assert_eq!(order, [each, each], "{}", arm.name());
             }
         }
@@ -527,6 +619,7 @@ mod tests {
                     Mode::AtlasAuto => (C, C, i == 2),
                     Mode::GuiAuto => (C, C, i < 6),
                     Mode::GlintAuto => (C, C, i < 5 || i == 8),
+                    Mode::TabsAuto => (C, C, true),
                     _ => (C, C, false),
                 };
                 let weather = if mode == Mode::WeatherAuto {
@@ -536,7 +629,10 @@ mod tests {
                 };
                 assert_eq!((base.animation(), test.animation(), test.menu()), atlas);
                 assert_eq!((base.weather(), test.weather(), test.snow()), weather);
-                let optimized_gui = matches!(mode, Mode::Effects | Mode::Weather | Mode::GlintAuto);
+                let optimized_gui = matches!(
+                    mode,
+                    Mode::Effects | Mode::Weather | Mode::GlintAuto | Mode::TabsAuto
+                );
                 assert_eq!(mode.initial_gui(), optimized_gui);
                 let lazy = optimized_gui || mode == Mode::GuiAuto;
                 assert_eq!(base.lazy(), lazy);
@@ -551,7 +647,7 @@ mod tests {
                     assert_eq!(test.f3(), !matches!(i, 5 | 7));
                     assert_eq!(gui(base), if i == 4 { 'D' } else { 'A' });
                     assert_eq!(gui(test), ['A', 'B', 'C', 'D', 'C', 'C', 'C', 'C'][i]);
-                } else if test.arm == Arm::GuiTabs {
+                } else if test.arm == Arm::GuiTabs || mode == Mode::TabsAuto {
                     assert_eq!((gui(base), gui(test)), ('B', 'C'));
                     assert!(!test.f3());
                 } else {
@@ -576,10 +672,17 @@ mod tests {
                         (B, C),
                         (A, A),
                     ][i]
+                } else if matches!(mode, Mode::Effects | Mode::Weather | Mode::TabsAuto) {
+                    (C, C)
                 } else {
                     (A, A)
                 };
                 assert_eq!((base.glint(), test.glint()), glint);
+                if mode != Mode::TabsAuto {
+                    for w in [base, test] {
+                        assert_eq!((w.gui_layout(), w.gui_block()), (0, 0));
+                    }
+                }
                 assert_eq!(
                     test.arm == Arm::NoHudAnimations,
                     mode == Mode::Auto && i == 7
@@ -630,6 +733,41 @@ mod tests {
                         assert!(w.menu() && !w.f3() && w.gui_skip());
                         assert_eq!(w.gui_page(), page_first == (half == 0));
                         assert_eq!(w.glint(), Path::A);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_layouts_keep_identical_content_and_reverse_the_second_pass() {
+        let mode = Mode::TabsAuto;
+        assert_eq!(mode.slots(), 64);
+        assert_eq!(mode.seconds(), 232);
+        for step in 0..14 {
+            assert_eq!(mode.tab_warmup(step * 500_000), Some(step as usize));
+        }
+        assert_eq!(mode.tab_warmup(7_000_000), Some(0));
+        assert_eq!(mode.tab_warmup(7_999_999), Some(0));
+        assert_eq!(mode.tab_warmup(8_000_000), None);
+        for other in Mode::ALL {
+            if other != mode {
+                assert_eq!(other.tab_warmup(0), None);
+            }
+        }
+        for (block, layout) in [1, 2, 3, 4, 4, 3, 2, 1].into_iter().enumerate() {
+            for local in 0..8 {
+                let slot = block * 8 + local;
+                let page = matches!(local, 1 | 2 | 4 | 7) != (block >= 4);
+                let start = (LEAD_MS + slot as u64 * SLOT_MS) * 1000;
+                for step in 0..7 {
+                    let t = start + step as u64 * 500_000;
+                    for w in [mode.window(t).unwrap(), mode.window(t + 499_999).unwrap()] {
+                        assert_eq!(w.slot, slot);
+                        assert_eq!((w.gui_layout(), w.gui_block()), (layout, block as u8 + 1));
+                        assert_eq!(w.tab_step(), Some((local / 2 % 2) * 7 + step));
+                        assert_eq!(w.gui_page(), page);
+                        assert!(w.menu() && !w.f3() && w.gui_skip() && w.glint() == Path::C);
                     }
                 }
             }

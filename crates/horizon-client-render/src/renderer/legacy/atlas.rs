@@ -348,20 +348,25 @@ impl UploadStats {
         }
     }
 
-    fn totals(&self, side: u32) -> (u64, u64, u64) {
+    fn totals(&self, [width, height]: [u32; 2]) -> (u64, u64, u64) {
         let pages = self.bounds.len() as u64;
         let area = self
             .bounds
             .iter()
             .map(|(_, [x0, y0, x1, y1])| u64::from(x1 - x0) * u64::from(y1 - y0) * 4)
             .sum();
-        (pages, pages * u64::from(side).pow(2) * 4, area)
+        (
+            pages,
+            pages * u64::from(width) * u64::from(height) * 4,
+            area,
+        )
     }
 }
 
 struct PixelPages {
     side: u32,
-    inverse_side: f32,
+    page_height: u32,
+    inverse_size: [f32; 2],
     compact: Option<CompactSlots>,
     locations: Vec<Option<(usize, u32, u32)>>,
     pages: Vec<Option<dx::Texture>>,
@@ -484,7 +489,8 @@ impl PixelPages {
         };
         Ok(Self {
             side,
-            inverse_side: (side as f32).recip(),
+            page_height: side,
+            inverse_size: [(side as f32).recip(); 2],
             compact,
             locations,
             pages,
@@ -1005,12 +1011,12 @@ impl Pixels {
         out.catchups = a.catchups + b.catchups;
         out.tracked = a.tracked + b.tracked;
         out.pinned = a.pinned + b.pinned;
-        let (pages, bytes, area) = a.totals(self.main.get_mut().side);
-        let (pages_b, bytes_b, area_b) = b.totals(ENTITY_PAGE_SIDE);
+        let (pages, bytes, area) = a.totals([self.main.get_mut().side; 2]);
+        let (pages_b, bytes_b, area_b) = b.totals([ENTITY_PAGE_SIDE; 2]);
         out.dirty_pages = pages + pages_b;
         out.dirty_page_bytes = bytes + bytes_b;
         out.dirty_bounds_bytes = area + area_b;
-        self.gui.finish(out);
+        self.gui.finish(out, self.image.get_mut().cell());
     }
 
     fn patch_sprite(&mut self, rect: [u32; 4], rgba: &[u8], demand: bool) -> Result<()> {
@@ -1168,6 +1174,7 @@ impl<'a> PixelView<'a> {
         }
         let mut scratch = Vec::new();
         let side = s.side;
+        let height = s.page_height;
         let image = &mut *self.image.borrow_mut();
         let mut deferred = self.deferred.borrow_mut();
         if deferred.active() {
@@ -1183,13 +1190,13 @@ impl<'a> PixelView<'a> {
             if s.pages[page].is_none() {
                 let texture = if s.compact.is_some() {
                     let _init = crate::spans::guard("d3d9_entity_page_init");
-                    device.zeroed_texture(side, side)?
+                    device.zeroed_texture(side, height)?
                 } else {
-                    let bytes = (side * side * 4) as usize;
+                    let bytes = (side * height * 4) as usize;
                     let mut blank = Vec::new();
                     blank.try_reserve_exact(bytes)?;
                     blank.resize(bytes, 0);
-                    device.texture(side, side, 1, &blank)?
+                    device.texture(side, height, 1, &blank)?
                 };
                 s.pages[page] = Some(texture);
             }
@@ -1363,7 +1370,7 @@ impl<'a> PixelView<'a> {
                 if !image.present(id) {
                     continue;
                 }
-                let (placement, inverse_side) = place_tile(
+                let (placement, inverse_size) = place_tile(
                     image,
                     id,
                     input,
@@ -1383,7 +1390,7 @@ impl<'a> PixelView<'a> {
                 }
                 for v in &mut polygon {
                     v.uv =
-                        placement.map_uv(local_uv(image, x, y, v.uv), image.padding, inverse_side);
+                        placement.map_uv(local_uv(image, x, y, v.uv), image.padding, inverse_size);
                 }
                 emit(placement, &polygon, start == end);
             }
@@ -1467,7 +1474,7 @@ fn place_tile(
     main: &mut PixelPages,
     compact: Option<&mut PixelPages>,
     mut gui: Option<&mut Vec<(usize, usize)>>,
-) -> (FaceTile, f32) {
+) -> (FaceTile, [f32; 2]) {
     if let Some(pages) = compact {
         let placement = if gui.is_some() {
             pages.gui_slot(image, id).map(|(x, y)| (gui::PAGE, x, y))
@@ -1476,20 +1483,20 @@ fn place_tile(
         };
         if let Some((page, x, y)) = placement {
             pages.observe(image, id, input, gui.as_deref_mut());
-            return (FaceTile { id, page, x, y }, pages.inverse_side);
+            return (FaceTile { id, page, x, y }, pages.inverse_size);
         }
     }
     let (page, x, y) = main.place(image, id).unwrap();
     main.observe(image, id, input, gui);
-    let inverse_side = main.inverse_side;
-    (FaceTile { id, page, x, y }, inverse_side)
+    let inverse_size = main.inverse_size;
+    (FaceTile { id, page, x, y }, inverse_size)
 }
 
 impl FaceTile {
-    fn map_uv(self, local: [f32; 2], padding: u32, inverse_side: f32) -> [f32; 2] {
+    fn map_uv(self, local: [f32; 2], padding: u32, inverse_size: [f32; 2]) -> [f32; 2] {
         [
-            (local[0] + self.x as f32 + padding as f32) * inverse_side,
-            (local[1] + self.y as f32 + padding as f32) * inverse_side,
+            (local[0] + self.x as f32 + padding as f32) * inverse_size[0],
+            (local[1] + self.y as f32 + padding as f32) * inverse_size[1],
         ]
     }
 }
@@ -1655,7 +1662,7 @@ mod tests {
         stats.write(1, 20, 40, 3, 4);
         stats.write(1, 10, 40, 4, 4);
         stats.write(0, 20, 40, 6, 7);
-        assert_eq!(stats.totals(1024), (2, 8 << 20, 4 * (13 * 4 + 6 * 7)));
+        assert_eq!(stats.totals([1024; 2]), (2, 8 << 20, 4 * (13 * 4 + 6 * 7)));
     }
 
     #[test]

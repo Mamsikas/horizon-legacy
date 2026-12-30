@@ -74,7 +74,9 @@ const FIELDS: &str = concat!(
     "gui_commands,gui_depth_draws,gui_clears,gui_glints,gui_switches,gui_state_breaks,",
     "gui_binds,gui_hits,gui_misses,gui_vertices,gui_skipped,gui_slots,",
     "gui_page_draws,gui_page_writes,gui_page_bytes,gui_foil,gui_group,",
-    "gui_merges,gui_foil_draws,gui_locks,gui_upload_bytes,gui_group_us,gui_alloc_us,gui_tab_step,gui_tab"
+    "gui_merges,gui_foil_draws,gui_locks,gui_upload_bytes,gui_group_us,gui_alloc_us,gui_tab_step,gui_tab,",
+    "gui_layout,gui_block,gui_capacity,gui_alloc_bytes,gui_tiles,gui_fallback_tiles,",
+    "gui_ordered,gui_texture_budget,gui_resident_bytes"
 );
 
 fn us(ms: f32) -> u64 {
@@ -118,11 +120,15 @@ impl Trial {
     }
 
     pub fn with_f3(&self) -> bool {
-        self.window.map_or(self.mode.dry(), Window::f3)
+        self.window
+            .map_or(self.mode.dry() && self.mode != Mode::TabsAuto, Window::f3)
     }
 
     pub fn tab_step(&self) -> Option<usize> {
-        self.window.and_then(Window::tab_step)
+        match self.window {
+            Some(w) => w.tab_step(),
+            None => self.mode.tab_warmup(self.visual_us()),
+        }
     }
 
     pub fn gui_skip(&self) -> bool {
@@ -131,16 +137,30 @@ impl Trial {
     }
 
     pub fn gui_page(&self) -> bool {
-        self.window
-            .map_or(self.mode.initial_gui(), Window::gui_page)
+        self.window.map_or(
+            self.mode.initial_gui() && self.mode != Mode::TabsAuto,
+            Window::gui_page,
+        )
+    }
+
+    fn glint(&self) -> Path {
+        self.window.map_or(self.mode.initial_glint(), Window::glint)
     }
 
     pub fn gui_foil(&self) -> bool {
-        self.window.is_some_and(|w| w.glint() != Path::A)
+        self.glint() != Path::A
     }
 
     pub fn gui_group(&self) -> bool {
-        self.window.is_some_and(|w| w.glint() == Path::C)
+        self.glint() == Path::C
+    }
+
+    pub fn gui_layout(&self) -> u8 {
+        self.window.map_or(0, Window::gui_layout)
+    }
+
+    pub fn gui_block(&self) -> u8 {
+        self.window.map_or(0, Window::gui_block)
     }
 
     // A clear comparison keeps the same animation and weather paths. Only
@@ -346,6 +366,15 @@ impl Trial {
             // or no regular tab available, respectively.
             self.tab_step().map_or(0, |step| step as u64 + 1),
             f.gui_tab,
+            u64::from(self.gui_layout()),
+            u64::from(self.gui_block()),
+            d.gui_capacity,
+            d.gui_alloc_bytes,
+            d.gui_tiles,
+            d.gui_fallback_tiles,
+            d.gui_ordered,
+            d.gui_texture_budget,
+            d.gui_resident_bytes,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

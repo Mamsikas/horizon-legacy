@@ -5,6 +5,7 @@ pub(super) mod entity_output;
 mod flat_faces;
 pub(super) mod gui_cache;
 mod gui_foil;
+mod gui_order;
 pub(super) mod mob_faces;
 mod precipitation;
 pub(super) mod shelf_buffers;
@@ -71,6 +72,7 @@ pub(super) enum GuiCommand {
     },
 }
 pub(super) struct GuiBatches {
+    ordered: bool,
     state: DrawState,
     order: dx::PaintWindow,
     ready: Vec<Batch>,
@@ -81,6 +83,7 @@ impl GuiBatches {
     pub(super) fn new(state: DrawState) -> Self {
         Self {
             state,
+            ordered: false,
             order: dx::PaintWindow::default(),
             ready: Vec::new(),
             open: Vec::new(),
@@ -102,6 +105,9 @@ impl GuiBatches {
         self.ready.append(&mut self.open);
     }
     fn push(&mut self, page: usize, poly: &[dx::Vertex]) {
+        if self.ordered {
+            return self.push_ordered(page, poly);
+        }
         let bounds = [
             poly.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min),
             poly.iter().map(|v| v.pos[1]).fold(f32::INFINITY, f32::min),
@@ -593,19 +599,31 @@ impl Renderer {
         let animate = self.animated_textures && !self.skip_animations;
         // Let the in-world HUD get the first slots, not the title panorama.
         // Retain the page across frames and across adjacent trial windows.
+        if self.last_gui_block != self.gui_block {
+            self.hud.atlas.drop_gui_page();
+            self.gui_cache.invalidate();
+            self.gui_page_failed = false;
+            self.last_gui_block = self.gui_block;
+        }
+        let size = atlas::gui::dimensions(self.gui_layout);
         let cold = !self.hud.atlas.has_gui_page();
         let enable = self.gui_page
             && !frame.title
             && !frame.hud.vertices.is_empty()
             && !self.gui_page_failed
             && (!cold
-                || self.texture_bytes().saturating_add(atlas::gui::BYTES) <= self.texture_budget);
+                || self.texture_bytes().saturating_add(atlas::gui::bytes(size))
+                    <= self.texture_budget);
         let start = if cold && enable {
             self.begin_effect()
         } else {
             None
         };
-        if let Err(error) = self.hud.atlas.select_gui_page(&mut self.device, enable) {
+        if let Err(error) = self
+            .hud
+            .atlas
+            .select_gui_page(&mut self.device, enable, size)
+        {
             if dx::is_device_lost(error.as_ref()) {
                 return Err(error);
             }
@@ -1675,7 +1693,7 @@ impl Renderer {
                 if self.hud.atlas.has_gui_page()
                     && used.saturating_add(atlas::ENTITY_PAGE_BYTES) > self.texture_budget
                     && used
-                        .saturating_sub(atlas::gui::BYTES)
+                        .saturating_sub(atlas::gui::bytes(atlas::gui::dimensions(self.gui_layout)))
                         .saturating_add(atlas::ENTITY_PAGE_BYTES)
                         <= self.texture_budget
                 {
@@ -1995,8 +2013,13 @@ impl Renderer {
             .transform(identity, identity, projection.to_cols_array())?;
         self.gui_vertices.clear();
         self.gui_commands.clear();
-        self.gui_cache
-            .begin(self.gui_skip, self.hud.atlas.gui_page_active());
+        let active = self.hud.atlas.gui_page_active();
+        let ordered = self.gui_layout == 4 && active;
+        if self.gui_batches.ordered != ordered {
+            self.gui_cache.invalidate();
+            self.gui_batches.ordered = ordered;
+        }
+        self.gui_cache.begin(self.gui_skip, active);
         self.gui_depth.begin();
         let mut blur = frame.menu_blur.map(|radius| (h.blur_at, radius));
         let mut runs = h.runs();
@@ -2223,6 +2246,35 @@ impl Renderer {
     }
 
     fn record_gui_commands(&mut self) {
+        if self.effect_stats.is_none() {
+            return;
+        }
+        // Count the physical tiles actually sampled, including cached ranges.
+        // Each emitted triangle lies in one padded cell. Exclude external pictures.
+        if self.gui_layout != 0 {
+            let mut census = self.hud.atlas.gui_census();
+            for command in &self.gui_commands {
+                if let GuiCommand::Draw {
+                    page,
+                    picture: None,
+                    range,
+                    ..
+                } = command
+                {
+                    census.record(
+                        *page,
+                        &self.gui_vertices[range.start as usize..range.end as usize],
+                    );
+                }
+            }
+            let resident = self.texture_bytes();
+            if let Some(stats) = &mut self.effect_stats {
+                (stats.gui_tiles, stats.gui_fallback_tiles) = census.counts();
+                stats.gui_ordered = u64::from(self.gui_batches.ordered);
+                stats.gui_texture_budget = self.texture_budget;
+                stats.gui_resident_bytes = resident;
+            }
+        }
         if let Some(stats) = &mut self.effect_stats {
             stats.gui_hits = self.gui_cache.hits as u64;
             stats.gui_misses = self.gui_cache.misses as u64;

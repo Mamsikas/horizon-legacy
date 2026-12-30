@@ -9172,6 +9172,8 @@ impl Game<'_> {
                         t.gui_page(),
                         t.gui_foil(),
                         t.gui_group(),
+                        t.gui_layout(),
+                        t.gui_block(),
                     );
                 }
                 let result = consume(renderer, &frame);

@@ -1598,6 +1598,14 @@ impl Device {
         self.texture_with_pixels(width, height, levels, Some(rgba))
     }
 
+    pub fn supports_wide_gui_page(&self) -> bool {
+        let caps = &self.caps.raw;
+        caps.MaxTextureWidth >= 2048
+            && caps.MaxTextureHeight >= 1024
+            && caps.TextureCaps & D3DPTEXTURECAPS_SQUAREONLY as u32 == 0
+            && (caps.MaxTextureAspectRatio == 0 || caps.MaxTextureAspectRatio >= 2)
+    }
+
     pub fn repeat_v_limit(&self, width: u32, height: u32) -> Option<u32> {
         self.repeat_limit(width, height, false)
     }
