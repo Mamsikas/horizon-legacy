@@ -9186,6 +9186,7 @@ impl Game<'_> {
                         t.group_patches(),
                     );
                     renderer.stage_cloud_trial(t.cloud_path());
+                    renderer.stage_fog_trial(t.fog_path());
                 }
                 let result = consume(renderer, &frame);
                 #[cfg(all(windows, feature = "legacy-d3d9"))]

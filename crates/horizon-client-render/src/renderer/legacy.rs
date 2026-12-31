@@ -56,10 +56,6 @@ pub struct EffectStats {
     pub cloud_submit_us: u64,
     pub cloud_up_draws: u64,
     pub cloud_vb_draws: u64,
-    pub cloud_color_vertices: u64,
-    pub cloud_color_fallbacks: u64,
-    pub cloud_plane_submit_us: u64,
-    pub cloud_wall_submit_us: u64,
     pub gui_us: u64,
     pub gui_draws: u64,
     pub gui_commands: u64,
@@ -121,6 +117,11 @@ pub struct EffectStats {
     pub hud_deferred: u64,
     pub terrain_anim_updates: u64,
     pub fog_draws: [u64; 5],
+    pub fog_eye_draws: u64,
+    pub fog_live_checked: u64,
+    pub fog_live_simplified: u64,
+    pub fog_late_checked: u64,
+    pub fog_late_simplified: u64,
 }
 
 pub struct Hud {
@@ -138,6 +139,7 @@ pub struct Renderer {
     lightning_cache: HashMap<i64, (Vec<Vertex>, [f32; 2])>,
     clouds: clouds::Cache,
     pub cloud_path: u8,
+    fog_path: u8,
     white: dx::Texture,
     forcefield: dx::Texture,
     pub hud: Hud,
@@ -279,6 +281,11 @@ fn driver_info(caps: &dx::Caps) -> String {
 }
 
 impl Renderer {
+    pub fn stage_fog_trial(&mut self, path: u8) {
+        self.fog_path = path;
+        self.device.set_eye_fog_trial(path & 1 != 0);
+    }
+
     pub fn stage_dx9_shelves(
         &mut self,
         items: &mut Vec<ShelfDraw>,
@@ -464,6 +471,7 @@ impl Renderer {
             lightning_cache: HashMap::default(),
             clouds: clouds::Cache::default(),
             cloud_path: u8::MAX,
+            fog_path: 0,
             white,
             forcefield,
             hud: Hud {

@@ -63,13 +63,21 @@ pub enum Arm {
     CloudFancyPlane,
     CloudFancyWalls,
     CloudFancyBoth,
-    WallSplit,
-    WallSplit2k,
-    WallColor,
-    WallColor2k,
+    FogEye,
+    FogBatch,
+    FogBoth,
 }
 
 impl Arm {
+    pub fn fog_path(self) -> u8 {
+        match self {
+            Self::FogEye => 1,
+            Self::FogBatch => 2,
+            Self::FogBoth => 3,
+            _ => 0,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -128,10 +136,9 @@ impl Arm {
             Self::CloudFancyPlane => "cloud_fancy_plane",
             Self::CloudFancyWalls => "cloud_fancy_walls",
             Self::CloudFancyBoth => "cloud_fancy_both",
-            Self::WallSplit => "wall_split",
-            Self::WallSplit2k => "wall_split_2k",
-            Self::WallColor => "wall_color",
-            Self::WallColor2k => "wall_color_2k",
+            Self::FogEye => "fog_eye",
+            Self::FogBatch => "fog_batch",
+            Self::FogBoth => "fog_both",
         }
     }
 }
@@ -243,14 +250,12 @@ const CLOUD_PAIRS: &[Arm] = &[
     Arm::CloudFancyBoth,
 ];
 
-// Keep both visibility checks and the Fancy style throughout this comparison.
-// Only the submission of the original ordered geometry changes.
-const WALL_PAIRS: &[Arm] = &[
+const FOG_PAIRS: &[Arm] = &[
     Arm::Control,
-    Arm::WallSplit,
-    Arm::WallSplit2k,
-    Arm::WallColor,
-    Arm::WallColor2k,
+    Arm::NoFog,
+    Arm::FogEye,
+    Arm::FogBatch,
+    Arm::FogBoth,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +270,7 @@ pub enum Mode {
     GlintAuto,
     PatchAuto,
     CloudsAuto,
-    CloudWalls,
+    FogAuto,
 }
 
 impl Mode {
@@ -280,7 +285,7 @@ impl Mode {
         Self::GlintAuto,
         Self::PatchAuto,
         Self::CloudsAuto,
-        Self::CloudWalls,
+        Self::FogAuto,
     ];
 
     pub fn local(self) -> bool {
@@ -296,7 +301,7 @@ impl Mode {
                 | Self::GlintAuto
                 | Self::PatchAuto
                 | Self::CloudsAuto
-                | Self::CloudWalls
+                | Self::FogAuto
         )
     }
 
@@ -304,7 +309,7 @@ impl Mode {
     pub fn grouped_atlas(self) -> bool {
         matches!(
             self,
-            Self::Effects | Self::Weather | Self::CloudsAuto | Self::CloudWalls
+            Self::Effects | Self::Weather | Self::CloudsAuto | Self::FogAuto
         )
     }
 
@@ -318,11 +323,9 @@ impl Mode {
 
     pub fn initial_glint(self) -> Path {
         match self {
-            Self::Effects
-            | Self::Weather
-            | Self::PatchAuto
-            | Self::CloudsAuto
-            | Self::CloudWalls => Path::C,
+            Self::Effects | Self::Weather | Self::PatchAuto | Self::CloudsAuto | Self::FogAuto => {
+                Path::C
+            }
             _ => Path::A,
         }
     }
@@ -337,22 +340,6 @@ impl Mode {
             Some((elapsed_us / (TAB_MS * 1000)) as usize)
         } else {
             Some(0)
-        }
-    }
-
-    pub fn cloud_style(self) -> Option<&'static str> {
-        match self {
-            Self::CloudsAuto => Some("fast"),
-            Self::CloudWalls => Some("fancy"),
-            _ => None,
-        }
-    }
-
-    pub fn base_cloud_path(self) -> u8 {
-        match self {
-            Self::CloudsAuto => 0,
-            Self::CloudWalls => 3,
-            _ => u8::MAX, // Let the renderer choose from the actual cloud style.
         }
     }
 
@@ -375,7 +362,7 @@ impl Mode {
             Self::GlintAuto => "glint_auto",
             Self::PatchAuto => "patch_auto",
             Self::CloudsAuto => "clouds_auto",
-            Self::CloudWalls => "cloud_walls",
+            Self::FogAuto => "fog_auto",
         }
     }
 
@@ -391,7 +378,7 @@ impl Mode {
             Self::GlintAuto => GLINT_LOCAL,
             Self::PatchAuto => PATCH_PAIRS,
             Self::CloudsAuto => CLOUD_PAIRS,
-            Self::CloudWalls => WALL_PAIRS,
+            Self::FogAuto => FOG_PAIRS,
         }
     }
 
@@ -399,7 +386,7 @@ impl Mode {
         if self == Self::PatchAuto {
             return PATCH_PAIRS.len() * TAB_BLOCK_SLOTS * 2;
         }
-        let rounds = if matches!(self, Self::AtlasAuto | Self::CloudsAuto | Self::CloudWalls) {
+        let rounds = if matches!(self, Self::AtlasAuto | Self::CloudsAuto | Self::FogAuto) {
             8
         } else {
             4
@@ -567,7 +554,7 @@ impl Window {
     pub fn cloud_phase(self) -> (&'static str, u64) {
         let mode = match self.comparison {
             Arm::CloudFancyPlane | Arm::CloudFancyWalls | Arm::CloudFancyBoth => "fancy",
-            _ => self.mode.cloud_style().unwrap_or("fast"),
+            _ => "fast",
         };
         let start_ms = LEAD_MS + self.slot as u64 / 2 * SLOT_MS;
         (mode, start_ms * 1000 + self.age_us)
@@ -578,13 +565,7 @@ impl Window {
             Arm::CloudFastPlane | Arm::CloudFancyPlane => 1,
             Arm::CloudFancyWalls => 2,
             Arm::CloudFancyBoth => 3,
-            // Add separate wall draws (4), 2048-vertex chunks (8), or
-            // position + colour only (16) to the Fancy reference (3).
-            Arm::WallSplit => 3 | 4,
-            Arm::WallSplit2k => 3 | 4 | 8,
-            Arm::WallColor => 3 | 4 | 16,
-            Arm::WallColor2k => 3 | 4 | 8 | 16,
-            _ => self.mode.base_cloud_path(),
+            _ => 0,
         }
     }
 
@@ -668,7 +649,7 @@ mod tests {
                         | "glint_auto"
                         | "patch_auto"
                         | "clouds_auto"
-                        | "cloud_walls"
+                        | "fog_auto"
                 )
             );
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
@@ -690,7 +671,7 @@ mod tests {
                 }
                 let each = if matches!(
                     mode,
-                    Mode::AtlasAuto | Mode::PatchAuto | Mode::CloudsAuto | Mode::CloudWalls
+                    Mode::AtlasAuto | Mode::PatchAuto | Mode::CloudsAuto | Mode::FogAuto
                 ) {
                     4
                 } else {
@@ -762,7 +743,7 @@ mod tests {
                         | Mode::GlintAuto
                         | Mode::PatchAuto
                         | Mode::CloudsAuto
-                        | Mode::CloudWalls
+                        | Mode::FogAuto
                 );
                 assert_eq!(mode.initial_gui(), optimized_gui);
                 let lazy = optimized_gui || mode == Mode::GuiAuto;
@@ -814,7 +795,7 @@ mod tests {
                         | Mode::Weather
                         | Mode::PatchAuto
                         | Mode::CloudsAuto
-                        | Mode::CloudWalls
+                        | Mode::FogAuto
                 ) {
                     (C, C)
                 } else {
@@ -825,7 +806,7 @@ mod tests {
                     for w in [base, test] {
                         let grouped = matches!(
                             mode,
-                            Mode::Effects | Mode::Weather | Mode::CloudsAuto | Mode::CloudWalls
+                            Mode::Effects | Mode::Weather | Mode::CloudsAuto | Mode::FogAuto
                         );
                         assert_eq!(
                             (w.gui_layout(), w.gui_block()),
@@ -928,44 +909,56 @@ mod tests {
 
     #[test]
     fn cloud_pairs_hold_style_and_drift_constant_while_testing_one_path() {
-        for (mode, reference, initial) in [
-            (Mode::CloudsAuto, 0, "fast"),
-            (Mode::CloudWalls, 3, "fancy"),
-        ] {
-            assert_eq!(mode.base_cloud_path(), reference);
-            assert_eq!(mode.cloud_style(), Some(initial));
-            assert_eq!(mode.slots(), 80);
-            let mut phase = LEAD_MS * 1000;
-            for pair in 0..40 {
-                let t = (LEAD_MS + pair * 2 * SLOT_MS) * 1000;
-                let first = mode.window(t).unwrap();
-                let (style, path) = match first.comparison {
-                    Arm::Control => (initial, reference),
-                    Arm::WallSplit => ("fancy", 7),
-                    Arm::WallSplit2k => ("fancy", 15),
-                    Arm::WallColor => ("fancy", 23),
-                    Arm::WallColor2k => ("fancy", 31),
-                    Arm::CloudFastPlane => ("fast", 1),
-                    Arm::CloudFancyPlane => ("fancy", 1),
-                    Arm::CloudFancyWalls => ("fancy", 2),
-                    Arm::CloudFancyBoth => ("fancy", 3),
-                    _ => unreachable!(),
-                };
-                for offset in [0, 499_999, 1_165_412, SLOT_MS * 1000 - 1] {
-                    for half in [0, SLOT_MS * 1000] {
-                        let w = mode.window(t + offset + half).unwrap();
-                        assert_eq!(w.cloud_phase(), (style, phase + offset));
-                        assert_eq!(
-                            w.cloud_path(),
-                            if w.arm == Arm::All { reference } else { path }
-                        );
-                        assert!(!w.menu() && !w.f3() && !w.snow());
-                        assert_eq!(w.tab_step(), None);
-                    }
+        let mode = Mode::CloudsAuto;
+        assert_eq!(mode.slots(), 80);
+        let mut phase = LEAD_MS * 1000;
+        for pair in 0..40 {
+            let t = (LEAD_MS + pair * 2 * SLOT_MS) * 1000;
+            let first = mode.window(t).unwrap();
+            let (style, path) = match first.comparison {
+                Arm::Control => ("fast", 0),
+                Arm::CloudFastPlane => ("fast", 1),
+                Arm::CloudFancyPlane => ("fancy", 1),
+                Arm::CloudFancyWalls => ("fancy", 2),
+                Arm::CloudFancyBoth => ("fancy", 3),
+                _ => unreachable!(),
+            };
+            for offset in [0, 499_999, 1_165_412, SLOT_MS * 1000 - 1] {
+                for half in [0, SLOT_MS * 1000] {
+                    let w = mode.window(t + offset + half).unwrap();
+                    assert_eq!(w.cloud_phase(), (style, phase + offset));
+                    assert_eq!(w.cloud_path(), if w.arm == Arm::All { 0 } else { path });
+                    assert!(!w.menu() && !w.f3() && !w.snow());
+                    assert_eq!(w.tab_step(), None);
                 }
-                phase += SLOT_MS * 1000;
             }
+            phase += SLOT_MS * 1000;
         }
+    }
+
+    #[test]
+    fn fog_pairs_preserve_the_hud_and_have_distinct_shader_overrides() {
+        let mode = Mode::FogAuto;
+        assert!(mode.dry());
+        assert_eq!(mode.slots(), 80);
+        let mut counts = [0; 6];
+        for slot in 0..80 {
+            let w = mode.window((LEAD_MS + slot * SLOT_MS) * 1000).unwrap();
+            assert!(!w.menu() && !w.f3() && !w.snow());
+            assert_eq!(w.tab_step(), None);
+            let (index, path) = match w.arm {
+                Arm::All => (0, 0),
+                Arm::Control => (1, 0),
+                Arm::NoFog => (2, 0),
+                Arm::FogEye => (3, 1),
+                Arm::FogBatch => (4, 2),
+                Arm::FogBoth => (5, 3),
+                _ => unreachable!(),
+            };
+            assert_eq!(w.arm.fog_path(), path);
+            counts[index] += 1;
+        }
+        assert_eq!(counts, [40, 8, 8, 8, 8, 8]);
     }
 
     #[test]

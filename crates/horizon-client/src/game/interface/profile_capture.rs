@@ -894,6 +894,10 @@ impl Game<'_> {
                 )));
                 return;
             }
+            if mode == super::dx9_scene::schedule::Mode::FogAuto && !self.settings.horizon.fog {
+                self.notify(lines::error("Enable Fog before running fog_auto"));
+                return;
+            }
             if mode == super::dx9_scene::schedule::Mode::AtlasAuto
                 && !self.settings.horizon.animated_textures
             {

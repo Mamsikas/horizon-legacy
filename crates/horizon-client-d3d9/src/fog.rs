@@ -23,6 +23,23 @@ impl FogProgram {
         matches!(self, Self::Dual | Self::Environment | Self::Distance)
     }
 }
+/// Camera-space TEXCOORD2 has the same length as the usual inverse-view
+/// result only for rotations and reflections about the camera origin.
+#[cfg(any(windows, test))]
+pub(crate) fn preserves_radius(view: [f32; 16]) -> bool {
+    if view[12..] != [0., 0., 0., 1.] || [view[3], view[7], view[11]] != [0.; 3] {
+        return false;
+    }
+    let [x, y, z] = [0, 4, 8].map(|i| glam::Vec3::from_slice(&view[i..]));
+    let tolerance = 8. * f32::EPSILON;
+    [x, y, z]
+        .into_iter()
+        .all(|axis| (axis.length_squared() - 1.).abs() <= tolerance)
+        && [x.dot(y), x.dot(z), y.dot(z)]
+            .into_iter()
+            .all(|dot| dot.abs() <= tolerance)
+}
+
 impl Fog {
     pub fn program(self, bounds: [[f32; 3]; 2]) -> FogProgram {
         use FogProgram::*;
@@ -204,6 +221,56 @@ mod tests {
         assert_eq!(cursor + 1, code.len());
         regs[8][0]
     }
+    #[test]
+    fn camera_space_preserves_the_spherical_shader_even_with_d3d_z_reflection() {
+        use glam::{Mat4, Vec3};
+        let fog = Fog {
+            color: [0.7, 0.8, 0.9, 0.8],
+            environment: [-8., 96.],
+            distance: [200., 256.],
+        };
+        for pitch in [-1.57, -0.3, 0., 0.7, 1.57] {
+            let view = Mat4::from_scale(Vec3::new(1., 1., -1.))
+                * Mat4::from_rotation_x(pitch)
+                * Mat4::from_rotation_y(1.27);
+            assert!(preserves_radius(view.to_cols_array()));
+            let inverse = view.inverse();
+            for point in [
+                Vec3::ZERO,
+                Vec3::new(14., -47., 2.),
+                Vec3::new(-1., 12., -95.),
+            ] {
+                let eye = view.transform_point3(point);
+                let previous = inverse.transform_point3(eye);
+                let rgb = |p: Vec3| shade(p.to_array(), fog, FogProgram::Environment);
+                assert!(
+                    rgb(eye)
+                        .into_iter()
+                        .zip(rgb(previous))
+                        .all(|(a, b)| (a - b).abs() < 1e-6)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reject_non_rigid_or_offset_views_for_spherical_fog() {
+        let identity = glam::Mat4::IDENTITY.to_cols_array();
+        for (i, value) in [
+            (12, 0.1),
+            (7, 0.1),
+            (15, 0.),
+            (5, 1.1),
+            (2, 0.0001),
+            (9, f32::NAN),
+            (10, f32::INFINITY),
+        ] {
+            let mut view = identity;
+            view[i] = value;
+            assert!(!preserves_radius(view));
+        }
+    }
+
     #[test]
     fn entity_hurt_mixes_before_the_lightmap_and_keeps_coverage_and_dual_fog() {
         let overlay = [1.0, 0.1, 0.2, 178.0 / 255.0];

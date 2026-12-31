@@ -82,7 +82,8 @@ const FIELDS: &str = concat!(
     "compact_patch_locks,compact_locked_bytes,compact_patch_peak,",
     "cloud_path,cloud_fast,cloud_plane_vertices,cloud_wall_vertices,",
     "cloud_build_us,cloud_submit_us,cloud_up_draws,cloud_vb_draws,",
-    "cloud_color_vertices,cloud_color_fallbacks,cloud_plane_submit_us,cloud_wall_submit_us"
+    "fog_path,fog_eye_draws,fog_live_checked,fog_live_simplified,",
+    "fog_late_checked,fog_late_simplified"
 );
 
 fn us(ms: f32) -> u64 {
@@ -123,14 +124,18 @@ impl Trial {
 
     pub fn with_menu(&self) -> bool {
         self.window.map_or(
-            self.mode.dry() && self.mode.cloud_style().is_none(),
+            self.mode.dry() && !matches!(self.mode, Mode::CloudsAuto | Mode::FogAuto),
             Window::menu,
         )
     }
 
     pub fn with_f3(&self) -> bool {
         self.window.map_or(
-            self.mode.dry() && self.mode.cloud_style().is_none() && self.mode != Mode::PatchAuto,
+            self.mode.dry()
+                && !matches!(
+                    self.mode,
+                    Mode::PatchAuto | Mode::CloudsAuto | Mode::FogAuto
+                ),
             Window::f3,
         )
     }
@@ -183,15 +188,24 @@ impl Trial {
     }
 
     pub fn cloud_path(&self) -> u8 {
-        self.window
-            .map_or(self.mode.base_cloud_path(), Window::cloud_path)
+        if self.mode == Mode::CloudsAuto {
+            self.window.map_or(0, Window::cloud_path)
+        } else {
+            u8::MAX
+        }
+    }
+
+    pub fn fog_path(&self) -> u8 {
+        self.arm().fog_path()
     }
 
     pub fn cloud_trial(&self) -> Option<(&'static str, i64, f64)> {
-        let initial = self.mode.cloud_style()?;
+        if self.mode != Mode::CloudsAuto {
+            return None;
+        }
         let (style, us) = self
             .window
-            .map_or_else(|| (initial, self.visual_us()), Window::cloud_phase);
+            .map_or_else(|| ("fast", self.visual_us()), Window::cloud_phase);
         Some((style, (us / 50_000) as i64, (us % 50_000) as f64 / 50_000.0))
     }
 
@@ -424,10 +438,12 @@ impl Trial {
             d.cloud_submit_us,
             d.cloud_up_draws,
             d.cloud_vb_draws,
-            d.cloud_color_vertices,
-            d.cloud_color_fallbacks,
-            d.cloud_plane_submit_us,
-            d.cloud_wall_submit_us,
+            u64::from(self.fog_path()),
+            d.fog_eye_draws,
+            d.fog_live_checked,
+            d.fog_live_simplified,
+            d.fog_late_checked,
+            d.fog_late_simplified,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

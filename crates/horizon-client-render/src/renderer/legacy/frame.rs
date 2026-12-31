@@ -3,6 +3,7 @@ use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
 mod flat_faces;
+mod fog;
 pub(super) mod gui_cache;
 mod gui_foil;
 pub(super) mod mob_faces;
@@ -1229,6 +1230,7 @@ impl Renderer {
         }
         if let Some(stats) = &mut self.effect_stats {
             stats.fog_draws = self.device.fog_draws;
+            stats.fog_eye_draws = self.device.eye_fog_draws;
             self.hud.atlas.finish_upload_stats(stats);
         }
         self.stamp("GUI draw", &mut clock);
@@ -1671,8 +1673,8 @@ impl Renderer {
             }
         }
         let EntityBatches {
-            pixels: batches,
-            sprites: sprite_batches,
+            pixels: mut batches,
+            sprites: mut sprite_batches,
             glints,
         } = batches;
         if dynamic && (self.entity_page_pending || self.entity_page_items_only || self.diagnostics)
@@ -1736,6 +1738,32 @@ impl Renderer {
                     }
                 } else if self.diagnostics {
                     log::info!("D3D9 dynamic entity page skipped for the current texture budget");
+                }
+            }
+        }
+        // Only the two Frame::entities passes have camera-relative positions
+        // and identity world transforms. Resident packets supply their own
+        // transforms and restore identity before each live run. Inspect the
+        // final batches after atlas fallback and page-break accounting.
+        if dynamic
+            && self.fog_path & 2 != 0
+            && fog.is_some()
+            && self
+                .device
+                .pixel_fog_program(dx::FogProgram::Dual)
+                .is_some()
+        {
+            let (checked, simplified) =
+                fog::specialize(batches.iter_mut().chain(&mut sprite_batches), |program| {
+                    self.device.pixel_fog_program(program)
+                });
+            if let Some(stats) = self.effect_stats.as_mut() {
+                if phase == 0 {
+                    stats.fog_live_checked += checked;
+                    stats.fog_live_simplified += simplified;
+                } else {
+                    stats.fog_late_checked += checked;
+                    stats.fog_late_simplified += simplified;
                 }
             }
         }
