@@ -69,7 +69,7 @@ impl legacy::Renderer {
     pub fn finish_effects(&mut self) -> EffectStats {
         self.stage_animation_trial(true, true, false, true);
         self.stage_gui_trial(true, true, true, true, 2, 0, true);
-        self.stage_cloud_trial(0);
+        self.stage_cloud_trial(u8::MAX);
         self.wrap_weather = true;
         self.weather_fog = false;
         self.skip_gui = false;

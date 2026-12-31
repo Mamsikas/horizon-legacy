@@ -42,7 +42,9 @@ pub use solid_edges::{EdgeGroups, SolidEdges};
 mod solid_faces;
 pub use solid_faces::{SolidFaceBands, SolidWindow};
 mod geometry;
-pub use geometry::{IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, Vertex, fog_interval};
+pub use geometry::{
+    CloudWallVertex, IndexBatch, IndexSavings, MeshData, PaintWindow, Ring, Vertex, fog_interval,
+};
 mod preferences;
 pub use preferences::{ColorDepth, Preferences, VertexProcessing};
 #[cfg(any(windows, test))]

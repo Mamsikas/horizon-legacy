@@ -10,6 +10,17 @@ pub struct Vertex {
     pub light: [f32; 2],
 }
 
+/// The walls of Fancy clouds sample a constant white texel. Their full
+/// precision position and ARGB diffuse colour are sufficient on their own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CloudWallVertex {
+    pub pos: [f32; 3],
+    pub color: u32,
+}
+
+const _: () = assert!(size_of::<CloudWallVertex>() * 2 == size_of::<Vertex>());
+
 /// Check each draw's quad alignment before allocating a shared transient range.
 #[cfg(any(windows, test))]
 pub(crate) fn staged_quad_count(slices: &[&[Vertex]], limit: usize) -> Option<usize> {

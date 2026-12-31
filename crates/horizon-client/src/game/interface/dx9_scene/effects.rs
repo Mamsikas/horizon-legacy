@@ -81,7 +81,8 @@ const FIELDS: &str = concat!(
     "main_patch_locks,main_locked_bytes,main_patch_peak,",
     "compact_patch_locks,compact_locked_bytes,compact_patch_peak,",
     "cloud_path,cloud_fast,cloud_plane_vertices,cloud_wall_vertices,",
-    "cloud_build_us,cloud_submit_us,cloud_up_draws,cloud_vb_draws"
+    "cloud_build_us,cloud_submit_us,cloud_up_draws,cloud_vb_draws,",
+    "cloud_color_vertices,cloud_color_fallbacks,cloud_plane_submit_us,cloud_wall_submit_us"
 );
 
 fn us(ms: f32) -> u64 {
@@ -122,14 +123,14 @@ impl Trial {
 
     pub fn with_menu(&self) -> bool {
         self.window.map_or(
-            self.mode.dry() && self.mode != Mode::CloudsAuto,
+            self.mode.dry() && self.mode.cloud_style().is_none(),
             Window::menu,
         )
     }
 
     pub fn with_f3(&self) -> bool {
         self.window.map_or(
-            self.mode.dry() && !matches!(self.mode, Mode::PatchAuto | Mode::CloudsAuto),
+            self.mode.dry() && self.mode.cloud_style().is_none() && self.mode != Mode::PatchAuto,
             Window::f3,
         )
     }
@@ -182,16 +183,15 @@ impl Trial {
     }
 
     pub fn cloud_path(&self) -> u8 {
-        self.window.map_or(0, Window::cloud_path)
+        self.window
+            .map_or(self.mode.base_cloud_path(), Window::cloud_path)
     }
 
     pub fn cloud_trial(&self) -> Option<(&'static str, i64, f64)> {
-        if self.mode != Mode::CloudsAuto {
-            return None;
-        }
+        let initial = self.mode.cloud_style()?;
         let (style, us) = self
             .window
-            .map_or_else(|| ("fast", self.visual_us()), Window::cloud_phase);
+            .map_or_else(|| (initial, self.visual_us()), Window::cloud_phase);
         Some((style, (us / 50_000) as i64, (us % 50_000) as f64 / 50_000.0))
     }
 
@@ -424,6 +424,10 @@ impl Trial {
             d.cloud_submit_us,
             d.cloud_up_draws,
             d.cloud_vb_draws,
+            d.cloud_color_vertices,
+            d.cloud_color_fallbacks,
+            d.cloud_plane_submit_us,
+            d.cloud_wall_submit_us,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

@@ -1189,6 +1189,11 @@ impl Game<'_> {
                 self.take_memory_snapshot("start");
                 self.profile.memory_due = Some((now + MEMORY_EVERY_S, 0));
             }
+            // Building the full memory report can stall an Atom for tens
+            // of milliseconds. Keep the snapshots at both ends of a timed
+            // DX9 comparison, outside its alternating measurement windows.
+            #[cfg(all(windows, feature = "legacy-d3d9"))]
+            Some(_) if self.dx9_scene.get_mut().trial.is_some() => {}
             Some((due, taken)) if now >= due => {
                 let taken = taken + 1;
                 self.take_memory_snapshot(&format!(
@@ -1253,7 +1258,17 @@ impl Game<'_> {
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.profile.perf.set_connection(connection);
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        self.record_dx9_scene(t, wall_ms, cpu_ms, frame_spans);
+        {
+            // Timed captures finish in frame_with_gpu, bypassing stop_profile.
+            // Sample once the last trial frame is timed, before it is saved.
+            let last_trial_frame =
+                self.profile.perf.window_ends(t) && self.dx9_scene.get_mut().trial.is_some();
+            self.record_dx9_scene(t, wall_ms, cpu_ms, frame_spans);
+            if last_trial_frame {
+                let rows = flatten_report(&self.memory_value());
+                self.profile.perf.memory_snapshot(t, "stop", &rows);
+            }
+        }
         #[cfg(all(windows, feature = "legacy-d3d9"))]
         if self.profile.perf.window_ends(t) {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);

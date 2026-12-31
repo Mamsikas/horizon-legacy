@@ -56,6 +56,7 @@ macro_rules! profile_count {
         $inner.profile.count($update);
     };
 }
+mod cloud_walls;
 mod fullscreen;
 #[path = "terrain_device.rs"]
 mod terrain_device;
@@ -394,6 +395,7 @@ pub struct Device {
     user_quad_indices: Option<Rc<Vec<u16>>>,
     transient: Option<IDirect3DVertexBuffer9>,
     transient_capacity: usize,
+    transient_mixed: bool,
     transient_ring: Ring,
     transient_serial: u64,
     screen: gui_device::Stream,
@@ -784,6 +786,7 @@ impl Device {
             user_quad_indices: None,
             transient: None,
             transient_capacity: 0,
+            transient_mixed: false,
             transient_ring: Ring::default(),
             transient_serial: 0,
             screen: gui_device::Stream::default(),
@@ -958,6 +961,7 @@ impl Device {
             user_quad_indices: self.user_quad_indices.clone(),
             transient: None,
             transient_capacity: 0,
+            transient_mixed: false,
             transient_ring: Ring::default(),
             transient_serial: 0,
             screen: gui_device::Stream::default(),
@@ -2794,6 +2798,21 @@ impl Device {
             return Ok(true);
         }
         self.vertex_pipeline(VertexEncoding::Full)?;
+        match self.draw_user_quad_range(vertices) {
+            Err(error) if unsupported_draw(error.as_ref()) => {
+                log::warn!(
+                    "D3D9 entity user-memory draw unavailable ({error}), restoring buffered draws"
+                );
+                self.user_quad_indices = None;
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    // Only called with the matching FVF active. Keep the rejection of an
+    // optional cloud layout separate from support for ordinary UP draws.
+    fn draw_user_quad_range<V: bytemuck::Pod>(&mut self, vertices: &[V]) -> Result<bool> {
         let Some(table) = &self.user_quad_indices else {
             return Ok(false);
         };
@@ -2811,25 +2830,14 @@ impl Device {
                 indices.as_ptr().cast(),
                 D3DFMT_INDEX16,
                 vertices.as_ptr().cast(),
-                size_of::<Vertex>() as u32,
+                size_of::<V>() as u32,
             )
         };
         // DX9 clears stream zero and the IB after DrawIndexedPrimitiveUP.
         // Force both bindings to be restored by the next buffered draw.
         self.state_cache.stream.invalidate();
         self.using_dynamic_indices = true;
-        if let Err(error) = result {
-            const INVALID_CALL: HRESULT = HRESULT(0x8876086cu32 as i32);
-            const NOT_AVAILABLE: HRESULT = HRESULT(0x8876086au32 as i32);
-            if matches!(error.code(), INVALID_CALL | NOT_AVAILABLE) {
-                log::warn!(
-                    "D3D9 entity user-memory draw unavailable ({error}), restoring buffered draws"
-                );
-                self.user_quad_indices = None;
-                return Ok(false);
-            }
-            return Err(error.into());
-        }
+        result?;
         profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
         self.record_draw();
         Ok(true)
@@ -2938,36 +2946,46 @@ impl Device {
     }
     // Count is the sum of the lengths of these immutable slices, either from
     // the single-slice caller or the checked quad count.
-    fn stage_vertex_slices(&mut self, slices: &[&[Vertex]], count: usize) -> Result<u32> {
+    fn stage_vertex_slices<V: bytemuck::Pod>(
+        &mut self,
+        slices: &[&[V]],
+        count: usize,
+    ) -> Result<u32> {
         if count == 0 || count > self.max_vertices() {
             return Err("D3D9 transient upload outside buffer capacity".into());
         }
         debug_assert_eq!(count, slices.iter().map(|s| s.len()).sum::<usize>());
-        if self.transient.is_none() {
+        // Only the optional compact VB trial needs mixed-format storage.
+        // Keep the old full-width buffer usable until allocation succeeds.
+        let stride = size_of::<V>();
+        let compact = stride != size_of::<Vertex>();
+        if self.transient.is_none() || (compact && !self.transient_mixed) {
             let mut buffer = None;
-            self.transient_capacity = self.max_vertices() * size_of::<Vertex>();
-            self.transient_ring.reset();
+            let capacity = self.max_vertices() * size_of::<Vertex>();
             // SAFETY: bounded capacity, creator thread; released before Reset.
             unsafe {
                 profile_call!(
                     self.inner,
                     CreateVertexBuffer,
                     self.inner.device.CreateVertexBuffer(
-                        self.transient_capacity as u32,
+                        capacity as u32,
                         (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32
                             | if self.caps.software_vertices {
                                 D3DUSAGE_SOFTWAREPROCESSING as u32
                             } else {
                                 0
                             },
-                        FVF,
+                        if compact { 0 } else { FVF },
                         D3DPOOL_DEFAULT,
                         &mut buffer,
                         ptr::null_mut(),
                     )
                 )?;
             }
-            self.transient = buffer;
+            self.transient = Some(buffer.ok_or("D3D9 transient vertex buffer missing")?);
+            self.transient_capacity = capacity;
+            self.transient_mixed = compact;
+            self.transient_ring.reset();
         }
         let serial = self
             .inner
@@ -2977,11 +2995,20 @@ impl Device {
             .ok_or("D3D9 upload sequence exhausted")?;
         self.inner.stream_sequence.set(serial);
         self.transient_serial = serial;
-        let bytes = count * size_of::<Vertex>();
+        // The compact wall stream contains whole quads, so a later
+        // full-width allocation is still 32-byte aligned. Limit the ring
+        // offset in vertices as well as bytes on INDEX16 adapters.
+        let bytes = count * stride;
+        let capacity = if stride == size_of::<Vertex>() {
+            self.transient_capacity
+        } else {
+            self.transient_capacity.min(self.max_vertices() * stride)
+        };
         let (offset, discard) = self
             .transient_ring
-            .reserve(bytes, self.transient_capacity)
+            .reserve(bytes, capacity)
             .ok_or("D3D9 transient ring overflow")?;
+        debug_assert!(bytes.is_multiple_of(size_of::<Vertex>()) && offset.is_multiple_of(stride));
         if discard {
             self.state_cache.stream.invalidate();
         }
@@ -3037,7 +3064,7 @@ impl Device {
         self.stream_uploads += bytes as u64;
         self.stream_locks += 1;
         profile_count!(self.inner, |c| c.upload_bytes[1] += bytes as u64);
-        Ok((offset / size_of::<Vertex>()) as u32)
+        Ok((offset / stride) as u32)
     }
     /// Capture only on request. Readback is deliberately absent from the normal frame path.
     pub fn screenshot(&self) -> Result<(u32, u32, Vec<u8>)> {
@@ -3159,6 +3186,13 @@ pub fn rgba_to_argb(rgba: u32) -> u32 {
 pub fn argb(rgba: [f32; 4]) -> u32 {
     let [r, g, b, a] = rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u32);
     a << 24 | r << 16 | g << 8 | b
+}
+
+fn unsupported_draw(error: &(dyn std::error::Error + 'static)) -> bool {
+    const NOT_AVAILABLE: HRESULT = HRESULT(0x8876086au32 as i32);
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| matches!(e.code(), D3DERR_INVALIDCALL | NOT_AVAILABLE))
 }
 
 /// A loss may occur after the initial cooperative-level check, during upload/draw.

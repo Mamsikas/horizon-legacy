@@ -212,6 +212,31 @@ impl Pattern {
         plane_vertices
     }
 
+    pub(super) fn emit_compact(
+        &self,
+        view: &View,
+        frustum: &Frustum,
+        sheet: &mut Vec<dx::Vertex>,
+        walls: &mut Vec<dx::CloudWallVertex>,
+    ) -> usize {
+        if self.tiles.is_empty() {
+            return 0;
+        }
+        let start = sheet.len();
+        let cell = self.camera_cell(view);
+        if view.fast || !view.inside() {
+            self.plane(view, cell, frustum, sheet);
+        }
+        if !view.fast {
+            self.walls(view, cell, frustum, walls);
+        }
+        sheet.len() - start
+    }
+
+    pub(super) fn wall_uv(&self) -> [f32; 2] {
+        self.solid
+    }
+
     // The texture, not the tessellation, defines every cell boundary. Rings
     // sample the smooth spherical alpha ramp. Their spacing is quadratic
     // to resolve its curvature near the eye even at short cloud distances.
@@ -320,7 +345,13 @@ impl Pattern {
         tile.rows[z.rem_euclid(TILE) as usize + 1] & (2 << x.rem_euclid(TILE)) != 0
     }
 
-    fn walls(&self, view: &View, [cx, cz]: [i32; 2], frustum: &Frustum, out: &mut Vec<dx::Vertex>) {
+    fn walls<V: WallVertex>(
+        &self,
+        view: &View,
+        [cx, cz]: [i32; 2],
+        frustum: &Frustum,
+        out: &mut Vec<V>,
+    ) {
         let mut draw = Batch {
             planes: frustum.clip_planes(),
             // Keep the close 3x3 neighbourhood intact across near clipping.
@@ -461,29 +492,51 @@ fn crossing_planes(planes: &[glam::Vec4; 6], lo: Vec3, hi: Vec3) -> Option<u32> 
     Some(mask)
 }
 
-struct Batch<'a> {
+// Every wall samples the same opaque white texel. Clip position and
+// colour once and let the output format supply any constant attributes.
+trait WallVertex: Copy {
+    fn encode(v: dx::CloudWallVertex, uv: [f32; 2]) -> Self;
+}
+
+impl WallVertex for dx::CloudWallVertex {
+    fn encode(v: Self, _: [f32; 2]) -> Self {
+        v
+    }
+}
+
+impl WallVertex for dx::Vertex {
+    fn encode(v: dx::CloudWallVertex, uv: [f32; 2]) -> Self {
+        Self {
+            pos: v.pos,
+            color: v.color,
+            uv,
+            light: [0.0; 2],
+        }
+    }
+}
+
+struct Batch<'a, V> {
     planes: &'a [glam::Vec4; 6],
     crossing: u32,
     view: &'a View,
     uv: [f32; 2],
-    out: &'a mut Vec<dx::Vertex>,
+    out: &'a mut Vec<V>,
 }
 
-impl Batch<'_> {
+impl<V: WallVertex> Batch<'_, V> {
     fn quad(&mut self, points: [Vec3; 4], shade: usize) {
         let distances = points.map(Vec3::length);
         if distances.iter().all(|&d| d >= self.view.end) {
             return;
         }
-        let quad = std::array::from_fn(|i| dx::Vertex {
+        let vertex = |i: usize| dx::CloudWallVertex {
             pos: points[i].to_array(),
             color: self.view.fade(shade, distances[i]),
-            uv: self.uv,
-            light: [0.0; 2],
-        });
+        };
         if distances.iter().any(|&d| d > self.view.end) {
-            self.clip(quad, distances);
+            self.clip(std::array::from_fn(vertex), distances);
         } else {
+            let quad: [V; 4] = std::array::from_fn(|i| V::encode(vertex(i), self.uv));
             self.out.extend_from_slice(&quad);
         }
     }
@@ -491,7 +544,7 @@ impl Batch<'_> {
     // The cloud shader clamps *after* interpolating distance. Clamping only
     // at the corners extends partially faded walls past the fog end. Clip
     // the two triangles on the perimeter, keeping the shared quad stream.
-    fn clip(&mut self, quad: [dx::Vertex; 4], distances: [f32; 4]) {
+    fn clip(&mut self, quad: [dx::CloudWallVertex; 4], distances: [f32; 4]) {
         let end = self.view.end;
         for triangle in [[0, 1, 2], [0, 2, 3]] {
             let mut result = [quad[0]; 4];
@@ -516,7 +569,8 @@ impl Batch<'_> {
                 result[3] = result[2];
             }
             if n >= 3 {
-                self.out.extend_from_slice(&result);
+                self.out
+                    .extend_from_slice(&result.map(|v| V::encode(v, self.uv)));
             }
         }
     }
@@ -742,7 +796,7 @@ mod tests {
         let (p, _) = Pattern::new(&i, &v, true);
         let cell = p.camera_cell(&v);
         let f = Frustum::boxed(Vec3::new(5., 0., -6.), Vec3::new(41.99, 20., 6.));
-        let mut out = Vec::new();
+        let mut out = Vec::<dx::Vertex>::new();
         p.walls(&v, cell, &f, &mut out);
         assert_eq!(out.len(), 16);
         v.wall_cull = true;
@@ -757,6 +811,35 @@ mod tests {
         p.walls(&v, cell, &f, &mut out);
         assert_eq!(out.len(), 4);
         assert_eq!([out[0].pos[0], out[1].pos[0]], [-6., 30.]);
+    }
+
+    #[test]
+    fn compact_walls_keep_clipping_colour_and_order_inside_and_outside() {
+        let texture = (8, 8, (0..64).map(|k| k % 3 != 1).collect());
+        let mut i = input(&texture);
+        let (p, texels) = Pattern::new(&i, &view(&i), true);
+        let [u, v] = p.wall_uv().map(|x| (x * p.size as f32) as usize);
+        let offset = (v * p.size as usize + u) * 4;
+        assert_eq!(texels[offset..offset + 4], [255; 4]);
+        for delta in [-10.0, 2.0, 14.0] {
+            i.camera.y = CLOUD_HEIGHT + delta;
+            let mut v = View::new(&i, CLOUD_HEIGHT as f32, 44.0, &sky()).unwrap();
+            v.plane_cull = true;
+            v.wall_cull = true;
+            let (mut full, mut sheet, mut walls) = (Vec::new(), Vec::new(), Vec::new());
+            let n = p.emit(&v, &sky(), &mut full);
+            assert_eq!(p.emit_compact(&v, &sky(), &mut sheet, &mut walls), n);
+            assert_eq!(n == 0, v.inside());
+            assert_eq!(sheet.len(), n);
+            assert_eq!(walls.len(), full.len() - n);
+            assert!(walls.iter().any(|w| w.color >> 24 == 0));
+            for (a, b) in full[n..].iter().zip(walls) {
+                assert_eq!(a.pos, b.pos);
+                assert_eq!(a.color, b.color);
+                assert_eq!(a.uv, p.wall_uv());
+                assert_eq!(a.light, [0.0; 2]);
+            }
+        }
     }
 
     #[test]
