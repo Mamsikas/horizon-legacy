@@ -50,6 +50,8 @@ mod readback;
 mod screen;
 pub use screen::{FoilScreenVertex, GuiDepth, ScreenVertex};
 mod fog;
+#[cfg(any(windows, test))]
+mod solid_fog;
 pub use fog::{Fog, FogProgram};
 mod tiles;
 pub use tiles::{CoverageStamp, TileImage};

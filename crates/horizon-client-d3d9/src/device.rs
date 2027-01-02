@@ -57,6 +57,8 @@ macro_rules! profile_count {
     };
 }
 mod fullscreen;
+mod solid_fog;
+pub use solid_fog::SolidFogStats;
 #[path = "terrain_device.rs"]
 mod terrain_device;
 use terrain_device::TerrainPipeline;
@@ -426,9 +428,7 @@ pub struct Device {
     vertex_constants_dirty: bool,
     pub draws: u64,
     pub fog_draws: [u64; 5],
-    pub eye_fog_draws: u64,
-    eye_fog_trial: bool,
-    eye_fog_view: bool,
+    solid_fog: solid_fog::Trial,
     pub binds: u64,
     pub uploads: u64,
     pub resets: u64,
@@ -579,22 +579,10 @@ impl Device {
     pub fn fog_parameters(&self) -> Option<Fog> {
         self.fog_constants
     }
-    /// Staged between frames. Each view has to qualify again after begin().
-    pub fn set_eye_fog_trial(&mut self, enabled: bool) {
-        self.eye_fog_trial = enabled;
-    }
     fn record_draw(&mut self) {
         self.draws += 1;
         if let Some(mode) = self.shader_active.and_then(PixelProgram::fog) {
             self.fog_draws[mode as usize] += 1;
-            // Programmable terrain supplies its own TEXCOORD2 and ignores texgen.
-            if self.eye_fog_view
-                && mode == crate::FogProgram::Environment
-                && self.terrain_encoding.is_none()
-                && self.screen_active.is_none()
-            {
-                self.eye_fog_draws += 1;
-            }
         }
     }
     pub fn new(window: Arc<Window>, vsync: bool) -> Result<Self> {
@@ -831,9 +819,7 @@ impl Device {
             vertex_constants_dirty: true,
             draws: 0,
             fog_draws: [0; 5],
-            eye_fog_draws: 0,
-            eye_fog_trial: false,
-            eye_fog_view: false,
+            solid_fog: solid_fog::Trial::default(),
             binds: 0,
             uploads: 0,
             resets: 0,
@@ -1008,9 +994,7 @@ impl Device {
             vertex_constants_dirty: true,
             draws: 0,
             fog_draws: [0; 5],
-            eye_fog_draws: 0,
-            eye_fog_trial: false,
-            eye_fog_view: false,
+            solid_fog: solid_fog::Trial::default(),
             binds: 0,
             uploads: 0,
             resets: self.resets,
@@ -1307,8 +1291,7 @@ impl Device {
         self.index_uploads = 0;
         self.draws = 0;
         self.fog_draws = [0; 5];
-        self.eye_fog_draws = 0;
-        self.eye_fog_view = false;
+        self.solid_fog.reset();
         self.binds = 0;
         self.terrain_encoding = None;
         self.vertex_constants_dirty = true;
@@ -1559,6 +1542,11 @@ impl Device {
             projection[index] = -projection[index];
         }
         let previous = self.cached_transform;
+        if self.solid_fog.bound
+            && (self.vertex_constants_dirty || previous != Some([world, view, projection]))
+        {
+            self.upload_solid_transform(&world, &original_view, &original_projection)?;
+        }
         if self.terrain.is_some() && previous != Some([world, view, projection]) {
             self.vertex_constants =
                 crate::terrain::constants(&world, &original_view, &original_projection);
@@ -1607,14 +1595,6 @@ impl Device {
                         &std::mem::transmute::<[f32; 16], Matrix4x4>(projection),
                     )
                 )?;
-            }
-        }
-        if self.eye_fog_trial && previous.is_none_or(|p| p[1] != view) {
-            let eligible = crate::fog::preserves_radius(view);
-            if self.eye_fog_view != eligible {
-                self.eye_fog_view = eligible;
-                // The same DrawState may need a different stage-2 transform.
-                self.cached_state = None;
             }
         }
         self.cached_transform = Some([world, view, projection]);
@@ -2056,17 +2036,12 @@ impl Device {
                 mesh.stride() as u32,
                 self.caps.software_vertices,
             )?;
-            profile_call!(
-                self.inner,
-                DrawIndexedPrimitive,
-                self.inner.device.DrawIndexedPrimitive(
-                    D3DPT_TRIANGLELIST,
-                    0,
-                    batch.start_vertex(),
-                    batch.end_vertex() - batch.start_vertex(),
-                    offset as u32 / 2,
-                    batch.indices().len() as u32 / 3,
-                )
+            self.indexed_triangles(
+                0,
+                batch.start_vertex(),
+                batch.end_vertex() - batch.start_vertex(),
+                offset as u32 / 2,
+                batch.indices().len() as u32 / 3,
             )?;
         }
         self.uploads += bytes.len() as u64;
@@ -2212,18 +2187,7 @@ impl Device {
             let triangles = window.count / 3;
             // SAFETY: the validated windows refer to the bound mesh and indices.
             unsafe {
-                profile_call!(
-                    self.inner,
-                    DrawIndexedPrimitive,
-                    self.inner.device.DrawIndexedPrimitive(
-                        D3DPT_TRIANGLELIST,
-                        0,
-                        window.start,
-                        vertices,
-                        window.first,
-                        triangles,
-                    )
-                )?;
+                self.indexed_triangles(0, window.start, vertices, window.first, triangles)?;
             }
             profile_count!(self.inner, |c| c.draw(true, vertices, triangles, 0, false));
             self.record_draw();
@@ -2290,8 +2254,12 @@ impl Device {
         let mode = if shader_hurt {
             Some(PixelProgram::Hurt { fog: hurt_fog })
         } else if hurt_fog && state.lightmap && ffp_hurt.is_none() {
-            self.pixel_fog_program(state.fog_program)
-                .map(PixelProgram::Fog)
+            let requested = self.solid_fog.program(state.fog_program);
+            let actual = self.pixel_fog_program(requested);
+            if self.solid_fog.policy.is_some() && actual != Some(requested) {
+                self.solid_fog.stats.fallback = 1;
+            }
+            actual.map(PixelProgram::Fog)
         } else {
             None
         };
@@ -2495,9 +2463,12 @@ impl Device {
                     })
                 )?;
                 self.shader_active = mode;
+                if self.solid_fog.policy.is_some() {
+                    self.solid_fog.stats.switches += 1;
+                }
             }
             let fog_mode = mode.and_then(PixelProgram::fog);
-            if fog_mode.is_some_and(crate::FogProgram::position) {
+            if self.solid_fog.position(state.fog_program, fog_mode) {
                 cache.stage(
                     &self.inner,
                     2,
@@ -2508,13 +2479,7 @@ impl Device {
                     &self.inner,
                     2,
                     D3DTSS_TEXTURETRANSFORMFLAGS,
-                    // Only the spherical ramp is invariant under the view rotation.
-                    // Keep generating the 3D position in both cases.
-                    if self.eye_fog_view && fog_mode == Some(crate::FogProgram::Environment) {
-                        D3DTTFF_DISABLE.0 as u32
-                    } else {
-                        D3DTTFF_COUNT3.0 as u32
-                    },
+                    D3DTTFF_COUNT3.0 as u32,
                 )?;
             } else if self.fog_shader.is_some() && ffp_hurt.is_none() {
                 cache.stage(
@@ -2649,18 +2614,7 @@ impl Device {
                 mesh.stride() as u32,
                 self.caps.software_vertices,
             )?;
-            profile_call!(
-                self.inner,
-                DrawIndexedPrimitive,
-                self.inner.device.DrawIndexedPrimitive(
-                    D3DPT_TRIANGLELIST,
-                    first as i32,
-                    0,
-                    count,
-                    0,
-                    count / 2,
-                )
-            )?;
+            self.indexed_triangles(first as i32, 0, count, 0, count / 2)?;
         }
         profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
         self.record_draw();
@@ -2780,7 +2734,11 @@ impl Device {
         Ok(())
     }
     #[inline]
-    fn submit_transient_quads(&self, base: i32, count: u32) -> windows::core::Result<()> {
+    fn submit_transient_quads(&mut self, base: i32, count: u32) -> windows::core::Result<()> {
+        if self.solid_fog.policy.is_some() {
+            // SAFETY: the cold terrain path has the same validated quad range.
+            return unsafe { self.indexed_triangles(base, 0, count, 0, count / 2) };
+        }
         #[cfg(feature = "dev-diagnostics")]
         let _timer = self.entity_timer(EntityStep::FirstDraw);
         // SAFETY: both transient callers bind a checked complete quad range

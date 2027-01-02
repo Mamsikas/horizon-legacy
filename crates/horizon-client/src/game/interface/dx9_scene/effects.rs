@@ -82,8 +82,9 @@ const FIELDS: &str = concat!(
     "compact_patch_locks,compact_locked_bytes,compact_patch_peak,",
     "cloud_path,cloud_fast,cloud_plane_vertices,cloud_wall_vertices,",
     "cloud_build_us,cloud_submit_us,cloud_up_draws,cloud_vb_draws,",
-    "fog_path,fog_eye_draws,fog_live_checked,fog_live_simplified,",
-    "fog_late_checked,fog_late_simplified"
+    "fog_path,fog_solid_draws,fog_solid_vertices,fog_solid_switches,",
+    "fog_solid_dual,fog_solid_env,fog_solid_off,fog_solid_vs,",
+    "fog_solid_fallback,fog_solid_xyz,fog_solid_span"
 );
 
 fn us(ms: f32) -> u64 {
@@ -124,7 +125,7 @@ impl Trial {
 
     pub fn with_menu(&self) -> bool {
         self.window.map_or(
-            self.mode.dry() && !matches!(self.mode, Mode::CloudsAuto | Mode::FogAuto),
+            self.mode.dry() && !matches!(self.mode, Mode::CloudsAuto | Mode::FogSolid),
             Window::menu,
         )
     }
@@ -134,7 +135,7 @@ impl Trial {
             self.mode.dry()
                 && !matches!(
                     self.mode,
-                    Mode::PatchAuto | Mode::CloudsAuto | Mode::FogAuto
+                    Mode::PatchAuto | Mode::CloudsAuto | Mode::FogSolid
                 ),
             Window::f3,
         )
@@ -196,7 +197,11 @@ impl Trial {
     }
 
     pub fn fog_path(&self) -> u8 {
-        self.arm().fog_path()
+        if self.mode == Mode::FogSolid {
+            self.arm().fog_path()
+        } else {
+            u8::MAX
+        }
     }
 
     pub fn cloud_trial(&self) -> Option<(&'static str, i64, f64)> {
@@ -439,11 +444,16 @@ impl Trial {
             d.cloud_up_draws,
             d.cloud_vb_draws,
             u64::from(self.fog_path()),
-            d.fog_eye_draws,
-            d.fog_live_checked,
-            d.fog_live_simplified,
-            d.fog_late_checked,
-            d.fog_late_simplified,
+            d.fog_solid_draws,
+            d.fog_solid_vertices,
+            d.fog_solid_switches,
+            d.fog_solid_dual,
+            d.fog_solid_env,
+            d.fog_solid_off,
+            d.fog_solid_vs,
+            d.fog_solid_fallback,
+            d.fog_solid_xyz,
+            d.fog_solid_span,
         ] {
             let _ = write!(self.batch, ",{value}");
         }

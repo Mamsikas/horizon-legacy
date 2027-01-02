@@ -63,17 +63,21 @@ pub enum Arm {
     CloudFancyPlane,
     CloudFancyWalls,
     CloudFancyBoth,
-    FogEye,
-    FogBatch,
-    FogBoth,
+    FogDualSolid,
+    FogVsSolid,
+    FogDualVs,
+    FogOffSolid,
+    FogKeepXyz,
 }
 
 impl Arm {
     pub fn fog_path(self) -> u8 {
         match self {
-            Self::FogEye => 1,
-            Self::FogBatch => 2,
-            Self::FogBoth => 3,
+            Self::FogDualSolid => 1,
+            Self::FogVsSolid => 2,
+            Self::FogDualVs => 3,
+            Self::FogOffSolid => 4,
+            Self::FogKeepXyz => 5,
             _ => 0,
         }
     }
@@ -136,9 +140,11 @@ impl Arm {
             Self::CloudFancyPlane => "cloud_fancy_plane",
             Self::CloudFancyWalls => "cloud_fancy_walls",
             Self::CloudFancyBoth => "cloud_fancy_both",
-            Self::FogEye => "fog_eye",
-            Self::FogBatch => "fog_batch",
-            Self::FogBoth => "fog_both",
+            Self::FogDualSolid => "fog_dual_solid",
+            Self::FogVsSolid => "fog_vs_solid",
+            Self::FogDualVs => "fog_dual_vs",
+            Self::FogOffSolid => "fog_off_solid",
+            Self::FogKeepXyz => "fog_keep_xyz",
         }
     }
 }
@@ -252,10 +258,11 @@ const CLOUD_PAIRS: &[Arm] = &[
 
 const FOG_PAIRS: &[Arm] = &[
     Arm::Control,
-    Arm::NoFog,
-    Arm::FogEye,
-    Arm::FogBatch,
-    Arm::FogBoth,
+    Arm::FogDualSolid,
+    Arm::FogVsSolid,
+    Arm::FogDualVs,
+    Arm::FogOffSolid,
+    Arm::FogKeepXyz,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +277,7 @@ pub enum Mode {
     GlintAuto,
     PatchAuto,
     CloudsAuto,
-    FogAuto,
+    FogSolid,
 }
 
 impl Mode {
@@ -285,7 +292,7 @@ impl Mode {
         Self::GlintAuto,
         Self::PatchAuto,
         Self::CloudsAuto,
-        Self::FogAuto,
+        Self::FogSolid,
     ];
 
     pub fn local(self) -> bool {
@@ -301,7 +308,7 @@ impl Mode {
                 | Self::GlintAuto
                 | Self::PatchAuto
                 | Self::CloudsAuto
-                | Self::FogAuto
+                | Self::FogSolid
         )
     }
 
@@ -309,7 +316,7 @@ impl Mode {
     pub fn grouped_atlas(self) -> bool {
         matches!(
             self,
-            Self::Effects | Self::Weather | Self::CloudsAuto | Self::FogAuto
+            Self::Effects | Self::Weather | Self::CloudsAuto | Self::FogSolid
         )
     }
 
@@ -323,7 +330,7 @@ impl Mode {
 
     pub fn initial_glint(self) -> Path {
         match self {
-            Self::Effects | Self::Weather | Self::PatchAuto | Self::CloudsAuto | Self::FogAuto => {
+            Self::Effects | Self::Weather | Self::PatchAuto | Self::CloudsAuto | Self::FogSolid => {
                 Path::C
             }
             _ => Path::A,
@@ -362,7 +369,7 @@ impl Mode {
             Self::GlintAuto => "glint_auto",
             Self::PatchAuto => "patch_auto",
             Self::CloudsAuto => "clouds_auto",
-            Self::FogAuto => "fog_auto",
+            Self::FogSolid => "fog_solid",
         }
     }
 
@@ -378,7 +385,7 @@ impl Mode {
             Self::GlintAuto => GLINT_LOCAL,
             Self::PatchAuto => PATCH_PAIRS,
             Self::CloudsAuto => CLOUD_PAIRS,
-            Self::FogAuto => FOG_PAIRS,
+            Self::FogSolid => FOG_PAIRS,
         }
     }
 
@@ -386,7 +393,7 @@ impl Mode {
         if self == Self::PatchAuto {
             return PATCH_PAIRS.len() * TAB_BLOCK_SLOTS * 2;
         }
-        let rounds = if matches!(self, Self::AtlasAuto | Self::CloudsAuto | Self::FogAuto) {
+        let rounds = if matches!(self, Self::AtlasAuto | Self::CloudsAuto | Self::FogSolid) {
             8
         } else {
             4
@@ -635,7 +642,7 @@ mod tests {
     fn balanced_adjacent_pairs_and_exact_duration() {
         for (mode, seconds) in Mode::ALL
             .into_iter()
-            .zip([400, 120, 232, 120, 288, 176, 232, 260, 288, 288, 288])
+            .zip([400, 120, 232, 120, 288, 176, 232, 260, 288, 288, 344])
         {
             assert_eq!(mode.seconds(), seconds);
             assert_eq!(
@@ -649,7 +656,7 @@ mod tests {
                         | "glint_auto"
                         | "patch_auto"
                         | "clouds_auto"
-                        | "fog_auto"
+                        | "fog_solid"
                 )
             );
             let at = |slot| mode.window((LEAD_MS + slot as u64 * SLOT_MS) * 1000);
@@ -671,7 +678,7 @@ mod tests {
                 }
                 let each = if matches!(
                     mode,
-                    Mode::AtlasAuto | Mode::PatchAuto | Mode::CloudsAuto | Mode::FogAuto
+                    Mode::AtlasAuto | Mode::PatchAuto | Mode::CloudsAuto | Mode::FogSolid
                 ) {
                     4
                 } else {
@@ -743,7 +750,7 @@ mod tests {
                         | Mode::GlintAuto
                         | Mode::PatchAuto
                         | Mode::CloudsAuto
-                        | Mode::FogAuto
+                        | Mode::FogSolid
                 );
                 assert_eq!(mode.initial_gui(), optimized_gui);
                 let lazy = optimized_gui || mode == Mode::GuiAuto;
@@ -795,7 +802,7 @@ mod tests {
                         | Mode::Weather
                         | Mode::PatchAuto
                         | Mode::CloudsAuto
-                        | Mode::FogAuto
+                        | Mode::FogSolid
                 ) {
                     (C, C)
                 } else {
@@ -806,7 +813,7 @@ mod tests {
                     for w in [base, test] {
                         let grouped = matches!(
                             mode,
-                            Mode::Effects | Mode::Weather | Mode::CloudsAuto | Mode::FogAuto
+                            Mode::Effects | Mode::Weather | Mode::CloudsAuto | Mode::FogSolid
                         );
                         assert_eq!(
                             (w.gui_layout(), w.gui_block()),
@@ -938,27 +945,28 @@ mod tests {
 
     #[test]
     fn fog_pairs_preserve_the_hud_and_have_distinct_shader_overrides() {
-        let mode = Mode::FogAuto;
+        let mode = Mode::FogSolid;
         assert!(mode.dry());
-        assert_eq!(mode.slots(), 80);
-        let mut counts = [0; 6];
-        for slot in 0..80 {
+        assert_eq!(mode.slots(), 96);
+        let mut counts = [0; 7];
+        for slot in 0..96 {
             let w = mode.window((LEAD_MS + slot * SLOT_MS) * 1000).unwrap();
             assert!(!w.menu() && !w.f3() && !w.snow());
             assert_eq!(w.tab_step(), None);
             let (index, path) = match w.arm {
                 Arm::All => (0, 0),
                 Arm::Control => (1, 0),
-                Arm::NoFog => (2, 0),
-                Arm::FogEye => (3, 1),
-                Arm::FogBatch => (4, 2),
-                Arm::FogBoth => (5, 3),
+                Arm::FogDualSolid => (2, 1),
+                Arm::FogVsSolid => (3, 2),
+                Arm::FogDualVs => (4, 3),
+                Arm::FogOffSolid => (5, 4),
+                Arm::FogKeepXyz => (6, 5),
                 _ => unreachable!(),
             };
             assert_eq!(w.arm.fog_path(), path);
             counts[index] += 1;
         }
-        assert_eq!(counts, [40, 8, 8, 8, 8, 8]);
+        assert_eq!(counts, [48, 8, 8, 8, 8, 8, 8]);
     }
 
     #[test]

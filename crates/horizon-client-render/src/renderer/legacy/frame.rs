@@ -3,7 +3,6 @@ use dx::{Blend, DrawState};
 pub(super) mod entity_faces;
 pub(super) mod entity_output;
 mod flat_faces;
-mod fog;
 pub(super) mod gui_cache;
 mod gui_foil;
 pub(super) mod mob_faces;
@@ -780,6 +779,9 @@ impl Renderer {
             self.prepare_sections(&visible)?;
             self.stamp("terrain cache", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Solid);
+            if self.fog_path != u8::MAX {
+                self.device.begin_solid_fog_trial(self.fog_path)?;
+            }
             self.uncached_mesh_bytes = visible
                 .iter()
                 .map(|v| self.sections.at(v.slot))
@@ -1010,6 +1012,21 @@ impl Renderer {
                 }
             }
             self.section_draws = (self.device.draws - before) as usize;
+            if self.fog_path != u8::MAX {
+                let solid = self.device.end_solid_fog_trial()?;
+                if let Some(stats) = &mut self.effect_stats {
+                    stats.fog_solid_draws = solid.draws;
+                    stats.fog_solid_vertices = solid.vertices;
+                    stats.fog_solid_switches = solid.switches;
+                    stats.fog_solid_dual = solid.dual;
+                    stats.fog_solid_env = solid.env;
+                    stats.fog_solid_off = solid.off;
+                    stats.fog_solid_vs = solid.vs;
+                    stats.fog_solid_fallback = solid.fallback;
+                    stats.fog_solid_xyz = solid.xyz;
+                    stats.fog_solid_span = solid.span;
+                }
+            }
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
                 view.view.to_cols_array(),
@@ -1230,7 +1247,6 @@ impl Renderer {
         }
         if let Some(stats) = &mut self.effect_stats {
             stats.fog_draws = self.device.fog_draws;
-            stats.fog_eye_draws = self.device.eye_fog_draws;
             self.hud.atlas.finish_upload_stats(stats);
         }
         self.stamp("GUI draw", &mut clock);
@@ -1673,8 +1689,8 @@ impl Renderer {
             }
         }
         let EntityBatches {
-            pixels: mut batches,
-            sprites: mut sprite_batches,
+            pixels: batches,
+            sprites: sprite_batches,
             glints,
         } = batches;
         if dynamic && (self.entity_page_pending || self.entity_page_items_only || self.diagnostics)
@@ -1738,32 +1754,6 @@ impl Renderer {
                     }
                 } else if self.diagnostics {
                     log::info!("D3D9 dynamic entity page skipped for the current texture budget");
-                }
-            }
-        }
-        // Only the two Frame::entities passes have camera-relative positions
-        // and identity world transforms. Resident packets supply their own
-        // transforms and restore identity before each live run. Inspect the
-        // final batches after atlas fallback and page-break accounting.
-        if dynamic
-            && self.fog_path & 2 != 0
-            && fog.is_some()
-            && self
-                .device
-                .pixel_fog_program(dx::FogProgram::Dual)
-                .is_some()
-        {
-            let (checked, simplified) =
-                fog::specialize(batches.iter_mut().chain(&mut sprite_batches), |program| {
-                    self.device.pixel_fog_program(program)
-                });
-            if let Some(stats) = self.effect_stats.as_mut() {
-                if phase == 0 {
-                    stats.fog_live_checked += checked;
-                    stats.fog_live_simplified += simplified;
-                } else {
-                    stats.fog_late_checked += checked;
-                    stats.fog_late_simplified += simplified;
                 }
             }
         }

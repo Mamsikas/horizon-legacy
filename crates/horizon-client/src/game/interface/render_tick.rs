@@ -218,13 +218,7 @@ impl Game<'_> {
         let mut fog = horizon_client::fog::setup_fog(tables, &self.fog, &input);
         let fog_enabled = self.settings.horizon.fog;
         #[cfg(all(windows, feature = "legacy-d3d9"))]
-        // A dry experiment masks precipitation separately, even in its Fog Off window.
-        let fog_enabled = fog_enabled
-            && self
-                .dx9_scene
-                .borrow()
-                .experiment()
-                .is_none_or(|t| t.arm() != super::Fx::NoFog);
+        let fog_enabled = fog_enabled && self.dx9_scene.borrow().arm() != super::Fx::NoFog;
         if !fog_enabled {
             horizon_client::fog::clear_distance_fog(&mut fog, &input);
         }
