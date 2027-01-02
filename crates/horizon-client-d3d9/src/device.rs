@@ -23,6 +23,7 @@ use winit::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const D3DERR_DEVICELOST: HRESULT = HRESULT(0x88760868u32 as i32);
 const D3DERR_DEVICENOTRESET: HRESULT = HRESULT(0x88760869u32 as i32);
+const D3DERR_INVALIDCALL: HRESULT = HRESULT(0x8876086Cu32 as i32);
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
 const MAX_QUADS: u32 = 16_383;
@@ -56,6 +57,8 @@ macro_rules! profile_count {
     };
 }
 mod fullscreen;
+mod solid_fog;
+pub use solid_fog::SolidFogStats;
 #[path = "terrain_device.rs"]
 mod terrain_device;
 use terrain_device::TerrainPipeline;
@@ -96,6 +99,7 @@ pub struct DrawState {
     /// Entity overlay texel in RGBA byte order. Alpha is the retained base colour.
     pub hurt_overlay: Option<u32>,
     pub equal_depth: bool,
+    pub shadow_bias: bool,
     pub fog: Option<Fog>,
     pub fog_program: crate::FogProgram,
     pub scissor: Option<[u32; 4]>,
@@ -118,6 +122,7 @@ impl Default for DrawState {
             glint: 0,
             hurt_overlay: None,
             equal_depth: false,
+            shadow_bias: false,
             fog: None,
             fog_program: crate::FogProgram::Dual,
             scissor: None,
@@ -125,6 +130,33 @@ impl Default for DrawState {
             mipmaps: true,
             wrap: false,
             wrap_v: false,
+        }
+    }
+}
+impl DrawState {
+    /// Same block-projected shadow pass as the modern renderer. The vertex
+    /// alpha already contains the light, height and distance falloff.
+    pub fn entity_shadow(fog: Option<Fog>, linear: bool) -> Self {
+        Self {
+            blend: Blend::Alpha,
+            depth_write: false,
+            shadow_bias: true,
+            alpha_test: false,
+            fog,
+            linear,
+            mipmaps: false,
+            ..Self::default()
+        }
+    }
+
+    fn depth_bias(self) -> (f32, f32) {
+        if self.shadow_bias {
+            // Positive for reverse Z. D3D9 takes a normalized depth offset,
+            // not the floating-point ULP count used by the modern renderer.
+            // Keep it to one D24 step plus the matching slope term.
+            (1.0 / 16_777_216.0, 0.015)
+        } else {
+            (0.0, 0.0)
         }
     }
 }
@@ -367,7 +399,7 @@ pub struct Device {
     transient_ring: Ring,
     transient_serial: u64,
     screen: gui_device::Stream,
-    screen_active: bool,
+    screen_active: Option<gui_device::Layout>,
     dynamic_indices: Option<IDirect3DIndexBuffer9>,
     index_ring: Ring,
     using_dynamic_indices: bool,
@@ -396,6 +428,7 @@ pub struct Device {
     vertex_constants_dirty: bool,
     pub draws: u64,
     pub fog_draws: [u64; 5],
+    solid_fog: solid_fog::Trial,
     pub binds: u64,
     pub uploads: u64,
     pub resets: u64,
@@ -757,7 +790,7 @@ impl Device {
             transient_ring: Ring::default(),
             transient_serial: 0,
             screen: gui_device::Stream::default(),
-            screen_active: false,
+            screen_active: None,
             dynamic_indices: None,
             index_ring: Ring::default(),
             using_dynamic_indices: false,
@@ -786,6 +819,7 @@ impl Device {
             vertex_constants_dirty: true,
             draws: 0,
             fog_draws: [0; 5],
+            solid_fog: solid_fog::Trial::default(),
             binds: 0,
             uploads: 0,
             resets: 0,
@@ -931,7 +965,7 @@ impl Device {
             transient_ring: Ring::default(),
             transient_serial: 0,
             screen: gui_device::Stream::default(),
-            screen_active: false,
+            screen_active: None,
             dynamic_indices: None,
             index_ring: Ring::default(),
             using_dynamic_indices: false,
@@ -960,6 +994,7 @@ impl Device {
             vertex_constants_dirty: true,
             draws: 0,
             fog_draws: [0; 5],
+            solid_fog: solid_fog::Trial::default(),
             binds: 0,
             uploads: 0,
             resets: self.resets,
@@ -988,7 +1023,7 @@ impl Device {
     }
     fn vertex_pipeline(&mut self, encoding: VertexEncoding) -> Result<()> {
         if encoding == VertexEncoding::Full {
-            if self.terrain_encoding.take().is_some() || self.screen_active {
+            if self.terrain_encoding.take().is_some() || self.screen_active.is_some() {
                 // SAFETY: the canonical FVF matches every transient/full vertex.
                 unsafe {
                     profile_call!(
@@ -998,7 +1033,7 @@ impl Device {
                     )?;
                     self.inner.device.SetFVF(FVF)?;
                 }
-                self.screen_active = false;
+                self.screen_active = None;
             }
             return Ok(());
         }
@@ -1020,7 +1055,7 @@ impl Device {
                 })?;
             }
             self.terrain_encoding = Some(encoding);
-            self.screen_active = false;
+            self.screen_active = None;
             self.vertex_constants_dirty = true;
         }
         if self.vertex_constants_dirty {
@@ -1252,10 +1287,11 @@ impl Device {
         self.stream_locks = 0;
         self.transient_serial = 0;
         self.screen.serial = 0;
-        self.screen_active = false;
+        self.screen_active = None;
         self.index_uploads = 0;
         self.draws = 0;
         self.fog_draws = [0; 5];
+        self.solid_fog.reset();
         self.binds = 0;
         self.terrain_encoding = None;
         self.vertex_constants_dirty = true;
@@ -1384,6 +1420,23 @@ impl Device {
         }
         Ok(())
     }
+    pub fn shadow_bias_supported(&self) -> bool {
+        const MASK: u32 = (D3DPRASTERCAPS_DEPTHBIAS | D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS) as u32;
+        self.caps.raw.RasterCaps & MASK == MASK
+    }
+
+    /// In the fixed function fallback fog is interpolated between vertices.
+    /// Changing the subdivision of a fogged polygon is only safe with pixel fog.
+    pub fn pixel_fog_program(&self, requested: crate::FogProgram) -> Option<crate::FogProgram> {
+        self.fog_shader.as_ref()?;
+        let at = requested as usize;
+        Some(if at > 0 && self.fog_variants[at - 1].is_some() {
+            requested
+        } else {
+            crate::FogProgram::Dual
+        })
+    }
+
     /// Keep the regular pipeline when shader creation fell back to fixed function.
     pub fn mob_unfogged_supported(&self) -> bool {
         self.fog_shader.is_some()
@@ -1489,6 +1542,11 @@ impl Device {
             projection[index] = -projection[index];
         }
         let previous = self.cached_transform;
+        if self.solid_fog.bound
+            && (self.vertex_constants_dirty || previous != Some([world, view, projection]))
+        {
+            self.upload_solid_transform(&world, &original_view, &original_projection)?;
+        }
         if self.terrain.is_some() && previous != Some([world, view, projection]) {
             self.vertex_constants =
                 crate::terrain::constants(&world, &original_view, &original_projection);
@@ -1552,17 +1610,34 @@ impl Device {
         self.texture_with_pixels(width, height, levels, Some(rgba))
     }
 
-    pub fn repeat_v_limit(&self, width: u32, height: u32) -> Option<u32> {
+    pub fn supports_wide_gui_page(&self) -> bool {
         let caps = &self.caps.raw;
+        caps.MaxTextureWidth >= 2048
+            && caps.MaxTextureHeight >= 1024
+            && caps.TextureCaps & D3DPTEXTURECAPS_SQUAREONLY as u32 == 0
+            && (caps.MaxTextureAspectRatio == 0 || caps.MaxTextureAspectRatio >= 2)
+    }
+
+    pub fn repeat_v_limit(&self, width: u32, height: u32) -> Option<u32> {
+        self.repeat_limit(width, height, false)
+    }
+
+    pub fn repeat_uv_limit(&self, width: u32, height: u32) -> Option<u32> {
+        self.repeat_limit(width, height, true)
+    }
+
+    fn repeat_limit(&self, width: u32, height: u32, both: bool) -> Option<u32> {
+        let caps = &self.caps.raw;
+        let extent = if both { width.max(height) } else { height };
         let pow2 = caps.TextureCaps & D3DPTEXTURECAPS_POW2 as u32 != 0;
         let square = caps.TextureCaps & D3DPTEXTURECAPS_SQUAREONLY as u32 != 0;
         let scaled_repeat = caps.TextureCaps & D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE as u32 == 0;
         let limit = if caps.MaxTextureRepeat == 0 {
             i32::MAX as u32
         } else {
-            caps.MaxTextureRepeat / if scaled_repeat { height.max(1) } else { 1 }
+            caps.MaxTextureRepeat / if scaled_repeat { extent.max(1) } else { 1 }
         };
-        (caps.TextureAddressCaps & D3DPTADDRESSCAPS_INDEPENDENTUV as u32 != 0
+        ((both || caps.TextureAddressCaps & D3DPTADDRESSCAPS_INDEPENDENTUV as u32 != 0)
             && caps.TextureAddressCaps & D3DPTADDRESSCAPS_WRAP as u32 != 0
             && (!pow2 || (width.is_power_of_two() && height.is_power_of_two()))
             && (!square || width == height)
@@ -1640,6 +1715,66 @@ impl Device {
         rgba: &[u8],
     ) -> Result<()> {
         self.write_texture(texture, level, x, y, width, height, Some(rgba))
+    }
+
+    /// Write level-zero patches in order, returning successful lock count and
+    /// locked texel bytes. Upload counters still track only the copied bytes.
+    pub fn patch_group(
+        &mut self,
+        texture: &Texture,
+        patches: &[crate::TexturePatch<'_>],
+    ) -> Result<(u64, u64)> {
+        if !Rc::ptr_eq(&texture.owner, &self.inner) || texture.levels == 0 {
+            return Err("D3D9 texture group level/device mismatch".into());
+        }
+        let group = crate::texture_upload::PatchGroup::new(texture.width, texture.height, patches)
+            .ok_or("D3D9 invalid texture patch group")?;
+        let [left, top, right, bottom] = group.bounds();
+        let rect = RECT {
+            left: left as i32,
+            top: top as i32,
+            right: right as i32,
+            bottom: bottom as i32,
+        };
+        let mut locked = D3DLOCKED_RECT::default();
+        // SAFETY: every patch fits the validated level-zero rectangle. A normal
+        // managed lock preserves the pixels between the written row fragments.
+        let lock = unsafe {
+            profile_call!(
+                self.inner,
+                LockTexture,
+                texture.raw.LockRect(0, &mut locked, &rect, 0)
+            )
+        };
+        if let Err(error) = lock {
+            // Retry only an unsupported combined rectangle, before any writes.
+            if error.code() != D3DERR_INVALIDCALL || patches.len() == 1 {
+                return Err(error.into());
+            }
+            for patch in patches {
+                let [x, y, w, h] = patch.rect;
+                self.patch(texture, 0, x, y, w, h, patch.rgba)?;
+            }
+            return Ok((patches.len() as u64, group.bytes));
+        }
+        let dest = locked.pBits.cast::<u8>();
+        let valid = !dest.is_null()
+            && group.write_rows(locked.Pitch, |offset, source, copy| {
+                // SAFETY: write_rows checks pitch and offsets before the first
+                // write. The selected row copier only uses available instructions.
+                unsafe {
+                    let row = std::slice::from_raw_parts_mut(dest.add(offset), source.len());
+                    copy(row, source);
+                }
+            });
+        // SAFETY: always unlock a successful lock, even for invalid pitch.
+        unsafe { profile_call!(self.inner, UnlockTexture, texture.raw.UnlockRect(0))? };
+        if !valid {
+            return Err("D3D9 invalid texture lock pitch".into());
+        }
+        self.uploads += group.bytes;
+        profile_count!(self.inner, |c| c.upload_bytes[3] += group.bytes);
+        Ok((1, u64::from(right - left) * u64::from(bottom - top) * 4))
     }
 
     fn write_texture(
@@ -1901,17 +2036,12 @@ impl Device {
                 mesh.stride() as u32,
                 self.caps.software_vertices,
             )?;
-            profile_call!(
-                self.inner,
-                DrawIndexedPrimitive,
-                self.inner.device.DrawIndexedPrimitive(
-                    D3DPT_TRIANGLELIST,
-                    0,
-                    batch.start_vertex(),
-                    batch.end_vertex() - batch.start_vertex(),
-                    offset as u32 / 2,
-                    batch.indices().len() as u32 / 3,
-                )
+            self.indexed_triangles(
+                0,
+                batch.start_vertex(),
+                batch.end_vertex() - batch.start_vertex(),
+                offset as u32 / 2,
+                batch.indices().len() as u32 / 3,
             )?;
         }
         self.uploads += bytes.len() as u64;
@@ -2057,18 +2187,7 @@ impl Device {
             let triangles = window.count / 3;
             // SAFETY: the validated windows refer to the bound mesh and indices.
             unsafe {
-                profile_call!(
-                    self.inner,
-                    DrawIndexedPrimitive,
-                    self.inner.device.DrawIndexedPrimitive(
-                        D3DPT_TRIANGLELIST,
-                        0,
-                        window.start,
-                        vertices,
-                        window.first,
-                        triangles,
-                    )
-                )?;
+                self.indexed_triangles(0, window.start, vertices, window.first, triangles)?;
             }
             profile_count!(self.inner, |c| c.draw(true, vertices, triangles, 0, false));
             self.record_draw();
@@ -2132,6 +2251,20 @@ impl Device {
                 && self.caps.raw.MaxTextureBlendStages >= 3
                 && self.caps.raw.TextureOpCaps & D3DTEXOPCAPS_BLENDFACTORALPHA as u32 != 0
         });
+        let mode = if shader_hurt {
+            Some(PixelProgram::Hurt { fog: hurt_fog })
+        } else if hurt_fog && state.lightmap && ffp_hurt.is_none() {
+            let requested = self.solid_fog.program(state.fog_program);
+            let actual = self.pixel_fog_program(requested);
+            if self.solid_fog.policy.is_some() && actual != Some(requested) {
+                self.solid_fog.stats.fallback = 1;
+            }
+            actual.map(PixelProgram::Fog)
+        } else {
+            None
+        };
+        let set_bias = previous.is_none_or(|(old, _, _)| old.shadow_bias != state.shadow_bias)
+            && self.shadow_bias_supported();
         // SAFETY: validated resource ownership and documented D3D9 state constants.
         unsafe {
             let d = &self.inner.device;
@@ -2282,6 +2415,11 @@ impl Device {
                 }
                 .0 as u32,
             )?;
+            if set_bias {
+                let (constant, slope) = state.depth_bias();
+                cache.render(&self.inner, D3DRS_DEPTHBIAS, constant.to_bits())?;
+                cache.render(&self.inner, D3DRS_SLOPESCALEDEPTHBIAS, slope.to_bits())?;
+            }
             cache.render(
                 &self.inner,
                 D3DRS_ALPHATESTENABLE,
@@ -2310,21 +2448,6 @@ impl Device {
                     bottom: (y + h) as i32,
                 })?;
             }
-            let mode = if shader_hurt {
-                Some(PixelProgram::Hurt { fog: hurt_fog })
-            } else if hurt_fog && state.lightmap && self.fog_shader.is_some() && ffp_hurt.is_none()
-            {
-                let at = state.fog_program as usize;
-                Some(PixelProgram::Fog(
-                    if at > 0 && self.fog_variants[at - 1].is_some() {
-                        state.fog_program
-                    } else {
-                        crate::FogProgram::Dual
-                    },
-                ))
-            } else {
-                None
-            };
             if mode != self.shader_active {
                 profile_call!(
                     self.inner,
@@ -2340,9 +2463,12 @@ impl Device {
                     })
                 )?;
                 self.shader_active = mode;
+                if self.solid_fog.policy.is_some() {
+                    self.solid_fog.stats.switches += 1;
+                }
             }
             let fog_mode = mode.and_then(PixelProgram::fog);
-            if fog_mode.is_some_and(crate::FogProgram::position) {
+            if self.solid_fog.position(state.fog_program, fog_mode) {
                 cache.stage(
                     &self.inner,
                     2,
@@ -2488,18 +2614,7 @@ impl Device {
                 mesh.stride() as u32,
                 self.caps.software_vertices,
             )?;
-            profile_call!(
-                self.inner,
-                DrawIndexedPrimitive,
-                self.inner.device.DrawIndexedPrimitive(
-                    D3DPT_TRIANGLELIST,
-                    first as i32,
-                    0,
-                    count,
-                    0,
-                    count / 2,
-                )
-            )?;
+            self.indexed_triangles(first as i32, 0, count, 0, count / 2)?;
         }
         profile_count!(self.inner, |c| c.draw(true, count, count / 2, 0, false));
         self.record_draw();
@@ -2619,7 +2734,11 @@ impl Device {
         Ok(())
     }
     #[inline]
-    fn submit_transient_quads(&self, base: i32, count: u32) -> windows::core::Result<()> {
+    fn submit_transient_quads(&mut self, base: i32, count: u32) -> windows::core::Result<()> {
+        if self.solid_fog.policy.is_some() {
+            // SAFETY: the cold terrain path has the same validated quad range.
+            return unsafe { self.indexed_triangles(base, 0, count, 0, count / 2) };
+        }
         #[cfg(feature = "dev-diagnostics")]
         let _timer = self.entity_timer(EntityStep::FirstDraw);
         // SAFETY: both transient callers bind a checked complete quad range
@@ -2993,7 +3112,25 @@ unsafe fn zero_texture_rows(dest: *mut u8, row_bytes: usize, pitch: usize, heigh
 
 #[cfg(test)]
 mod tests {
-    use super::zero_texture_rows;
+    use super::{Blend, DrawState, Fog, zero_texture_rows};
+
+    #[test]
+    fn entity_shadow_preserves_faint_alpha_and_only_reads_world_depth() {
+        let fog = Fog {
+            color: [0.1, 0.2, 0.3, 1.0],
+            environment: [0.0, 8.0],
+            distance: [16.0, 32.0],
+        };
+        let state = DrawState::entity_shadow(Some(fog), true);
+        assert_eq!(state.blend, Blend::Alpha);
+        assert!(!state.alpha_test && !state.depth_write);
+        assert!(state.depth_test && state.reverse_z && !state.equal_depth && state.cull);
+        assert!(state.lightmap && state.linear && !state.mipmaps);
+        assert_eq!(state.fog, Some(fog));
+        let (constant, slope) = state.depth_bias();
+        assert!(constant > 0.0 && slope > 0.0);
+        assert_eq!(DrawState::default().depth_bias(), (0.0, 0.0));
+    }
 
     #[test]
     fn transparent_clear_keeps_pitch_padding_and_surrounding_bytes() {

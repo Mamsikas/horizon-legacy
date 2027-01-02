@@ -8,7 +8,7 @@ pub use crate::gfx::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9-dev"))]
 pub use horizon_client_d3d9::benchmark as dx9_benchmark;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks};
+pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks, thread_cpu_time};
 #[cfg(all(
     windows,
     feature = "legacy-d3d9",
@@ -16,7 +16,69 @@ pub use horizon_client_d3d9::{FrameTimer, system_cpu_ticks};
 ))]
 pub use legacy::Renderer;
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub use legacy::{ItemBufferStats, ShelfDraw, ShelfTemplate};
+pub use legacy::{EffectStats, ItemBufferStats, ShelfDraw, ShelfTemplate};
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+impl legacy::Renderer {
+    pub fn stage_effects(
+        &mut self,
+        skip_gui: bool,
+        skip_animations: bool,
+        skip_weather_submit: bool,
+        wrap_weather: bool,
+        weather_fog: bool,
+    ) {
+        self.effect_stats = Some(EffectStats::default());
+        self.skip_gui = skip_gui;
+        self.skip_animations = skip_animations;
+        self.skip_weather_submit = skip_weather_submit;
+        self.wrap_weather = wrap_weather;
+        self.weather_fog = weather_fog;
+    }
+
+    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool, lazy: bool) {
+        self.demand_uploads = demand;
+        self.row_copies = rows;
+        self.skip_hud_sprites = skip_hud;
+        self.lazy_hud = lazy;
+    }
+
+    pub fn stage_gui_trial(
+        &mut self,
+        skip: bool,
+        page: bool,
+        foil: bool,
+        group: bool,
+        layout: u8,
+        block: u8,
+        group_patches: bool,
+    ) {
+        self.gui_skip = skip;
+        self.gui_page = page;
+        self.gui_foil = foil;
+        self.gui_group = group;
+        self.gui_layout = layout;
+        self.gui_block = block;
+        self.group_patches = group_patches;
+    }
+
+    pub fn stage_cloud_trial(&mut self, path: u8) {
+        self.cloud_path = path;
+    }
+
+    pub fn finish_effects(&mut self) -> EffectStats {
+        self.stage_animation_trial(true, true, false, true);
+        self.stage_gui_trial(true, true, true, true, 2, 0, true);
+        self.stage_cloud_trial(u8::MAX);
+        self.stage_fog_trial(u8::MAX);
+        self.wrap_weather = true;
+        self.weather_fog = false;
+        self.skip_gui = false;
+        self.skip_animations = false;
+        self.skip_weather_submit = false;
+        self.effect_stats.take().unwrap_or_default()
+    }
+}
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]
 mod unified;
 #[cfg(all(windows, target_vendor = "win7", feature = "win7-wgpu"))]

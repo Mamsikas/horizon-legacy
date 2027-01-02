@@ -214,7 +214,14 @@ impl TileImage {
         consume(self.build_face(uv, key, set)?)
     }
 
-    fn build_face(&mut self, uv: [[f32; 2]; 4], key: Uv, set: usize) -> Option<&Face> {
+    /// A delayed sprite patch invalidates proofs as soon as its logical
+    /// pixels change, even if no page has requested the new texels yet.
+    pub fn invalidate_coverage(&mut self, id: usize) {
+        self.coverage.invalidate(id);
+    }
+
+    /// The exact padded native footprint consumed by the alpha classifier.
+    pub fn mob_face_rect(&self, uv: [[f32; 2]; 4]) -> Option<[u32; 4]> {
         let mut lo = [1f32; 2];
         let mut hi = [0f32; 2];
         for p in uv {
@@ -232,6 +239,13 @@ impl TileImage {
         if x1 - x0 > tile + 2 || y1 - y0 > tile + 2 {
             return None;
         }
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
+    fn build_face(&mut self, uv: [[f32; 2]; 4], key: Uv, set: usize) -> Option<&Face> {
+        let [x0, y0, w, h] = self.mob_face_rect(uv)?;
+        let (x1, y1) = (x0 + w, y0 + h);
+        let tile = self.tile;
         let shift = tile.trailing_zeros();
         let (left, right) = (x0 >> shift, (x1 - 1) >> shift);
         let (top, bottom) = (y0 >> shift, (y1 - 1) >> shift);

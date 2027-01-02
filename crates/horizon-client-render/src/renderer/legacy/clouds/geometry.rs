@@ -16,6 +16,8 @@ pub(super) struct View {
     end: f32,
     alpha_per_block: f32,
     fast: bool,
+    pub(super) plane_cull: bool,
+    pub(super) wall_cull: bool,
     colors: [u32; 4],
 }
 
@@ -75,6 +77,8 @@ impl View {
             end,
             alpha_per_block: (colors[0] >> 24) as f32 / end,
             fast: input.fast,
+            plane_cull: false,
+            wall_cull: false,
             colors,
         })
     }
@@ -190,19 +194,22 @@ impl Pattern {
         })
     }
 
-    pub(super) fn emit(&self, view: &View, frustum: &Frustum, out: &mut Vec<dx::Vertex>) {
+    pub(super) fn emit(&self, view: &View, frustum: &Frustum, out: &mut Vec<dx::Vertex>) -> usize {
         if self.tiles.is_empty() {
-            return;
+            return 0;
         }
+        let start = out.len();
         let cell = self.camera_cell(view);
         // A ray from outside meets the near horizontal surface before any
         // wall. Depth writes then prevent accumulating multiple alpha layers.
         if view.fast || !view.inside() {
             self.plane(view, cell, frustum, out);
         }
+        let plane_vertices = out.len() - start;
         if !view.fast {
             self.walls(view, cell, frustum, out);
         }
+        plane_vertices
     }
 
     // The texture, not the tessellation, defines every cell boundary. Rings
@@ -251,11 +258,56 @@ impl Pattern {
                 }
                 for j in first..last {
                     let k = (j + 1) % RAYS;
+                    if view.plane_cull
+                        && !self.sheet_visible(frustum, [&prev[j], &next[j], &next[k], &prev[k]])
+                    {
+                        continue;
+                    }
                     out.extend_from_slice(&[prev[j], next[j], next[k], prev[k]]);
                 }
             }
             prev = next;
         }
+    }
+
+    // Each ring segment is already two triangles. Preserve their original
+    // order, UVs and fade. Tighten the octant test only for surviving spans.
+    fn sheet_visible(&self, frustum: &Frustum, quad: [&dx::Vertex; 4]) -> bool {
+        let points = quad.map(|v| Vec3::from_array(v.pos));
+        let lo = points[0].min(points[1]).min(points[2].min(points[3]));
+        let hi = points[0].max(points[1]).max(points[2].max(points[3]));
+        let pad = Vec3::splat(0.125);
+        if !frustum.intersects(lo - pad, hi + pad) {
+            return false;
+        }
+
+        // Small spans near the eye can cover a lot of pixels. Reject only
+        // if one padded tile proves the entire UV rectangle transparent.
+        // Affine UVs stay inside these extrema after clipping. Include an
+        // extra texel on every side for interpolation and point sampling.
+        let uv = quad.map(|v| Vec2::from_array(v.uv));
+        let first = (uv[0].min(uv[1]).min(uv[2].min(uv[3])) * self.size as f32).floor();
+        let last = (uv[0].max(uv[1]).max(uv[2].max(uv[3])) * self.size as f32).floor();
+        if !first.cmpge(Vec2::splat(-512.)).all() || !last.cmple(Vec2::splat(1024.)).all() {
+            return true;
+        }
+        let a = first.as_ivec2();
+        let b = last.as_ivec2();
+        if !self.wrap && (a.min_element() <= 0 || b.max_element() >= self.size as i32 - 1) {
+            return true;
+        }
+        let x = a.x.rem_euclid(TILE);
+        let z = a.y.rem_euclid(TILE);
+        let end_x = x + (b.x - a.x) + 3;
+        let end_z = z + (b.y - a.y) + 3;
+        if end_x > TILE + 2 || end_z > TILE + 2 {
+            return true;
+        }
+        let tile = self.tile(a.x.div_euclid(TILE), a.y.div_euclid(TILE));
+        let mask = (1u32 << end_x) - (1u32 << x);
+        tile.rows[z as usize..end_z as usize]
+            .iter()
+            .any(|&row| row & mask != 0)
     }
 
     fn tile(&self, x: i32, z: i32) -> &Tile {
@@ -270,6 +322,9 @@ impl Pattern {
 
     fn walls(&self, view: &View, [cx, cz]: [i32; 2], frustum: &Frustum, out: &mut Vec<dx::Vertex>) {
         let mut draw = Batch {
+            planes: frustum.clip_planes(),
+            // Keep the close 3x3 neighbourhood intact across near clipping.
+            crossing: 0,
             view,
             uv: self.solid,
             out,
@@ -321,12 +376,17 @@ impl Pattern {
                 let (x0, z0) = (tx * TILE - cx, tz * TILE - cz);
                 let p = view.shift + Vec2::new(x0 as f32, z0 as f32) * CELL;
                 let q = p + Vec2::splat(TILE as f32 * CELL);
-                if Vec2::ZERO.clamp(p, q).length_squared() >= view.end * view.end
-                    || !frustum.intersects(
-                        Vec3::new(p.x, view.bottom, p.y),
-                        Vec3::new(q.x, view.bottom + THICKNESS, q.y),
-                    )
-                {
+                if Vec2::ZERO.clamp(p, q).length_squared() >= view.end * view.end {
+                    continue;
+                }
+                let lo = Vec3::new(p.x, view.bottom, p.y);
+                let hi = Vec3::new(q.x, view.bottom + THICKNESS, q.y);
+                if view.wall_cull {
+                    let Some(mask) = crossing_planes(draw.planes, lo, hi) else {
+                        continue;
+                    };
+                    draw.crossing = mask;
+                } else if !frustum.intersects(lo, hi) {
                     continue;
                 }
                 for row in outward(0, (-z0).clamp(0, TILE - 1), TILE - 1) {
@@ -384,7 +444,26 @@ fn outward(lo: i32, center: i32, hi: i32) -> impl Iterator<Item = i32> {
     (center..=hi).chain((lo..center).rev())
 }
 
+// Keep the existing tile rejection. At the opposite corner, identify only
+// the planes which could still reject a wall inside this tile.
+fn crossing_planes(planes: &[glam::Vec4; 6], lo: Vec3, hi: Vec3) -> Option<u32> {
+    let mut mask = 0;
+    for (i, plane) in planes.iter().enumerate() {
+        let n = plane.truncate();
+        let sign = n.cmpge(Vec3::ZERO);
+        let far = Vec3::select(sign, hi, lo);
+        if n.dot(far) + plane.w < 0.0 {
+            return None;
+        }
+        let near = Vec3::select(sign, lo, hi);
+        mask |= u32::from(n.dot(near) + plane.w < 0.0) << i;
+    }
+    Some(mask)
+}
+
 struct Batch<'a> {
+    planes: &'a [glam::Vec4; 6],
+    crossing: u32,
     view: &'a View,
     uv: [f32; 2],
     out: &'a mut Vec<dx::Vertex>,
@@ -446,6 +525,18 @@ impl Batch<'_> {
         let a = Vec3::new(p.x, self.view.bottom, p.y);
         let b = a + Vec3::new(span.x, 0.0, span.y);
         let up = Vec3::Y * THICKNESS;
+        // The spans always point towards +X or +Z. Test the entire merged
+        // wall before fog clipping, retaining a margin for transform rounding.
+        let mut mask = self.crossing;
+        while mask != 0 {
+            let plane = self.planes[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+            let n = plane.truncate();
+            let far = Vec3::select(n.cmpge(Vec3::ZERO), b + up, a);
+            if n.dot(far) + plane.w < -1.0 / 32.0 {
+                return;
+            }
+        }
         // Match the face diagonal used to interpolate the corner distances.
         if (shade == 3 && p.x > 0.0) || (shade == 2 && p.y < 0.0) {
             self.quad([b, a, a + up, b + up], shade);
@@ -508,6 +599,29 @@ mod tests {
 
     fn view(input: &Input<'_>) -> View {
         View::new(input, CLOUD_HEIGHT as f32, 2048.0, &sky()).unwrap()
+    }
+
+    #[test]
+    fn sheet_culling_keeps_visible_texels_and_their_wrapped_neighbours() {
+        let mut texture = (256, 256, vec![false; 256 * 256]);
+        texture.2[0] = true;
+        let i = input(&texture);
+        let (p, _) = Pattern::new(&i, &view(&i), true);
+        let vertex = |u: f32| dx::Vertex {
+            pos: [0.0, 10.0, 0.0],
+            uv: [u / 256.0, 0.5 / 256.0],
+            color: u32::MAX,
+            light: [0.0; 2],
+        };
+        for u in [-0.5, 0.5, 1.5, 255.5, 256.5] {
+            assert!(p.sheet_visible(&sky(), [&vertex(u); 4]));
+        }
+        let gap = vertex(4.5);
+        assert!(!p.sheet_visible(&sky(), [&gap; 4]));
+        let edge = vertex(-2.5);
+        assert!(p.sheet_visible(&sky(), [&edge, &gap, &gap, &edge]));
+        let below = Frustum::boxed(Vec3::splat(-500.0), Vec3::ZERO);
+        assert!(!p.sheet_visible(&below, [&vertex(0.5); 4]));
     }
 
     #[test]
@@ -613,6 +727,36 @@ mod tests {
                     .any(|q| q.pos[0].abs() == 6.0 && q.color & 0xffffff == 0xe5e5e5)
             );
         }
+    }
+
+    #[test]
+    fn fancy_rejects_only_whole_walls_outside_a_boundary_tile() {
+        let mut texture = (256, 256, vec![false; 256 * 256]);
+        for x in [1, 4, 7] {
+            texture.2[x] = true;
+        }
+        // A merged wall at z = 114 spans the viewport with both ends outside.
+        texture.2[10 * 256..10 * 256 + 3].fill(true);
+        let i = input(&texture);
+        let mut v = view(&i);
+        let (p, _) = Pattern::new(&i, &v, true);
+        let cell = p.camera_cell(&v);
+        let f = Frustum::boxed(Vec3::new(5., 0., -6.), Vec3::new(41.99, 20., 6.));
+        let mut out = Vec::new();
+        p.walls(&v, cell, &f, &mut out);
+        assert_eq!(out.len(), 16);
+        v.wall_cull = true;
+        out.clear();
+        p.walls(&v, cell, &f, &mut out);
+        // Keep x = 42 within rounding tolerance but drop x = 78.
+        assert_eq!(out.len(), 8);
+        assert_eq!([out[0].pos[0], out[4].pos[0]], [6., 42.]);
+
+        let f = Frustum::boxed(Vec3::new(1., 0., 110.), Vec3::new(5., 20., 120.));
+        out.clear();
+        p.walls(&v, cell, &f, &mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!([out[0].pos[0], out[1].pos[0]], [-6., 30.]);
     }
 
     #[test]

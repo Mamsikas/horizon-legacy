@@ -1,6 +1,14 @@
 use super::*;
 use std::cell::{Ref, RefCell};
 mod beam;
+mod changes;
+mod deferred;
+pub(super) mod gui;
+mod patches;
+pub(super) use deferred::Deferred;
+mod usage;
+use changes::Region;
+use usage::Usage;
 mod entity_uv;
 pub(super) use entity_uv::UvCache;
 
@@ -115,10 +123,20 @@ impl Sprites {
             mipmap_option: None,
         })
     }
-    pub fn animate(&mut self, device: &mut dx::Device, ticks: u64) -> Result<()> {
-        self.update_animations(device, Some(ticks))
+    pub fn animate(
+        &mut self,
+        device: &mut dx::Device,
+        ticks: u64,
+        stats: Option<&mut EffectStats>,
+    ) -> Result<()> {
+        self.update_animations(device, Some(ticks), stats)
     }
-    fn update_animations(&mut self, device: &mut dx::Device, ticks: Option<u64>) -> Result<()> {
+    fn update_animations(
+        &mut self,
+        device: &mut dx::Device,
+        ticks: Option<u64>,
+        mut stats: Option<&mut EffectStats>,
+    ) -> Result<()> {
         for (animation, previous) in &mut self.animations {
             let frame = match ticks {
                 Some(ticks) => animation.frame(ticks),
@@ -168,6 +186,9 @@ impl Sprites {
                 at += len;
             }
             *previous = frame;
+            if let Some(stats) = &mut stats {
+                stats.terrain_anim_updates += 1;
+            }
         }
         Ok(())
     }
@@ -202,7 +223,7 @@ impl Sprites {
             Ok(())
         })();
         // Restore currently displayed frames, including when Animated Textures is Off.
-        let refreshed = self.update_animations(device, None);
+        let refreshed = self.update_animations(device, None, None);
         changed?;
         refreshed?;
         log::info!(
@@ -295,22 +316,77 @@ fn sprite_mips(pixels: &[u8], settings: crate::mipmap::Settings) -> Vec<crate::m
 pub(super) struct Pixels {
     pub width: u32,
     pub height: u32,
-    image: dx::TileImage,
+    image: RefCell<dx::TileImage>,
+    deferred: RefCell<Deferred>,
+    gui: gui::GuiPage,
     main: RefCell<PixelPages>,
     entities: Option<RefCell<PixelPages>>,
     beams: RefCell<beam::Sprites>,
     pub(super) entity_uv: RefCell<UvCache>,
     pub(in crate::renderer::legacy) entity_faces: RefCell<frame::entity_faces::FaceCache>,
 }
+#[derive(Default)]
+struct UploadStats {
+    locks: u64,
+    locked_bytes: u64,
+    peak: u64,
+    writes: u64,
+    bytes: u64,
+    partial: u64,
+    deferred: u64,
+    us: u64,
+    catchups: u64,
+    tracked: u64,
+    pinned: u64,
+    // One entry per touched physical texture. A dirty bounding box is a
+    // diagnostic for upload spread, not a measurement of driver traffic.
+    bounds: Vec<(usize, [u32; 4], u64)>,
+}
+
+impl UploadStats {
+    fn write(&mut self, page: usize, x: u32, y: u32, w: u32, h: u32) {
+        if let Some((_, b, count)) = self.bounds.iter_mut().find(|(p, _, _)| *p == page) {
+            *count += 1;
+            self.peak = self.peak.max(*count);
+            *b = [b[0].min(x), b[1].min(y), b[2].max(x + w), b[3].max(y + h)];
+        } else {
+            self.bounds.push((page, [x, y, x + w, y + h], 1));
+            self.peak = self.peak.max(1);
+        }
+    }
+
+    fn totals(&self, [width, height]: [u32; 2]) -> (u64, u64, u64) {
+        let pages = self.bounds.len() as u64;
+        let area = self
+            .bounds
+            .iter()
+            .map(|(_, [x0, y0, x1, y1], _)| u64::from(x1 - x0) * u64::from(y1 - y0) * 4)
+            .sum();
+        (
+            pages,
+            pages * u64::from(width) * u64::from(height) * 4,
+            area,
+        )
+    }
+}
+
 struct PixelPages {
     side: u32,
-    inverse_side: f32,
+    page_height: u32,
+    inverse_size: [f32; 2],
     compact: Option<CompactSlots>,
     locations: Vec<Option<(usize, u32, u32)>>,
     pages: Vec<Option<dx::Texture>>,
     slots: u32,
     pending: Vec<usize>,
     dirty: Vec<bool>,
+    // None on a dirty tile means a full write, including new/recycled slots.
+    region: Vec<Option<Region>>,
+    usage: Vec<Option<Box<Usage>>>,
+    stats: Option<UploadStats>,
+    row_copies: bool,
+    group_patches: bool,
+    fresh_gui: bool,
 }
 
 struct CompactSlots {
@@ -327,7 +403,8 @@ struct CompactSlots {
 /// belong to the layout they were built for.
 #[derive(Clone, Copy)]
 pub(super) struct PixelView<'a> {
-    image: &'a dx::TileImage,
+    image: &'a RefCell<dx::TileImage>,
+    deferred: &'a RefCell<Deferred>,
     layout: &'a RefCell<PixelPages>,
     compact: Option<&'a RefCell<PixelPages>>,
     beams: &'a RefCell<beam::Sprites>,
@@ -421,21 +498,141 @@ impl PixelPages {
         };
         Ok(Self {
             side,
-            inverse_side: (side as f32).recip(),
+            page_height: side,
+            inverse_size: [(side as f32).recip(); 2],
             compact,
             locations,
             pages,
             slots: 0,
             pending,
             dirty,
+            region: vec![None; image.len()],
+            usage: (0..image.len()).map(|_| None).collect(),
+            stats: None,
+            row_copies: false,
+            group_patches: false,
+            fresh_gui: false,
         })
     }
 
     fn queue(&mut self, id: usize) {
+        self.region[id] = None;
+        if let Some(usage) = &mut self.usage[id] {
+            usage.refreshed();
+        }
         if self.locations[id].is_some() && !self.dirty[id] {
             self.pending.push(id);
             self.dirty[id] = true;
         }
+    }
+
+    fn animation(&mut self, id: usize, change: Option<Region>, demand: bool) {
+        // Layouts created without a sprite manifest can still discover
+        // animated tiles before first placement. Unknown histories stay live.
+        if self.locations[id].is_none() {
+            if change.is_some() {
+                self.usage[id].get_or_insert_with(Default::default);
+            }
+            return;
+        }
+        let Some(change) = change else {
+            self.queue(id);
+            return;
+        };
+        if self.dirty[id] && self.region[id].is_none() {
+            return;
+        }
+        if let Some(usage) = &mut self.usage[id] {
+            let upload = if let Some((active, pinned)) = usage.schedule(change, demand) {
+                if let Some(stats) = &mut self.stats {
+                    stats.tracked += 1;
+                    stats.pinned += u64::from(pinned);
+                }
+                active
+            } else {
+                usage.changed(change)
+            };
+            if !upload {
+                if let Some(stats) = &mut self.stats {
+                    stats.deferred += 1;
+                }
+                return;
+            }
+        }
+        self.queue_region(id, change);
+    }
+
+    fn catch_up(&mut self, id: usize, change: Region) {
+        if let Some(stats) = &mut self.stats {
+            stats.catchups += 1;
+        }
+        self.queue_region(id, change);
+    }
+
+    fn queue_region(&mut self, id: usize, change: Region) {
+        if self.dirty[id] && self.region[id].is_none() {
+            return;
+        }
+        if !self.dirty[id] {
+            self.pending.push(id);
+            self.dirty[id] = true;
+        }
+        self.region[id] = Some(self.region[id].map_or(change, |r| r.union(change)));
+    }
+
+    fn observe(
+        &mut self,
+        image: &dx::TileImage,
+        id: usize,
+        input: &[dx::Vertex],
+        gui: Option<&mut Vec<(usize, usize)>>,
+    ) {
+        let Some(usage) = &mut self.usage[id] else {
+            return;
+        };
+        let x = id as u32 % image.columns;
+        let y = id as u32 / image.columns;
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for v in input {
+            let local = local_uv(image, x, y, v.uv);
+            for k in 0..2 {
+                let p = local[k] + image.padding as f32;
+                if !p.is_finite() {
+                    self.usage[id] = None;
+                    self.queue(id);
+                    return;
+                }
+                min[k] = min[k].min(p);
+                max[k] = max[k].max(p);
+            }
+        }
+        let late = usage.observe(min, max, image.cell(), id, gui);
+        if usage.sample(min, max, image.cell()) {
+            self.queue(id);
+        } else if let Some(change) = late {
+            self.catch_up(id, change);
+        }
+    }
+
+    fn replay_gui(&mut self, dependencies: &[(usize, usize)]) {
+        for &(id, index) in dependencies {
+            if let Some(usage) = &mut self.usage[id]
+                && let Some(change) = usage.replay(index)
+            {
+                self.catch_up(id, change);
+            }
+        }
+    }
+
+    // Register the same cell-local rectangles produced by TileImage::patch,
+    // including adjacent seam copies. Model windows retain full updates.
+    fn register_animation(&mut self, image: &dx::TileImage, rect: [u32; 4]) {
+        animation_regions(image, rect, |id, region| {
+            self.usage[id]
+                .get_or_insert_with(Default::default)
+                .register(region);
+        });
     }
 
     fn place(&mut self, image: &dx::TileImage, id: usize) -> Option<(usize, u32, u32)> {
@@ -487,11 +684,112 @@ impl PixelPages {
         self.locations.capacity() * size_of::<Option<(usize, u32, u32)>>()
             + self.pending.capacity() * size_of::<usize>()
             + self.dirty.capacity()
+            + self.region.capacity() * size_of::<Option<Region>>()
+            + self.usage.capacity() * size_of::<Option<Box<Usage>>>()
+            + self
+                .usage
+                .iter()
+                .flatten()
+                .map(|u| u.bytes())
+                .sum::<usize>()
             + self.pages.capacity() * size_of::<Option<dx::Texture>>()
             + self.compact.as_ref().map_or(0, |compact| {
                 compact.tiles.capacity() * size_of::<usize>()
                     + compact.last_seen.capacity() * size_of::<u64>()
             })
+    }
+}
+
+// Rect.w/h are logical GUI dimensions, which can differ from a pack's texel size.
+fn sprite_region(rect: &Rect, width: u32, height: u32) -> [u32; 4] {
+    let x = (rect.u0 * width as f32).round() as u32;
+    let y = (rect.v0 * height as f32).round() as u32;
+    let (w, h) = rect.texels((width, height));
+    [x, y, w, h]
+}
+
+fn animation_regions(image: &dx::TileImage, rect: [u32; 4], mut visit: impl FnMut(usize, Region)) {
+    let [x, y, w, h] = rect;
+    if w == 0
+        || h == 0
+        || x.checked_add(w).is_none_or(|end| end > image.width)
+        || y.checked_add(h).is_none_or(|end| end > image.height)
+    {
+        return;
+    }
+    let range = |start: u32, len: u32, extent: u32| {
+        start.saturating_sub(image.padding) / image.tile
+            ..=(start + len - 1)
+                .saturating_add(image.padding)
+                .min(extent - 1)
+                / image.tile
+    };
+    for row in range(y, h, image.height) {
+        for col in range(x, w, image.width) {
+            let id = (row * image.columns + col) as usize;
+            if let Some(region) = Region::changed(
+                id,
+                image.tile,
+                image.padding,
+                [image.width, image.height],
+                rect,
+            ) {
+                visit(id, region);
+            }
+        }
+    }
+}
+
+impl Hud {
+    pub(super) fn animate(
+        &mut self,
+        ticks: u64,
+        mut stats: Option<&mut EffectStats>,
+        demand: bool,
+        lazy: bool,
+    ) -> Result<()> {
+        let atlas = &mut self.atlas;
+        if lazy {
+            atlas
+                .deferred
+                .get_mut()
+                .init(ticks, atlas.image.get_mut(), &self.sprite_animations);
+        }
+        for (index, (rect, animation, previous)) in self.sprite_animations.iter_mut().enumerate() {
+            if atlas.deferred.get_mut().waiting(index, previous, lazy) {
+                continue;
+            }
+            let blend = animation.blend(ticks);
+            let state = (blend.frame, blend.next, blend.millis);
+            if state == *previous {
+                continue;
+            }
+            // Write the first frame eagerly. Sparse placement and cached UV
+            // plans must see newly present tiles before their first lookup.
+            if lazy
+                && previous.0 != usize::MAX
+                && atlas.deferred.get_mut().schedule(
+                    atlas.image.get_mut(),
+                    index,
+                    atlas.main.get_mut(),
+                    [
+                        atlas.entities.as_mut().map(RefCell::get_mut),
+                        atlas.gui.pages.as_mut().map(RefCell::get_mut),
+                    ],
+                    atlas.beams.get_mut(),
+                )
+            {
+                continue;
+            }
+            let [x, y, w, h] = sprite_region(rect, atlas.width, atlas.height);
+            let pixels = deferred::pixels(animation, blend, w, h);
+            atlas.patch_sprite([x, y, w, h], &pixels, demand)?;
+            *previous = state;
+            if let Some(stats) = &mut stats {
+                stats.hud_anim_updates += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -524,9 +822,7 @@ impl Pixels {
                 {
                     continue;
                 }
-                let x = (rect.u0 * width as f32).round() as u32;
-                let y = (rect.v0 * height as f32).round() as u32;
-                let (w, h) = rect.texels((width, height));
+                let [x, y, w, h] = sprite_region(rect, width, height);
                 // Large pack textures keep native resolution. Register windows
                 // in model UV space for each portion that fits one hardware tile.
                 for dy in (0..h).step_by(tile as usize) {
@@ -559,11 +855,19 @@ impl Pixels {
         if side < image.cell() {
             return Err("D3D9 caps/budget cannot hold a GUI tile".into());
         }
-        let main = RefCell::new(PixelPages::new(&image, side, false)?);
+        let mut pages = PixelPages::new(&image, side, false)?;
+        if let Some(atlas) = atlas {
+            for (rect, _) in &atlas.sprite_animations {
+                pages.register_animation(&image, sprite_region(rect, width, height));
+            }
+        }
+        let main = RefCell::new(pages);
         Ok(Self {
             width,
             height,
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
+            gui: Default::default(),
             main,
             entities: None,
             beams: Default::default(),
@@ -575,6 +879,7 @@ impl Pixels {
     pub fn view(&self) -> PixelView<'_> {
         PixelView {
             image: &self.image,
+            deferred: &self.deferred,
             layout: &self.main,
             compact: None,
             beams: &self.beams,
@@ -584,6 +889,7 @@ impl Pixels {
     pub fn entity_view(&self) -> Option<PixelView<'_>> {
         Some(PixelView {
             image: &self.image,
+            deferred: &self.deferred,
             layout: &self.main,
             compact: Some(self.entities.as_ref()?),
             beams: &self.beams,
@@ -602,11 +908,18 @@ impl Pixels {
     }
 
     pub fn enable_entity_page(&mut self) -> Result<()> {
-        self.entities = Some(RefCell::new(PixelPages::new(
-            &self.image,
-            ENTITY_PAGE_SIDE,
-            true,
-        )?));
+        let mut pages = PixelPages::new(self.image.get_mut(), ENTITY_PAGE_SIDE, true)?;
+        for (id, usage) in self.main.get_mut().usage.iter().enumerate() {
+            if let Some(usage) = usage {
+                pages.usage[id] = Some(Box::new(usage.empty_copy()));
+            }
+        }
+        // The entity page can be enabled after this frame's upload settings.
+        let main = self.main.get_mut();
+        pages.row_copies = main.row_copies;
+        pages.group_patches = main.group_patches;
+        pages.stats = main.stats.as_ref().map(|_| UploadStats::default());
+        self.entities = Some(RefCell::new(pages));
         Ok(())
     }
 
@@ -620,7 +933,7 @@ impl Pixels {
                 .compact
                 .as_mut()
                 .unwrap()
-                .begin_frame(self.image.cell());
+                .begin_frame(self.image.get_mut().cell());
         }
     }
 
@@ -635,6 +948,7 @@ impl Pixels {
     pub fn bytes(&self) -> u64 {
         self.main.borrow().bytes()
             + self.beams.borrow().bytes()
+            + self.gui.pages.as_ref().map_or(0, |p| p.borrow().bytes())
             + self
                 .entities
                 .as_ref()
@@ -642,10 +956,16 @@ impl Pixels {
     }
 
     pub fn cpu_bytes(&self) -> usize {
-        self.image.bytes()
+        self.image.borrow().bytes()
+            + self.deferred.borrow().bytes()
             + self.entity_faces.borrow().bytes()
             + self.entity_uv.borrow().bytes()
             + self.main.borrow().cpu_bytes()
+            + self
+                .gui
+                .pages
+                .as_ref()
+                .map_or(0, |p| p.borrow().cpu_bytes())
             + self
                 .entities
                 .as_ref()
@@ -661,9 +981,14 @@ impl Pixels {
     }
 
     pub fn patch(&mut self, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-        for id in self.image.patch(x, y, width, height, rgba)? {
+        let image = self.image.get_mut();
+        self.deferred.get_mut().read(image, [x, y, width, height])?;
+        for id in image.patch(x, y, width, height, rgba)? {
             self.main.get_mut().queue(id);
-            if let Some(pages) = &mut self.entities {
+            for pages in [&mut self.entities, &mut self.gui.pages]
+                .into_iter()
+                .flatten()
+            {
                 pages.get_mut().queue(id);
             }
         }
@@ -671,19 +996,134 @@ impl Pixels {
         Ok(())
     }
 
+    pub(super) fn start_upload_stats(&mut self, active: bool, rows: bool, group: bool) {
+        self.deferred.get_mut().begin(active);
+        for p in std::iter::once(&mut self.main)
+            .chain(self.entities.iter_mut())
+            .chain(self.gui.pages.iter_mut())
+        {
+            let layout = p.get_mut();
+            layout.row_copies = rows;
+            layout.group_patches = group;
+            layout.stats = active.then(UploadStats::default);
+        }
+    }
+
+    pub(super) fn finish_upload_stats(&mut self, out: &mut EffectStats) {
+        self.deferred.get_mut().finish(out);
+        let a = self.main.get_mut().stats.take().unwrap_or_default();
+        let b = self
+            .entities
+            .as_mut()
+            .and_then(|p| p.get_mut().stats.take())
+            .unwrap_or_default();
+        out.main_patch_locks = a.locks;
+        out.main_locked_bytes = a.locked_bytes;
+        out.main_patch_peak = a.peak;
+        out.compact_patch_locks = b.locks;
+        out.compact_locked_bytes = b.locked_bytes;
+        out.compact_patch_peak = b.peak;
+        out.hud_uploads = a.writes;
+        out.hud_bytes = a.bytes;
+        out.compact_uploads = b.writes;
+        out.compact_bytes = b.bytes;
+        out.partial = a.partial + b.partial;
+        out.deferred = a.deferred + b.deferred;
+        out.atlas_upload_us = a.us + b.us;
+        out.catchups = a.catchups + b.catchups;
+        out.tracked = a.tracked + b.tracked;
+        out.pinned = a.pinned + b.pinned;
+        let (pages, bytes, area) = a.totals([self.main.get_mut().side; 2]);
+        let (pages_b, bytes_b, area_b) = b.totals([ENTITY_PAGE_SIDE; 2]);
+        out.dirty_pages = pages + pages_b;
+        out.dirty_page_bytes = bytes + bytes_b;
+        out.dirty_bounds_bytes = area + area_b;
+        self.gui.finish(out, self.image.get_mut().cell());
+    }
+
+    fn patch_sprite(&mut self, rect: [u32; 4], rgba: &[u8], demand: bool) -> Result<()> {
+        let [x, y, w, h] = rect;
+        // CPU image, alpha coverage, beams and virtual model windows all
+        // continue seeing the exact same texels as a full update.
+        let image = self.image.get_mut();
+        let changed = if self.main.get_mut().row_copies {
+            image.patch_rows(x, y, w, h, rgba)?
+        } else {
+            image.patch(x, y, w, h, rgba)?
+        };
+        for id in changed {
+            let change = (image.cell() <= 130)
+                .then(|| {
+                    Region::changed(
+                        id,
+                        image.tile,
+                        image.padding,
+                        [image.width, image.height],
+                        rect,
+                    )
+                })
+                .flatten();
+            self.main.get_mut().animation(id, change, demand);
+            for pages in [&mut self.entities, &mut self.gui.pages]
+                .into_iter()
+                .flatten()
+            {
+                pages.get_mut().animation(id, change, demand);
+            }
+        }
+        self.beams.get_mut().dirty(rect);
+        Ok(())
+    }
+
     pub(super) fn mob_coverage(&mut self) -> frame::mob_faces::Atlas<'_> {
         frame::mob_faces::Atlas {
-            image: &mut self.image,
+            image: self.image.get_mut(),
+            deferred: self
+                .deferred
+                .get_mut()
+                .active()
+                .then(|| self.deferred.get_mut()),
             layouts: &mut self.entity_faces.get_mut().layouts,
         }
     }
 
     pub fn revision(&self) -> u64 {
-        self.image.presence_revision()
+        self.image.borrow().presence_revision()
     }
 
     pub fn polygon(&self, input: &[dx::Vertex], emit: impl FnMut(usize, &[dx::Vertex])) {
         self.view().polygon(input, emit);
+    }
+
+    pub(super) fn gui_polygon(
+        &self,
+        input: &[dx::Vertex],
+        deps: &mut Vec<(usize, usize)>,
+        mut emit: impl FnMut(usize, &[dx::Vertex]),
+    ) {
+        let mut view = self.view();
+        view.compact = self.gui.layout();
+        view.map_parts(input, Some(deps), |tile, p, _| emit(tile.page, p));
+    }
+
+    pub(super) fn replay_gui(&self, deps: &[(usize, usize)]) {
+        if deps.is_empty() {
+            return;
+        }
+        let mut main = self.main.borrow_mut();
+        if let Some(layout) = self.gui.layout() {
+            let mut gui = layout.borrow_mut();
+            for dep in deps {
+                let pages = if gui.locations[dep.0].is_some() {
+                    &mut gui
+                } else {
+                    &mut main
+                };
+                pages.replay_gui(std::slice::from_ref(dep));
+            }
+        } else {
+            main.replay_gui(deps);
+        }
     }
 }
 
@@ -713,7 +1153,29 @@ impl<'a> PixelView<'a> {
         device: &mut dx::Device,
         rect: [f32; 4],
     ) -> Result<Option<(usize, u32)>> {
-        self.beams.borrow_mut().prepare(self.image, device, rect)
+        // Beam geometry passes an absolute right edge, weather passes a span.
+        let [u0, v0, u1, h] = rect;
+        self.beams.borrow_mut().prepare(
+            &mut self.image.borrow_mut(),
+            &mut self.deferred.borrow_mut(),
+            device,
+            [u0, v0, u1 - u0, h],
+            false,
+        )
+    }
+
+    pub fn weather_texture(
+        self,
+        device: &mut dx::Device,
+        rect: [f32; 4],
+    ) -> Result<Option<(usize, u32)>> {
+        self.beams.borrow_mut().prepare(
+            &mut self.image.borrow_mut(),
+            &mut self.deferred.borrow_mut(),
+            device,
+            rect,
+            true,
+        )
     }
 
     pub fn prepare(self, device: &mut dx::Device) -> Result<()> {
@@ -732,38 +1194,28 @@ impl<'a> PixelView<'a> {
         if s.pending.is_empty() {
             return Ok(());
         }
-        let mut scratch = Vec::new();
-        let side = s.side;
-        // Remove only after all writes succeed; device-loss recovery may retry.
-        for i in 0..s.pending.len() {
-            let id = s.pending[i];
-            let (page, x, y) = s.locations[id].unwrap();
-            if s.pages[page].is_none() {
-                let texture = if s.compact.is_some() {
-                    let _init = crate::spans::guard("d3d9_entity_page_init");
-                    device.zeroed_texture(side, side)?
-                } else {
-                    let bytes = (side * side * 4) as usize;
-                    let mut blank = Vec::new();
-                    blank.try_reserve_exact(bytes)?;
-                    blank.resize(bytes, 0);
-                    device.texture(side, side, 1, &blank)?
-                };
-                s.pages[page] = Some(texture);
+        let image = &mut *self.image.borrow_mut();
+        let mut deferred = self.deferred.borrow_mut();
+        if deferred.active() {
+            for &id in &s.pending {
+                deferred.upload(image, id, s.region[id])?;
             }
-            self.image.decode(id, &mut scratch)?;
-            let cell = self.image.cell();
-            device.patch(
-                s.pages[page].as_ref().unwrap(),
-                0,
-                x,
-                y,
-                cell,
-                cell,
-                &scratch,
-            )?;
+        }
+        // Peak is per physical page within one upload, even when a frame
+        // prepares that page several times. Keep the frame-wide bounds.
+        let start = s.stats.as_mut().map(|stats| {
+            for (_, _, count) in &mut stats.bounds {
+                *count = 0;
+            }
+            std::time::Instant::now()
+        });
+        // Remove only after all writes succeed; device-loss recovery may retry.
+        s.upload(device, image)?;
+        if let (Some(stats), Some(start)) = (&mut s.stats, start) {
+            stats.us += start.elapsed().as_micros() as u64;
         }
         while let Some(id) = s.pending.pop() {
+            s.region[id] = None;
             s.dirty[id] = false;
         }
         Ok(())
@@ -856,6 +1308,15 @@ impl<'a> PixelView<'a> {
     pub(super) fn polygon_parts(
         self,
         input: &[dx::Vertex],
+        emit: impl FnMut(FaceTile, &[dx::Vertex], bool),
+    ) {
+        self.map_parts(input, None, emit);
+    }
+
+    fn map_parts(
+        self,
+        input: &[dx::Vertex],
+        mut gui: Option<&mut Vec<(usize, usize)>>,
         mut emit: impl FnMut(FaceTile, &[dx::Vertex], bool),
     ) {
         if input.is_empty() {
@@ -863,12 +1324,19 @@ impl<'a> PixelView<'a> {
         }
         let mut main = self.layout.borrow_mut();
         let mut compact = self.compact.map(RefCell::borrow_mut);
-        let image = self.image;
+        let image = &*self.image.borrow();
         let (start, end) = tile_bounds(image, input);
         if start != end
             && let Some((id, origin)) = model_window(image, start, input)
         {
-            let (placement, scale) = place_tile(image, id, &mut main, compact.as_deref_mut());
+            let (placement, scale) = place_tile(
+                image,
+                id,
+                input,
+                &mut main,
+                compact.as_deref_mut(),
+                gui.as_deref_mut(),
+            );
             let mut polygon = smallvec::SmallVec::<[dx::Vertex; 8]>::from_slice(input);
             for v in &mut polygon {
                 v.uv = placement.map_uv(window_uv(image, origin, v.uv), image.padding, scale);
@@ -882,8 +1350,14 @@ impl<'a> PixelView<'a> {
                 if !image.present(id) {
                     continue;
                 }
-                let (placement, inverse_side) =
-                    place_tile(image, id, &mut main, compact.as_deref_mut());
+                let (placement, inverse_size) = place_tile(
+                    image,
+                    id,
+                    input,
+                    &mut main,
+                    compact.as_deref_mut(),
+                    gui.as_deref_mut(),
+                );
                 let mut polygon: smallvec::SmallVec<[dx::Vertex; 8]> = if start == end {
                     smallvec::SmallVec::from_slice(input)
                 } else {
@@ -896,7 +1370,7 @@ impl<'a> PixelView<'a> {
                 }
                 for v in &mut polygon {
                     v.uv =
-                        placement.map_uv(local_uv(image, x, y, v.uv), image.padding, inverse_side);
+                        placement.map_uv(local_uv(image, x, y, v.uv), image.padding, inverse_size);
                 }
                 emit(placement, &polygon, start == end);
             }
@@ -976,26 +1450,33 @@ fn local_uv(image: &dx::TileImage, x: u32, y: u32, uv: [f32; 2]) -> [f32; 2] {
 fn place_tile(
     image: &dx::TileImage,
     id: usize,
+    input: &[dx::Vertex],
     main: &mut PixelPages,
     compact: Option<&mut PixelPages>,
-) -> (FaceTile, f32) {
-    let (page, x, y, inverse_side) = compact
-        .and_then(|s| {
-            s.place(image, id)
-                .map(|(_, x, y)| (ENTITY_PAGE, x, y, s.inverse_side))
-        })
-        .unwrap_or_else(|| {
-            let (page, x, y) = main.place(image, id).unwrap();
-            (page, x, y, main.inverse_side)
-        });
-    (FaceTile { id, page, x, y }, inverse_side)
+    mut gui: Option<&mut Vec<(usize, usize)>>,
+) -> (FaceTile, [f32; 2]) {
+    if let Some(pages) = compact {
+        let placement = if gui.is_some() {
+            pages.gui_slot(image, id).map(|(x, y)| (gui::PAGE, x, y))
+        } else {
+            pages.place(image, id).map(|(_, x, y)| (ENTITY_PAGE, x, y))
+        };
+        if let Some((page, x, y)) = placement {
+            pages.observe(image, id, input, gui.as_deref_mut());
+            return (FaceTile { id, page, x, y }, pages.inverse_size);
+        }
+    }
+    let (page, x, y) = main.place(image, id).unwrap();
+    main.observe(image, id, input, gui);
+    let inverse_size = main.inverse_size;
+    (FaceTile { id, page, x, y }, inverse_size)
 }
 
 impl FaceTile {
-    fn map_uv(self, local: [f32; 2], padding: u32, inverse_side: f32) -> [f32; 2] {
+    fn map_uv(self, local: [f32; 2], padding: u32, inverse_size: [f32; 2]) -> [f32; 2] {
         [
-            (local[0] + self.x as f32 + padding as f32) * inverse_side,
-            (local[1] + self.y as f32 + padding as f32) * inverse_side,
+            (local[0] + self.x as f32 + padding as f32) * inverse_size[0],
+            (local[1] + self.y as f32 + padding as f32) * inverse_size[1],
         ]
     }
 }
@@ -1015,9 +1496,183 @@ mod tests {
                 beams: Default::default(),
                 entity_faces: Default::default(),
                 entity_uv: Default::default(),
-                image,
+                image: RefCell::new(image),
+                deferred: Default::default(),
+                gui: Default::default(),
             }
         }
+    }
+
+    #[test]
+    fn animation_deferred_until_first_reference_then_patched_even_with_cached_geometry() {
+        let image = dx::TileImage::new(&vec![255; 128 * 128 * 4], 128, 128, 128, 1).unwrap();
+        let region = Region::changed(0, 128, 1, [128, 128], [64, 64, 16, 16]).unwrap();
+        for compact in [false, true] {
+            let mut p = PixelPages::new(&image, 256, compact).unwrap();
+            if let Some(slots) = &mut p.compact {
+                slots.begin_frame(image.cell());
+            }
+            p.animation(0, Some(region), false);
+            assert!(p.place(&image, 0).is_some());
+            let at = |x: f32| dx::Vertex {
+                uv: [x / 128.; 2],
+                pos: [0.; 3],
+                color: 0,
+                light: [0.; 2],
+            };
+            p.observe(&image, 0, &[at(0.), at(16.)], None);
+            let uploaded = |p: &mut PixelPages| {
+                assert_eq!(p.pending.as_slice(), &[0]);
+                p.pending.clear();
+                p.region[0] = None;
+                p.dirty[0] = false;
+            };
+            uploaded(&mut p);
+            p.animation(0, Some(region), true);
+            assert!(p.pending.is_empty());
+            p.observe(&image, 0, &[at(70.)], None);
+            assert!(p.region[0].is_none());
+            uploaded(&mut p);
+            p.animation(0, Some(region), true);
+            assert_eq!(p.region[0].unwrap().xywh(), [65, 65, 16, 16]);
+            uploaded(&mut p);
+            // Cached UVs can be drawn again without calling observe().
+            p.animation(0, Some(region), true);
+            assert_eq!(p.region[0], Some(region));
+            // A normal patch or a new slot always supersedes narrow writes.
+            p.queue(0);
+            p.animation(0, Some(region), true);
+            assert!(p.region[0].is_none());
+            uploaded(&mut p);
+        }
+    }
+
+    #[test]
+    fn candidate_skips_neighbours_and_refreshes_cached_gui_before_draw() {
+        let image = dx::TileImage::new(&vec![255; 128 * 128 * 4], 128, 128, 128, 1).unwrap();
+        let rect = [70, 70, 8, 8];
+        let region = Region::changed(0, 128, 1, [128, 128], rect).unwrap();
+        let mut p = PixelPages::new(&image, 256, false).unwrap();
+        p.register_animation(&image, rect);
+        p.register_animation(&image, rect);
+        p.place(&image, 0).unwrap();
+        let vertex = |x: f32| dx::Vertex {
+            uv: [x / 128.; 2],
+            pos: [0.; 3],
+            color: 0,
+            light: [0.; 2],
+        };
+        let uploaded = |p: &mut PixelPages| {
+            assert_eq!(p.pending.as_slice(), &[0]);
+            p.pending.clear();
+            p.dirty[0] = false;
+            p.region[0] = None;
+        };
+        // Same 8x8 bucket as the sprite, no overlap even with the filter margin.
+        p.observe(&image, 0, &[vertex(65.)], None);
+        uploaded(&mut p);
+        p.animation(0, Some(region), false);
+        assert_eq!(p.region[0], Some(region));
+        uploaded(&mut p);
+        p.animation(0, Some(region), true);
+        assert!(p.pending.is_empty());
+
+        let mut gui = Vec::new();
+        p.observe(&image, 0, &[vertex(70.)], Some(&mut gui));
+        p.observe(&image, 0, &[vertex(72.)], Some(&mut gui));
+        assert_eq!(gui, [(0, 0)]);
+        assert_eq!(p.region[0], Some(region));
+        uploaded(&mut p);
+        // A recently drawn widget predicts one early update. After closing
+        // it, animations must not keep dirtying the whole physical texture.
+        p.animation(0, Some(region), true);
+        uploaded(&mut p);
+        for _ in 0..4 {
+            p.animation(0, Some(region), true);
+        }
+        assert!(p.pending.is_empty());
+        p.replay_gui(&gui);
+        p.replay_gui(&gui);
+        assert_eq!(p.region[0], Some(region));
+        uploaded(&mut p);
+        // A resident world face bypasses per-frame observation on cache hits.
+        p.observe(&image, 0, &[vertex(69.)], None);
+        for _ in 0..3 {
+            p.animation(0, Some(region), true);
+            uploaded(&mut p);
+        }
+    }
+
+    #[test]
+    fn delayed_sprites_remain_independent_and_union_before_submission() {
+        let image = dx::TileImage::new(&vec![255; 256 * 128 * 4], 256, 128, 128, 1).unwrap();
+        let mut p = PixelPages::new(&image, 512, false).unwrap();
+        let rects = [[48, 48, 8, 8], [128, 48, 8, 8]];
+        for rect in rects {
+            p.register_animation(&image, rect);
+        }
+        let [a, b] = rects.map(|rect| Region::changed(0, 128, 1, [256, 128], rect).unwrap());
+        assert!(p.usage[1].is_some()); // neighbouring gutter is animated too
+        p.place(&image, 0).unwrap();
+        p.pending.clear();
+        p.dirty[0] = false;
+        p.animation(0, Some(a), true);
+        p.animation(0, Some(b), true);
+        assert!(p.pending.is_empty());
+        let mut deps = Vec::new();
+        let vertex = |x: f32| dx::Vertex {
+            uv: [x / 256., 50. / 128.],
+            pos: [0.; 3],
+            color: 0,
+            light: [0.; 2],
+        };
+        p.observe(&image, 0, &[vertex(50.)], Some(&mut deps));
+        assert_eq!(p.region[0], Some(a));
+        p.observe(&image, 0, &[vertex(128.)], Some(&mut deps));
+        assert_eq!(p.region[0], Some(a.union(b)));
+        assert_eq!(p.pending, [0]);
+        p.queue(0);
+        p.replay_gui(&deps);
+        assert_eq!(p.region[0], None);
+    }
+
+    #[test]
+    fn physical_page_stats_include_gaps_between_dirty_rectangles() {
+        let mut stats = UploadStats::default();
+        stats.write(1, 20, 40, 3, 4);
+        stats.write(1, 10, 40, 4, 4);
+        stats.write(0, 20, 40, 6, 7);
+        assert_eq!(stats.totals([1024; 2]), (2, 8 << 20, 4 * (13 * 4 + 6 * 7)));
+    }
+
+    #[test]
+    fn animated_sprite_uses_atlas_origin_and_physical_size() {
+        let sprite = Rect {
+            u0: 0.75,
+            v0: 0.25,
+            u1: 0.875,
+            v1: 0.75,
+            w: 2,
+            h: 2,
+        };
+        let clip = crate::sprites::test_clip(4, 0, r#"{"frametime":2,"interpolate":true}"#);
+        let mut hud = Hud {
+            atlas: Pixels::single_slot_fixture(),
+            sprite_animations: vec![(sprite, clip, (usize::MAX, 0, 0))],
+        };
+        let mut stats = EffectStats::default();
+        hud.animate(1, Some(&mut stats), true, false).unwrap();
+        hud.animate(1, Some(&mut stats), true, false).unwrap();
+        assert_eq!(stats.hud_anim_updates, 1);
+        let pixel = |x, y| hud.atlas.image.borrow().copy_rect([x, y, 1, 1]).unwrap();
+        assert_eq!(pixel(24, 2), [0, 0, 50, 255]);
+        assert_eq!(pixel(27, 5), [3, 3, 50, 255]);
+        assert_eq!(pixel(4, 4), [255; 4]);
+        hud.animate(2, None, true, false).unwrap();
+        assert_eq!(
+            hud.atlas.image.borrow().copy_rect([24, 2, 1, 1]).unwrap(),
+            [0, 0, 99, 255]
+        );
     }
 
     #[test]
@@ -1116,7 +1771,9 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
+            gui: Default::default(),
         };
         let view = pixels.view();
         let quad = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|uv| Vertex {
@@ -1325,7 +1982,9 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
+            gui: Default::default(),
         };
         let view = pixels.entity_view().unwrap();
         for (left, right, pieces) in [(1., 7., 1), (6., 12., 2), (10., 14., 1), (26., 30., 0)] {
@@ -1375,7 +2034,9 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
+            gui: Default::default(),
         };
         let quad = |left, right| {
             [[left, 0.13], [right, 0.13], [right, 0.52], [left, 0.52]].map(|uv| dx::Vertex {
@@ -1428,7 +2089,9 @@ mod tests {
             beams: Default::default(),
             entity_faces: Default::default(),
             entity_uv: Default::default(),
-            image,
+            image: RefCell::new(image),
+            deferred: Default::default(),
+            gui: Default::default(),
         };
         let quad = [[6.0, 2.0], [10.0, 2.0], [10.0, 6.0], [6.0, 6.0]].map(|[x, y]| dx::Vertex {
             pos: [x, y, 0.0],

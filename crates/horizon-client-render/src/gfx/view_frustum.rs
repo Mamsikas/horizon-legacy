@@ -96,6 +96,12 @@ impl Frustum {
         }
         Frustum { planes }
     }
+    /// DX9 cloud batches can skip planes already satisfied by the parent tile.
+    #[cfg(any(test, all(windows, feature = "legacy-d3d9")))]
+    pub(crate) fn clip_planes(&self) -> &[Vec4; 6] {
+        &self.planes
+    }
+
     /// The frustum of a camera-relative `view_proj`, shared with the legacy renderer.
     #[cfg(any(test, all(windows, feature = "legacy-d3d9")))]
     pub(crate) fn from_view_projection(view_proj: glam::Mat4) -> Frustum {

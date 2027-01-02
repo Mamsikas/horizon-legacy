@@ -1,9 +1,8 @@
 use super::*;
 
-// The beacon and gateway repeat a sprite in V, while the virtual atlas
-// places unrelated sprites on either side of it. Give these materials an
-// isolated texture so a tall beam needs only its original four wall quads.
-const MAX_SPRITES: usize = 4;
+// Repeating sprites need private textures to keep sampling local. Allow
+// two additional entries for precipitation alongside the four beam slots.
+const MAX_SPRITES: usize = 6;
 const MAX_SIDE: u32 = 256;
 const FIRST_PAGE: usize = ENTITY_PAGE - MAX_SPRITES;
 
@@ -44,17 +43,15 @@ impl Sprites {
 
     pub(super) fn prepare(
         &mut self,
-        image: &dx::TileImage,
+        image: &mut dx::TileImage,
+        deferred: &mut Deferred,
         device: &mut dx::Device,
         rect: [f32; 4],
+        both_axes: bool,
     ) -> Result<Option<(usize, u32)>> {
-        let [u0, v0, u1, v_height] = rect;
-        let rect = [
-            (u0 * image.width as f32).round() as u32,
-            (v0 * image.height as f32).round() as u32,
-            ((u1 - u0) * image.width as f32).round() as u32,
-            (v_height * image.height as f32).round() as u32,
-        ];
+        let Some(rect) = texel_rect(rect, image.width, image.height, both_axes) else {
+            return Ok(None);
+        };
         let [x, y, w, h] = rect;
         if w == 0
             || h == 0
@@ -64,7 +61,12 @@ impl Sprites {
         {
             return Ok(None);
         }
-        let Some(limit) = device.repeat_v_limit(w, h) else {
+        let repeat = if both_axes {
+            device.repeat_uv_limit(w, h)
+        } else {
+            device.repeat_v_limit(w, h)
+        };
+        let Some(limit) = repeat else {
             return Ok(None);
         };
         let index = match self.entries.iter().position(|entry| entry.rect == rect) {
@@ -82,17 +84,61 @@ impl Sprites {
         };
         let sprite = &mut self.entries[index];
         if sprite.dirty {
+            deferred.read(image, rect)?;
             let result = (|| device.texture(w, h, 1, &image.copy_rect(rect)?))();
             match result {
                 Ok(texture) => sprite.texture = Some(texture),
                 Err(err) if dx::is_device_lost(err.as_ref()) => return Err(err),
                 Err(err) => {
-                    log::warn!("D3D9 beam texture allocation failed ({err}); repeating atlas UVs");
+                    log::warn!(
+                        "D3D9 repeat texture allocation failed ({err}); repeating atlas UVs"
+                    );
                     sprite.texture = None;
                 }
             }
             sprite.dirty = false;
         }
         Ok(sprite.texture.as_ref().map(|_| (FIRST_PAGE + index, limit)))
+    }
+}
+
+// A packed weather sprite must cover whole texels before it can be
+// repeated independently. Preserve the beam path's original rounding.
+fn texel_rect(rect: [f32; 4], width: u32, height: u32, strict: bool) -> Option<[u32; 4]> {
+    let size = [width, height, width, height];
+    let mut out = [0; 4];
+    for i in 0..4 {
+        let p = rect[i] * size[i] as f32;
+        if strict && (!p.is_finite() || p < 0.0 || (p - p.round()).abs() > 1.0 / 1024.0) {
+            return None;
+        }
+        out[i] = p.round() as u32;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn weather_uses_origin_and_span_and_rejects_fractional_sprites() {
+        let r = [0.75, 0.25, 0.125, 0.0625];
+        assert_eq!(texel_rect(r, 512, 1024, true), Some([384, 256, 64, 64]));
+        assert_eq!(texel_rect(r, 511, 1024, true), None);
+        assert_eq!(texel_rect(r, 511, 1024, false), Some([383, 256, 64, 64]));
+        assert_eq!(texel_rect([f32::NAN; 4], 512, 1024, true), None);
+    }
+    #[test]
+    fn neighbouring_patches_leave_an_isolated_weather_texture_clean() {
+        let mut sprites = Sprites::default();
+        sprites.entries.push(Sprite {
+            rect: [20, 40, 64, 64],
+            texture: None,
+            dirty: false,
+        });
+        sprites.dirty([84, 40, 1, 1]);
+        assert!(!sprites.entries[0].dirty);
+        sprites.dirty([83, 103, 1, 1]);
+        assert!(sprites.entries[0].dirty);
     }
 }

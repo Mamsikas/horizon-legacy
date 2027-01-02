@@ -24,8 +24,14 @@ impl Cache {
         height: f32,
         fog_end: f32,
         frustum: &Frustum,
+        path: u8,
+        mut stats: Option<&mut super::EffectStats>,
     ) -> Result<()> {
-        let Some(view) = geometry::View::new(input, height, fog_end, frustum) else {
+        let start = stats.as_ref().map(|_| std::time::Instant::now());
+        if let Some(stats) = stats.as_deref_mut() {
+            stats.cloud_fast = u64::from(input.fast);
+        }
+        let Some(mut view) = geometry::View::new(input, height, fog_end, frustum) else {
             return Ok(());
         };
         if self
@@ -48,7 +54,24 @@ impl Cache {
             return Ok(());
         };
         self.vertices.clear();
-        pattern.emit(&view, frustum, &mut self.vertices);
+        // Normal Fast keeps the single sheet. Fancy keeps both visibility checks.
+        let path = match path {
+            u8::MAX if input.fast => 0,
+            u8::MAX => 3,
+            path => path,
+        };
+        view.plane_cull = path & 1 != 0;
+        view.wall_cull = path & 2 != 0;
+        let plane_vertices = pattern.emit(&view, frustum, &mut self.vertices);
+        let submit = start.map(|start| {
+            let now = std::time::Instant::now();
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.cloud_plane_vertices = plane_vertices as u64;
+                stats.cloud_wall_vertices = (self.vertices.len() - plane_vertices) as u64;
+                stats.cloud_build_us = (now - start).as_micros() as u64;
+            }
+            now
+        });
         if self.vertices.is_empty() {
             return Ok(());
         }
@@ -68,9 +91,17 @@ impl Cache {
             None,
         )?;
         for batch in self.vertices.chunks(device.max_vertices()) {
-            if !device.has_user_quad_indices() || !device.try_draw_user_quads(batch)? {
+            let up = device.has_user_quad_indices() && device.try_draw_user_quads(batch)?;
+            if !up {
                 device.draw_transient(batch)?;
             }
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.cloud_up_draws += u64::from(up);
+                stats.cloud_vb_draws += u64::from(!up);
+            }
+        }
+        if let (Some(start), Some(stats)) = (submit, stats) {
+            stats.cloud_submit_us = start.elapsed().as_micros() as u64;
         }
         Ok(())
     }

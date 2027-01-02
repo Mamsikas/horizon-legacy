@@ -1,6 +1,7 @@
 //! Sparse CPU backing for a legacy 2D atlas. GPU placement is independent of
 //! virtual atlas coordinates; immutable tiles compress, patched tiles stay raw.
 mod coverage;
+mod rows;
 pub use coverage::CoverageStamp;
 
 enum Tile {
@@ -259,6 +260,29 @@ impl TileImage {
         h: u32,
         rgba: &[u8],
     ) -> Result<Vec<usize>, String> {
+        self.patch_impl::<false>(x, y, w, h, rgba)
+    }
+
+    /// Update the same virtual tiles as patch, copying only intersecting rows.
+    pub fn patch_rows(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> Result<Vec<usize>, String> {
+        self.patch_impl::<true>(x, y, w, h, rgba)
+    }
+
+    fn patch_impl<const ROWS: bool>(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> Result<Vec<usize>, String> {
         if w == 0 || h == 0 {
             return Ok(Vec::new());
         }
@@ -289,22 +313,37 @@ impl TileImage {
                 let Tile::Raw(raw) = &mut self.tiles[id] else {
                     unreachable!()
                 };
-                for cy in 0..cell {
-                    let sy = (i64::from(py * self.tile + cy) - i64::from(self.padding))
-                        .clamp(0, i64::from(self.height - 1)) as u32;
-                    if sy < y || sy >= y + h {
-                        continue;
-                    }
-                    for cx in 0..cell {
-                        let sx = (i64::from(px * self.tile + cx) - i64::from(self.padding))
-                            .clamp(0, i64::from(self.width - 1))
+                if ROWS {
+                    rows::patch(
+                        raw,
+                        cell,
+                        [
+                            i64::from(px * self.tile) - i64::from(self.padding),
+                            i64::from(py * self.tile) - i64::from(self.padding),
+                        ],
+                        [self.width, self.height],
+                        [x, y, w, h],
+                        rgba,
+                    );
+                } else {
+                    for cy in 0..cell {
+                        let sy = (i64::from(py * self.tile + cy) - i64::from(self.padding))
+                            .clamp(0, i64::from(self.height - 1))
                             as u32;
-                        if sx < x || sx >= x + w {
+                        if sy < y || sy >= y + h {
                             continue;
                         }
-                        let src = (((sy - y) * w + sx - x) * 4) as usize;
-                        let dst = ((cy * cell + cx) * 4) as usize;
-                        raw[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                        for cx in 0..cell {
+                            let sx = (i64::from(px * self.tile + cx) - i64::from(self.padding))
+                                .clamp(0, i64::from(self.width - 1))
+                                as u32;
+                            if sx < x || sx >= x + w {
+                                continue;
+                            }
+                            let src = (((sy - y) * w + sx - x) * 4) as usize;
+                            let dst = ((cy * cell + cx) * 4) as usize;
+                            raw[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                        }
                     }
                 }
                 dirty.push(id);

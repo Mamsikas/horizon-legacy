@@ -91,6 +91,23 @@ impl ScreenVertex {
     }
 }
 
+/// XYZRHW, diffuse, base UV and the separate, already transformed foil UV.
+/// The mask and glint sample use the same coordinates as the TEX2 FFP path.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FoilScreenVertex {
+    pub base: ScreenVertex,
+    pub glint_uv: [f32; 2],
+}
+impl FoilScreenVertex {
+    pub fn from_gui(vertex: &Vertex, scale: f32) -> Self {
+        Self {
+            base: ScreenVertex::from_gui(vertex, scale),
+            glint_uv: vertex.light,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +125,23 @@ mod tests {
         assert_eq!(screen.uv, [0.125, 0.875]);
         assert_eq!(ScreenVertex::from_gui(&vertex, 1.5).position[0], 10.375);
     }
+    #[test]
+    fn foil_vertices_append_unclamped_uv_without_changing_the_mask_or_depth() {
+        let vertex = Vertex {
+            pos: [-2.5, 3.25, 0.875],
+            color: 0x7f123456,
+            uv: [0.25, 0.625],
+            light: [-0.125, 4.75],
+        };
+        let base = ScreenVertex::from_gui(&vertex, 1.5);
+        let foil = FoilScreenVertex::from_gui(&vertex, 1.5);
+        assert_eq!(size_of::<ScreenVertex>(), 28);
+        assert_eq!(size_of::<FoilScreenVertex>(), 36);
+        let bytes = bytemuck::bytes_of(&foil);
+        assert_eq!(&bytes[..28], bytemuck::bytes_of(&base));
+        assert_eq!(&bytes[28..], bytemuck::bytes_of(&vertex.light));
+    }
+
     #[test]
     fn independent_inventory_models_share_depth_without_changing_the_image() {
         // Each model draws its near face then a far face: clearing inside a

@@ -85,6 +85,7 @@ impl Renderer {
                     + self.gui_batches.bytes()
                     + self.gui_vertices.capacity() * size_of::<dx::Vertex>()
                     + self.gui_screen.capacity() * size_of::<dx::ScreenVertex>()
+                    + self.gui_foil_screen.capacity() * size_of::<dx::FoilScreenVertex>()
                     + self.gui_commands.capacity() * size_of::<frame::GuiCommand>()
                     + self.gui_cache.bytes()
                     + self.gui_depth.bytes(),
@@ -218,7 +219,8 @@ impl Renderer {
         (false, false)
     }
     pub fn pack_entity_shadows(&self) -> bool {
-        true
+        // No shader pack replaces the ordinary block-projected entity shadows.
+        false
     }
     pub fn start_occlusion(&mut self, camera: DVec3, distance: f32) {
         self.occlusion.update(camera, (distance / 16.0) as i32 + 2);

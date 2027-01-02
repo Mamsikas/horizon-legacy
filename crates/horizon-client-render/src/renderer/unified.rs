@@ -137,6 +137,59 @@ impl Renderer {
     pub fn is_d3d9(&self) -> bool {
         matches!(self, Self::D3d9(_))
     }
+    pub fn stage_effects(
+        &mut self,
+        skip_gui: bool,
+        skip_animations: bool,
+        skip_weather_submit: bool,
+        wrap_weather: bool,
+        weather_fog: bool,
+    ) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_effects(
+                skip_gui,
+                skip_animations,
+                skip_weather_submit,
+                wrap_weather,
+                weather_fog,
+            );
+        }
+    }
+    pub fn stage_animation_trial(&mut self, demand: bool, rows: bool, skip_hud: bool, lazy: bool) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_animation_trial(demand, rows, skip_hud, lazy);
+        }
+    }
+    pub fn stage_gui_trial(
+        &mut self,
+        skip: bool,
+        page: bool,
+        foil: bool,
+        group: bool,
+        layout: u8,
+        block: u8,
+        group_patches: bool,
+    ) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_gui_trial(skip, page, foil, group, layout, block, group_patches);
+        }
+    }
+    pub fn stage_cloud_trial(&mut self, path: u8) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_cloud_trial(path);
+        }
+    }
+    pub fn stage_fog_trial(&mut self, path: u8) {
+        if let Self::D3d9(renderer) = self {
+            renderer.stage_fog_trial(path);
+        }
+    }
+    pub fn finish_effects(&mut self) -> legacy::EffectStats {
+        match self {
+            Self::D3d9(renderer) => renderer.finish_effects(),
+            _ => Default::default(),
+        }
+    }
     pub fn stage_dx9_mobs(&mut self, range: std::ops::Range<usize>) {
         if let Self::D3d9(renderer) = self {
             renderer.stage_dx9_mobs(range);

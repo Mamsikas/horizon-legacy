@@ -4,7 +4,9 @@ pub(super) mod entity_faces;
 pub(super) mod entity_output;
 mod flat_faces;
 pub(super) mod gui_cache;
+mod gui_foil;
 pub(super) mod mob_faces;
+mod precipitation;
 pub(super) mod shelf_buffers;
 pub(super) mod static_entities;
 
@@ -422,7 +424,7 @@ impl Renderer {
                     self.gui_stats[1],
                     self.gui_stats[2],
                     self.gui_stats[3],
-                    !self.gui_screen.is_empty(),
+                    !self.gui_screen.is_empty() || !self.gui_foil_screen.is_empty(),
                     self.gui_depth.clears,
                     self.gui_depth.reused
                 );
@@ -548,6 +550,24 @@ impl Renderer {
             .push((name, clock.elapsed().as_secs_f32() * 1000.0));
         *clock = Instant::now();
     }
+    fn begin_effect(&self) -> Option<(Instant, u64)> {
+        self.effect_stats
+            .as_ref()
+            .map(|_| (Instant::now(), self.device.draws))
+    }
+    fn end_effect(
+        &mut self,
+        start: Option<(Instant, u64)>,
+        record: impl FnOnce(&mut EffectStats, u64, u64),
+    ) {
+        if let (Some((start, draws)), Some(stats)) = (start, &mut self.effect_stats) {
+            record(
+                stats,
+                start.elapsed().as_micros() as u64,
+                self.device.draws - draws,
+            );
+        }
+    }
     fn texture_bytes(&self) -> u64 {
         self.sprites.pages.iter().map(|p| p.bytes).sum::<u64>()
             + self.hud.atlas.bytes()
@@ -558,14 +578,91 @@ impl Renderer {
             + self.white.bytes
             + self.lightmap.bytes
     }
+    fn release_gui_page(&mut self) {
+        self.hud.atlas.drop_gui_page();
+        self.gui_cache.invalidate();
+        // Avoid allocating and evicting the same page every other frame.
+        self.gui_page_failed = true;
+    }
     fn draw_frame(&mut self, frame: &Frame) -> Result<()> {
         self.device.profile_pass(dx::SubmitPass::Prepare);
         self.translucent_stats = [0; 3];
         let mut clock = Instant::now();
         self.update_lightmap(frame)?;
         self.stamp("lightmap", &mut clock);
-        if self.animated_textures {
-            self.sprites.animate(&mut self.device, frame.ticks)?;
+        let animate = self.animated_textures && !self.skip_animations;
+        // Let the in-world HUD get the first slots, not the title panorama.
+        // Retain the page across frames and across adjacent trial windows.
+        if self.last_gui_block != self.gui_block || self.last_gui_layout != self.gui_layout {
+            self.hud.atlas.drop_gui_page();
+            self.gui_cache.invalidate();
+            self.gui_page_failed = false;
+            self.last_gui_block = self.gui_block;
+            self.last_gui_layout = self.gui_layout;
+        }
+        let cold = !self.hud.atlas.has_gui_page();
+        let enable = self.gui_page
+            && !frame.title
+            && !frame.hud.vertices.is_empty()
+            && !self.gui_page_failed;
+        let allow_smaller = self.gui_block == 0;
+        let size = if enable && cold {
+            atlas::gui::choose(
+                self.gui_layout,
+                allow_smaller,
+                self.device.supports_wide_gui_page(),
+                self.texture_budget.saturating_sub(self.texture_bytes()),
+            )
+        } else {
+            Some(atlas::gui::dimensions(self.gui_layout))
+        };
+        let start = if cold && enable && size.is_some() {
+            self.begin_effect()
+        } else {
+            None
+        };
+        let dimensions = size.unwrap_or([1024; 2]);
+        let result =
+            self.hud
+                .atlas
+                .select_gui_page(&mut self.device, enable && size.is_some(), dimensions);
+        if let Err(error) = result {
+            if dx::is_device_lost(error.as_ref()) {
+                return Err(error);
+            }
+            let retry = allow_smaller && cold && dimensions[0] > dimensions[1];
+            let fallback = if retry {
+                self.hud
+                    .atlas
+                    .select_gui_page(&mut self.device, true, atlas::gui::dimensions(1))
+            } else {
+                Err(error)
+            };
+            if let Err(error) = fallback {
+                if dx::is_device_lost(error.as_ref()) {
+                    return Err(error);
+                }
+                self.gui_page_failed = true;
+                log::warn!("D3D9 GUI page unavailable ({error}), using main pages");
+            }
+        }
+        self.end_effect(start, |stats, us, _| stats.gui_alloc_us = us);
+        self.hud.atlas.start_upload_stats(
+            self.effect_stats.is_some(),
+            self.row_copies,
+            self.group_patches,
+        );
+        if animate {
+            let start = self.begin_effect();
+            let previous = self.device.uploads;
+            self.sprites
+                .animate(&mut self.device, frame.ticks, self.effect_stats.as_mut())?;
+            let bytes = self.device.uploads - previous;
+            self.end_effect(start, |stats, us, _| {
+                stats.terrain_bytes = bytes;
+                stats.terrain_anim_us = us;
+                stats.anim_us += us;
+            });
         }
         self.stamp("sprite animation", &mut clock);
         for patch in &frame.hud.patches {
@@ -573,17 +670,25 @@ impl Renderer {
                 .atlas
                 .patch(patch.x, patch.y, patch.width, patch.height, &patch.rgba)?;
         }
-        for (rect, animation, old) in &mut self.hud.sprite_animations {
-            let selected = animation.frame(frame.ticks);
-            if old.0 == selected {
-                continue;
-            }
-            let (x, y) = rect.texels((self.hud.atlas.width, self.hud.atlas.height));
-            let pixels = animation.resized_pixels(selected, rect.w, rect.h);
-            self.hud.atlas.patch(x, y, rect.w, rect.h, &pixels)?;
-            *old = (selected, 0, 0);
+        if animate && !self.skip_hud_sprites {
+            let start = self.begin_effect();
+            self.hud.animate(
+                frame.ticks,
+                self.effect_stats.as_mut(),
+                self.demand_uploads,
+                self.lazy_hud,
+            )?;
+            self.end_effect(start, |stats, us, _| {
+                stats.hud_anim_us = us;
+                stats.anim_us += us;
+            });
         }
         let mut texture_bytes = self.texture_bytes();
+        // Give the world atlas priority when new content fills the budget.
+        if texture_bytes > self.texture_budget && self.hud.atlas.has_gui_page() {
+            self.release_gui_page();
+            texture_bytes = self.texture_bytes();
+        }
         if texture_bytes > self.texture_budget && self.hud.atlas.entity_view().is_some() {
             self.hud.atlas.drop_entity_page();
             self.entity_page_items_only = false;
@@ -621,6 +726,7 @@ impl Renderer {
             self.draw_panorama(frame)?;
         } else {
             self.panorama = None;
+            let sky_start = self.begin_effect();
             self.draw_sky(frame)?;
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
@@ -629,6 +735,7 @@ impl Renderer {
             )?;
             self.draw_end_sky(frame)?;
             self.draw_entities(frame, frame.celestial, None, 2)?;
+            self.end_effect(sky_start, |stats, us, _| stats.sky_us = us);
             let fog = Some(
                 frame
                     .fog
@@ -672,6 +779,9 @@ impl Renderer {
             self.prepare_sections(&visible)?;
             self.stamp("terrain cache", &mut clock);
             self.device.profile_pass(dx::SubmitPass::Solid);
+            if self.fog_path != u8::MAX {
+                self.device.begin_solid_fog_trial(self.fog_path)?;
+            }
             self.uncached_mesh_bytes = visible
                 .iter()
                 .map(|v| self.sections.at(v.slot))
@@ -902,6 +1012,21 @@ impl Renderer {
                 }
             }
             self.section_draws = (self.device.draws - before) as usize;
+            if self.fog_path != u8::MAX {
+                let solid = self.device.end_solid_fog_trial()?;
+                if let Some(stats) = &mut self.effect_stats {
+                    stats.fog_solid_draws = solid.draws;
+                    stats.fog_solid_vertices = solid.vertices;
+                    stats.fog_solid_switches = solid.switches;
+                    stats.fog_solid_dual = solid.dual;
+                    stats.fog_solid_env = solid.env;
+                    stats.fog_solid_off = solid.off;
+                    stats.fog_solid_vs = solid.vs;
+                    stats.fog_solid_fallback = solid.fallback;
+                    stats.fog_solid_xyz = solid.xyz;
+                    stats.fog_solid_span = solid.span;
+                }
+            }
             self.device.transform(
                 Mat4::IDENTITY.to_cols_array(),
                 view.view.to_cols_array(),
@@ -912,13 +1037,20 @@ impl Renderer {
             // Put clouds behind glass and water before they blend over the sky.
             if let Some(input) = &frame.clouds {
                 self.device.profile_pass(dx::SubmitPass::Effects);
+                let start = self.begin_effect();
                 self.clouds.draw(
                     &mut self.device,
                     input,
                     frame.sky.cloud_height,
                     frame.fog.map_or(2048.0, |f| f.cloud_end),
                     &frustum,
+                    self.cloud_path,
+                    self.effect_stats.as_mut(),
                 )?;
+                self.end_effect(start, |stats, us, draws| {
+                    stats.clouds_us = us;
+                    stats.cloud_draws = draws;
+                });
                 self.stamp("clouds", &mut clock);
             }
             self.device.profile_pass(dx::SubmitPass::DynamicEntities);
@@ -1102,7 +1234,21 @@ impl Renderer {
             self.stamp("world resolve", &mut clock);
         }
         self.device.profile_pass(dx::SubmitPass::Gui);
-        self.draw_gui(frame)?;
+        if self.skip_gui {
+            self.gui_stats = [0; 4];
+        } else {
+            let start = self.begin_effect();
+            self.draw_gui(frame)?;
+            self.end_effect(start, |stats, us, draws| {
+                stats.gui_us = us;
+                stats.gui_draws = draws;
+            });
+            self.record_gui_commands();
+        }
+        if let Some(stats) = &mut self.effect_stats {
+            stats.fog_draws = self.device.fog_draws;
+            self.hud.atlas.finish_upload_stats(stats);
+        }
         self.stamp("GUI draw", &mut clock);
         self.save_screenshot();
         if self.capture.take().is_some() {
@@ -1208,8 +1354,26 @@ impl Renderer {
                 // entityTranslucent (including the player's skin) still writes Z.
                 // Translucent items/fluid also precede translucent terrain and write
                 // depth; only shadows/particles/energy are late, read-only overlays.
-                let transparent = matches!(overlay, 14 | 15 | 34 | 45);
+                let shadow = overlay == crate::gfx::SHADOW_OVERLAY;
+                let transparent = shadow || matches!(overlay, 15 | 34 | 45);
                 if (phase == 0 && transparent) || (phase == 1 && !transparent) {
+                    continue;
+                }
+                if shadow {
+                    let state = DrawState::entity_shadow(fog, self.linear);
+                    let mut vertices = quad.each_ref().map(vertex);
+                    if !self.device.shadow_bias_supported() {
+                        // Old HALs without polygon offset: move along the eye ray,
+                        // by less than 0.0005 at the vanilla 16-block fade radius.
+                        for v in &mut vertices {
+                            v.pos = v.pos.map(|p| p * (1.0 - 1.0 / 32768.0));
+                        }
+                    }
+                    if let Some((_, uv)) = &mut caches {
+                        uv.polygon(pixels, &vertices, |page, p, _| batches.quad(page, state, p));
+                    } else {
+                        pixels.polygon(&vertices, |page, p| batches.quad(page, state, p));
+                    }
                     continue;
                 }
                 let unlit = matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 37);
@@ -1563,9 +1727,18 @@ impl Renderer {
             let page_breaks = page_breaks + resident_breaks;
             if self.entity_page_pending && page_breaks >= ENTITY_PAGE_BREAKS {
                 self.entity_page_pending = false;
-                if self.texture_budget.saturating_sub(self.texture_bytes())
-                    >= atlas::ENTITY_PAGE_BYTES
+                let mut used = self.texture_bytes();
+                if self.hud.atlas.has_gui_page()
+                    && used.saturating_add(atlas::ENTITY_PAGE_BYTES) > self.texture_budget
+                    && used
+                        .saturating_sub(self.hud.atlas.gui_allocated_bytes())
+                        .saturating_add(atlas::ENTITY_PAGE_BYTES)
+                        <= self.texture_budget
                 {
+                    self.release_gui_page();
+                    used = self.texture_bytes();
+                }
+                if self.texture_budget.saturating_sub(used) >= atlas::ENTITY_PAGE_BYTES {
                     match self.hud.atlas.enable_entity_page() {
                         Ok(()) => {
                             self.entity_page_items_only = items_only;
@@ -1878,7 +2051,8 @@ impl Renderer {
             .transform(identity, identity, projection.to_cols_array())?;
         self.gui_vertices.clear();
         self.gui_commands.clear();
-        self.gui_cache.begin();
+        let active = self.hud.atlas.gui_page_active();
+        self.gui_cache.begin(self.gui_skip, active);
         self.gui_depth.begin();
         let mut blur = frame.menu_blur.map(|radius| (h.blur_at, radius));
         let mut runs = h.runs();
@@ -1960,9 +2134,37 @@ impl Renderer {
             self.gui_commands.push(GuiCommand::Blur(radius));
         }
         self.gui_cache.finish();
+        let projected = self.gui_projected && self.device.caps.software_vertices;
+        let fits = self.gui_vertices.len() <= self.device.max_vertices();
+        let foil = self.gui_foil
+            && projected
+            && fits
+            && !self.gui_foil_failed
+            && gui_foil::flat_foil(&self.gui_commands);
+        // Reorder only if the base and foil use exactly the same transform.
+        if self.gui_group && (foil || !projected) {
+            let start = self.begin_effect();
+            let merges = gui_foil::group(
+                &mut self.gui_commands,
+                &mut self.gui_vertices,
+                scale,
+                [self.config.width, self.config.height],
+            );
+            self.end_effect(start, |stats, us, _| {
+                stats.gui_group_us = us;
+                stats.gui_merges = merges;
+            });
+        }
         phases.lap("d3d9_gui_prepare");
         self.gui_screen.clear();
-        if self.gui_projected && self.device.caps.software_vertices {
+        self.gui_foil_screen.clear();
+        if foil {
+            self.gui_foil_screen.extend(
+                self.gui_vertices
+                    .iter()
+                    .map(|v| dx::FoilScreenVertex::from_gui(v, scale)),
+            );
+        } else if projected {
             self.gui_screen.extend(
                 self.gui_vertices
                     .iter()
@@ -1971,13 +2173,25 @@ impl Renderer {
         }
         phases.lap("d3d9_gui_project");
         self.hud.atlas.prepare(&mut self.device)?;
+        self.hud.atlas.prepare_gui_page(&mut self.device)?;
         for picture in self.pictures.values() {
             picture.prepare(&mut self.device)?;
         }
         phases.lap("d3d9_gui_textures");
-        let screen = if !self.gui_screen.is_empty()
-            && self.gui_screen.len() <= self.device.max_vertices()
-        {
+        let screen = if foil {
+            match self.device.stage_foil_screen(&self.gui_foil_screen) {
+                Ok(screen) => Some(screen),
+                Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
+                Err(error) => {
+                    // Submit the whole frame through TEX2 FFP so a grouped
+                    // item cannot straddle two different projection paths.
+                    self.gui_foil_failed = true;
+                    self.gui_foil_screen.clear();
+                    log::warn!("D3D9 projected foil unavailable ({error}), using FFP");
+                    None
+                }
+            }
+        } else if !self.gui_screen.is_empty() && fits {
             match self.device.stage_screen(&self.gui_screen) {
                 Ok(screen) => Some(screen),
                 Err(error) if dx::is_device_lost(error.as_ref()) => return Err(error),
@@ -1993,15 +2207,13 @@ impl Renderer {
         } else {
             None
         };
-        let staged = if self.gui_screen.is_empty()
-            && !self.gui_vertices.is_empty()
-            && self.gui_vertices.len() <= self.device.max_vertices()
-        {
+        let staged = if screen.is_none() && !self.gui_vertices.is_empty() && fits {
             Some(self.device.stage_triangles(&self.gui_vertices)?)
         } else {
             None
         };
         phases.lap("d3d9_gui_upload");
+        let gui_texture = self.hud.atlas.gui_texture();
         for command in &self.gui_commands {
             let (page, state, picture, range) = match command {
                 GuiCommand::ClearDepth => {
@@ -2025,7 +2237,11 @@ impl Renderer {
                 .and_then(|id| self.pictures.get(&id))
                 .unwrap_or(&self.hud.atlas);
             let textures = pixels.textures();
-            let Some(texture) = &textures[*page] else {
+            let texture = if *page == atlas::gui::PAGE {
+                gui_texture.as_deref().ok_or("D3D9 missing GUI page")?
+            } else if let Some(texture) = &textures[*page] {
+                texture
+            } else {
                 continue;
             };
             let second = if state.glint != 0 {
@@ -2034,11 +2250,8 @@ impl Renderer {
                 &self.lightmap
             };
             self.device.state(*state, texture, Some(second))?;
-            // The staged TEX2 stream already contains foil UVs. Reuse it for
-            // every command: a transient foil upload would invalidate its serial
-            // before the next ordinary widget. SWVP's separate XYZRHW stream
-            // lacks the second UV, so only that path needs transient foil draws.
-            if state.glint != 0 && staged.is_none() {
+            // Only the original projected TEX1 stream lacks the foil UV.
+            if state.glint != 0 && staged.is_none() && self.gui_foil_screen.is_empty() {
                 self.device
                     .draw_triangles(&self.gui_vertices[range.start as usize..range.end as usize])?;
             } else if let Some(screen) = &screen {
@@ -2063,6 +2276,71 @@ impl Renderer {
         ];
         self.gui_stats = std::array::from_fn(|i| after[i] - before[i]);
         Ok(())
+    }
+
+    fn record_gui_commands(&mut self) {
+        if self.effect_stats.is_none() {
+            return;
+        }
+        // Count the physical tiles actually sampled, including cached ranges.
+        // Each emitted triangle lies in one padded cell. Exclude external pictures.
+        if self.gui_block != 0 {
+            let mut census = self.hud.atlas.gui_census();
+            for command in &self.gui_commands {
+                if let GuiCommand::Draw {
+                    page,
+                    picture: None,
+                    range,
+                    ..
+                } = command
+                {
+                    census.record(
+                        *page,
+                        &self.gui_vertices[range.start as usize..range.end as usize],
+                    );
+                }
+            }
+            let resident = self.texture_bytes();
+            if let Some(stats) = &mut self.effect_stats {
+                (stats.gui_tiles, stats.gui_fallback_tiles) = census.counts();
+                stats.gui_texture_budget = self.texture_budget;
+                stats.gui_resident_bytes = resident;
+            }
+        }
+        if let Some(stats) = &mut self.effect_stats {
+            stats.gui_hits = self.gui_cache.hits as u64;
+            stats.gui_misses = self.gui_cache.misses as u64;
+            stats.gui_skipped = self.gui_cache.skipped;
+            stats.gui_vertices = self.gui_vertices.len() as u64;
+            stats.gui_binds = self.gui_stats[1];
+            stats.gui_upload_bytes = self.gui_stats[2];
+            stats.gui_locks = self.gui_stats[3];
+            stats.gui_clears = self.gui_depth.clears;
+            let mut previous = None;
+            for command in &self.gui_commands {
+                let GuiCommand::Draw {
+                    page,
+                    state,
+                    picture,
+                    ..
+                } = command
+                else {
+                    previous = None;
+                    continue;
+                };
+                stats.gui_commands += 1;
+                stats.gui_depth_draws += u64::from(state.depth_test);
+                stats.gui_glints += u64::from(state.glint != 0);
+                stats.gui_foil_draws +=
+                    u64::from(state.glint != 0 && !self.gui_foil_screen.is_empty());
+                stats.gui_page_draws += u64::from(*page == atlas::gui::PAGE);
+                if let Some((old_page, old_picture, old_state)) = previous {
+                    stats.gui_switches += u64::from(old_page != page || old_picture != picture);
+                    stats.gui_state_breaks += u64::from(old_state != state);
+                }
+                previous = Some((page, picture, state));
+            }
+        }
     }
     fn draw_crosshair(&mut self, frame: &Frame) -> Result<()> {
         if frame.debug_crosshair.is_empty() {
@@ -2291,9 +2569,48 @@ impl Renderer {
 }
 impl Renderer {
     fn draw_weather(&mut self, frame: &Frame, fog: Option<dx::Fog>) -> Result<()> {
+        // Keep unrelated atlas uploads outside weather statistics on clear frames.
+        if frame.weather.is_empty() {
+            return self.hud.atlas.prepare(&mut self.device);
+        }
+        let start = self.begin_effect();
         let mut batches = Vec::new();
         let time = frame.weather_time.values;
+        let mut state = DrawState {
+            blend: Blend::Alpha,
+            depth_write: false,
+            cull: false,
+            alpha_test: false,
+            fog,
+            mipmaps: false,
+            ..Default::default()
+        };
+        // Fixed-function vertex fog depends on the original subdivision.
+        let mut wrap = self.wrap_weather;
+        if let Some(fog) = fog
+            && (wrap || self.weather_fog)
+        {
+            let requested = if self.weather_fog {
+                precipitation::program(fog, frame.weather.iter().map(|v| v.pos))
+            } else {
+                dx::FogProgram::Dual
+            };
+            if let Some(program) = self.device.pixel_fog_program(requested) {
+                state.fog_program = program;
+            } else {
+                wrap = false;
+            }
+        }
+        let mut previous = None;
+        let mut texture = None;
         for quad in frame.weather.chunks_exact(4) {
+            if let Some(stats) = &mut self.effect_stats {
+                if quad[0].snow == 0 {
+                    stats.rain += 1;
+                } else {
+                    stats.snow += 1;
+                }
+            }
             let input: [dx::Vertex; 4] = std::array::from_fn(|i| {
                 let v = &quad[i];
                 let a = v.animation;
@@ -2315,28 +2632,70 @@ impl Renderer {
                     light: light_uv(v.light),
                 }
             });
-            let state = DrawState {
-                blend: Blend::Alpha,
-                depth_write: false,
-                cull: false,
-                alpha_test: false,
-                fog,
-                mipmaps: false,
-                ..Default::default()
-            };
+            if wrap {
+                // The source is ordered rain then snow. Resolve once per
+                // consecutive material, even if a pack requires fallback.
+                let rect = quad[0].rect;
+                if previous != Some(rect) {
+                    texture = self
+                        .hud
+                        .atlas
+                        .view()
+                        .weather_texture(&mut self.device, rect)?;
+                    previous = Some(rect);
+                }
+                if let Some((page, limit)) = texture
+                    && let Some(vertices) = precipitation::wrapped(input, limit)
+                {
+                    batch(
+                        &mut batches,
+                        page,
+                        DrawState {
+                            wrap: true,
+                            ..state
+                        },
+                        &vertices,
+                        false,
+                    );
+                    if let Some(stats) = &mut self.effect_stats {
+                        stats.weather_wrapped += 1;
+                    }
+                    continue;
+                }
+            }
+            if self.wrap_weather
+                && let Some(stats) = &mut self.effect_stats
+            {
+                stats.weather_fallback += 1;
+            }
             repeat_quad(&input, quad[0].rect, |p| {
                 self.hud.atlas.polygon(p, |page, poly| {
                     batch(&mut batches, page, state, poly, false)
                 })
             });
         }
+        self.end_effect(start, |stats, us, _| {
+            stats.weather_build_us = us;
+            stats.weather_program = state.fog_program as u64;
+            stats.weather_vertices = batches.iter().map(|b| b.vertices.len() as u64).sum();
+        });
+        if self.skip_weather_submit {
+            // The shared atlas still needs its pending patches, as in draw_pixels.
+            return self.hud.atlas.prepare(&mut self.device);
+        }
+        let start = self.begin_effect();
         draw_pixels(
             &mut self.device,
             self.hud.atlas.view(),
             &self.lightmap,
             &batches,
             false,
-        )
+        )?;
+        self.end_effect(start, |stats, us, draws| {
+            stats.weather_submit_us = us;
+            stats.weather_draws = draws;
+        });
+        Ok(())
     }
     fn draw_lines(&mut self, frame: &Frame) -> Result<()> {
         let mut vertices = Vec::new();
