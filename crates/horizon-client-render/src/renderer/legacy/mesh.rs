@@ -78,6 +78,12 @@ pub(super) struct GpuSlice {
     pub first: u32,
     pub source: Range<u32>,
 }
+// Travels only from one revision to its immediate replacement in the
+// same call. No idle pool and no second copy of the section.
+pub(super) struct RetiredEdit {
+    pub bytes: u64,
+    pub page: Option<dx::Mesh>,
+}
 pub(super) struct Arena {
     pub mesh: dx::Mesh,
     pub region: RegionKey,
@@ -85,6 +91,8 @@ pub(super) struct Arena {
     pub last_used: u64,
     pub sections: Vec<SectionKey>,
     pub material_packed: bool,
+    // Only whole pages from synchronous direct writes may be promoted.
+    direct: bool,
 }
 pub(super) fn region_key(key: SectionKey) -> RegionKey {
     (
@@ -510,7 +518,7 @@ impl Renderer {
                 s.convert_us += chunks::us(ready.conversion);
                 s.shadow_us += chunks::us(converted.shadow_time);
             }
-            let gpu = self.apply_converted(ready.key, converted, true);
+            let (gpu, _) = self.apply_converted(ready.key, converted, true);
             if let Some(s) = &mut self.chunks.frame {
                 let elapsed = chunks::us(ready.submitted.elapsed());
                 s.install_us += elapsed;
@@ -594,7 +602,7 @@ impl Renderer {
                 .get(&key)
                 .is_some_and(|old| !old.vertices.is_empty());
         let bounds = ready.bounds;
-        let gpu = self.apply_converted(key, ready, false);
+        let (gpu, previous) = self.apply_converted(key, ready, false);
         if let (Some(s), Some(t)) = (&mut self.chunks.frame, apply) {
             s.sync_apply_us += chunks::us(t.elapsed());
         }
@@ -604,7 +612,8 @@ impl Renderer {
         if candidate && self.defer_offscreen(key, &gpu, bounds) {
             return Ok(());
         }
-        if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu) {
+        if hardware_vp && self.device.compact_vertices() && self.upload_single(key, &gpu, previous)
+        {
             return Ok(());
         }
         let mut batch = dx::UploadBatch::new(self.device.max_vertices())?;
@@ -617,7 +626,7 @@ impl Renderer {
         key: SectionKey,
         mut ready: convert::Converted,
         staged: bool,
-    ) -> convert::Upload {
+    ) -> (convert::Upload, Option<RetiredEdit>) {
         let defer = self.compactor.as_mut().is_some_and(|worker| {
             worker.shadow_queue.cancel(key);
             ready.shadow.compression_pending()
@@ -679,7 +688,7 @@ impl Renderer {
             + size_of_val(solid_clusters.as_ref()) as u64
             + edge_boxes.bytes() as u64;
         let decoded_bytes = gpu.len() as u64 * size_of::<dx::Vertex>() as u64;
-        self.release_gpu_section(key);
+        let previous = self.retire_gpu_section(key, !staged);
         if let Some(old) = self.sections.remove(&key) {
             self.record_superseded(&old);
             if old.vertices.retained() {
@@ -721,13 +730,16 @@ impl Renderer {
         if let Some(sample) = &mut self.chunks.frame {
             self.chunks.latency.installed(key, sample, staged);
         }
-        gpu
+        (gpu, previous)
     }
     pub(super) fn release_gpu_section(&mut self, key: SectionKey) {
-        let Some(section) = self.sections.get_mut(&key) else {
-            return;
-        };
+        let _ = self.retire_gpu_section(key, false);
+    }
+    fn retire_gpu_section(&mut self, key: SectionKey, replacement: bool) -> Option<RetiredEdit> {
+        let section = self.sections.get_mut(&key)?;
         let slices = std::mem::take(&mut section.gpu);
+        let single = replacement && slices.len() == 1;
+        let mut previous = None;
         let mut empty = Vec::new();
         for slice in slices {
             if let Some(arena) = self.arenas.get_mut(&slice.arena) {
@@ -740,8 +752,17 @@ impl Renderer {
         for id in empty {
             if let Some(arena) = self.arenas.remove(&id) {
                 self.gpu_mesh_bytes -= arena.mesh.bytes();
+                // The old revision no longer owns any GPU slices. A shared,
+                // compacted or multi-page arena can never be passed on.
+                if single && arena.direct && arena.sections == [key] {
+                    previous = Some(RetiredEdit {
+                        bytes: arena.mesh.bytes(),
+                        page: arena.mesh.edit_dynamic().then_some(arena.mesh),
+                    });
+                }
             }
         }
+        previous
     }
     pub(super) fn prune_hidden(&mut self, camera: DVec3) {
         // A generous RTX cache must not retain caves merely uploaded while the
@@ -1043,6 +1064,7 @@ impl Renderer {
                             last_used: self.frames + 1,
                             sections: page.sections,
                             material_packed: false,
+                            direct: false,
                         },
                     );
                 }

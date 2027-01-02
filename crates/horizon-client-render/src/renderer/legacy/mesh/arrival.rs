@@ -21,7 +21,12 @@ impl Renderer {
     // Synchronous replacement creates an otherwise empty batch and commits
     // immediately. Borrow this one page instead of copying the whole mesh.
     // Keep the normal split path when more than one page is necessary.
-    pub(super) fn upload_single(&mut self, key: SectionKey, gpu: &dx::EncodedVertices) -> bool {
+    pub(super) fn upload_single(
+        &mut self,
+        key: SectionKey,
+        gpu: &dx::EncodedVertices,
+        previous: Option<RetiredEdit>,
+    ) -> bool {
         if !self.can_upload(key, gpu, 0) {
             if let Some(sample) = &mut self.chunks.frame {
                 self.chunks.latency.finish(&FxHashSet::default(), sample);
@@ -36,7 +41,7 @@ impl Renderer {
         ) else {
             return false;
         };
-        self.commit_pages(std::iter::once(page), chunks::UploadKind::Direct);
+        self.commit_pages(std::iter::once(page), chunks::UploadKind::Direct, previous);
         true
     }
 
@@ -53,15 +58,16 @@ impl Renderer {
         Ok(())
     }
     pub(super) fn commit_arrivals(&mut self, batch: Arrivals) {
-        self.commit_pages(batch.into_pages(), chunks::UploadKind::Arrival);
+        self.commit_pages(batch.into_pages(), chunks::UploadKind::Arrival, None);
     }
     pub(super) fn commit_sync(&mut self, batch: Arrivals) {
-        self.commit_pages(batch.into_pages(), chunks::UploadKind::SyncBatch);
+        self.commit_pages(batch.into_pages(), chunks::UploadKind::SyncBatch, None);
     }
     fn commit_pages<V: std::borrow::Borrow<dx::EncodedVertices>>(
         &mut self,
         pages: impl IntoIterator<Item = Page<V>>,
         kind: chunks::UploadKind,
+        mut previous: Option<RetiredEdit>,
     ) {
         let mut uploaded = FxHashSet::default();
         for page in pages {
@@ -79,7 +85,8 @@ impl Renderer {
             if parts.is_empty() {
                 continue;
             }
-            let mesh = match self.upload_terrain_page(page.vertices.borrow(), kind) {
+            let mesh = match self.upload_replacement(page.vertices.borrow(), kind, previous.take())
+            {
                 Ok(mesh) => mesh,
                 Err(error) => {
                     if dx::is_device_lost(error.as_ref()) {
@@ -124,6 +131,7 @@ impl Renderer {
                     last_used: self.frames,
                     sections: keys,
                     material_packed: false,
+                    direct: kind == chunks::UploadKind::Direct,
                 },
             );
         }

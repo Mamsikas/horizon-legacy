@@ -1,9 +1,68 @@
 # TZ 6 · DX9 server walks
 
+## Walk 27 · Repeated synchronous uploads on HWVP
+
+Use the 310M at nine chunks. Both executables include the Walk 26 candidate.
+The control is `horizon-client-win7-x64-A-chunks`. The experimental build is
+`horizon-client-win7-x64-B-edit`. Use a fresh process for each executable,
+the same approach to the start, and the same order of locations within it.
+
+1. Let the start settle for about 30 seconds. Run `/profiler start client walk`,
+   stand still for 10 s, walk the usual route with its normal pause, wait
+   10 s at the end and run `/profiler stop`.
+2. At the warehouse and then the mall run `/profiler start client scene`.
+   Leave the camera alone for 120 s each time. Keep the three profiles
+   and client log per executable. No separate camera movement is required.
+
+B changes only consecutive direct uploads of the same HWVP section. The
+first direct page uses the ordinary buffer. When its only slice retires,
+a subsequent single-page edit can use an exact-sized dynamic buffer. Later
+replacements with matching layout and vertex count can discard and refill
+that buffer. A changed size needs a new allocation. New logical arena IDs
+keep revisions separate. No extra pool, delayed visible edits or geometry
+changes. Device loss follows the usual recovery path. Other dynamic upload
+errors retry the static path and disable dynamic edits on that device.
+
+Schema 27 records `variant=chunks|edit` and the same two commands and scene
+phases as Walk 26. Both builds report eligible uploads and bytes, matching
+sizes, total time, lock time and largest eligible lock. Check dynamic writes,
+actual reuses, bytes rewritten on reused buffers, lock time on reuse, retries
+and live dynamic bytes. Reuse still writes the entire payload. Live bytes
+exclude hidden driver allocations. Check RSS, Present, CPU cycles, section
+delivery and late frames as well as Lock. Compare the complete route and
+[620,700) separately. Faster locks alone do not qualify a change for release.
+
+### Walk 26 retest on January 2
+
+Main → candidate at two chunks on GMA and nine on 310M. Both laptops ran
+main first. Use the Walk 19 paired background filter and match active
+scene phases or moving distance. Lows are 1000 divided by the mean frame
+time in ms of the slowest 1% or 0.1%. RSS is the maximum process sample
+over the entire recording, in MiB.
+
+| Device / scene | FPS | 1% low | 0.1% low | p99 ms | Frames >50 ms | RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GMA warehouse | 24.96 → 26.06 | 16.44 → 17.91 | 11.72 → 14.92 | 53.66 → 51.61 | 148 → 51 | 544 → 533 |
+| 310M Walk | 105.31 → 106.57 | 38.68 → 45.17 | 16.64 → 30.41 | 19.13 → 18.70 | 9 → 2 | 1047 → 1244 |
+| 310M warehouse | 88.55 → 98.26 | 39.52 → 46.94 | 27.08 → 36.41 | 22.40 → 18.19 | 0 → 0 | 1243 → 1208 |
+| 310M mall | 106.81 → 115.88 | 37.52 → 41.83 | 26.42 → 28.78 | 22.70 → 17.93 | 1 → 1 | 936 → 993 |
+
+Without a preceding Walk the GMA warehouse no longer showed the earlier
+static HUD split. Keep checking scene history. On 310M compare [0,747)
+excluding [7,25) and [378,392) on both sides. Each installed 7,105 staged
+sections. Mean ready-to-install latency fell from 33.30 to 21.62 ms and
+deliveries over 100 ms fell from 24 to 5.
+
+In [620,700) the 310M p99 rose from 19.51 to 21.68 ms, after 20.02 to
+26.92 ms on December 30. Frames above 25 ms rose from 3 to 8 on the
+retest. Seven of the eight included over 10 ms in synchronous VB locks.
+Direct calls were 104 and 102, writes 44.6 and 45.7 MiB and cumulative
+lock times 68 and 326 ms. This identifies a wait site. Driver scheduling
+and reuse eligibility require a separate comparison.
+
 ## Walk 26 · Full comparison against main
 
-Only the two commands in this section are active. Earlier commands below
-describe archived experiments. The x64 artifacts are
+This section and earlier experiments are archived. The x64 artifacts were
 `horizon-client-win7-x64-A-main` and `horizon-client-win7-x64-B-chunks`.
 Both share the instrumentation and DX9 updates from main at `20ff77e4c8`
 (including entity overdraw, live settings and clouds). A selects the

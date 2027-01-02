@@ -149,6 +149,8 @@ struct Inner {
     profile: crate::submit_profile::Profile,
     stream_sequence: Cell<u64>,
     default_meshes: RefCell<Vec<Weak<MeshHandle>>>,
+    edit_mesh_bytes: Cell<u64>,
+    edit_mesh_failed: Cell<bool>,
     stream_pages: stream_page::Registry,
     presentation: RefCell<Option<Presentation>>,
     primary: Cell<D3DPRESENT_PARAMETERS>,
@@ -183,6 +185,7 @@ pub struct Mesh {
     pub vertices: u32,
     filled: u32,
     encoding: VertexEncoding,
+    edit_dynamic: bool,
 }
 enum IndexStorage {
     Persistent(IDirect3DIndexBuffer9),
@@ -222,7 +225,19 @@ impl Indices {
         self.windows.capacity() * size_of::<crate::geometry::IndexWindow>()
     }
 }
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        // Reset has already removed the payload of nonresident meshes.
+        if self.edit_dynamic && self.resident() {
+            let live = &self.owner.edit_mesh_bytes;
+            live.set(live.get() - u64::from(self.filled) * self.stride() as u64);
+        }
+    }
+}
 impl Mesh {
+    pub fn edit_dynamic(&self) -> bool {
+        self.edit_dynamic
+    }
     /// Reset invalidates DEFAULT buffers; their owner can lazily upload its CPU data again.
     pub fn resident(&self) -> bool {
         self.raw.borrow().is_some()
@@ -401,7 +416,7 @@ impl WalkSubmit {
     }
 }
 
-/// Render-thread wall times for one immutable terrain upload. A slow driver
+/// Render-thread wall times for one terrain upload, including any retry. A slow driver
 /// call may include waiting for previously submitted work.
 #[derive(Default)]
 pub struct MeshUploadTimes {
@@ -409,6 +424,9 @@ pub struct MeshUploadTimes {
     pub lock_us: u64,
     pub copy_us: u64,
     pub unlock_us: u64,
+    pub edit_dynamic: bool,
+    pub edit_reused: bool,
+    pub edit_fallback: bool,
 }
 
 #[derive(Default)]
@@ -817,6 +835,8 @@ impl Device {
                 profile: crate::submit_profile::Profile::default(),
                 stream_sequence: Cell::new(0),
                 default_meshes: RefCell::new(Vec::new()),
+                edit_mesh_bytes: Cell::new(0),
+                edit_mesh_failed: Cell::new(false),
                 stream_pages: Default::default(),
                 presentation: RefCell::new(None),
                 primary: Cell::new(fullscreen::primary(present)),
@@ -1844,10 +1864,11 @@ impl Device {
         if self.compact_vertices() {
             return self.mesh_encoded(&EncodedVertices::new(vertices, true));
         }
-        self.mesh_bytes::<false>(
+        self.mesh_bytes::<false, false>(
             bytemuck::cast_slice(vertices),
             vertices.len(),
             VertexEncoding::Full,
+            None,
             &mut MeshUploadTimes::default(),
         )
     }
@@ -1863,6 +1884,66 @@ impl Device {
     ) -> Result<Mesh> {
         *times = MeshUploadTimes::default();
         self.upload_range::<true>(vertices, 0..vertices.len(), times)
+    }
+    /// Logical bytes in live edit buffers. Reset releases these along with
+    /// ordinary meshes. Transient backing stores renamed by the driver are opaque.
+    pub fn edit_mesh_bytes(&self) -> u64 {
+        self.inner.edit_mesh_bytes.get()
+    }
+    /// Replace an entire, retired standalone section buffer. Ownership excludes
+    /// other CPU users, and DISCARD lets in-flight draws finish on the old data.
+    pub fn edit_mesh_encoded_timed(
+        &mut self,
+        vertices: &EncodedVertices,
+        previous: Option<Mesh>,
+        times: &mut MeshUploadTimes,
+    ) -> Result<Mesh> {
+        use crate::terrain::{EditUpload, edit_upload};
+        *times = MeshUploadTimes::default();
+        let previous = previous.filter(|m| {
+            m.edit_dynamic
+                && Rc::ptr_eq(&self.inner, &m.owner)
+                && m.resident()
+                && m.vertices == m.filled
+        });
+        let policy = edit_upload(
+            self.caps.software_vertices,
+            self.inner.edit_mesh_failed.get(),
+            previous.as_ref().map(|m| (m.encoding, m.filled as usize)),
+            vertices.encoding(),
+            vertices.len(),
+        );
+        if previous.is_some() {
+            self.state_cache.stream.invalidate();
+        }
+        if policy == EditUpload::Static
+            || vertices.is_empty()
+            || vertices.len() > self.max_vertices()
+            || vertices.len() % 4 != 0
+            || (vertices.encoding() != VertexEncoding::Full && !self.compact_vertices())
+        {
+            drop(previous);
+            return self.upload_range::<true>(vertices, 0..vertices.len(), times);
+        }
+        match self.mesh_bytes::<true, true>(
+            vertices.bytes(),
+            vertices.len(),
+            vertices.encoding(),
+            previous.filter(|_| policy == EditUpload::Rename),
+            times,
+        ) {
+            Ok(mesh) => {
+                times.edit_dynamic = true;
+                times.edit_reused = policy == EditUpload::Rename;
+                Ok(mesh)
+            }
+            Err(e) if is_device_lost(e.as_ref()) => Err(e),
+            Err(_) => {
+                self.inner.edit_mesh_failed.set(true);
+                times.edit_fallback = true;
+                self.upload_range::<true>(vertices, 0..vertices.len(), times)
+            }
+        }
     }
     pub fn mesh_encoded_range(
         &mut self,
@@ -1888,18 +1969,20 @@ impl Device {
             return Err("D3D9 encoded upload range is outside complete quads".into());
         }
         let stride = vertices.encoding().stride();
-        self.mesh_bytes::<TIMED>(
+        self.mesh_bytes::<TIMED, false>(
             &vertices.bytes()[range.start * stride..range.end * stride],
             range.len(),
             vertices.encoding(),
+            None,
             times,
         )
     }
-    fn mesh_bytes<const TIMED: bool>(
+    fn mesh_bytes<const TIMED: bool, const DYNAMIC: bool>(
         &mut self,
         bytes: &[u8],
         count: usize,
         encoding: VertexEncoding,
+        previous: Option<Mesh>,
         times: &mut MeshUploadTimes,
     ) -> Result<Mesh> {
         if count == 0 || count > self.max_vertices() || count % 4 != 0 {
@@ -1911,7 +1994,7 @@ impl Device {
                 let start = TIMED.then(std::time::Instant::now);
                 let result = $call;
                 if let Some(start) = start {
-                    times.$field = start.elapsed().as_micros() as u64;
+                    times.$field += start.elapsed().as_micros() as u64;
                 }
                 result
             }};
@@ -1919,48 +2002,57 @@ impl Device {
         let mut raw = None;
         // SAFETY: bounded allocation and matching lock length; the slice cannot escape the lock.
         unsafe {
-            stage!(
-                create_us,
-                profile_call!(
-                    self.inner,
-                    CreateVertexBuffer,
-                    self.inner.device.CreateVertexBuffer(
-                        bytes.len() as u32,
-                        D3DUSAGE_WRITEONLY as u32
-                            | if self.caps.software_vertices {
-                                D3DUSAGE_SOFTWAREPROCESSING as u32
+            if previous.is_none() {
+                stage!(
+                    create_us,
+                    profile_call!(
+                        self.inner,
+                        CreateVertexBuffer,
+                        self.inner.device.CreateVertexBuffer(
+                            bytes.len() as u32,
+                            D3DUSAGE_WRITEONLY as u32
+                                | if DYNAMIC {
+                                    D3DUSAGE_DYNAMIC as u32
+                                } else if self.caps.software_vertices {
+                                    D3DUSAGE_SOFTWAREPROCESSING as u32
+                                } else {
+                                    0
+                                },
+                            if encoding == VertexEncoding::Full {
+                                FVF
                             } else {
                                 0
                             },
-                        if encoding == VertexEncoding::Full {
-                            FVF
-                        } else {
-                            0
-                        },
-                        if self.caps.software_vertices {
-                            D3DPOOL_SYSTEMMEM
-                        } else {
-                            D3DPOOL_DEFAULT
-                        },
-                        &mut raw,
-                        ptr::null_mut(),
+                            if self.caps.software_vertices {
+                                D3DPOOL_SYSTEMMEM
+                            } else {
+                                D3DPOOL_DEFAULT
+                            },
+                            &mut raw,
+                            ptr::null_mut(),
+                        )
                     )
-                )
-            )?;
-            let raw = raw.ok_or("D3D9 vertex buffer missing")?;
+                )?;
+            }
+            let existing = previous.as_ref().map(|mesh| mesh.raw.borrow());
+            let buffer = raw
+                .as_ref()
+                .or_else(|| existing.as_deref()?.as_ref())
+                .ok_or("D3D9 vertex buffer missing")?;
+            let flags = if DYNAMIC { D3DLOCK_DISCARD as u32 } else { 0 };
             let mut memory = ptr::null_mut();
             stage!(
                 lock_us,
                 profile_call!(
                     self.inner,
                     LockVertex,
-                    raw.Lock(0, bytes.len() as u32, &mut memory, 0)
+                    buffer.Lock(0, bytes.len() as u32, &mut memory, flags)
                 )
             )?;
             if memory.is_null() {
                 stage!(
                     unlock_us,
-                    profile_call!(self.inner, UnlockVertex, raw.Unlock())
+                    profile_call!(self.inner, UnlockVertex, buffer.Unlock())
                 )?;
                 return Err("D3D9 empty terrain vertex lock".into());
             }
@@ -1970,12 +2062,21 @@ impl Device {
             );
             stage!(
                 unlock_us,
-                profile_call!(self.inner, UnlockVertex, raw.Unlock())
+                profile_call!(self.inner, UnlockVertex, buffer.Unlock())
             )?;
             self.uploads += bytes.len() as u64;
             self.mesh_uploads += bytes.len() as u64;
             profile_count!(self.inner, |c| c.upload_bytes[0] += bytes.len() as u64);
-            let raw = Rc::new(RefCell::new(Some(raw)));
+            drop(existing);
+            if let Some(mesh) = previous {
+                // Already registered for Reset and counted once.
+                return Ok(mesh);
+            }
+            if DYNAMIC {
+                let live = &self.inner.edit_mesh_bytes;
+                live.set(live.get() + bytes.len() as u64);
+            }
+            let raw = Rc::new(RefCell::new(raw));
             let mut handles = self.inner.default_meshes.borrow_mut();
             if handles.len() >= 4096 && handles.len().is_power_of_two() {
                 handles.retain(|h| h.strong_count() != 0);
@@ -1987,6 +2088,7 @@ impl Device {
                 vertices: count as u32,
                 filled: count as u32,
                 encoding,
+                edit_dynamic: DYNAMIC,
             })
         }
     }

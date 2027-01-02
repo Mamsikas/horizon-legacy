@@ -44,7 +44,7 @@ jobs:
     strategy: &comparison
       fail-fast: false
       matrix:
-        policy: ${{ fromJSON(github.ref == 'refs/heads/dx9-optimize-chunks' && '["A-main","B-chunks"]' || '["normal"]') }}
+        policy: ${{ fromJSON(github.ref == 'refs/heads/dx9-optimize-chunks' && '["A-chunks","B-edit"]' || '["normal"]') }}
     if: inputs.architecture != 'x86'
     runs-on: ubuntu-24.04
     env:
@@ -71,9 +71,10 @@ jobs:
           CARGO_HOME: /home/runner/.cargo
           RUSTUP_HOME: /home/runner/.rustup
         run: |
-          if [[ "${HORIZON_DX9_TRIAL:-}" == B-chunks ]]; then
-            export HORIZON_DX9_CHUNKS_B=1
-          fi
+          case "${HORIZON_DX9_TRIAL:-}" in
+            A-chunks) export HORIZON_DX9_CHUNKS_B=1 ;;
+            B-edit) export HORIZON_DX9_CHUNKS_B=1 HORIZON_DX9_EDIT_VB=1 ;;
+          esac
           tools/build_win7_client.sh
       - name: Check Win7 import policy
         run: python3 -m unittest discover -s tests -p test_check_win7_imports.py

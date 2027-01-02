@@ -377,6 +377,7 @@ impl Renderer {
                 last_used: self.frames + 1,
                 sections: keys,
                 material_packed,
+                direct: false,
             },
         );
         if prepared.resident {

@@ -609,6 +609,18 @@ sample!(
     new_main_up_us,
     gui_draws,
     clouds_us,
+    edit_eligible_n,
+    edit_eligible_bytes,
+    edit_eligible_us,
+    edit_eligible_lock_us,
+    edit_eligible_peak_us,
+    edit_dynamic_n,
+    edit_reused_n,
+    edit_reused_bytes,
+    edit_fallback_n,
+    edit_live_bytes,
+    edit_same_size_n,
+    edit_reused_lock_us,
 );
 
 impl Sample {
@@ -761,6 +773,7 @@ impl Renderer {
     pub fn dx9_chunk_info(&self) -> String {
         let (compact_state, compact_slots) = self.hud.atlas.compact_state();
         let active = crate::renderer::CHUNK_OPTIMIZED;
+        let edit_vb = crate::renderer::EDIT_VB && !self.device.caps.software_vertices;
         let ready_charge = self.chunks.run.as_ref().is_some_and(|run| run.ready_charge);
         let hold_limit = self.chunks.run.as_ref().map_or(0, |run| run.hold_limit);
         let block_decode = self.chunks.run.as_ref().is_some_and(|run| run.block_decode);
@@ -786,7 +799,7 @@ impl Renderer {
             ("batch", "off")
         };
         format!(
-            "dx9_build={} main=20ff77e4c8cf51d8002320c547ef06974aa15946 optimized={active} software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} patch_rows={patch_rows} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
+            "dx9_build={} main=20ff77e4c8cf51d8002320c547ef06974aa15946 optimized={active} edit_vb={edit_vb} software_vp={} gpu_vendor={:#06x} gpu_device={:#06x} size={}x{} color_bits={} sides={} world_scale={} exclusive={} worker={} mesh_budget={} hold_limit={hold_limit} hold_policy={hold_policy} block_decode={block_decode} stream_indices={stream_indices} index_limit={index_limit} index_basis={index_basis} coalesce={coalesce} copy_bounds={copy_bounds} check_inputs={check_inputs} feed={feed} patch_rows={patch_rows} feed_divisor={feed_divisor} input_limit={input_limit} input_slots={input_slots} quiet_ms={quiet_ms} guard_blocks={guard_blocks} driver_memory_at_init={driver_memory_at_init} {adapter_memory} reference_hold_ms={HOLD_MS} delivery={delivery} shadow_policy={policy} shadow_limit={SHADOW_LIMIT} shadow_high={SHADOW_HIGH} shadow_batch={SHADOW_BATCH} shadow_batch_bytes={RECLAIM_BYTES} shadow_used={} direct_pages={active} grouped_tiles={active} sparse_tiles={active} fused_solid={active} stream_page={active} ready_charge={ready_charge} staging_limit={STAGING_BASE} staging_slots={STAGING_SLOTS} staging_single={STAGING_BASE} compact_state={compact_state} compact_slots={compact_slots} main_pages={} dx_fields={}",
             option_env!("HORIZON_D3D9_BUILD_SHA").unwrap_or("unknown"),
             self.device.caps.software_vertices,
             self.device.caps.vendor,
@@ -813,6 +826,7 @@ impl Renderer {
         let mut out = std::mem::take(frame);
         out.mesh_cpu_bytes = self.mesh_bytes;
         out.gpu_bytes = self.gpu_mesh_bytes;
+        out.edit_live_bytes = self.device.edit_mesh_bytes();
         out.decoded_mesh_bytes = self.decoded_mesh_bytes;
         out.live_encoded_bytes = self.chunks.live_encoded_bytes;
         out.stage_jobs_peak = run.admission.jobs_peak.swap(0, Ordering::Relaxed) as u64;
@@ -847,6 +861,15 @@ impl Renderer {
         vertices: &dx::EncodedVertices,
         source: UploadKind,
     ) -> Result<dx::Mesh> {
+        self.upload_replacement(vertices, source, None)
+    }
+
+    pub(super) fn upload_replacement(
+        &mut self,
+        vertices: &dx::EncodedVertices,
+        source: UploadKind,
+        previous: Option<mesh::RetiredEdit>,
+    ) -> Result<dx::Mesh> {
         let Some(frame) = &mut self.chunks.frame else {
             return self.device.mesh_encoded(vertices);
         };
@@ -855,8 +878,34 @@ impl Renderer {
         let mut times = dx::MeshUploadTimes::default();
         let cycles = dx::thread_cycles();
         let start = Instant::now();
-        let result = self.device.mesh_encoded_timed(vertices, &mut times);
+        let eligible = direct && previous.is_some() && !self.device.caps.software_vertices;
+        let bytes = vertices.bytes().len() as u64;
+        let same_size = previous.as_ref().is_some_and(|old| old.bytes == bytes);
+        let result = if eligible && crate::renderer::EDIT_VB {
+            self.device.edit_mesh_encoded_timed(
+                vertices,
+                previous.and_then(|old| old.page),
+                &mut times,
+            )
+        } else {
+            self.device.mesh_encoded_timed(vertices, &mut times)
+        };
         let elapsed = us(start.elapsed());
+        if eligible {
+            frame.edit_eligible_n += 1;
+            frame.edit_eligible_bytes += bytes;
+            frame.edit_same_size_n += u64::from(same_size);
+            frame.edit_eligible_us += elapsed;
+            frame.edit_eligible_lock_us += times.lock_us;
+            frame.edit_eligible_peak_us = frame.edit_eligible_peak_us.max(times.lock_us);
+            frame.edit_fallback_n += u64::from(times.edit_fallback);
+            frame.edit_dynamic_n += u64::from(times.edit_dynamic);
+            if times.edit_reused {
+                frame.edit_reused_n += 1;
+                frame.edit_reused_bytes += bytes;
+                frame.edit_reused_lock_us += times.lock_us;
+            }
+        }
         if let (Some(before), Some(after)) = (cycles, dx::thread_cycles()) {
             let spent = after.saturating_sub(before);
             frame.vb_cycles += spent;

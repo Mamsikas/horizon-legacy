@@ -77,6 +77,31 @@ pub enum VertexEncoding {
     Wide,
     Compact,
 }
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EditUpload {
+    Static,
+    Allocate,
+    Rename,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn edit_upload(
+    software_vertices: bool,
+    disabled: bool,
+    retired: Option<(VertexEncoding, usize)>,
+    encoding: VertexEncoding,
+    count: usize,
+) -> EditUpload {
+    if software_vertices || disabled {
+        EditUpload::Static
+    } else if retired == Some((encoding, count)) {
+        EditUpload::Rename
+    } else {
+        EditUpload::Allocate
+    }
+}
+
 impl VertexEncoding {
     pub const fn stride(self) -> usize {
         match self {
@@ -377,6 +402,21 @@ pub(crate) fn constants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edit_reuse_requires_exact_hardware_layout_and_live_dynamic_support() {
+        use EditUpload::*;
+        use VertexEncoding::*;
+        let prior = Some((Compact, 32));
+        assert_eq!(edit_upload(false, false, None, Compact, 32), Allocate);
+        assert_eq!(edit_upload(false, false, prior, Compact, 32), Rename);
+        assert_eq!(edit_upload(false, false, prior, Compact, 28), Allocate);
+        assert_eq!(edit_upload(false, false, prior, Compact, 36), Allocate);
+        // Equal payload size, different declaration and stride.
+        assert_eq!(edit_upload(false, false, prior, Full, 20), Allocate);
+        assert_eq!(edit_upload(true, false, prior, Compact, 32), Static);
+        assert_eq!(edit_upload(false, true, prior, Compact, 32), Static);
+    }
+
     fn decode(encoded: &EncodedVertices) -> Vec<Vertex> {
         encoded
             .bytes

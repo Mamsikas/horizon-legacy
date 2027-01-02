@@ -283,6 +283,7 @@ impl Device {
                     buffer.borrow_mut().take();
                 }
             }
+            self.inner.edit_mesh_bytes.set(0);
             // SAFETY: on the owning thread, outside a scene, before Reset.
             unsafe {
                 profile_call!(

@@ -11,13 +11,16 @@ pub enum ChunkArm {
     Scene,
 }
 
-// Walk 26 fixes the policy before the menu and the first worker job. Changing
+// Walk 27 fixes the policy before the menu and the first worker job. Changing
 // it in a live world would measure a mixture of resources from both policies.
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 pub const CHUNK_OPTIMIZED: bool = option_env!("HORIZON_DX9_CHUNKS_B").is_some();
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
-pub const DX9_CHUNK_FIELDS: usize = 308;
+pub const EDIT_VB: bool = CHUNK_OPTIMIZED && option_env!("HORIZON_DX9_EDIT_VB").is_some();
+
+#[cfg(all(windows, feature = "legacy-d3d9"))]
+pub const DX9_CHUNK_FIELDS: usize = 320;
 
 #[cfg(all(windows, feature = "legacy-d3d9"))]
 std::thread_local! {

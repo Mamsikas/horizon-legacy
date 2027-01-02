@@ -9,7 +9,9 @@ use std::fmt::Write;
 pub(super) const COMMANDS: [(&str, ChunkArm); 2] =
     [("walk", ChunkArm::Walk), ("scene", ChunkArm::Scene)];
 
-const VARIANT: &str = if horizon_client::renderer::CHUNK_OPTIMIZED {
+const VARIANT: &str = if horizon_client::renderer::EDIT_VB {
+    "edit"
+} else if horizon_client::renderer::CHUNK_OPTIMIZED {
     "chunks"
 } else {
     "main"
@@ -321,7 +323,7 @@ impl Game<'_> {
         let now = self.profile.perf.now();
         self.chunks_mark(
             now,
-            format!("DX9 chunks suite v=26 arm={arm} variant={VARIANT} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT} phases=walk,warmup,static,smooth,quick,static,smooth,quick,static,smooth,quick,recovery scene_s={SCENE_S} quick_deg=90,0,-90,180,0"),
+            format!("DX9 chunks suite v=27 arm={arm} variant={VARIANT} block_s={BLOCK_S} fields={FIELDS} dx_count={DX_COUNT} phases=walk,warmup,static,smooth,quick,static,smooth,quick,static,smooth,quick,recovery scene_s={SCENE_S} quick_deg=90,0,-90,180,0"),
         );
         self.chunks_graphics(now, "start", arm);
         let _ = job_stats::take();
